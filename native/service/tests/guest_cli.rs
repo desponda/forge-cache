@@ -124,6 +124,204 @@ fn guest_prefill_opt_in_reaches_link_validation_without_relaxing_other_options()
     }
 }
 
+#[test]
+fn incomplete_large_guest_owner_refuses_before_store_open() {
+    let root = TestRoot::new().unwrap();
+    let mut owner = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    // Keep the pre-fix path from creating a store or reaching bind.
+    owner
+        .env_clear()
+        .env("FORGE_REQUIRE_EXISTING_STORE", "1")
+        .args(["guest-owner", "--large", "19101"]);
+    assert_refused(&root, owner, "invalid guest command");
+    assert!(matches!(
+        root.path().join("--large").symlink_metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+}
+
+#[test]
+fn reserved_large_flag_never_selects_a_standard_guest_router_role() {
+    let root = TestRoot::new().unwrap();
+    let reserved = root.path().join("--large");
+    // A preexisting CONFIG spelling makes the old init path stop before
+    // contacting voters. The parser must refuse the flag before that check.
+    fs::write(&reserved, b"sentinel").unwrap();
+    for args in [
+        &["guest-quorum-init", "--large"][..],
+        &["guest-router", "--large", "0"],
+        &["guest-health", "--large"],
+        &["guest-quorum-router", "--large", "19000"],
+        &[
+            "guest-quorum-prepare",
+            "unused",
+            "--large",
+            "1",
+            "19104,19105,19106",
+        ],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+        command.env_clear().args(args);
+        assert_refused(&root, command, "invalid guest command");
+        assert_eq!(fs::read(&reserved).unwrap(), b"sentinel");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_guest_owner_requires_opt_in_exact_slot_and_private_store() {
+    let root = TestRoot::new().unwrap();
+    let outside = root.store("outside").unwrap();
+    let owner = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+        command.env_clear().arg("guest-owner").args(args);
+        command
+    };
+    let mut implicit = owner(&[outside.to_str().unwrap(), "19101"]);
+    implicit
+        .env("FORGE_LARGE_BLOBS", "1")
+        .env("FORGE_LARGE_INVENTORY", "1");
+    assert_refused(
+        &root,
+        implicit,
+        "FORGE_LARGE_BLOBS requires a dedicated standard owner",
+    );
+
+    for (args, setting, expected) in [
+        (
+            ["--large", outside.to_str().unwrap(), "19101"],
+            None,
+            "large guest owner requires /data/store",
+        ),
+        (
+            ["--large", "/data/store", "19107"],
+            None,
+            "large guest owner requires port 19101 through 19106",
+        ),
+        (
+            ["--large", "/data/store", "19101"],
+            Some(("FORGE_LARGE_INVENTORY", "0")),
+            "large guest owner requires FORGE_LARGE_BLOBS=1 and FORGE_LARGE_INVENTORY=1",
+        ),
+        (
+            ["--large", "/data/store", "19101"],
+            Some(("FORGE_LOCAL_VERIFY", "1")),
+            "FORGE_LOCAL_VERIFY must be off on a large guest owner",
+        ),
+        (
+            ["--large", "/data/store", "19101"],
+            Some(("FORGE_PREFILL_SOURCE", "1")),
+            "FORGE_PREFILL_SOURCE must be off on a large guest owner",
+        ),
+    ] {
+        let mut command = owner(&args);
+        command
+            .env("FORGE_LARGE_BLOBS", "1")
+            .env("FORGE_LARGE_INVENTORY", "1");
+        if let Some((key, value)) = setting {
+            command.env(key, value);
+        }
+        assert_refused(&root, command, expected);
+    }
+    assert!(outside.read_dir().unwrap().next().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_guest_catalog_refuses_wrong_roles_paths_or_settings_before_io() {
+    const SPOOL: &str = "FORGE_CLUSTER_SPOOL_DIR";
+    let root = TestRoot::new().unwrap();
+    let foreign = root.path().join("catalog.conf");
+    let scratch = root.store("scratch").unwrap();
+    let blocked_spool = "FORGE_CLUSTER_SPOOL_DIR requires cluster, local-cluster, a large quorum router or a large quorum copy worker";
+    for (args, setting, expected) in [
+        (
+            vec!["guest-quorum-init", "--large", foreign.to_str().unwrap()],
+            None,
+            "large guest catalog requires /data/catalog.conf",
+        ),
+        (
+            vec!["guest-quorum-init", "--large", "/data/catalog.conf"],
+            Some(("FORGE_MIRROR_ACKS", "3")),
+            "large guest catalog requires FORGE_MIRROR_ACKS=2",
+        ),
+        (
+            vec!["guest-quorum-health", "--large", "/data/catalog.conf"],
+            Some(("FORGE_LOCAL_VERIFY", "1")),
+            "large guest catalog requires FORGE_LOCAL_VERIFY off",
+        ),
+        (
+            vec![
+                "guest-quorum-prepare",
+                "--large",
+                "/data/catalog.conf",
+                "1",
+                "1",
+                "19107,19108,19109",
+            ],
+            None,
+            "large guest append requires generation 1 and destination 19104,19105,19106",
+        ),
+        (
+            vec![
+                "guest-quorum-grow",
+                "--large",
+                "/data/catalog.conf",
+                "1",
+                "1",
+                "19104,19105,19106",
+            ],
+            None,
+            "large guest copy worker requires FORGE_CLUSTER_SPOOL_DIR=/data/copy-spool",
+        ),
+        (
+            vec![
+                "guest-quorum-resume",
+                "--large",
+                "/data/catalog.conf",
+                "1",
+                "1",
+                "19104,19105,19106",
+                "44",
+            ],
+            Some((SPOOL, scratch.to_str().unwrap())),
+            "large guest copy worker requires FORGE_CLUSTER_SPOOL_DIR=/data/copy-spool",
+        ),
+        (
+            vec![
+                "guest-quorum-grow",
+                "/data/catalog.conf",
+                "1",
+                "1",
+                "19104,19105,19106",
+            ],
+            Some((SPOOL, "/data/copy-spool")),
+            blocked_spool,
+        ),
+        (
+            vec![
+                "guest-quorum-prepare",
+                "--large",
+                "/data/catalog.conf",
+                "1",
+                "1",
+                "19104,19105,19106",
+            ],
+            Some((SPOOL, "/data/copy-spool")),
+            blocked_spool,
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+        command.env_clear().env("FORGE_MIRROR_ACKS", "2").args(args);
+        if let Some((key, value)) = setting {
+            command.env(key, value);
+        }
+        assert_refused(&root, command, expected);
+    }
+    assert!(!foreign.exists());
+    assert!(scratch.read_dir().unwrap().next().is_none());
+}
+
 fn assert_refused(root: &TestRoot, command: Command, expected: &str) {
     let refusal = root
         .start(command, READY)

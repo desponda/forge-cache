@@ -20,9 +20,22 @@ mkdir -p /run /data
 awk '$2=="/host" && $3=="virtiofs" && $4 ~ /(^|,)ro(,|$)/ {n++}
      $2=="/data" || $2 ~ /^\/data\// {bad=1}
      END {exit n!=1 || bad}' /proc/mounts || fail 'unexpected mount layout'
+DUAL_PROFILE=standard
+if [ -e /host/profile ] || [ -L /host/profile ]; then
+    [ -f /host/profile ] && [ ! -L /host/profile ] &&
+        printf '%s\n' shared-large-append-v1 | cmp -s - /host/profile || fail 'invalid profile marker'
+    [ ! -e /host/outage-mode ] && [ ! -L /host/outage-mode ] ||
+        fail 'standard outage markers are incompatible with shared-large'
+    DUAL_PROFILE=shared-large-append-v1
+fi
+export DUAL_PROFILE
 for mod in virtio_blk virtio_net ext4; do timeout -k 1 8 modprobe "$mod"; done
 timeout -k 1 12 mount -t ext4 -o rw,noatime /dev/vda /data
 printf 'DUAL_BOOT slot=%s phase=%s boot=%s\n' "$id" "$phase" "$boot"
+
+if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
+    printf 'DUAL_LARGE_PROFILE slot=%s phase=%s boot=%s profile=%s\n' "$id" "$phase" "$boot" "$DUAL_PROFILE"
+fi
 
 # The initrd supplies /tmp as tmpfs. Keep binary copies off the test disks
 # and fail closed if a different initrd does not provide that layout.
@@ -64,7 +77,11 @@ case "$id" in
         done
         iface 2; ip addr add 198.51.100.1/24 dev "$dev"
         iface 3; ip addr add 203.0.113.10/24 dev "$dev"
-        sh /host/control.sh "$phase" "$boot"
+        if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
+            sh /host/control-large.sh "$phase" "$boot"
+        else
+            sh /host/control.sh "$phase" "$boot"
+        fi
         ;;
     [2-7]) sh /host/owner.sh "$((id - 1))" "$phase";;
     8|9|10) sh /host/voter.sh "$((id - 7))" "$phase";;

@@ -240,16 +240,12 @@ fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     if config.two_copy != policy.two_copy {
         return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
     }
-    if config.members.large {
-        #[cfg(feature = "guest-lab")]
-        if crate::guest::router_active() {
-            return Err("large catalog requires loopback routing".into());
-        }
-        if policy.local_verify {
-            return Err(
-                "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY".into(),
-            );
-        }
+    #[cfg(feature = "guest-lab")]
+    crate::guest::validate_catalog_profile(config.members.large)?;
+    if config.members.large && policy.local_verify {
+        return Err(
+            "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY".into(),
+        );
     }
     Ok(config)
 }

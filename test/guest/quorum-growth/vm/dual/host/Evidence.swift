@@ -12,6 +12,7 @@ func require(_ value: Bool, _ message: String) throws {
 
 let slots = 12
 let consoleLimit = 1 << 20
+let sharedLargeProfile = "shared-large-append-v1"
 let endpoint = "127.0.0.1:19000"
 let roster = (1...6).map { "192.0.2.\(4 * $0 - 2):\(19100 + $0)" } +
              (1...3).map { "http://198.51.100.\($0 + 1):\(19200 + $0)" }
@@ -51,6 +52,33 @@ func one(_ lines: [String], _ prefix: String) throws -> String? {
 }
 func finished(_ lines: [String]) -> Bool { lines.last == "FORGE_VM_EXIT=0" }
 
+// Validate the fixed generation-one bootstrap against the live private voter
+// roster before exposing it to either router's read-only share.
+func largeBootstrap(_ data: Data, _ consoles: [[String]], phase: String) throws {
+    let bytes = Array(data)
+    try require(bytes.count == 205 &&
+                bytes.prefix(24).elementsEqual("forge-catalog-config-2L\0".utf8) &&
+                sha(Data(bytes.prefix(173))) == bytes.suffix(32).map { String(format: "%02x", $0) }.joined(),
+                "invalid shared-large bootstrap envelope")
+    func little(_ offset: Int, _ width: Int) -> UInt64 {
+        (0..<width).reduce(0) { $0 | (UInt64(bytes[offset + $1]) << (8 * $1)) }
+    }
+    let cluster = little(24, 8)
+    try require(cluster != 0 && little(32, 8) == 1 && bytes[70] == 1, "wrong initial catalog roster")
+    var voters = Set<UInt64>(), owners = Set<Data>()
+    for i in 0..<3 {
+        let voter = little(40 + 10 * i, 8)
+        try require(voter != 0 && voters.insert(voter).inserted &&
+                    little(48 + 10 * i, 2) == UInt64(19201 + i), "wrong bootstrap voter")
+        let row = try words(required(consoles[7 + i], "VOTER_IDENTITY "))
+        try require(row == ["slot": String(i + 1), "phase": phase, "cluster": String(cluster), "member": String(voter)], "bootstrap voter differs from live voter")
+        let offset = 71 + 34 * i
+        let owner = Data(bytes[(offset + 2)..<(offset + 34)])
+        try require(little(offset, 2) == UInt64(19101 + i) && owner.contains { $0 != 0 } &&
+                    owners.insert(owner).inserted, "wrong bootstrap owner")
+    }
+}
+
 enum Action {
     case mark(String)
     case bootstrap(String, Data)
@@ -60,6 +88,15 @@ enum Action {
 struct Evidence {
     let phase: String
     let expectedBootstrap: String?
+    let large: Bool
+    let previousBoots: Set<String>
+
+    init(phase: String, expectedBootstrap: String?, large: Bool = false, previousBoots: Set<String> = []) {
+        self.phase = phase
+        self.expectedBootstrap = expectedBootstrap
+        self.large = large
+        self.previousBoots = previousBoots
+    }
     private(set) var boots = Array(repeating: "", count: slots)
     private(set) var step = 0
     private(set) var pin = ""
@@ -67,10 +104,10 @@ struct Evidence {
     private var aHeld: [String: String]?
     private static let outage = ["offline", "owner", "voter"]
 
-    var readyToStop: Bool { step == (phase == "fresh" ? 14 : 4) }
+    var readyToStop: Bool { step == (!large && phase == "fresh" ? 14 : 4) }
 
     mutating func forceStopConfirmed() throws {
-        try require(phase == "fresh" && step == 5 && !routerBStopped && !boots[11].isEmpty,
+        try require(!large && phase == "fresh" && step == 5 && !routerBStopped && !boots[11].isEmpty,
                     "unexpected router B force-stop completion")
         routerBStopped = true
     }
@@ -82,6 +119,7 @@ struct Evidence {
         try require(fields["slot"] == String(index < 7 ? index : index - 6) &&
             fields["phase"] == phase && fields["boot"] == boots[index] && fields["endpoint"] == roster[index-1],
             "role identity mismatch for slot \(index+1)")
+        if large && label == "READY" { try require(fields.count == 4, "ambiguous peer readiness") }
         if label != "READY" {
             try require(number(fields["pid"]) != nil && number(fields["birth"]) != nil &&
                 (label == "OFFLINE" ? fields["status"] == "137" : fields["status"] == nil),
@@ -98,6 +136,10 @@ struct Evidence {
             Set([f["parent"], f["first"], f["second"]]).count == 3 &&
             f["listener"]?.range(of: #"^socket:\[[1-9][0-9]*\]$"#, options: .regularExpression) != nil,
             "wrong live router identity at slot \(index+1)")
+        if large {
+            let pids = ["parent", "first", "second"].compactMap { f[$0]?.split(separator: ":").first }
+            try require(Set(pids).count == 3, "large router reused a process ID")
+        }
         return f
     }
 
@@ -113,19 +155,32 @@ struct Evidence {
 
     mutating func next(_ lines: [[String]]) throws -> Action? {
         try require(lines.count == slots, "bad console roster")
+        var profiles = 0
         for (index, rows) in lines.enumerated() {
             if let boot = try one(rows, "DUAL_BOOT ") {
                 let f = try words(boot)
                 try require(f.count == 3 && f["slot"] == String(index+1) &&
                     f["phase"] == phase && bootID(f["boot"] ?? ""), "invalid boot slot \(index+1)")
                 boots[index] = f["boot"]!
+                try require(!previousBoots.contains(boots[index]), "guest reused a previous boot identity")
+            }
+            if let profile = try one(rows, "DUAL_LARGE_PROFILE ") {
+                try require(large && !boots[index].isEmpty &&
+                    profile == "DUAL_LARGE_PROFILE slot=\(index+1) phase=\(phase) boot=\(boots[index]) profile=\(sharedLargeProfile)",
+                    "wrong large profile at slot \(index+1)")
+                profiles += 1
+            }
+            if large {
+                try require(!rows.contains { ["DUAL_ARM ", "DUAL_A_HELD ", "DUAL_A_PROVED ", "DUAL_A_REPLACED ",
+                    "OWNER_OFFLINE ", "VOTER_OFFLINE ", "OWNER_REJOINED ", "VOTER_REJOINED "].contains(where: $0.hasPrefix)
+                }, "unexpected outage evidence at slot \(index+1)")
             }
             if let terminal = try one(rows, "FORGE_VM_EXIT=") {
                 let controlFinished = index == 0 &&
                     rows.suffix(2).elementsEqual(["DUAL_CONTROL_COMPLETE boot=\(boots[0])", "FORGE_VM_EXIT=0"])
                 try require(terminal == "FORGE_VM_EXIT=0" && rows.last == terminal &&
                     ((step >= 3 && controlFinished) || (index != 0 && readyToStop &&
-                        !(phase == "fresh" && index == 11))), "unexpected terminal exit at slot \(index+1)")
+                        !(!large && phase == "fresh" && index == 11))), "unexpected terminal exit at slot \(index+1)")
             }
             try require(!rows.contains { $0.hasPrefix("DUAL_FAIL ") || $0.hasPrefix("QUORUM_VM_FAIL ") ||
                 $0.hasPrefix("QUORUM_GROWTH_FAIL ") }, "failure on guest \(index+1)")
@@ -139,7 +194,7 @@ struct Evidence {
         switch step {
         case 0:
             let peerReady = try (1...9).allSatisfy { try role($0, "READY", lines[$0]) != nil }
-            guard observed.count == slots, peerReady else { return nil }
+            guard observed.count == slots, peerReady, !large || profiles == slots else { return nil }
             step = 1
             return .mark("peers-ready")
         case 1:
@@ -149,6 +204,7 @@ struct Evidence {
                   bytes.count == 205, bytes.base64EncodedString() == text else {
                 throw Failure("invalid bounded bootstrap encoding")
             }
+            if large { try largeBootstrap(bytes, lines, phase: phase) }
             pin = sha(bytes)
             try require(f["sha"] == pin && (expectedBootstrap == nil || expectedBootstrap == pin),
                         "bootstrap digest mismatch")
@@ -159,9 +215,15 @@ struct Evidence {
             guard a != nil, b != nil else { return nil }
             step = 3
             return .mark("go")
-        case 3 where phase == "reopen":
+        case 3 where large || phase == "reopen":
             guard let row = try one(control, "DUAL_CONTROL_COMPLETE ") else { return nil }
-            try require(row == "DUAL_CONTROL_COMPLETE boot=\(boots[0])", "cold controller identity mismatch")
+            try require(row == "DUAL_CONTROL_COMPLETE boot=\(boots[0])", "controller identity mismatch")
+            if large {
+                try require(try one(control, "DUAL_LARGE_SPOOL ") ==
+                    "DUAL_LARGE_SPOOL slot=1 boot=\(boots[0]) path=/data/copy-spool empty=1",
+                    "missing controller scratch cleanup")
+                try ordered(control, ["DUAL_LARGE_SPOOL ", "DUAL_CONTROL_COMPLETE "])
+            }
             step = 4
             return .mark("stop")
         case 3:
@@ -229,5 +291,88 @@ struct Evidence {
             return .mark("stop")
         default: return nil
         }
+    }
+}
+
+extension Evidence {
+    // Keep shutdown supervision separate from the independent workload audit.
+    func confirmLargeGuests(_ logs: [[String]]) throws {
+        for (i, rows) in logs.enumerated() {
+            try require(try one(rows, "FORGE_VM_EXIT=") == "FORGE_VM_EXIT=0" && finished(rows),
+                        "missing clean exit at slot \(i+1)")
+            if (1...9).contains(i) {
+                let label = i <= 6 ? "OWNER" : "VOTER"
+                let slot = i <= 6 ? i : i - 6
+                let f = try words(required(rows, "\(label)_COMPLETE "))
+                try require(f.count == 4 && f["slot"] == String(slot) && f["phase"] == phase && f["boot"] == boots[i] &&
+                    (f["status"] == "0" || (label == "VOTER" && f["status"] == "143")),
+                    "wrong peer shutdown identity at slot \(i+1)")
+                try ordered(rows, ["\(label)_READY ", "\(label)_COMPLETE "])
+            } else if i >= 10 {
+                let slot = i + 1
+                try require(try one(rows, "DUAL_ROUTER_COMPLETE ") == "DUAL_ROUTER_COMPLETE slot=\(slot) boot=\(boots[i])",
+                            "wrong router shutdown identity at slot \(slot)")
+                try require(try one(rows, "DUAL_LARGE_SPOOL ") ==
+                    "DUAL_LARGE_SPOOL slot=\(slot) boot=\(boots[i]) path=/data/router-spool empty=1",
+                    "missing router scratch cleanup at slot \(slot)")
+                try ordered(rows, ["DUAL_ROUTER ", "DUAL_LARGE_SPOOL ", "DUAL_ROUTER_COMPLETE "])
+            }
+        }
+    }
+}
+
+func selfTestLargeLaunch() throws {
+    var bytes = Data("forge-catalog-config-2L\0".utf8)
+    func append(_ value: UInt64, _ width: Int) {
+        bytes.append(contentsOf: (0..<width).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) })
+    }
+    append(3, 8) // cluster
+    append(1, 8) // generation
+    for i in 0..<3 {
+        append(UInt64(i + 4), 8)
+        append(UInt64(19201 + i), 2)
+    }
+    append(1, 1)
+    for i in 0..<3 {
+        append(UInt64(19101 + i), 2)
+        bytes.append(Data(repeating: UInt8(i + 1), count: 32))
+    }
+    bytes.append(contentsOf: SHA256.hash(data: bytes))
+    var rows = (1...slots).map { slot -> [String] in
+        let boot = String(format: "00112233-4455-6677-8899-%012x", slot)
+        var rows = ["DUAL_BOOT slot=\(slot) phase=fresh boot=\(boot)",
+                    "DUAL_LARGE_PROFILE slot=\(slot) phase=fresh boot=\(boot) profile=\(sharedLargeProfile)"]
+        if (2...10).contains(slot) {
+            let voter = slot >= 8
+            let label = voter ? "VOTER" : "OWNER"
+            let roleSlot = voter ? slot - 7 : slot - 1
+            if voter { rows.append("VOTER_IDENTITY slot=\(roleSlot) phase=fresh cluster=3 member=\(roleSlot+3)") }
+            rows.append("\(label)_READY slot=\(roleSlot) phase=fresh boot=\(boot) endpoint=\(roster[slot-2])")
+        }
+        return rows
+    }
+    var evidence = Evidence(phase: "fresh", expectedBootstrap: nil, large: true)
+    let profile = rows[11].removeLast()
+    try require(try evidence.next(rows) == nil, "readiness without all profile markers")
+    rows[11].append(profile)
+    guard case .mark("peers-ready")? = try evidence.next(rows) else { throw Failure("valid large peers refused") }
+
+    func rejected(_ bad: Data) throws {
+        var candidate = evidence
+        var reports = rows
+        reports[0].append("DUAL_BOOTSTRAP sha=\(sha(bad)) data=\(bad.base64EncodedString())")
+        do { _ = try candidate.next(reports) } catch { return }
+        throw Failure("invalid large bootstrap passed")
+    }
+    var wrong = bytes
+    wrong[22] = 0x61
+    try rejected(wrong)
+    wrong = bytes
+    wrong[40] = 9
+    wrong.replaceSubrange(173..<205, with: Array(SHA256.hash(data: wrong.prefix(173))))
+    try rejected(wrong)
+    rows[0].append("DUAL_BOOTSTRAP sha=\(sha(bytes)) data=\(bytes.base64EncodedString())")
+    guard case .bootstrap(let hash, let decoded)? = try evidence.next(rows), hash == sha(bytes), decoded == bytes else {
+        throw Failure("valid large bootstrap refused")
     }
 }

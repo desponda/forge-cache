@@ -127,7 +127,7 @@ private func catalogStatus(_ rows: [String], repairs: Int) throws {
                 int(f["repairs"]) == repairs, "wrong shared catalog usage or debt")
 }
 
-private func ordered(_ rows: [String], _ markers: [String]) throws {
+func ordered(_ rows: [String], _ markers: [String]) throws {
     var position = -1
     for marker in markers {
         let line = try required(rows, marker)
@@ -215,8 +215,8 @@ private func placement(_ row: String) throws -> [String: String] {
     return f
 }
 
-private func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole]) throws -> ([String], Int) {
-    let marks = phase == "fresh" ? freshMarks : coldMarks
+func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], large: Bool = false) throws -> ([String], Int) {
+    let marks = !large && phase == "fresh" ? freshMarks : coldMarks
     var expected = ["HOST_PHASE phase=\(phase)"] + (1...slots).map { "HOST_DISK slot=\($0) id=" }
     for mark in marks {
         expected.append(mark == "@stop-b" ? "HOST_CUT_REQUEST slot=12" : "HOST_MARK name=\(mark)")
@@ -241,7 +241,7 @@ private func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestCo
             try require(record.hasPrefix(want) && f.count == 6 && number(f["sent"]) != nil && f["drops"] == "0" &&
                 f["retries"].flatMap(Int.init).map { $0 >= 0 } == true &&
                 f["isolated"].flatMap(Int.init).map { $0 >= 0 } == true &&
-                (phase == "fresh" && f["slot"] == "4" || f["isolated"] == "0"),
+                (!large && phase == "fresh" && f["slot"] == "4" || f["isolated"] == "0"),
                 "invalid or lossy LAN record")
         } else {
             try require(record == want, "expected host row \(want)")
@@ -255,7 +255,7 @@ private func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestCo
     return (disks, previous)
 }
 
-private func verifyTools(_ dir: URL, _ phase: String, _ guests: [[String]]) throws {
+func verifyTools(_ dir: URL, _ phase: String, _ guests: [[String]]) throws {
     let all = ["forge-service", "quorum-growth-probe", "etcd", "etcdctl", "client", "relay"]
     let data = try bounded(dir.appendingPathComponent("bin/executables"), 1024)
     let manifest = try PendingConsole(data)

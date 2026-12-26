@@ -1,0 +1,366 @@
+use super::{Result, connect, data_field, frame, invalid, mix, varint};
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    path::Path,
+    time::Duration,
+};
+use tokio::time::timeout;
+
+#[path = "action.rs"]
+mod action_response;
+#[path = "pins.rs"]
+mod pins;
+#[path = "rpc.rs"]
+mod rpc;
+
+const CHUNK: usize = 64 << 10;
+const READ: &str = "/google.bytestream.ByteStream/Read";
+const WRITE: &str = "/google.bytestream.ByteStream/Write";
+const PUT_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
+const GET_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    Seed,
+    Pending,
+    Active,
+    Cold,
+}
+
+impl Phase {
+    pub(super) fn parse(verb: &str) -> Option<Self> {
+        match verb {
+            "large-seed" => Some(Self::Seed),
+            "large-pending" => Some(Self::Pending),
+            "large-active" => Some(Self::Active),
+            "large-cold" => Some(Self::Cold),
+            _ => None,
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Seed => "large-seed",
+            Self::Pending => "large-pending",
+            Self::Active => "large-active",
+            Self::Cold => "large-cold",
+        }
+    }
+
+    fn emit(self, op: &str, target: Target<'_>, blob: Blob, code: u8) {
+        // Every interpolated string is a fixed token or a validated hex pin.
+        let pin = target
+            .pin
+            .map_or("null".to_owned(), |pin| format!("\"{pin}\""));
+        println!(
+            "{{\"verb\":\"{}\",\"op\":\"{op}\",\"via\":\"{}\",\"key\":\"{}\",\"sha256\":\"{}\",\"size\":{},\"pin\":{pin},\"code\":{code}}}",
+            self.verb(),
+            target.label,
+            blob.label,
+            blob.sha,
+            blob.size
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    label: &'static str,
+    endpoint: SocketAddrV4,
+    pin: Option<&'a str>,
+}
+
+const ROUTERS: [Target<'static>; 2] = [
+    Target {
+        label: "a",
+        endpoint: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 11), 19000),
+        pin: None,
+    },
+    Target {
+        label: "b",
+        endpoint: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 12), 19000),
+        pin: None,
+    },
+];
+
+fn owner(pins: &[String; 6], i: usize) -> Target<'_> {
+    const NAMES: [&str; 6] = ["owner1", "owner2", "owner3", "owner4", "owner5", "owner6"];
+    Target {
+        label: NAMES[i],
+        endpoint: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2 + 4 * i as u8), 19101 + i as u16),
+        pin: Some(&pins[i]),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Blob {
+    label: &'static str,
+    sha: &'static str,
+    size: usize,
+    seed: u64,
+}
+
+const FILE: Blob = Blob {
+    label: "file",
+    sha: "34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3",
+    size: (16 << 20) + 37,
+    seed: 2,
+};
+const SIDECAR: Blob = Blob {
+    label: "sidecar",
+    sha: "0f937a9a7eac7bb4c14fe618262e0dae1ad285ac512ab097fd206cad6270231a",
+    size: 97,
+    seed: 11,
+};
+const LATE: Blob = Blob {
+    label: "late",
+    sha: "88130920949b4a7bb1ce5a6936a6a92c552f9d24b7269c3a487ee333f0266a37",
+    size: (16 << 20) + 59,
+    seed: 1,
+};
+const STATIONARY: Blob = Blob {
+    label: "stationary",
+    sha: "40f6d7467fe89ea08ae1898e5b421d05a67669d40a5b322a9cc769aff4809e5e",
+    size: 101,
+    seed: 12,
+};
+const ACTION: Blob = Blob {
+    label: "action",
+    sha: "4e10cc9b54fad6b29bfb0b83360678707ece8874087bc062b7ea6a2259caa7a0",
+    size: 89,
+    seed: 23,
+};
+const BLOBS: [Blob; 4] = [FILE, SIDECAR, LATE, STATIONARY];
+
+impl Blob {
+    fn name(self) -> String {
+        format!("blobs/{}/{}", self.sha, self.size)
+    }
+
+    fn word(self, offset: usize) -> [u8; 8] {
+        mix(((offset / 8) as u64).wrapping_add(self.seed << 32)).to_le_bytes()
+    }
+
+    fn fill(self, mut offset: usize, mut output: &mut [u8]) {
+        while !output.is_empty() {
+            let base = offset % 8;
+            let count = output.len().min(8 - base);
+            output[..count].copy_from_slice(&self.word(offset)[base..base + count]);
+            offset += count;
+            output = &mut output[count..];
+        }
+    }
+
+    fn digest(self) -> Vec<u8> {
+        let mut message = Vec::new();
+        field(&mut message, 0x0a, self.sha.as_bytes());
+        integer(&mut message, 0x10, self.size);
+        message
+    }
+}
+
+fn field(message: &mut Vec<u8>, tag: u8, value: &[u8]) {
+    message.push(tag);
+    varint(value.len(), message);
+    message.extend_from_slice(value);
+}
+
+fn integer(message: &mut Vec<u8>, tag: u8, value: usize) {
+    if value != 0 {
+        message.push(tag);
+        varint(value, message);
+    }
+}
+
+async fn read(phase: Phase, target: Target<'_>, blob: Blob, code: u8) -> Result<()> {
+    let mut offset = 0;
+    let mut expected = vec![0; CHUNK];
+    let request = frame(0x0a, blob.name().as_bytes()).into();
+    let frames = rpc::call(target, READ, std::iter::once(request), code, |message| {
+        let data = data_field(message)?;
+        if data.len() > CHUNK || data.len() > blob.size - offset {
+            return Err(invalid("read exceeded the requested bytes").into());
+        }
+        let want = &mut expected[..data.len()];
+        blob.fill(offset, want);
+        if data != &*want {
+            return Err(invalid("read returned different fixture bytes").into());
+        }
+        offset += data.len();
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("{} {}: {error}", target.label, blob.label))?;
+    if (code == 0 && offset != blob.size) || (code != 0 && frames != 0) {
+        return Err(invalid("incomplete exact read or nonempty missing reply").into());
+    }
+    phase.emit(
+        if code == 0 { "read" } else { "missing" },
+        target,
+        blob,
+        code,
+    );
+    Ok(())
+}
+
+async fn write(target: Target<'_>, blob: Blob) -> Result<()> {
+    let name = format!("uploads/dual-large-append/{}", blob.name());
+    let requests = (0..blob.size).step_by(CHUNK).map(|offset| {
+        let length = CHUNK.min(blob.size - offset);
+        let mut message = Vec::with_capacity(length + 128);
+        if offset == 0 {
+            field(&mut message, 0x0a, name.as_bytes());
+        }
+        integer(&mut message, 0x10, offset);
+        integer(
+            &mut message,
+            0x18,
+            usize::from(offset + length == blob.size),
+        );
+        message.push(0x52);
+        varint(length, &mut message);
+        let begin = message.len();
+        message.resize(begin + length, 0);
+        blob.fill(offset, &mut message[begin..]);
+        rpc::envelope(&message)
+    });
+    let mut reply = Vec::new();
+    integer(&mut reply, 0x08, blob.size);
+    unary(target, WRITE, requests, |message| {
+        if message != reply {
+            return Err(invalid("wrong committed upload size").into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("{} {}: {error}", target.label, blob.label).into())
+}
+
+async fn unary(
+    target: Target<'_>,
+    path: &str,
+    requests: impl Iterator<Item = bytes::Bytes>,
+    check: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut check = Some(check);
+    let count = rpc::call(target, path, requests, 0, |message| {
+        check
+            .take()
+            .ok_or_else(|| invalid("duplicate unary result"))?(message)
+    })
+    .await?;
+    if count != 1 {
+        return Err(invalid("missing unary result").into());
+    }
+    Ok(())
+}
+
+async fn action(phase: Phase, target: Target<'_>, put: bool) -> Result<()> {
+    let mut request = Vec::new();
+    field(&mut request, 0x12, &ACTION.digest());
+    let (path, op) = if put {
+        field(&mut request, 0x1a, &action_response::encode());
+        integer(&mut request, 0x28, 1);
+        (PUT_ACTION, "put_action")
+    } else {
+        integer(&mut request, 0x30, 1);
+        (GET_ACTION, "get_action")
+    };
+    unary(
+        target,
+        path,
+        std::iter::once(rpc::envelope(&request)),
+        action_response::verify,
+    )
+    .await
+    .map_err(|error| format!("{} {op}: {error}", target.label))?;
+    phase.emit(op, target, ACTION, 0);
+    Ok(())
+}
+
+pub(super) async fn run(phase: Phase, bootstrap: &Path, route: &Path) -> Result<()> {
+    timeout(Duration::from_secs(32), async {
+        let pins = pins::read(phase, bootstrap, route)?;
+        if let Some(pins) = &pins {
+            for i in 0..6 {
+                rpc::prove_owner(owner(pins, i)).await?;
+            }
+        }
+        let [a, b] = ROUTERS;
+        match phase {
+            Phase::Seed => {
+                for blob in [FILE, SIDECAR] {
+                    write(a, blob).await?;
+                    phase.emit("write", a, blob, 0);
+                }
+                action(phase, a, true).await?;
+                action(phase, b, false).await?;
+            }
+            Phase::Pending => {
+                let pins = pins
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing pending roster"))?;
+                action(phase, b, false).await?;
+                read(phase, a, FILE, 0).await?;
+                for i in 3..6 {
+                    read(phase, owner(pins, i), FILE, 5).await?;
+                }
+                let (late, stationary) = tokio::join!(write(a, LATE), write(b, STATIONARY));
+                if late.is_ok() {
+                    phase.emit("write", a, LATE, 0);
+                }
+                if stationary.is_ok() {
+                    phase.emit("write", b, STATIONARY, 0);
+                }
+                late?;
+                stationary?;
+                for i in 0..6 {
+                    read(phase, owner(pins, i), LATE, 0).await?;
+                }
+            }
+            Phase::Active | Phase::Cold => {
+                let pins = pins
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing committed roster"))?;
+                for target in ROUTERS {
+                    action(phase, target, false).await?;
+                    for blob in BLOBS {
+                        read(phase, target, blob, 0).await?;
+                    }
+                }
+                for (blob, slots) in [
+                    (FILE, 3..6),
+                    (SIDECAR, 3..6),
+                    (LATE, 3..6),
+                    (STATIONARY, 0..3),
+                ] {
+                    for i in slots {
+                        read(phase, owner(pins, i), blob, 0).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| format!("{} exceeded its 32-second deadline", phase.verb()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_fixture_bytes_cross_frame_and_word_boundaries() {
+        let mut bytes = [0; 13];
+        FILE.fill(CHUNK - 3, &mut bytes);
+        let mut split = [0; 13];
+        FILE.fill(CHUNK - 3, &mut split[..3]);
+        FILE.fill(CHUNK, &mut split[3..]);
+        assert_eq!(bytes, split);
+        assert_eq!(
+            bytes,
+            [226, 93, 19, 67, 36, 96, 17, 21, 68, 229, 70, 153, 245]
+        );
+    }
+}

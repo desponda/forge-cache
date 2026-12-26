@@ -1,5 +1,8 @@
 //! Credit-limited single read, one fresh read retry, and exact direct copies.
 #![forbid(unsafe_code)]
+#[path = "large/probe.rs"]
+mod large;
+
 use bytes::Bytes;
 use h2::RecvStream;
 use http::{Request, StatusCode};
@@ -82,23 +85,8 @@ fn protobuf_data(wire: &[u8]) -> Result<Vec<u8>> {
         }
         let (message, next) = cursor[5..].split_at(size);
         cursor = next;
-        if message.first() != Some(&0x52) {
-            return Err(invalid("not ByteStream data").into());
-        }
-        let mut prefix = Vec::with_capacity(4);
-        let mut size = 0;
-        for &byte in message[1..].iter().take(3) {
-            size |= ((byte & 0x7f) as usize) << (7 * prefix.len());
-            prefix.push(byte);
-            if byte < 128 {
-                break;
-            }
-        }
-        let mut exact = Vec::new();
-        varint(size, &mut exact);
-        let data = &message[1 + prefix.len()..];
-        if exact != prefix || size != data.len() || data.is_empty() || decoded.len() + size > BYTES
-        {
+        let data = data_field(message)?;
+        if decoded.len() + data.len() > BYTES {
             return Err(invalid("bad data field length").into());
         }
         decoded.extend_from_slice(data);
@@ -106,58 +94,76 @@ fn protobuf_data(wire: &[u8]) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
-struct Body {
-    stream: RecvStream,
-    driver: JoinHandle<std::result::Result<(), h2::Error>>,
-    source: u16,
+fn data_field(message: &[u8]) -> Result<&[u8]> {
+    let encoded = message
+        .strip_prefix(&[0x52])
+        .ok_or_else(|| invalid("not ByteStream data"))?;
+    let mut size = 0;
+    for (i, &byte) in encoded.iter().take(3).enumerate() {
+        size |= ((byte & 0x7f) as usize) << (7 * i);
+        if byte < 128 {
+            let data = &encoded[i + 1..];
+            if size == 0 || size != data.len() || (i > 0 && byte == 0) {
+                return Err(invalid("bad data field length").into());
+            }
+            return Ok(data);
+        }
+    }
+    Err(invalid("bad data field length").into())
 }
 
-impl Drop for Body {
+struct Driver(JoinHandle<std::result::Result<(), h2::Error>>);
+
+impl Drop for Driver {
     fn drop(&mut self) {
-        self.driver.abort();
+        self.0.abort();
     }
 }
 
-async fn start(endpoint: SocketAddrV4, sha: &str) -> Result<Body> {
+async fn connect(
+    endpoint: SocketAddrV4,
+    stream_window: u32,
+) -> Result<(h2::client::SendRequest<Bytes>, Driver, u16)> {
     let socket = TcpStream::connect(endpoint).await?;
     let source = socket.local_addr()?.port();
     let (sender, connection) = h2::client::Builder::new()
-        .initial_window_size(WINDOW as u32)
+        .initial_window_size(stream_window)
+        .initial_connection_window_size(stream_window.max(65_535))
         .handshake(socket)
         .await?;
-    let driver = tokio::spawn(connection);
-    let result: Result<RecvStream> = async {
-        let (response, mut tx) = sender.ready().await?.send_request(
-            Request::post(format!(
-                "http://{endpoint}/google.bytestream.ByteStream/Read"
-            ))
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(())?,
-            false,
-        )?;
-        tx.send_data(
-            Bytes::from(frame(0x0a, format!("blobs/{sha}/{BYTES}").as_bytes())),
-            true,
-        )?;
-        let response = response.await?;
-        if response.status() != StatusCode::OK || response.headers().contains_key("grpc-status") {
-            return Err(invalid("read did not return a successful body").into());
-        }
-        Ok(response.into_body())
+    Ok((sender, Driver(tokio::spawn(connection)), source))
+}
+
+struct Body {
+    stream: RecvStream,
+    _driver: Driver,
+    source: u16,
+}
+
+async fn start(endpoint: SocketAddrV4, sha: &str) -> Result<Body> {
+    let (sender, driver, source) = connect(endpoint, WINDOW as u32).await?;
+    let (response, mut tx) = sender.ready().await?.send_request(
+        Request::post(format!(
+            "http://{endpoint}/google.bytestream.ByteStream/Read"
+        ))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())?,
+        false,
+    )?;
+    tx.send_data(
+        Bytes::from(frame(0x0a, format!("blobs/{sha}/{BYTES}").as_bytes())),
+        true,
+    )?;
+    let response = response.await?;
+    if response.status() != StatusCode::OK || response.headers().contains_key("grpc-status") {
+        return Err(invalid("read did not return a successful body").into());
     }
-    .await;
-    match result {
-        Ok(stream) => Ok(Body {
-            stream,
-            driver,
-            source,
-        }),
-        Err(error) => {
-            driver.abort();
-            Err(error)
-        }
-    }
+    Ok(Body {
+        stream: response.into_body(),
+        _driver: driver,
+        source,
+    })
 }
 
 async fn complete(endpoint: SocketAddrV4, sha: &str, expected: &[u8]) -> Result<u16> {
@@ -280,7 +286,11 @@ async fn main() -> Result<()> {
             println!("DUAL_COPY owner={slot} id={id} bytes={BYTES} sha256={sha}");
             Ok(())
         }
-        _ => Err(invalid("usage: client held | direct OWNER ID").into()),
+        [verb, bootstrap, route] => {
+            let phase = large::Phase::parse(verb).ok_or_else(|| invalid("unknown client verb"))?;
+            large::run(phase, Path::new(bootstrap), Path::new(route)).await
+        }
+        _ => Err(invalid("usage: client held | direct OWNER ID | large-{seed,pending,active,cold} BOOTSTRAP ROUTE").into()),
     }
 }
 

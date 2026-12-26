@@ -64,9 +64,49 @@ final class LAN {
     }
 }
 
+private func directoryDevice(_ url: URL) throws -> UInt32 {
+    var info = stat()
+    guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+        throw Failure("expected real trial directory at \(url.path)")
+    }
+    return UInt32(bitPattern: info.st_dev)
+}
+
+private func absent(_ url: URL) throws {
+    var info = stat()
+    try require(lstat(url.path, &info) != 0 && errno == ENOENT, "stale or inaccessible \(url.path)")
+}
+
+private func checkLargeSpace(_ root: URL, minimum: UInt64) throws {
+    var fs = statfs()
+    guard statfs(root.path, &fs) == 0, fs.f_bsize > 0 else { throw systemFailure("trial space") }
+    let block = UInt64(fs.f_bsize)
+    try require(fs.f_bavail >= (minimum + block - 1) / block, "insufficient free trial space (requires \(minimum) bytes)")
+}
+
+func largeGuestLogs(_ dir: URL, phase: String) throws -> [GuestConsole] {
+    try (1...slots).map { slot in
+        let data = try bounded(dir.appendingPathComponent("node\(slot).log"))
+        let console = try PendingConsole(data)
+        try require(console.complete, "truncated large console at slot \(slot)")
+        let boot = try words(required(console.lines, "DUAL_BOOT "))
+        try require(boot.count == 3 && boot["slot"] == String(slot) && boot["phase"] == phase &&
+                    bootID(boot["boot"] ?? ""), "invalid large boot at slot \(slot)")
+        return GuestConsole(rows: console.lines, boot: boot["boot"]!, digest: sha(data))
+    }
+}
+
+private func previousLargePhase(_ root: URL, disks: [String]) throws -> (String, Set<String>) {
+    let previous = try largeLaunch(root, phase: "fresh")
+    try require(previous.disks == disks, "fresh large host receipt or disk identity differs")
+    return (sha(previous.bootstrap), previous.boots)
+}
+
 final class Launcher: NSObject, VZVirtualMachineDelegate {
     let root: URL, phase: String, dir: URL
     let disks: [URL], ids: [String]
+    let large: Bool
+    var spaceCheck = DispatchTime.now()
     let start = DispatchTime.now()
     var networks = [LAN](), guests = [VZVirtualMachine](), captures = [SerialCapture]()
     var started = Set<Int>(), stopped = Set<Int>()
@@ -75,28 +115,65 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     var drainDeadline: DispatchTime?
     var detached = false
 
-    init(root: URL, phase: String) throws {
+    init(root: URL, phase: String, large: Bool = false) throws {
         self.root = root
         self.phase = phase
+        self.large = large
         dir = root.appendingPathComponent(phase, isDirectory: true)
         try require(try bounded(dir.appendingPathComponent("bin/settings"), 7) == Data("\(phase)\n".utf8), "phase setting mismatch")
-        try require(try bounded(dir.appendingPathComponent("bin/outage-mode"), 0).isEmpty, "missing outage marker")
+        let profile = root.appendingPathComponent("inputs/profile")
+        let phaseProfile = dir.appendingPathComponent("bin/profile")
+        if large {
+            let selector = Data("\(sharedLargeProfile)\n".utf8)
+            let device = try directoryDevice(root)
+            for path in ["inputs", "fresh", "reopen", "fresh/bin", "reopen/bin", "fresh/images"] +
+                (1...slots).map({ "fresh/images/node\($0)" }) {
+                try require(try directoryDevice(root.appendingPathComponent(path)) == device,
+                            "trial directory crosses a filesystem at \(path)")
+            }
+            try require(try bounded(profile, selector.count) == selector, "invalid large selector")
+            for bootPhase in ["fresh", "reopen"] {
+                let share = root.appendingPathComponent("\(bootPhase)/bin")
+                try require(try bounded(share.appendingPathComponent("profile"), selector.count) == selector,
+                            "large selector differs across shares")
+                try absent(share.appendingPathComponent("outage-mode"))
+                for input in ["control-large.sh", "spool.sh"] {
+                    try require(try !bounded(share.appendingPathComponent(input), 16384).isEmpty,
+                                "missing large guest input \(input)")
+                }
+            }
+            try require(ProcessInfo.processInfo.physicalMemory >= 16 << 30,
+                        "shared-large guest run requires at least 16 GiB host RAM")
+            try checkLargeSpace(root, minimum: phase == "fresh" ? 7 << 29 : 1 << 30)
+        } else {
+            try absent(profile)
+            try absent(phaseProfile)
+            try require(try bounded(dir.appendingPathComponent("bin/outage-mode"), 0).isEmpty, "missing outage marker")
+        }
         let markers = freshMarks.filter { !$0.hasPrefix("@") } + ["catalog.conf", "host.log"]
         for marker in markers {
             let url = marker == "host.log" ? dir.appendingPathComponent(marker) : dir.appendingPathComponent("bin/\(marker)")
-            var info = stat()
-            try require(lstat(url.path, &info) != 0 && errno == ENOENT, "stale or inaccessible \(url.path)")
+            try absent(url)
         }
         disks = (1...slots).map { root.appendingPathComponent("fresh/images/node\($0)/disk.img") }
         ids = try disks.map(diskID)
         try require(Set(ids).count == slots, "disk attachment reused")
+        if large {
+            let device = try directoryDevice(root)
+            try require(ids.allSatisfy { $0.hasPrefix("\(device):") }, "guest images cross the trial filesystem")
+        }
         let pin: String?
-        if phase == "reopen" {
+        var previousBoots = Set<String>()
+        if phase == "reopen" && large {
+            let previous = try previousLargePhase(root, disks: ids)
+            pin = previous.0
+            previousBoots = previous.1
+        } else if phase == "reopen" {
             let previous = try verifyPhase(root, "fresh")
             try require(previous.disks == ids, "reopen does not use the fresh disks")
             pin = previous.pin
         } else { pin = nil }
-        evidence = Evidence(phase: phase, expectedBootstrap: pin)
+        evidence = Evidence(phase: phase, expectedBootstrap: pin, large: large, previousBoots: previousBoots)
         super.init()
     }
 
@@ -132,9 +209,10 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
         for slot in 1...slots {
             let cfg = VZVirtualMachineConfiguration()
-            let large = slot == 1 || slot >= 11
-            cfg.cpuCount = large ? 3 : 1
-            cfg.memorySize = large ? 1536 << 20 : 640 << 20
+            let routed = slot == 1 || slot >= 11
+            cfg.cpuCount = routed ? 3 : 1
+            let memory = large ? (routed ? 2048 : slot <= 7 ? 896 : 640) : (routed ? 1536 : 640)
+            cfg.memorySize = UInt64(memory) << 20
             let loader = VZLinuxBootLoader(kernelURL: root.appendingPathComponent("Image"))
             loader.initialRamdiskURL = root.appendingPathComponent("initrd")
             loader.commandLine = "console=hvc0 quiet rdinit=/forge-init panic=0 forgeid=\(slot) forgegroups=4"
@@ -245,6 +323,10 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     func monitor() {
         guard !failing else { return }
         do {
+            if large && DispatchTime.now() >= spaceCheck {
+                try checkLargeSpace(root, minimum: 1 << 30)
+                spaceCheck = .now() + 1
+            }
             if stopped.count == slots && !detached {
                 // Release all Virtualization attachments before closing our
                 // write ends. Pipe EOF is the end-of-console barrier.
@@ -265,11 +347,17 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             }
             if let drainDeadline {
                 if captures.allSatisfy(\.drained) {
-                    try require(evidence.readyToStop && (phase != "fresh" || evidence.routerBStopped), "unfinished phase")
+                    try require(evidence.readyToStop && (large || phase != "fresh" || evidence.routerBStopped), "unfinished phase")
                     try require(try disks.map(diskID) == ids, "disk identity changed during run")
-                    let logs = try guestLogs(dir, phase)
+                    let logs = try large ? largeGuestLogs(dir, phase: phase) : guestLogs(dir, phase)
                     try require(logs.map(\.boot) == evidence.boots, "guest boot changed after EOF")
-                    try confirmGuests(logs.map(\.rows), phase: phase)
+                    if large {
+                        try checkLargeSpace(root, minimum: 1 << 30)
+                        _ = try evidence.next(logs.map(\.rows))
+                        try evidence.confirmLargeGuests(logs.map(\.rows))
+                    } else {
+                        try confirmGuests(logs.map(\.rows), phase: phase)
+                    }
                     for (index, console) in logs.enumerated() { event(console.receipt(slot: index + 1)) }
                     for (i, lan) in networks.enumerated() {
                         try lan.queue.sync {
@@ -289,9 +377,11 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
 do {
     let args = CommandLine.arguments
-    try require(args.count >= 2, "usage: host launch ROOT fresh|reopen / host verify ROOT / host self-test")
+    try require(args.count >= 2, "usage: host launch[-large] ROOT fresh|reopen / host verify[-large] ROOT / host self-test")
     switch args[1] {
-    case "self-test" where args.count == 2: try selfTest()
+    case "self-test" where args.count == 2:
+        try selfTest()
+        try selfTestLargeLaunch()
     case "clone" where args.count == 4:
         let source = URL(fileURLWithPath: args[2]), target = URL(fileURLWithPath: args[3])
         _ = try diskID(source)
@@ -304,8 +394,12 @@ do {
         for row in try report(guestLogs(dir, "fresh")[0].rows, "outage") { print(row) }
     case "verify" where args.count == 3:
         try verifyRun(URL(fileURLWithPath: args[2], isDirectory: true))
-    case "launch" where args.count == 4 && ["fresh", "reopen"].contains(args[3]):
-        let launcher = try Launcher(root: URL(fileURLWithPath: args[2], isDirectory: true), phase: args[3])
+    case "verify-large" where args.count == 3:
+        try verifyLarge(URL(fileURLWithPath: args[2], isDirectory: true))
+    case let command where ["launch", "launch-large"].contains(command) &&
+        args.count == 4 && ["fresh", "reopen"].contains(args[3]):
+        let launcher = try Launcher(root: URL(fileURLWithPath: args[2], isDirectory: true),
+                                    phase: args[3], large: command == "launch-large")
         try launcher.configure()
         launcher.run()
         dispatchMain()

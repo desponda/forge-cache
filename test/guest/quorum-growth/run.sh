@@ -93,10 +93,14 @@ cleanup() {
     exit "$result"
 }
 
-# The old pool and the dual-relay use bounded regular files for live
-# readiness observations. Other captures drain pipes before inspection.
+# The disk-backed pool must use bounded FIFO capture. A regular log's
+# RLIMIT_FSIZE would also cap every worker's temporary blob files.
 live_log() {
-    [ "$1" = router-pool ] || { [ "$1" = relay ] && [ "${growth_live_relay:-0}" = 1 ]; }
+    case "$1" in
+        router-pool) [ "${growth_pool_spool:-0}" = 0 ] ;;
+        relay) [ "${growth_live_relay:-0}" = 1 ] ;;
+        *) return 1 ;;
+    esac
 }
 
 growth_failed_job() { fail "$1 exited $2"; }
@@ -128,7 +132,7 @@ launch() {
         # The supervisor writes best-effort, nonblocking diagnostics. A
         # pipe can lose a worker-ready line before the capture reader
         # drains it. Relay route witnesses must also be visible while it
-        # runs. Neither child writes durable data. Bound both log sinks.
+        # runs. Only use file limits for roles that write no data here.
         (
             if [ "$launch_name" = relay ]; then ulimit -f 128; else ulimit -f 16; fi
             exec env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@"

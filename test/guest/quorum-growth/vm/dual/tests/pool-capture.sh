@@ -1,0 +1,20 @@
+#!/bin/sh
+# Exercise the real launcher's capture policy without starting any guests.
+set -efu
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+growth_helpers_only=1 growth_live_relay=1
+. "$here/../../run.sh"
+live_log router-pool
+live_log relay
+if live_log owner; then exit 1; fi
+
+# A file-size limit on the supervisor is inherited by spool-writing workers.
+# Their logs need the bounded FIFO capture used by other disk writers.
+growth_pool_spool=1
+if live_log router-pool; then
+    echo 'disk-backed pool would inherit the log file limit' >&2
+    exit 1
+fi
+live_log relay
+if live_log grow; then exit 1; fi
+echo 'disk-backed pool uses bounded pipe capture'

@@ -12,6 +12,7 @@ output=$(cd -- "$1" && pwd -P)
 export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 cargo build --offline --locked --release --target aarch64-unknown-linux-musl \
+    --bin dual-client --bin dual-relay \
     --manifest-path "$here/tools/Cargo.toml" --target-dir "$output/target"
 for tool in dual-client dual-relay; do
     install -m 0555 "$output/target/aarch64-unknown-linux-musl/release/$tool" "$output/$tool"

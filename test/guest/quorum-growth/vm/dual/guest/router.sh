@@ -34,7 +34,19 @@ for voter in 19201 19202 19203; do
         fail "cannot verify private metadata relay to $voter"
     fi
 done
-launch router-pool 16384 env FORGE_MIRROR_ACKS=2 "$growth_tools/forge-service" quorum-pool "$config" 19000
+if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
+    . /host/spool.sh
+    growth_pool_spool=1
+    router_spool=/data/router-spool
+    case "$phase" in fresh) mkdir "$router_spool";; esac
+    spool_directory "$router_spool"
+    case "$phase" in fresh) mkdir "$router_spool/worker-0" "$router_spool/worker-1";; esac
+    router_spool_empty "$router_spool"
+    launch router-pool 16384 env FORGE_MIRROR_ACKS=2 FORGE_CLUSTER_SPOOL_DIR="$router_spool" \
+        "$growth_tools/forge-service" quorum-pool "$config" 19000
+else
+    launch router-pool 16384 env FORGE_MIRROR_ACKS=2 "$growth_tools/forge-service" quorum-pool "$config" 19000
+fi
 listener router-pool 19000 22
 parent=$running_pid
 parent_birth=$running_birth
@@ -54,8 +66,22 @@ worker_state() {
         NF>=20 && $2==parent && $20~/^[1-9][0-9]*$/ {print $1 ":" $20; ok=1}
         END{exit !ok}'
 }
-workers 2
-first=$(rows | awk '$1==0 {print $2}'); second=$(rows | awk '$1==1 {print $2}')
+pool_children() (
+    set +f
+    awk '{for (i=1;i<=NF;i++) print $i}' /proc/"$parent"/task/*/children | sort -nu
+)
+if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
+    # The public address is announced only after both workers are ready.
+    # Diagnostics in the bounded FIFO may still be buffered. Inspect both
+    # actual children now and require their identities to survive the run.
+    original=$(pool_children)
+    set -- $original
+    [ "$#" -eq 2 ] || fail 'expected two ready workers'
+    first=$1 second=$2
+else
+    workers 2
+    first=$(rows | awk '$1==0 {print $2}'); second=$(rows | awk '$1==1 {print $2}')
+fi
 case "$first:$second" in *[!0-9:]*|:*|*:) fail 'ambiguous original worker readiness';; esac
 [ "$first" != "$second" ] || fail 'worker reused identity'
 first_state=$(worker_state "$first")
@@ -68,7 +94,7 @@ printf 'DUAL_ROUTER slot=%s boot=%s sha=%s parent=%s:%s first=%s:%s second=%s:%s
     "$first" "${first_state#*:}" "$second" "${second_state#*:}" "$listener_id"
 bounded_marker go 45
 
-if [ "$phase" = fresh ] && [ "$slot" = 11 ]; then
+if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = fresh ] && [ "$slot" = 11 ]; then
     bounded_marker arm-a 50
     live "$parent" "$parent_birth" || fail 'original pool died before fault'
     [ "${first_state#*:}" = "$(worker_state "$first" | cut -d : -f 2)" ] || fail 'retired worker changed'
@@ -89,7 +115,7 @@ if [ "$phase" = fresh ] && [ "$slot" = 11 ]; then
         [ "${current#*:}" = "${second_state#*:}" ] && [ "${current%%:*}" != Z ] &&
             [ "$(readlink "/proc/$second/fd/0")" = "$listener_id" ] || fail 'original sibling lost'
         # The original worker roster is also checked from the real parent.
-        roster=$(set +f; awk '{for (i=1;i<=NF;i++) print $i}' /proc/"$parent"/task/*/children | sort -nu)
+        roster=$(pool_children)
         [ "$roster" = "$(printf '%s\n%s\n' "$first" "$second" | sort -nu)" ] || fail 'unexpected child roster'
     }
     death_limit=$(($(seconds) + 4))
@@ -110,8 +136,23 @@ if [ "$phase" = fresh ] && [ "$slot" = 11 ]; then
     printf 'DUAL_A_REPLACED boot=%s survivor=%s replacement=%s\n' "$boot" "$second" "$replacement"
 fi
 
-if [ "$phase" = reopen ]; then probe routed verify 254 10; fi
+if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = reopen ]; then probe routed verify 254 10; fi
 bounded_marker stop 282
+if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
+    live "$parent" "$parent_birth" && [ "$(pool_children)" = "$original" ] ||
+        fail 'large router pool roster changed'
+    for identity in "$first:${first_state#*:}" "$second:${second_state#*:}"; do
+        pid=${identity%:*}
+        current=$(worker_state "$pid") || fail 'large worker exited'
+        case "$current" in Z:*|X:*|x:*) fail 'dead large worker';; esac
+        [ "${current#*:}" = "${identity#*:}" ] &&
+            [ "$(readlink "/proc/$pid/fd/0")" = "$listener_id" ] || fail 'large worker changed'
+    done
+fi
 stop_server router-pool TERM 0 36
 stop_server relay TERM 143 5
+if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
+    router_spool_empty "$router_spool"
+    printf 'DUAL_LARGE_SPOOL slot=%s boot=%s path=%s empty=1\n' "$slot" "$boot" "$router_spool"
+fi
 printf 'DUAL_ROUTER_COMPLETE slot=%s boot=%s\n' "$slot" "$boot"
