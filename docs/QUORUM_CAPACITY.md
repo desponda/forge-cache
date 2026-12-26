@@ -1,6 +1,6 @@
 # Shared-catalog capacity
 
-Run `quorum-capacity CONFIG` on the trusted loopback deployment host with the
+Run `forge-service quorum-capacity CONFIG` on the trusted loopback deployment host with the
 original bootstrap file. A pinned voter majority must be available. The
 probe connects directly to standard storage owners, so the router can be
 serving or stopped. Each owner must already serve the capacity RPC, enabled
@@ -77,4 +77,7 @@ Run the report fixtures on Linux using the locked dependencies.
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --bin forge-service \
   'catalog::capacity::tests::'
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --test catalog_presence \
+  capacity_smoke::quorum_capacity_reports_live_limits_and_a_stopped_owner -- --exact
 ```

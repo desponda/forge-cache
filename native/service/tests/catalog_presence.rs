@@ -5,6 +5,8 @@
 #[allow(dead_code)]
 mod support;
 
+#[path = "catalog_presence/capacity_smoke.rs"]
+mod capacity_smoke;
 #[path = "catalog_presence/metrics.rs"]
 mod metrics;
 #[path = "catalog_presence/owner_status.rs"]

@@ -8,6 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Quorum capacity](QUORUM_CAPACITY.md) exposes catalog quotas and pinned
+owner space under one placement fence. Verify the command against the
+same recovery deployment before using its observations as an operating
+signal. Shared filesystem limits and sustained etcd growth remain
+separate qualification work.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory
