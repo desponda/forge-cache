@@ -21,6 +21,13 @@ during that outage. Next qualify the installed service under load, reclaim
 space with active clients, and test upgrades and rollback. Shared filesystem
 limits and sustained etcd growth remain separate qualification work.
 
+[Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for
+receipt and action audits. At the 64 MiB action limit,
+[retiring one revision](QUORUM_ACTION_RETIRE.md) let a second router
+publish the refused result. The original receipt and three copies stayed
+intact. Physical turnover under load still needs a protocol that protects
+in-flight writes, action dependencies, replacement and repair.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory

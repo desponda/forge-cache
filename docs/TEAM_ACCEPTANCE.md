@@ -152,3 +152,74 @@ remote hits with the exact edited bytes. Retain the logs and original volumes
 for diagnosis. This single-host rehearsal covers process loss and strict
 reopen. Separate physical hosts and power-loss behavior require independent
 [production verification](PRODUCTION.md#evidence-required-before-release).
+
+## Optional retirement of one action
+
+Run this only after all acceptance phases above passed, on the disposable
+kit, with no build or publisher active. It removes one ActionCache row, so
+keep it last. The six-hit assertions above depend on their warm rows. It
+does not delete CAS receipts or owner payloads. The commands below use the
+same open Bash shell and `team_cache` function from [Provision once](TEAM_CACHE.md#provision-once).
+Read the JSON report directly to identify the action.
+
+```bash
+set -euo pipefail
+FORGE="$HOME/.local/bin/forge-service"
+CONFIG="$HOME/.local/state/forge-team-cache/quorum.conf"
+team_quorum() {
+  local verb=$1
+  shift
+  env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+    "$FORGE" "$verb" "$CONFIG" "$@"
+}
+team_cache check
+team_quorum quorum-inventory actions 16 - >"$lab/actions-before.json"
+cat "$lab/actions-before.json"
+```
+
+Review the listed rows and choose one known test action that is no longer
+needed. If `next_cursor` is not null, continue the scan as described in
+[inventory](QUORUM_INVENTORY.md) and select a row you actually reviewed.
+Copy that row's `sha256`, `size`, `mod_revision` and `charged_bytes` exactly.
+The inventory cut revision cannot identify the selected action. Recheck the
+pool and capacity immediately before the mutation.
+
+```bash
+team_cache check
+team_quorum quorum-capacity | tee "$lab/capacity-before.json"
+```
+
+Require `forge-quorum-capacity-v1`, `complete: true`, active generation 2,
+no destination and no pending repairs. If any owner or capacity sample is
+missing, stop without retiring. Set the values from the reviewed row.
+
+```bash
+ACTION_SHA='paste the selected sha256'
+ACTION_SIZE='paste the selected size'
+ACTION_REVISION='paste the selected mod_revision'
+ACTION_CHARGED='paste the selected charged_bytes'
+test -n "$ACTION_SHA" && test -n "$ACTION_SIZE" &&
+  test -n "$ACTION_REVISION" && test -n "$ACTION_CHARGED"
+team_quorum quorum-retire-action "$ACTION_SHA" "$ACTION_SIZE" "$ACTION_REVISION"
+team_quorum quorum-capacity | tee "$lab/capacity-after.json"
+team_quorum quorum-inventory actions 16 - | tee "$lab/actions-after.json"
+```
+
+Require the retirement confirmation to name `ACTION_REVISION`. Compare the
+before and after JSON. `catalog.actions.used` must decrease by one,
+`catalog.action_bytes.used` by exactly `ACTION_CHARGED`, and
+`catalog.receipts.used` must stay the same. Require a complete fresh action
+scan with the selected `(ACTION_SHA, ACTION_SIZE)` absent. Follow every
+`next_cursor` until the report returns null. Edited builds can leave rows
+for both versions. Run `team_cache check` again.
+Inventory and capacity prove catalog accounting. Filesystem space may
+stay unchanged. The [retirement integration test](QUORUM_ACTION_RETIRE.md#verification)
+proves that CAS remains readable through both routers and from all three
+owners.
+
+If retirement reports `action revision changed`, discard the selection and
+repeat inventory review from `-`. Discard that revision. For a timeout,
+disconnect, incomplete capacity report or placement change, stop and inspect
+fresh inventory and capacity before any further action. Never automatically
+retry a retirement whose response was lost. Preserve the state and logs if
+the outcome is unclear. Do not edit etcd directly.

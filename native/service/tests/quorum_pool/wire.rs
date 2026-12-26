@@ -1,4 +1,4 @@
-use super::{CALL, Result, api, wire_proto::google::bytestream as bs};
+use super::{CALL, Result, api, wire::google::bytestream as bs};
 use api::{
     action_cache_client::ActionCacheClient,
     content_addressable_storage_client::ContentAddressableStorageClient,

@@ -24,6 +24,7 @@ pub(super) struct Snapshot {
     pub(super) usage: Usage,
     pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
     pub(super) revision: i64,
+    pub(super) cut: i64,
     rows: Vec<Option<Entry>>,
 }
 
@@ -49,7 +50,7 @@ impl Catalog {
         // router or a placement change transfers the full route record.
         let mut cached = self.installed()?;
         let mut reload = false;
-        let (epoch, row, rows) = loop {
+        let (epoch, row, rows, cut) = loop {
             let mut ops = Vec::with_capacity(keys.len() + 2);
             ops.extend(keys.iter().map(|key| Op::get(key)));
             let guard = if let Some(epoch) = &cached {
@@ -65,9 +66,9 @@ impl Catalog {
                 }
             };
             ops.push(Op::get(USAGE_KEY));
-            let reply = self
+            let (cut, reply) = self
                 .client
-                .transact(Txn {
+                .transact_with_revision(Txn {
                     conditions: vec![guard],
                     ops,
                 })
@@ -87,7 +88,7 @@ impl Catalog {
                 Some(epoch) => epoch,
                 None => self.install(rows.pop().flatten().ok_or_else(invalid)?, usage.created)?,
             };
-            break (epoch, usage, rows);
+            break (epoch, usage, rows, cut);
         };
         let usage = Usage::decode(&row.value)?;
         if epoch.origin != row.created
@@ -108,6 +109,7 @@ impl Catalog {
             usage,
             epoch,
             revision: row.revision,
+            cut,
             rows,
         })
     }
@@ -309,6 +311,48 @@ impl Catalog {
         let len = data.len() as u64;
         snapshot.usage.put_action(Some(len), len)?;
         Ok(data.to_vec())
+    }
+
+    pub(super) async fn retire_action_at(
+        &self,
+        digest: Key,
+        size: u64,
+        expected: i64,
+    ) -> Result<(), Status> {
+        if expected <= 0 || size > i64::MAX as u64 {
+            return Err(Status::invalid_argument("invalid action size or revision"));
+        }
+        let key = record::action_key(digest, size);
+        let snapshot = self.snapshot(std::slice::from_ref(&key)).await?;
+        if snapshot.epoch.routes.next.is_some() {
+            return Err(Status::failed_precondition(
+                "action retirement requires active placement",
+            ));
+        }
+        let row = snapshot.rows[0]
+            .as_ref()
+            .ok_or_else(|| Status::not_found("missing action"))?;
+        if row.revision != expected {
+            return Err(Status::aborted("action revision changed"));
+        }
+        let bytes = record::open_action(&key, &row.value)?.len() as u64;
+        let usage = snapshot.usage.retire_action(bytes)?;
+        // A concurrent change or ambiguous response requires a new inventory
+        // observation, never an automatic re-plan or replay.
+        if !self
+            .client
+            .retire_action(
+                (&snapshot.epoch.bytes, snapshot.epoch.revision),
+                (digest, size, expected),
+                (usage, snapshot.revision),
+            )
+            .await?
+        {
+            return Err(Status::aborted(
+                "action, catalog usage, or placement changed during retirement",
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]

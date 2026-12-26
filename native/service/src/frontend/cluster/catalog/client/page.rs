@@ -8,17 +8,19 @@ const KEY_SUFFIX_BYTES: usize = 32 + size_of::<u64>();
 // The caller authenticates the record and verifies its fingerprint.
 const VALUE_BYTES: usize = 1 + 32 + 32;
 
-#[derive(Clone, Copy)]
-pub(super) enum Collection {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::frontend::cluster::catalog) enum Collection {
     Receipts,
     Repairs,
+    Actions,
 }
 
 impl Collection {
-    fn bounds(self) -> (&'static [u8], &'static [u8]) {
+    pub(in crate::frontend::cluster::catalog) fn bounds(self) -> (&'static [u8], &'static [u8]) {
         match self {
             Self::Receipts => (super::super::record::OBJECT_PREFIX, b"/forge/v1/b0"),
             Self::Repairs => (super::super::record::DEBT_PREFIX, b"/forge/v1/d0"),
+            Self::Actions => (super::super::record::ACTION_PREFIX, b"/forge/v1/a0"),
         }
     }
 
@@ -26,6 +28,7 @@ impl Collection {
         Status::invalid_argument(match self {
             Self::Receipts => "invalid metadata receipt cursor",
             Self::Repairs => "invalid metadata repair cursor",
+            Self::Actions => "invalid metadata action cursor",
         })
     }
 }
@@ -39,36 +42,123 @@ pub(super) fn request(
     cursor: Option<&[u8]>,
     collection: Collection,
 ) -> Result<Txn, Status> {
-    if revision <= 0 {
-        return Err(Status::invalid_argument(
-            "invalid metadata configuration revision",
-        ));
-    }
-    let (prefix, end) = collection.bounds();
-    let start = match cursor {
-        None => prefix.to_vec(),
-        Some(key) if collection_key(key, prefix) => {
-            // The range lower bound is inclusive. Appending a zero selects
-            // the smallest possible key strictly after this raw key.
-            let mut start = Vec::with_capacity(key.len() + 1);
-            start.extend_from_slice(key);
-            start.push(0);
-            start
+    Page::current(revision, cursor, collection).request()
+}
+
+pub(in crate::frontend::cluster::catalog) struct Page<'a> {
+    pub epoch: i64,
+    pub cut: Option<i64>,
+    pub cursor: Option<&'a [u8]>,
+    pub collection: Collection,
+    pub limit: usize,
+}
+
+impl<'a> Page<'a> {
+    fn current(epoch: i64, cursor: Option<&'a [u8]>, collection: Collection) -> Self {
+        Self {
+            epoch,
+            cut: None,
+            cursor,
+            collection,
+            limit: LIMIT,
         }
-        Some(_) => return Err(collection.invalid_cursor()),
-    };
-    Ok(Txn {
-        conditions: vec![Compare::revision(CONFIG, revision)],
-        ops: vec![Op {
-            op: Some(RequestOp::Get(Range {
-                key: start,
-                end: end.to_vec(),
-                limit: LIMIT as i64,
-                // ASCEND with the default sort target, KEY.
-                order: 1,
-            })),
-        }],
-    })
+    }
+
+    pub(super) fn request(&self) -> Result<Txn, Status> {
+        if self.epoch <= 0 || self.cut.is_some_and(|cut| cut < self.epoch) {
+            return Err(Status::invalid_argument(
+                "invalid metadata configuration revision",
+            ));
+        }
+        if !(1..=LIMIT).contains(&self.limit)
+            || self.collection == Collection::Actions && (self.cut.is_none() || self.limit != 1)
+        {
+            return Err(Status::invalid_argument("invalid metadata page limit"));
+        }
+        let (prefix, end) = self.collection.bounds();
+        let start = match self.cursor {
+            None => prefix.to_vec(),
+            Some(key) if collection_key(key, prefix) => {
+                // The range lower bound is inclusive. Appending a zero selects
+                // the smallest possible key strictly after this raw key.
+                let mut start = Vec::with_capacity(key.len() + 1);
+                start.extend_from_slice(key);
+                start.push(0);
+                start
+            }
+            Some(_) => return Err(self.collection.invalid_cursor()),
+        };
+        Ok(Txn {
+            conditions: vec![Compare::revision(CONFIG, self.epoch)],
+            ops: vec![Op {
+                op: Some(RequestOp::Get(Range {
+                    key: start,
+                    end: end.to_vec(),
+                    limit: self.limit as i64,
+                    revision: self.cut.unwrap_or(0),
+                    // Historical inventory relies on the backend's natural
+                    // key order so the server can apply LIMIT without sorting
+                    // the suffix. Validate ordering on every response.
+                    order: if self.cut.is_some() { 0 } else { 1 },
+                })),
+            }],
+        })
+    }
+
+    pub(super) fn validate(
+        &self,
+        cluster: u64,
+        member: u64,
+        reply: TxnReply,
+    ) -> Result<(Vec<Entry>, u64), Status> {
+        let header = checked_header(cluster, member, reply.header)?;
+        let cut = self.cut.unwrap_or(header.revision);
+        let (prefix, _) = self.collection.bounds();
+        if self.cursor.is_some_and(|key| !collection_key(key, prefix)) {
+            return Err(self.collection.invalid_cursor());
+        }
+        let mut responses = reply.responses;
+        if !reply.applied {
+            return if responses.is_empty() {
+                Err(Status::aborted("metadata configuration revision changed"))
+            } else {
+                Err(invalid())
+            };
+        }
+        if header.revision < cut || cut < self.epoch || responses.len() != 1 {
+            return Err(invalid());
+        }
+        let Some(ResponseOp::Read(page)) = responses.pop().and_then(|result| result.op) else {
+            return Err(invalid());
+        };
+        // Count covers the entire suffix, including entries withheld by limit.
+        let limit = self.limit as i64;
+        if page.count < 0
+            || page.more != (page.count > limit)
+            || page.rows.len() as i64 != page.count.min(limit)
+        {
+            return Err(invalid());
+        }
+        let mut last = self.cursor;
+        for entry in &page.rows {
+            let key = entry.key.as_slice();
+            let valid_value = if self.collection == Collection::Actions {
+                let header = super::super::record::HEADER_LEN;
+                (header..=header + super::super::record::MAX_PAYLOAD).contains(&entry.value.len())
+            } else {
+                entry.value.len() == VALUE_BYTES
+            };
+            if !collection_key(key, prefix)
+                || last.is_some_and(|previous| key <= previous)
+                || !valid_entry(entry, cut)
+                || !valid_value
+            {
+                return Err(invalid());
+            }
+            last = Some(key);
+        }
+        Ok((page.rows, page.count as u64))
+    }
 }
 
 pub(super) fn validate(
@@ -79,48 +169,9 @@ pub(super) fn validate(
     reply: TxnReply,
     collection: Collection,
 ) -> Result<(Vec<Entry>, bool), Status> {
-    let header = checked_header(cluster, member, reply.header)?;
-    let (prefix, _) = collection.bounds();
-    if cursor.is_some_and(|key| !collection_key(key, prefix)) {
-        return Err(collection.invalid_cursor());
-    }
-    let mut responses = reply.responses;
-    if !reply.applied {
-        return if responses.is_empty() {
-            Err(Status::aborted("metadata configuration revision changed"))
-        } else {
-            Err(invalid())
-        };
-    }
-    if header.revision < revision || responses.len() != 1 {
-        return Err(invalid());
-    }
-    let Some(ResponseOp::Read(page)) = responses.pop().and_then(|result| result.op) else {
-        return Err(invalid());
-    };
-    // Count includes the rest of this request's range after the cursor.
-    // A short page with more=true would hide rows or report false progress.
-    let limit = LIMIT as i64;
-    if page.count < 0
-        || page.more != (page.count > limit)
-        || page.rows.len() as i64 != page.count.min(limit)
-    {
-        return Err(invalid());
-    }
-
-    let mut last = cursor;
-    for entry in &page.rows {
-        let key = entry.key.as_slice();
-        if !collection_key(key, prefix)
-            || last.is_some_and(|previous| key <= previous)
-            || !valid_entry(entry, header.revision)
-            || entry.value.len() != VALUE_BYTES
-        {
-            return Err(invalid());
-        }
-        last = Some(key);
-    }
-    Ok((page.rows, page.more))
+    Page::current(revision, cursor, collection)
+        .validate(cluster, member, reply)
+        .map(|(rows, count)| (rows, count > LIMIT as u64))
 }
 
 #[cfg(test)]
