@@ -1,6 +1,10 @@
 //! Hold the controller while one owner is dead, then let it recover the triple.
 use super::{Launch, PORT_FIXTURE, START, TestRoot, closed, connect, owner_id, ready, reserve};
-use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
+};
 use serde_json::{Value, json};
 use std::{fs, os::fd::OwnedFd, path::Path, process::Command, time::Duration};
 use tokio::time::{MissedTickBehavior, interval, timeout};
@@ -19,7 +23,7 @@ impl PausedController {
     pub(super) async fn pause(parent: Pid) -> Self {
         let controller = Self(pidfd_open(parent, PidfdFlags::empty()).unwrap());
         pidfd_send_signal(&controller.0, Signal::STOP).unwrap();
-        wait_state(parent, b'T').await;
+        wait_stopped(parent).await;
         controller
     }
 }
@@ -120,19 +124,88 @@ fn state(pid: Pid) -> u8 {
         .expect("owner process state")
 }
 
-pub(super) async fn wait_state(pid: Pid, wanted: u8) {
+pub(super) async fn wait_stopped(pid: Pid) {
     timeout(START, async {
         let mut samples = interval(Duration::from_millis(20));
         samples.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             samples.tick().await;
-            if state(pid) == wanted {
+            if state(pid) == b'T' {
                 return;
             }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("{pid:?} did not enter process state {}", wanted as char));
+    .unwrap_or_else(|_| panic!("{pid:?} did not stop"));
+}
+
+fn group_exited(pidfd: &OwnedFd) -> bool {
+    let mut descriptors = [PollFd::new(pidfd, PollFlags::IN)];
+    match poll(&mut descriptors, Some(&Timespec::default())) {
+        Ok(_) => {
+            let events = descriptors[0].revents();
+            assert!(
+                !events.intersects(PollFlags::ERR | PollFlags::NVAL),
+                "polling the fixture pidfd failed: {events:?}"
+            );
+            events.intersects(PollFlags::IN | PollFlags::HUP)
+        }
+        Err(Errno::INTR) => false,
+        Err(error) => panic!("polling the fixture pidfd failed: {error}"),
+    }
+}
+
+pub(super) async fn wait_group_exit(pidfd: &OwnedFd) {
+    // A process pidfd (opened without PIDFD_THREAD) becomes readable
+    // after the last thread exits. The /proc leader can be a zombie
+    // before the remaining threads release their sockets.
+    timeout(START, async {
+        let mut samples = interval(Duration::from_millis(20));
+        samples.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            samples.tick().await;
+            if group_exited(pidfd) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("fixture process thread group did not exit");
+}
+
+#[tokio::test]
+async fn zombie_observation_cannot_replace_pidfd_exit() {
+    let root = TestRoot::new().unwrap();
+    // Separate children let us hold an observable zombie and a live task
+    // independently, without orchestrating a race inside kernel teardown.
+    let mut leader =
+        process::Process::start(Command::new("/bin/sh").args(["-c", "exit 0"]), root.path())
+            .unwrap();
+    let leader_pid = Pid::from_raw(leader.pid().try_into().unwrap()).unwrap();
+    let leader_fd = pidfd_open(leader_pid, PidfdFlags::empty()).unwrap();
+    wait_group_exit(&leader_fd).await;
+    assert_eq!(state(leader_pid), b'Z');
+
+    let mut remaining = process::Process::start(
+        Command::new("/bin/sh").args(["-c", "kill -STOP $$"]),
+        root.path(),
+    )
+    .unwrap();
+    let remaining_pid = Pid::from_raw(remaining.pid().try_into().unwrap()).unwrap();
+    let remaining_fd = pidfd_open(remaining_pid, PidfdFlags::empty()).unwrap();
+    wait_stopped(remaining_pid).await;
+    assert!(!group_exited(&remaining_fd));
+    assert_eq!(state(leader_pid), b'Z');
+
+    pidfd_send_signal(&remaining_fd, Signal::KILL).unwrap();
+    wait_group_exit(&remaining_fd).await;
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(
+        remaining.poll().unwrap().unwrap().signal(),
+        Some(Signal::KILL.as_raw())
+    );
+    assert!(group_exited(&remaining_fd));
+    timeout(START, leader.wait()).await.unwrap().unwrap();
 }
 
 pub(super) fn expected_debt(entries: u64, size: usize) -> Value {
@@ -220,8 +293,9 @@ async fn exercise() {
     let victim = pidfd_open(owner_before, PidfdFlags::empty()).unwrap();
     pidfd_send_signal(&victim, Signal::KILL).unwrap();
     // With its actual parent stopped, the dead owner remains observable as a
-    // zombie. It cannot keep its socket open or be replaced under this gate.
-    wait_state(owner_before, b'Z').await;
+    // zombie and cannot be replaced under this gate. Wait for the whole
+    // process to exit before probing the listener exactly once.
+    wait_group_exit(&victim).await;
     closed(owner_port);
 
     client.read(&[&warm], &[tonic::Code::Ok]).await;
