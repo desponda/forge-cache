@@ -60,6 +60,7 @@ const ITEMS: usize = 4096;
 struct Cache {
     staging: Option<bytestream::Budget>,
     standard_store: bool,
+    cas_only: bool,
     chunk_mapping: bool,
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
@@ -81,6 +82,7 @@ impl Cache {
             staging: None,
             chunk_mapping: false,
             standard_store: matches!(&store, Backend::Standard(_)),
+            cas_only: false,
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
@@ -345,6 +347,14 @@ impl Capabilities for Cache {
     ) -> Result<Response<api::ServerCapabilities>, Status> {
         scope(&request.get_ref().instance_name, 0, 0)?;
         let mut reply = capabilities();
+        if self.cas_only
+            && let Some(updates) = reply
+                .cache_capabilities
+                .as_mut()
+                .and_then(|cas| cas.action_cache_update_capabilities.as_mut())
+        {
+            updates.update_enabled = false;
+        }
         if self.chunk_mapping {
             reply.high_api_version = Some(SemVer {
                 major: 2,
@@ -1072,6 +1082,14 @@ async fn serve_owner(
         1 if policy.is_none() => true,
         _ => return Err("prefill requires a standard owner and a value of 0 or 1".into()),
     };
+    let reuse_gaps = match std::env::var_os("FORGE_REUSE_GAPS").as_deref() {
+        None => false,
+        Some(value) if value == "0" => false,
+        Some(value) if value == "1" && require_existing && prefill && !guest_owner && replacement.is_none()
+            && !track && !actions::directory_outputs_enabled() => true,
+        Some(value) if value == "1" => return Err("FORGE_REUSE_GAPS requires a dedicated existing standard owner with FORGE_PREFILL_SOURCE=1".into()),
+        _ => return Err("FORGE_REUSE_GAPS must be 0 or 1".into()),
+    };
     let bind = std::net::Ipv4Addr::LOCALHOST;
     #[cfg(feature = "guest-lab")]
     let bind = if guest_owner {
@@ -1166,7 +1184,9 @@ async fn serve_owner(
             Backend::retaining(store, policy, fenced.clone())?
         }
     } else {
-        if track {
+        if reuse_gaps {
+            startup.measure(Phase::OwnershipAudit, || store.enable_gap_reuse())?;
+        } else if track {
             startup.measure(Phase::OwnershipAudit, || {
                 store.enable_ownership_with_actions(actions::stored_dependencies)
             })?;
@@ -1190,6 +1210,7 @@ async fn serve_owner(
     // advertising it to any standard or large replica placement.
     let replica = replica.filter(|_| !chunk_mapping);
     cache.chunk_mapping = chunk_mapping;
+    cache.cas_only = reuse_gaps;
     let admission = incoming::AdmissionLayer::new(replica.clone());
     let admission = if staging.is_some() {
         admission.for_large_owner()

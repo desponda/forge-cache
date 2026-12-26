@@ -100,6 +100,11 @@ impl ActionCache for Cache {
         &self,
         req: Request<UpdateActionResultRequest>,
     ) -> Result<Response<ActionResult>, Status> {
+        if self.cas_only {
+            return Err(Status::failed_precondition(
+                "dedicated CAS owner does not publish actions",
+            ));
+        }
         let r = req.into_inner();
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
@@ -130,6 +135,10 @@ impl ActionCache for Cache {
 // must still read and maintain previously acknowledged directory actions.
 static DIRECTORY_OUTPUTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+pub(crate) fn directory_outputs_enabled() -> bool {
+    DIRECTORY_OUTPUTS.get() == Some(&true)
+}
+
 pub(crate) fn configure_directory_outputs(enabled: bool) {
     DIRECTORY_OUTPUTS
         .set(enabled)
@@ -137,7 +146,7 @@ pub(crate) fn configure_directory_outputs(enabled: bool) {
 }
 
 pub(crate) fn validate_publication(result: &ActionResult) -> Result<(), Status> {
-    if !result.output_directories.is_empty() && DIRECTORY_OUTPUTS.get() != Some(&true) {
+    if !result.output_directories.is_empty() && !directory_outputs_enabled() {
         return Err(Status::unimplemented(
             "directory output publication is disabled",
         ));

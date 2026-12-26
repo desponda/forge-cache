@@ -3,6 +3,7 @@ use forge_storage::{
     segment::{Location, Segment},
     split,
 };
+use gap_reuse::GapWrite;
 use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 use replicas::Input;
 use sha2::{Digest, Sha256};
@@ -101,6 +102,7 @@ mod debt_fault;
 #[cfg(test)]
 #[path = "store/tests/failed_sync.rs"]
 mod failed_sync;
+mod gap_reuse;
 #[cfg(test)]
 #[path = "store/tests/large_open.rs"]
 mod large_open;
@@ -212,6 +214,7 @@ pub struct Store {
     inventory_files: inventory::InventoryFiles,
     indexed_bytes: Option<u64>,
     owners: Option<Box<Owners>>,
+    gap_reuse: bool,
     #[cfg(test)]
     input_work: replicas::InputWork,
 }
@@ -250,6 +253,19 @@ impl Store {
     }
 
     fn index_mutation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.gap_reuse {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "gap reuse allows only CAS admission",
+            ));
+        }
+        self.run_index_mutation(operation)
+    }
+
+    fn run_index_mutation<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> io::Result<T>,
     ) -> io::Result<T> {
@@ -579,6 +595,7 @@ impl Store {
             },
             indexed_bytes: None,
             owners: None,
+            gap_reuse: false,
             #[cfg(test)]
             input_work: replicas::InputWork::default(),
             verified: (0..4096).map(|_| Mutex::new(None)).collect(),
@@ -586,13 +603,13 @@ impl Store {
     }
 
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
-        self.admit(&[(key, data)], None)?.remove(0)
+        self.admit(&[(key, data)], self.admission_gap())?.remove(0)
     }
 
     /// Admit one immutable upload, reusing any prepared input verdict.
     /// The store still applies its current limits and verifies stored bytes.
     pub fn put_input(&mut self, input: &BatchInput) -> io::Result<()> {
-        self.admit(&[input], None)?.remove(0)
+        self.admit(&[input], self.admission_gap())?.remove(0)
     }
 
     fn require_clean_large_tail(&self, committed_end: u64) -> io::Result<()> {
@@ -628,7 +645,7 @@ impl Store {
         {
             return Err(Error::new(ErrorKind::InvalidInput, "batch exceeds limit"));
         }
-        self.admit(items, None)
+        self.admit(items, self.admission_gap())
     }
 
     /// Like put, but if appending would exceed capacity, place up to 64
@@ -638,6 +655,9 @@ impl Store {
     /// committing a victim removal. Explicit offline reuse is maintenance.
     pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
         self.require_maintenance()?;
+        if self.gap_reuse {
+            return Err(ErrorKind::Unsupported.into());
+        }
         self.refill_gap((key, data))
     }
 
@@ -687,7 +707,8 @@ impl Store {
         items: &[impl Input],
         gap: Option<(u64, u64)>,
     ) -> io::Result<Vec<io::Result<()>>> {
-        self.index_mutation(|store| store.stage_and_admit(items, gap))
+        // CAS admission updates the tracked extent map in the same commit turn.
+        self.run_index_mutation(|store| store.stage_and_admit(items, gap))
     }
 
     fn stage_and_admit(
@@ -697,7 +718,7 @@ impl Store {
     ) -> io::Result<Vec<io::Result<()>>> {
         self.payload.ensure_writable()?;
         let start_end = self.payload.len();
-        let mut reused = None;
+        let mut gap_write = GapWrite::default();
         let mut added = Vec::new();
         let mut results = Vec::with_capacity(items.len());
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
@@ -717,6 +738,9 @@ impl Store {
                 .ok_or_else(corrupt)?
                 .value();
             self.require_clean_large_tail(committed_end)?;
+            if self.gap_reuse && (self.owners.is_none() || (actions, action_bytes) != (0, 0)) {
+                return Err(corrupt());
+            }
             if let Some(owners) = &self.owners
                 && (owners.parts != parts
                     || chunks.len().map_err(Error::other)? != owners.refs.len() as u64)
@@ -725,8 +749,10 @@ impl Store {
             }
             let mut end = start_end;
             let limit = self.max_bytes.saturating_sub(action_bytes);
-            let gap = gap.filter(|&(_, hi)| {
-                items.len() == 1 && hi <= committed_end && committed_end == start_end
+            let mut gap = gap.filter(|&(_, hi)| {
+                (self.gap_reuse || items.len() == 1)
+                    && hi <= committed_end
+                    && committed_end == start_end
             });
             let mut admitted = HashSet::new();
             let mut verified = HashSet::new();
@@ -813,16 +839,27 @@ impl Store {
                 // prefix fits at EOF, a gap placement must not advance EOF.
                 if unique_bytes <= limit.saturating_sub(end) {
                     end += unique_bytes;
-                } else if let Some((lo, hi)) = gap.filter(|&(lo, hi)| {
-                    missing.len() <= 64
-                        && unique_bytes <= 4 << 20
-                        && unique_bytes.next_multiple_of(4096) <= hi - lo
-                }) {
-                    reused = Some((lo, hi, unique_bytes));
                 } else {
-                    missing.truncate(start);
-                    results.push(Err(full()));
-                    continue;
+                    let mut eligible_gap = gap
+                        .filter(|_| !self.gap_reuse || data.len() as u64 <= gap_reuse::MAX_BYTES);
+                    if self.gap_reuse
+                        && gap_write.is_empty()
+                        && gap_write.fits(eligible_gap, missing.len() - start, unique_bytes)
+                    {
+                        match self.payload.validate_for_maintenance() {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                gap = None;
+                                eligible_gap = None;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if !gap_write.stage(eligible_gap, &mut missing, start, unique_bytes) {
+                        missing.truncate(start);
+                        results.push(Err(full()));
+                        continue;
+                    }
                 }
                 objects
                     .insert(&key, (data.len() as u32, manifest.as_flattened()))
@@ -836,10 +873,13 @@ impl Store {
             if admitted.is_empty() {
                 return Ok(results);
             }
-            let mut offset = if let Some((lo, _, _)) = reused {
-                self.payload.write_verified_gap_group(lo, &missing)?;
-                lo
-            } else if missing.is_empty() {
+            if !gap_write.is_empty() {
+                let lo = gap_write.target(gap)?;
+                self.payload
+                    .write_verified_gap_group(lo, gap_write.chunks())?;
+                gap_reuse::insert_locations(&mut chunks, lo, gap_write.chunks())?;
+            }
+            let offset = if missing.is_empty() {
                 start_end
             } else {
                 // Keep each write group bounded. All groups belong to this
@@ -856,12 +896,7 @@ impl Store {
                     Ok(())
                 })?
             };
-            for &(hash, part) in &missing {
-                chunks
-                    .insert(&hash, (offset, part.len() as u32))
-                    .map_err(Error::other)?;
-                offset += part.len() as u64;
-            }
+            gap_reuse::insert_locations(&mut chunks, offset, &missing)?;
             // Only new accepted manifests count. Repeated references matter,
             // even if none of their chunks needed an append.
             if self.owners.is_some() {
@@ -900,16 +935,16 @@ impl Store {
         }
         // Existing unpublished bytes are already below start_end. An uncertain
         // commit must leave the count unavailable until another scan.
-        let inserted = self.payload.len() - start_end + reused.map_or(0, |(_, _, len)| len);
+        let inserted = self.payload.len() - start_end + gap_write.bytes();
+        let next_gap = (!gap_write.is_empty())
+            .then(|| gap_write.remaining(self.owners.as_ref().and_then(|owners| owners.gap)));
         let indexed = self.indexed_bytes.take();
         let mut owners = self.owners.take();
         self.commit(tx)?;
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(inserted));
         if let Some(state) = &mut owners {
-            if let Some((lo, hi, len)) = reused {
-                // Reserve the final block against subsequent gap placements.
-                let next = lo + len.next_multiple_of(4096);
-                state.gap = (next < hi).then_some((next, hi));
+            if let Some(next_gap) = next_gap {
+                state.gap = next_gap;
             }
             // The enabled store's entire part budget fits in u32.
             state.parts += added.len() as u64;

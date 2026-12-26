@@ -777,6 +777,9 @@ fn preview_requires_a_complete_dependency_audit_even_on_miss() {
 mod gap;
 #[path = "tests/gap_group.rs"]
 mod gap_group;
+#[cfg(target_os = "linux")]
+#[path = "tests/gap_reuse.rs"]
+mod gap_reuse;
 #[path = "tests/retained_refill.rs"]
 mod retained_refill;
 #[path = "tests/tracked_gap_fault.rs"]

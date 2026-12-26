@@ -321,6 +321,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
         "FORGE_PREFILL_SOURCE",
+        "FORGE_REUSE_GAPS",
         "FORGE_MIN_FREE_BYTES",
         "FORGE_LARGE_BLOBS",
         "FORGE_CHUNK_MAPPING",
