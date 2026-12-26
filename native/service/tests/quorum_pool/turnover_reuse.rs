@@ -1,5 +1,7 @@
 //! A bounded Linux loopback turnover, stopped-owner sweep, and repair drill.
 //! Requires trusted absolute FORGE_TEST_ETCD and FORGE_TEST_ETCDCTL paths.
+//! Run with `--features guest-lab` to exercise publication while the
+//! sweep holds the owner lock after its final catalog absence check.
 
 use super::{
     CALL, CAPTURE, LivePool, Result, START, TestRoot, api, catalog::Catalog, connect, pool,
@@ -26,6 +28,9 @@ use wire::google::bytestream as bs;
 #[path = "turnover_reuse/evidence.rs"]
 mod evidence;
 use evidence::Cut;
+#[cfg(feature = "guest-lab")]
+#[path = "turnover_reuse/gate.rs"]
+mod gate;
 
 const BLOCK: usize = 4096;
 const CAP: u64 = (5 * BLOCK) as u64;
@@ -341,54 +346,47 @@ async fn exercise() -> Result<()> {
     assert_eq!(client.update(&edit_key, &edited).await?, edited);
     client.read(&[&hold, &tail, &edit], &[&r1, &r2]).await?;
 
-    // Run real foreground reads alongside the operator and report the
-    // observed command interval, without claiming a gated absence cut.
+    let started = Instant::now();
     let cmd = sweep(&config, revision(&retired), ports[0], &dir, [&r1, &r2]);
-    let sweep_task = tokio::task::spawn_blocking(move || {
+    #[cfg(feature = "guest-lab")]
+    let mut gate = gate::SweepGate::start(cmd)?;
+    #[cfg(feature = "guest-lab")]
+    let paused_revision = gate.after_absence().await?;
+    #[cfg(not(feature = "guest-lab"))]
+    let completed = {
         let mut cmd = cmd;
-        let begin = Instant::now();
-        successful(&mut cmd).map(|output| (begin, Instant::now(), output))
-    });
-    let began = Instant::now();
-    let cas_read = match pool_read(&stable, &hold, true).await {
-        Ok(()) => "verified",
-        Err(error)
-            if error
-                .downcast_ref::<tonic::Status>()
-                .is_some_and(|status| status.code() == Code::Aborted) =>
-        {
-            "aborted"
-        }
-        Err(error) => return Err(error),
+        successful(&mut cmd)?
     };
-    let action_read = match client.action(&edit_key).await {
-        Ok(result) => {
-            assert_eq!(result, edited);
-            "verified"
-        }
-        Err(error) if error.code() == Code::Aborted => "aborted",
-        Err(error) => return Err(error.into()),
-    };
-    let finished = Instant::now();
-    let (sweep_start, sweep_end, output) = sweep_task.await??;
-    assert_eq!(output, b"removed=2 trimmed_bytes=0\n");
+
     let swept = status(&config)?;
     state(&swept, ports, 4, 3, 1);
     assert!(revision(&swept) > revision(&retired));
     assert_eq!(segment(&dir)?, image);
-    occupancy(&dir, original_pin, &[&hold, &tail], &[&r1, &r2])?;
-    pool_read(&stable, &hold, true).await?;
-    assert_eq!(client.action(&edit_key).await?, edited);
+    #[cfg(feature = "guest-lab")]
+    {
+        assert_eq!(paused_revision, revision(&swept));
+        let payload = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("payload.v1.seg"))?;
+        assert!(matches!(
+            payload.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, ports[0])).is_ok());
+    }
     let swept_cut = Cut::sample(&catalog)?;
     swept_cut.check(&[&hold, &tail, &edit], &[&edit], 2);
 
-    // This is deliberately after the sweep response. A is still down, so
-    // the new receipt is usable only with an exact durable repair ticket.
+    // A has no listener. In the gated run it remains exclusively locked
+    // until these foreground reads and the fresh receipt/debt are proven.
+    pool_read(&stable, &hold, true).await?;
+    assert_eq!(client.action(&edit_key).await?, edited);
     assert_eq!(client.write(&r1).await?, BLOCK as i64);
     let republished = Cut::sample(&catalog)?;
     republished.check(&[&hold, &tail, &edit, &r1], &[&edit, &r1], 2);
     let new_revision = republished.created(&r1);
-    assert!(new_revision > revision(&swept) && new_revision > seed.created(&r1));
+    assert!(new_revision > swept_cut.revision && new_revision > seed.created(&r1));
     assert_eq!(new_revision, republished.debt_revision(&r1));
     assert_eq!(
         republished.debt_revision(&edit),
@@ -396,6 +394,14 @@ async fn exercise() -> Result<()> {
     );
     pool_read(&stable, &r1, true).await?;
     pool_read(&stable, &r2, false).await?;
+
+    #[cfg(feature = "guest-lab")]
+    let completed = gate.release().await?;
+    assert_eq!(completed, b"removed=2 trimmed_bytes=0\n");
+    assert_eq!(Cut::sample(&catalog)?, republished);
+    assert_eq!(segment(&dir)?, image);
+    occupancy(&dir, original_pin, &[&hold, &tail], &[&r1, &r2])?;
+    let sweep_elapsed = started.elapsed();
 
     catalog.owners[0] = open_a(&root, &dir, ports[0], true)?;
     assert_eq!(pin(&catalog.owners[0]).await?, original_pin);
@@ -410,6 +416,10 @@ async fn exercise() -> Result<()> {
     repaired_cut.check(&[&hold, &tail, &edit, &r1], &[], 2);
     assert_eq!(repaired_cut.receipt(&edit), republished.receipt(&edit));
     assert_eq!(repaired_cut.receipt(&r1), republished.receipt(&r1));
+    Client::connect(&catalog.owners[0])
+        .await?
+        .read(&[&r1, &edit], &[&r2])
+        .await?;
 
     assert_eq!(client.write(&final_blob).await?, BLOCK as i64);
     let live = [&hold, &tail, &edit, &r1, &final_blob];
@@ -492,9 +502,8 @@ async fn exercise() -> Result<()> {
             "sweep_revision":revision(&swept), "new_incarnation":new_revision,
             "device": "disposable-local-filesystem", "segment_bytes":CAP,
             "reused_bytes":3 * BLOCK, "trimmed_bytes":0,
-            "sweep_ms":(sweep_end - sweep_start).as_millis(),
-            "foreground_reads_entirely_inside_sweep": began >= sweep_start && finished <= sweep_end,
-            "foreground_cas":cas_read, "foreground_action":action_read,
+            "sweep_and_foreground_ms":sweep_elapsed.as_millis(),
+            "post_absence_gate":cfg!(feature = "guest-lab"),
         })
     );
     drop((cold, stable));
