@@ -10,18 +10,21 @@
 mod catalog;
 #[path = "quorum_pool/child.rs"]
 mod child;
+#[path = "quorum_pool/wire.rs"]
+mod pool_wire;
 #[path = "../examples/forge-verify/process.rs"]
 #[allow(dead_code)]
 mod process;
 #[path = "quorum_pool/retire_action.rs"]
 mod retire_action;
+#[path = "../examples/forge-verify/operator/rpc.rs"]
+#[allow(dead_code)]
+mod rpc;
 #[allow(dead_code)]
 mod support;
-#[path = "quorum_pool/wire.rs"]
-mod wire;
 
 #[allow(dead_code, clippy::doc_lazy_continuation)]
-mod wire_proto {
+mod wire {
     tonic::include_proto!("api");
 }
 
@@ -30,6 +33,7 @@ mod codec {
 }
 
 use child::{Managed, Process, until};
+use pool_wire::{Item, connect, verify};
 use rustix::process::Signal;
 use std::{
     collections::BTreeSet,
@@ -39,8 +43,7 @@ use std::{
     time::Duration,
 };
 use support::TestRoot;
-use wire::{Item, connect, verify};
-use wire_proto::build::bazel::remote::execution::v2 as api;
+use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const START: Duration = Duration::from_secs(15);
@@ -220,7 +223,7 @@ async fn exercise() -> Result<()> {
     let [warm, midway, final_item] = [0, 1, 2].map(Item::new);
     {
         let client = connect(addr).await?;
-        wire::seed(&client, &warm).await?;
+        pool_wire::seed(&client, &warm).await?;
         verify(&client, &warm).await?;
         verify(&client, &warm).await?;
     }
@@ -228,7 +231,7 @@ async fn exercise() -> Result<()> {
     let parent = pool.loss(first, second).await;
     let established = connect(addr).await?;
     verify(&established, &warm).await?;
-    wire::seed(&established, &midway).await?;
+    pool_wire::seed(&established, &midway).await?;
     verify(&established, &midway).await?;
     assert!(child::stopped(parent.pid));
     assert_eq!(pool.workers(), BTreeSet::from([second]));
@@ -247,12 +250,12 @@ async fn exercise() -> Result<()> {
 
     let parent = pool.loss(second, first_replacement).await;
     {
-        wire::verify_after_disconnect(&established, &midway).await?;
+        pool_wire::verify_after_disconnect(&established, &midway).await?;
         let client = connect(addr).await?;
         for item in [&warm, &midway] {
             verify(&client, item).await?;
         }
-        wire::seed(&client, &final_item).await?;
+        pool_wire::seed(&client, &final_item).await?;
         verify(&client, &final_item).await?;
     }
     parent.send(Signal::CONT);
@@ -260,7 +263,7 @@ async fn exercise() -> Result<()> {
     for owner in &catalog.owners {
         let direct = connect(owner.ready.address).await?;
         for item in [&warm, &midway, &final_item] {
-            wire::cas(&direct, item).await?;
+            pool_wire::cas(&direct, item).await?;
         }
     }
 

@@ -1,12 +1,6 @@
 use super::{CAPTURE, process};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Entry {
@@ -22,17 +16,14 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
-    pub(super) fn new(config: &Path) -> Self {
-        let bytes = fs::read(config).unwrap();
-        // The bootstrap layout starts with the magic, cluster ID, generation,
-        // then ordered (voter ID, client port) pairs. Only the first is needed
-        // for a linearizable read in this healthy catalog.
-        assert!(bytes.starts_with(b"forge-catalog-config-2a\0"));
-        let port = u16::from_le_bytes(bytes[48..50].try_into().unwrap());
+    pub(super) fn new(endpoints: [u16; 3]) -> Self {
+        let urls = endpoints
+            .map(|port| format!("http://127.0.0.1:{port}"))
+            .join(",");
         let client = env::var_os("FORGE_TEST_ETCDCTL").expect("local etcdctl");
         Self {
             client: PathBuf::from(client),
-            endpoint: format!("--endpoints=http://127.0.0.1:{port}"),
+            endpoint: format!("--endpoints={urls}"),
         }
     }
 

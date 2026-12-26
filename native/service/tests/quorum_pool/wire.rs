@@ -1,4 +1,4 @@
-use super::{CALL, Result, api, wire_proto::google::bytestream as bs};
+use super::{CALL, Result, api, wire::google::bytestream as bs};
 use api::{
     action_cache_client::ActionCacheClient,
     content_addressable_storage_client::ContentAddressableStorageClient,
@@ -13,7 +13,7 @@ use tonic::{
 pub(super) struct Item {
     bytes: Vec<u8>,
     digest: api::Digest,
-    pub(super) action: api::Digest,
+    action: api::Digest,
 }
 
 impl Item {
@@ -29,7 +29,7 @@ impl Item {
         }
     }
 
-    pub(super) fn result(&self) -> api::ActionResult {
+    fn result(&self) -> api::ActionResult {
         api::ActionResult {
             stdout_digest: Some(self.digest.clone()),
             exit_code: 7,
