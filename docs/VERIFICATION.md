@@ -186,7 +186,7 @@ fixed loopback ports and one dynamic inventory port.
 bash test/try-forge/large/run.sh
 ```
 
-A standalone ARM64 Linux rehearsal on ext4 produced a 134,217,728-byte
+The checked-in test passed on ARM64 Linux with ext4. It produced a 134,217,728-byte
 file and a 31-byte companion in a single action. The first build ran
 locally. Warm and strict-reopen builds each recorded one remote hit
 and zero local executions on a fresh output base with uploads disabled.
@@ -196,8 +196,8 @@ exceeds the router RAM admission limit. Missing scratch left the fresh
 cache path absent. A separate wrong-profile restart preserved the store.
 
 Run the process checks serially with room for three replicas and scratch.
-Use a new disposable directory for `TMPDIR` on a filesystem supporting
-anonymous temporary files. From `native/service` run
+Use a new disposable directory for `TMPDIR` with at least 1.25 GiB
+free on a filesystem supporting anonymous temporary files. From `native/service` run
 
 ```sh
 cargo test --locked --offline --test local_cluster -- --include-ignored --test-threads=1 large:: large_growth:: large_restart:: large_lease:: large_pressure::
@@ -209,7 +209,13 @@ simultaneous fresh launches could claim the same scratch directory,
 that a quota refusal left earlier hits usable and that an acknowledged
 write survived a managed owner restart and repair. A separate live
 append kept the original connection serving during copy, then reopened
-with the committed membership. Check [the limits and downgrade procedure](decisions/0028-large-action-files.md)
+with the committed membership. A second growth check published one
+action with a 128 MiB file and a 97-byte companion. The file moved to
+the new triple. The companion stayed on the original triple. The test
+stopped the original owners and read back the entire file directly
+from each destination. After strict reopen, it checked the action hit,
+the file through the router and the companion at each original owner.
+Check [the limits and downgrade procedure](decisions/0028-large-action-files.md)
 before enabling large actions. None of these trials used independent hosts.
 
 ## Persistent launcher with a real client
