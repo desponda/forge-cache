@@ -236,6 +236,7 @@ The owner opens its local CAS store. A cluster router opens a local action store
 | `FORGE_MAX_PARTS` | `262144` | Unsigned count | Owner store or router action store. Counts every manifest reference, including repeats, and one part per action result. Frontend rejects it. Keep at or below `262144` when using bounded offline reclaim or ownership tracking. |
 | `FORGE_MIN_FREE_BYTES` | `0` (disabled) | Unsigned byte count | Storage owner only. Samples free space for foreground writes and refuses if it cannot measure the available bytes. The dedicated large profile also charges staged uploads. Frontend and cluster router reject it. |
 | `FORGE_DIRECTORY_OUTPUTS` | Unset (`0`) | `0` or `1` | Enables new Tree action records at the writing owner or action authority. Upgrade all writers, readers and offline tools before enabling. Existing directory actions remain readable when disabled. The first directory record changes storage compatibility. |
+| `FORGE_LOCAL_CREATE_NEW` | `0` | `0` or `1` | Supervised local cluster. Claim a fresh private directory after all ports are reserved. Mutually exclusive with strict reopen. |
 | `FORGE_REQUIRE_EXISTING_STORE` | Unset (`0`) | `0` or `1` | Serving owner and cluster authority. `1` requires the regular file pair for the selected profile. A non-retaining owner requires its persisted member ID. An authority requires the committed layout, membership and a matching receipt in the action index. |
 
 Keep configured quotas at their original values when reopening an existing store. Lowering them below charged usage can prevent it from opening.
@@ -447,7 +448,17 @@ The launcher defaults to three acknowledgements. It passes `FORGE_MAX_BYTES`,
 `FORGE_MIN_FREE_BYTES` applies to the owners only, and
 `FORGE_INVENTORY_PORT` applies to the router HTTP listener only.
 Set `FORGE_REQUIRE_EXISTING_STORE=1` on restarts to refuse an empty
-replacement root. The launcher rejects unlisted Forge settings. It always sets
+replacement root. Set `FORGE_LOCAL_CREATE_NEW=1` to require atomic creation
+of a new private root after port checks. These options are mutually
+exclusive. Both default to zero. Only the supervisor consumes the
+creation flag. The supervisor also accepts the [router RAM settings](ROUTER_RAM.md)
+`FORGE_FRONTEND_RAM_BYTES`, `FORGE_FRONTEND_RAM_ADMISSION` and
+`FORGE_FRONTEND_RAM_COALESCE`. They are validated before any store opens
+and reach only the router. The default RAM budget is zero. The
+[short launcher](FIRST_BUILD.md#use-a-persistent-cache) explicitly sets
+32 MiB, second-hit admission and two acknowledgements.
+
+The launcher rejects unlisted Forge settings. It always sets
 `FORGE_PREFILL_SOURCE=1` on its three owner children for pinned inventory
 and rejects that variable in its own environment.
 Set `FORGE_CLUSTER_DASHBOARD=1` with `FORGE_INVENTORY_PORT` to enable
@@ -514,6 +525,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_MAX_PARTS", "role": "owner and cluster router local stores", "default": "262144", "accepted": "unsigned count", "restrictions": "frontend rejects it; reclaim and tracking require at most 262144", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write; large scratch admission includes outstanding unwritten reservations", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_DIRECTORY_OUTPUTS", "role": "owner or action authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "Upgrade all participants before enabling new directory publications. Old binaries cannot open upgraded action stores.", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DIRECTORY_OUTPUTS must be 0 or 1" }] },
+    { "name": "FORGE_LOCAL_CREATE_NEW", "role": "supervised local cluster", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires a new private directory after port checks and is incompatible with strict reopen", "source": "native/service/src/local_cluster.rs" },
     { "name": "FORGE_REQUIRE_EXISTING_STORE", "role": "serving owner and cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires the regular file pair for the selected profile, a persisted member identity on a non-retaining owner, and a matching membership receipt on an authority; frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_INVENTORY_PORT", "role": "storage owner, local cluster router or serving quorum router", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback listener; pool accepts only 0, independently per worker; routers expose mirror metrics; frontend and non-serving quorum commands reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "requires a serving quorum router" }] },
     { "name": "FORGE_CLUSTER_DASHBOARD", "role": "local cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires cluster, cluster-current or local-cluster and a valid FORGE_INVENTORY_PORT; loopback read-only views", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD must be 0 or 1" }, { "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD=1 requires cluster or cluster-current" }, { "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD=1 requires FORGE_INVENTORY_PORT" }] },

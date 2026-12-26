@@ -604,7 +604,7 @@ mod tests {
     async fn lost_lease_interrupts_pending_replacement_without_losing_child() {
         let scratch = Dir::new();
         let dir = scratch.0.join("root");
-        let lease = super::super::open_root(&dir, false).unwrap();
+        let lease = super::super::open_root(&dir, super::super::RootPolicy::OpenOrCreate).unwrap();
         let mut group = Group::new(PathBuf::new());
         group.owners.push(pending_replacement());
         let (started, result) = {

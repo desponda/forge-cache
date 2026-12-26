@@ -22,6 +22,8 @@ mod lifecycle;
 #[allow(dead_code)]
 #[path = "../examples/growth-load/process.rs"]
 mod process;
+#[path = "local_cluster/ram.rs"]
+mod ram;
 #[path = "local_cluster/recover_missing.rs"]
 mod recover_missing;
 #[path = "local_cluster/recover_owner.rs"]

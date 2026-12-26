@@ -11,6 +11,11 @@ mod upload_bodies;
 
 pub(crate) mod spool_lease;
 
+#[cfg(target_os = "linux")]
+pub(super) fn validate_ram_setting(name: &str, value: &std::ffi::OsStr) -> std::io::Result<()> {
+    ram::validate_setting(name, value)
+}
+
 use crate::api::{
     self, action_cache_client::ActionCacheClient, action_cache_server::ActionCache,
     capabilities_client::CapabilitiesClient, capabilities_server::Capabilities,
