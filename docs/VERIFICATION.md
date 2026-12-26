@@ -135,6 +135,25 @@ scratch on one host.
 | 65,536 receipts | A full scan selected 16 candidates in 1.05 s. Retiring two let the second router admit precisely two more. The next distinct write was refused. After reopening one router and all owners, the protected action and new blobs remained readable and the withdrawn keys missed. Direct owner reads still found the old bytes. |
 | 16,384 actions | At 1,146,880 charged bytes, selection found one orphan in 5.12 s. The action count blocked a further admission. The operator could not retire a referenced blob. The successful retirement scanned for 5.08 s. All 21 reads and 21 writes succeeded, 20 of each during retirement. The final cut accounted for all 21 new receipts and the original protected output was present on every owner. |
 
+### Eight-row operator pages
+
+With the same guest profile, the eight-row walker at `92cf9e8e` found the
+orphan at 16,384 actions in 644 ms and completed retirement in 654 ms.
+Three reads and three writes succeeded, two of each during retirement.
+The final revision contained all three new receipts, and all three
+owners retained the protected output. The action fill took 27.06 s
+compared with 23.97 s on the first run. At 65,536 receipts the selector
+took 1.64 s compared with 1.05 s. The optimization targets action
+scans. Receipt scanning still walks the entire receipt set. These
+observations are individual runs with different foreground overlap.
+
+The additional sparse trial uses a directory-enabled router. It
+protects a Tree leaf in the final range while the preceding keys share
+a dense prefix. It exercises a durable mark, cancellation and refusal
+to retire the protected output. The first fixture omitted the directory
+flag and attempted inline log bytes. The corrected trial varies legal
+file metadata and keeps the implicit empty file out of the receipt set.
+
 The voter oracle reads the full action count through a one-key JSON
 range, then checks usage at the returned revision. The first attempt
 used a count-only option incompatible with JSON in this etcdctl version.
