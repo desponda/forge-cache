@@ -153,7 +153,7 @@ large_replacement_cut() {
     check_config
     size=$(stat -c %s -- "$config") || die 'could not size the large quorum.conf'
     [[ $size =~ ^[0-9]{1,4}$ && $size -le 4096 ]] &&
-        printf 'forge-catalog-config-2L\0' | cmp -s - <(head -c 24 -- "$config") ||
+        printf 'forge-catalog-config-2L\0' | cmp -s -n 24 -- - "$config" ||
         die 'expected an initialized large quorum.conf'
     digest=$(sha256sum <"$config") || die 'could not fingerprint the large bootstrap'
     status=$("${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config") ||
