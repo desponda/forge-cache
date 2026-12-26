@@ -2,7 +2,7 @@
 use super::{
     Cas, Launch, PORT_FIXTURE, RPC, START, TestRoot, address, api, closed, connect, exact,
     owner_id, persistent_files, put,
-    recover_owner::{PausedController, children, replacement_pid, wait_state},
+    recover_owner::{PausedController, children, replacement_pid, wait_group_exit},
     request, reserve,
     wire_client::digest,
 };
@@ -97,7 +97,7 @@ async fn exercise() {
     let controller = PausedController::pause(parent).await;
     let pid = pidfd_open(before[FAILED], PidfdFlags::empty()).unwrap();
     pidfd_send_signal(&pid, Signal::KILL).unwrap();
-    wait_state(before[FAILED], b'Z').await;
+    wait_group_exit(&pid).await;
     closed(victim_port);
     let partial = [Some((64, 1)), Some((64, 1)), None];
     check(&dashboard(inventory).await, None, partial, None);
@@ -112,7 +112,7 @@ async fn exercise() {
     assert!(html.body.contains("Partial observation"));
     assert!(html.body.contains("Group quota headroom is unknown."));
     exact(&client, &seed, &SEED).await;
-    wait_state(before[FAILED], b'Z').await;
+    wait_group_exit(&pid).await;
     drop(controller);
 
     let replacement = replacement_pid(parent, ports, before, FAILED).await;
