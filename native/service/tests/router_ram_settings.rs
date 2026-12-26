@@ -104,6 +104,7 @@ fn invalid_router_settings_refuse_before_creating_files_or_contacting_peers() {
         (BYTES, "268435457", "must be between"),
         (ADMISSION, "third-hit", "must be first-hit or second-hit"),
         (COALESCE, "2", "must be 0 or 1"),
+        ("FORGE_LOCAL_VERIFY", "2", "must be 0 or 1"),
         (FRONTEND_METRICS, "0", "unsupported"),
     ] {
         let local = root.router(&actions, 0, &[[a, b, c]]);
@@ -157,6 +158,39 @@ fn invalid_router_settings_refuse_before_creating_files_or_contacting_peers() {
     assert_eq!(fs::read_dir(&catalog).unwrap().count(), 1);
     for listener in listeners {
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
+fn plain_quorum_router_accepts_local_verification_policy_values() {
+    let root = TestRoot::new().unwrap();
+    let config = root.path().join("missing-catalog.conf");
+    for value in ["0", "1"] {
+        let mut process = command();
+        process
+            .arg("quorum-router")
+            .arg(&config)
+            .arg("0")
+            .env("FORGE_LOCAL_VERIFY", value);
+        let error = root
+            .start(process, START)
+            .err()
+            .expect("missing bootstrap should stop the router after policy parsing");
+        assert!(error.cleanup_error.is_none(), "{error}");
+        let exit = error
+            .exit
+            .expect("invalid bootstrap must exit before readiness");
+        assert_eq!(exit.status.code(), Some(1), "{exit:?}");
+        assert!(exit.stdout.is_empty(), "{exit:?}");
+        assert!(
+            exit.stderr.contains("No such file or directory"),
+            "{value}: {exit:?}"
+        );
+        assert!(
+            !exit.stderr.contains("FORGE_LOCAL_VERIFY"),
+            "{value}: local verification was refused: {exit:?}"
+        );
+        assert!(!config.exists());
     }
 }
 

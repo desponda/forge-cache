@@ -61,7 +61,6 @@ pub fn metadata(port: u16) -> Ipv4Addr {
     Ipv4Addr::new(198, 51, 100, index as u8 + 2)
 }
 
-#[cfg(target_os = "linux")]
 pub fn router_active() -> bool {
     ROUTER.get().is_some()
 }

@@ -371,7 +371,7 @@ pub fn listener_inode(table: &str, port: u16) -> Option<&str> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use rustix::{

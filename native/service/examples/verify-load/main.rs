@@ -5,6 +5,7 @@
 #[path = "../ram-load/local.rs"]
 mod local;
 mod procfs;
+mod shared;
 mod traffic;
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
@@ -56,6 +57,22 @@ fn command(binary: &Path, root: &Path, local_verify: bool) -> Command {
         command.env("FORGE_LOCAL_VERIFY", "1");
     }
     command
+}
+
+fn verify_copies(paths: &[std::path::PathBuf; 3], blobs: &[Blob; 2]) -> Result<()> {
+    for (slot, path) in paths.iter().enumerate() {
+        let store = Store::open_existing(path, MAX_BYTES, MAX_OBJECTS, MAX_PARTS)?;
+        for blob in blobs {
+            if store
+                .get(blob.key, blob.digest.size_bytes as u64)?
+                .as_deref()
+                != Some(blob.bytes.as_slice())
+            {
+                return Err(format!("owner {slot} failed exact post-trial CAS read").into());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn trial(
@@ -121,18 +138,7 @@ async fn trial(
         owner.running()?;
         owner.stop().await?;
     }
-    for (slot, path) in paths.iter().enumerate() {
-        let store = open(path)?;
-        for blob in blobs {
-            if store
-                .get(blob.key, blob.digest.size_bytes as u64)?
-                .as_deref()
-                != Some(blob.bytes.as_slice())
-            {
-                return Err(format!("owner {slot} failed exact post-trial CAS read").into());
-            }
-        }
-    }
+    verify_copies(&paths, blobs)?;
     let valid = publish.complete && lookup.complete && probe.is_ok();
     println!(
         "{}",
@@ -197,14 +203,23 @@ async fn run(binary: &Path, quick: bool, loopback_requested: bool) -> Result<()>
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
-    let usage = "usage: verify-load FORGE_SERVICE [--quick] [--isolated-loopback]";
+    let usage = "usage: verify-load FORGE_SERVICE [--quick] [--isolated-loopback]
+\
+                 verify-load FORGE_SERVICE --shared ETCD ETCDCTL --isolated-loopback [--quick]";
     let mut args = env::args_os().skip(1);
     let binary = args.next().ok_or(usage)?;
     let (mut quick, mut loopback) = (false, false);
-    for arg in args {
+    let mut shared_tools = None;
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--quick") if !quick => quick = true,
             Some("--isolated-loopback") if !loopback => loopback = true,
+            Some("--shared") if shared_tools.is_none() => {
+                shared_tools = Some(shared::Tools::new(
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                )?);
+            }
             _ => return Err(usage.into()),
         }
     }
@@ -215,9 +230,18 @@ async fn main() -> Result<()> {
     if !binary.metadata()?.is_file() {
         return Err("expected a regular forge-service executable".into());
     }
+    if shared_tools.is_some() && !loopback {
+        return Err("shared verify-load requires an isolated loopback-only namespace".into());
+    }
+    let run = async {
+        match shared_tools {
+            Some(tools) => timeout(shared::RUN_LIMIT, shared::run(&binary, &tools, quick)).await?,
+            None => timeout(RUN_LIMIT, run(&binary, quick, loopback)).await?,
+        }
+    };
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = timeout(RUN_LIMIT, run(&binary, quick, loopback)) => result?,
+        result = run => result,
         _ = terminate.recv() => Err("interrupted by SIGTERM".into()),
         result = tokio::signal::ctrl_c() => {
             result?;

@@ -1,7 +1,7 @@
 //! Two local catalog routers accepting directly from one inherited listener.
 mod process;
 
-use super::{Config, Role, bootstrap, policy, serve_config};
+use super::{Config, Policy, Role, bootstrap, policy, serve_config};
 use crate::local_cluster::{Nonblocking, Signals};
 use process::{Worker, report};
 use rustix::{
@@ -53,6 +53,10 @@ impl Settings {
                 Some("FORGE_MIRROR_ACKS") => {
                     return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
                 }
+                Some("FORGE_LOCAL_VERIFY") if value == "0" || value == "1" => {}
+                Some("FORGE_LOCAL_VERIFY") => {
+                    return Err("FORGE_LOCAL_VERIFY must be 0 or 1".into());
+                }
                 Some("FORGE_INVENTORY_PORT") if value == "0" => settings.inventory = true,
                 Some("FORGE_INVENTORY_PORT") => {
                     return Err("quorum-pool requires FORGE_INVENTORY_PORT=0 or unset".into());
@@ -86,15 +90,16 @@ fn address(port: &str) -> Result<SocketAddrV4> {
     Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
 }
 
-fn config(path: &Path, addr: SocketAddrV4) -> Result<(Config, String)> {
-    let config = bootstrap(path, &policy(Role::Router)?)?;
+fn config(path: &Path, addr: SocketAddrV4) -> Result<(Config, String, Policy)> {
+    let policy = policy(Role::Router)?;
+    let config = bootstrap(path, &policy)?;
     config.validate(addr.port())?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
     // Decode and re-encode the bounded canonical bootstrap before pinning.
     // The child uses that same decoded value for membership and CONFIG checks.
     let pin = format!("{:x}", Sha256::digest(config.encode()?));
-    Ok((config, pin))
+    Ok((config, pin, policy))
 }
 
 struct Launch {
@@ -119,7 +124,7 @@ pub(crate) async fn run(file: &str, port: &str) -> Result<()> {
     if file.to_str().is_none() {
         return Err("quorum-pool bootstrap path must be UTF-8".into());
     }
-    let (_, pin) = config(&file, addr)?;
+    let (_, pin, _) = config(&file, addr)?;
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let launch = Launch {
@@ -179,12 +184,13 @@ pub(crate) async fn worker(
     let stdin = io::stdin();
     fcntl_setfd(&stdin, FdFlags::CLOEXEC)?;
     let listener = inherited(&stdin, addr, inode.parse()?)?;
-    let (config, observed) = config(Path::new(file), addr)?;
+    let (config, observed, policy) = config(Path::new(file), addr)?;
     if observed != pin {
         return Err("quorum-pool immutable bootstrap changed".into());
     }
     serve_config(
         config,
+        policy,
         shutdown,
         tokio::net::TcpListener::from_std(listener)?,
     )

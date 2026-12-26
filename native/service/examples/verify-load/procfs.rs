@@ -16,6 +16,8 @@ const NET: [&str; 4] = ["rx_bytes", "rx_packets", "tx_bytes", "tx_packets"];
 
 #[derive(Clone, Copy)]
 struct Process {
+    pid: u32,
+    started: u64,
     cpu: [u64; 2],
     io: [u64; IO.len()],
     rss: u64,
@@ -25,14 +27,21 @@ struct Process {
 impl Process {
     fn read(pid: u32) -> Result<Self> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let (cpu, started) = stat_fields(&stat).ok_or("invalid process stat")?;
         let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
         let io = fs::read_to_string(format!("/proc/{pid}/io"))?;
         let mut counters = [0; IO.len()];
         for (output, name) in counters.iter_mut().zip(IO) {
             *output = field(&io, name)?.parse()?;
         }
+        let stat_after = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        if stat_fields(&stat_after).map(|(_, value)| value) != Some(started) {
+            return Err("process identity changed during sampling".into());
+        }
         Ok(Self {
-            cpu: cpu(&stat).ok_or("invalid process CPU ticks")?,
+            pid,
+            started,
+            cpu,
             io: counters,
             rss: kib(&status, "VmRSS")?,
             hwm: kib(&status, "VmHWM")?,
@@ -40,6 +49,9 @@ impl Process {
     }
 
     fn since(self, before: Self) -> Result<Value> {
+        if self.pid != before.pid || self.started != before.started {
+            return Err("process identity changed between samples".into());
+        }
         let [user, system] = delta(before.cpu, self.cpu).ok_or("process CPU ticks regressed")?;
         let io: BTreeMap<_, _> = IO
             .into_iter()
@@ -55,25 +67,38 @@ impl Process {
 }
 
 pub struct Sample {
-    processes: Vec<Process>,
+    processes: BTreeMap<&'static str, Process>,
     net: Option<[u64; NET.len()]>,
 }
 
 impl Sample {
     pub fn capture(pids: [u32; ROLES.len()], isolated_loopback: bool) -> Result<Self> {
-        let processes = pids
-            .into_iter()
-            .map(Process::read)
-            .collect::<Result<Vec<_>>>()?;
+        let roles = std::array::from_fn::<_, 4, _>(|i| (ROLES[i], pids[i]));
+        Self::capture_roles(&roles, isolated_loopback)
+    }
+
+    pub fn capture_roles(pids: &[(&'static str, u32)], isolated_loopback: bool) -> Result<Self> {
+        let mut processes = BTreeMap::new();
+        for &(role, pid) in pids {
+            processes.insert(role, Process::read(pid)?);
+        }
         let net = isolated_loopback.then(loopback).flatten();
         Ok(Self { processes, net })
     }
 
+    pub fn rx_since(&self, before: &Self) -> Result<u64> {
+        let (start, end) = before.net.zip(self.net).ok_or("missing loopback sample")?;
+        Ok(delta(start, end).ok_or("loopback counters regressed")?[0])
+    }
+
     pub fn since(&self, before: &Self) -> Result<Value> {
-        let by_process = ROLES
-            .into_iter()
-            .zip(self.processes.iter().zip(&before.processes))
-            .map(|(role, (&end, &start))| Ok((role, end.since(start)?)))
+        if self.processes.keys().ne(before.processes.keys()) {
+            return Err("process roles changed between samples".into());
+        }
+        let by_process = self
+            .processes
+            .iter()
+            .map(|(&role, &end)| Ok((role, end.since(before.processes[role])?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let loopback = before
             .net
@@ -109,10 +134,11 @@ fn kib(status: &str, name: &str) -> Result<u64> {
     Ok(value)
 }
 
-fn cpu(stat: &str) -> Option<[u64; 2]> {
+fn stat_fields(stat: &str) -> Option<([u64; 2], u64)> {
     // comm, field 2, can contain spaces and parentheses. Suffix starts at field 3.
     let mut suffix = stat.rsplit_once(')')?.1.split_ascii_whitespace().skip(11);
-    Some([suffix.next()?.parse().ok()?, suffix.next()?.parse().ok()?])
+    let cpu = [suffix.next()?.parse().ok()?, suffix.next()?.parse().ok()?];
+    Some((cpu, suffix.nth(6)?.parse().ok()?))
 }
 
 pub fn loopback() -> Option<[u64; NET.len()]> {
@@ -143,10 +169,56 @@ mod tests {
     #[test]
     fn stat_parser_handles_parentheses_in_comm() {
         assert_eq!(
-            cpu("77 (foo ) bar) R 1 2 3 4 5 6 7 8 9 10 184 23 92 3"),
-            Some([184, 23])
+            stat_fields("77 (foo ) bar) R 1 2 3 4 5 6 7 8 9 10 184 23 92 3 4 5 6 7 888"),
+            Some(([184, 23], 888))
         );
-        assert_eq!(cpu("77 (x) R 0"), None);
+        assert_eq!(stat_fields("77 (x) R 0"), None);
+    }
+
+    #[test]
+    fn distinct_process_or_regressed_counters_cannot_form_a_delta() {
+        let before = Process {
+            pid: 17,
+            started: 9,
+            cpu: [10, 2],
+            io: [1; IO.len()],
+            rss: 3,
+            hwm: 4,
+        };
+        assert!(
+            Process {
+                started: 10,
+                ..before
+            }
+            .since(before)
+            .is_err()
+        );
+        assert!(Process { pid: 18, ..before }.since(before).is_err());
+        assert!(
+            Process {
+                cpu: [9, 3],
+                ..before
+            }
+            .since(before)
+            .is_err()
+        );
+        assert!(
+            Process {
+                cpu: [12, 3],
+                ..before
+            }
+            .since(before)
+            .is_ok()
+        );
+        let before = Sample {
+            processes: BTreeMap::new(),
+            net: Some([100, 2, 100, 2]),
+        };
+        let after = Sample {
+            processes: BTreeMap::new(),
+            net: Some([200, 3, 200, 1]),
+        };
+        assert!(after.rx_since(&before).is_err());
     }
 
     #[test]
