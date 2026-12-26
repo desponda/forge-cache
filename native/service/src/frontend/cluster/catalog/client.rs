@@ -29,6 +29,13 @@ pub(super) struct Client {
     voters: [u64; 3],
 }
 
+#[derive(Clone, Copy)]
+enum TransactionMode {
+    Read,
+    Write,
+    HistoricalInventory,
+}
+
 fn invalid() -> Status {
     Status::data_loss("invalid metadata quorum response")
 }
@@ -229,11 +236,16 @@ impl Client {
         {
             return Err(Status::internal("invalid metadata transaction shape"));
         }
-        let read = request
+        let mode = if request
             .ops
             .iter()
-            .all(|op| matches!(op.op, Some(RequestOp::Get(_))));
-        self.send(&request, read, |voter, reply| {
+            .all(|op| matches!(op.op, Some(RequestOp::Get(_))))
+        {
+            TransactionMode::Read
+        } else {
+            TransactionMode::Write
+        };
+        self.send(&request, mode, |voter, reply| {
             let revision = reply.header.as_ref().map_or(0, |header| header.revision);
             validate(self.cluster, voter, &request, reply).map(|rows| (revision, rows))
         })
@@ -249,7 +261,7 @@ impl Client {
     ) -> Result<(Vec<Entry>, bool), Status> {
         let mut request = page::request(revision, cursor, page::Collection::Receipts)?;
         request.conditions.push(worker);
-        self.send(&request, true, |voter, reply| {
+        self.send(&request, TransactionMode::Read, |voter, reply| {
             page::validate(
                 self.cluster,
                 voter,
@@ -269,7 +281,7 @@ impl Client {
     ) -> Result<(Vec<Entry>, bool), Status> {
         let collection = page::Collection::Repairs;
         let request = page::request(revision, cursor, collection)?;
-        self.send(&request, true, |voter, reply| {
+        self.send(&request, TransactionMode::Read, |voter, reply| {
             page::validate(self.cluster, voter, revision, cursor, reply, collection)
         })
         .await
@@ -277,16 +289,18 @@ impl Client {
 
     pub(super) async fn inventory_page(&self, page: Page<'_>) -> Result<(Vec<Entry>, u64), Status> {
         let request = page.request()?;
-        self.send(&request, true, |voter, reply| {
-            page.validate(self.cluster, voter, reply)
-        })
+        self.send(
+            &request,
+            TransactionMode::HistoricalInventory,
+            |voter, reply| page.validate(self.cluster, voter, reply),
+        )
         .await
     }
 
     async fn send<T>(
         &self,
         request: &Txn,
-        read: bool,
+        mode: TransactionMode,
         validate: impl Fn(u64, TxnReply) -> Result<T, Status>,
     ) -> Result<T, Status> {
         let _slot = self
@@ -294,12 +308,10 @@ impl Client {
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("metadata RPC limit"))?;
         let start = self.active.load(Ordering::Relaxed);
+        let read = !matches!(mode, TransactionMode::Write);
+        let historical = matches!(mode, TransactionMode::HistoricalInventory);
         for offset in 0..if read { 3 } else { 1 } {
             let i = (start + offset) % 3;
-            let historical = request
-                .ops
-                .iter()
-                .any(|op| matches!(&op.op, Some(RequestOp::Get(range)) if range.revision > 0));
             let result =
                 call::<_, TxnReply>(&self.channels[i], TXN, request.clone(), historical).await;
             if read
