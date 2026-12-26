@@ -98,7 +98,9 @@ file contents during action lookup. Measure the extra owner reads when
 clients download those same files and when repair competes for capacity.
 The [large team profile](LARGE_TEAM.md) now serves a fixed roster of
 three or six dedicated owners through a shared catalog. Single-host RPC
-trials verify large action outputs, strict reopen and repair. Qualify real Bazel
-builds, sustained contention and independent host loss for this profile.
+trials verify large action outputs, strict reopen and repair. A
+[Bazel build](VERIFICATION.md#shared-fixed-roster-large-catalog) reused both
+files with one owner down. Qualify sustained contention, interrupted
+transfers and independent host loss for this profile.
 Online append remains a separate milestone. A petabyte of unique live
 payload remains a design target.
