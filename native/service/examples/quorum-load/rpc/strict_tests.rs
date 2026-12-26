@@ -53,7 +53,7 @@ async fn probe(response: Response<Body>, budget: Duration) -> Result<Fixture, Fa
     exchange(
         ServiceBuilder::new().map_response(inspect).service(service),
         METHOD,
-        Fixture { value: 1 },
+        Request::new(Fixture { value: 1 }),
         64,
         budget,
     )

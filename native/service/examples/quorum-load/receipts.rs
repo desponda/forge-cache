@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
-use tonic::transport::Channel;
+use tonic::{Code, transport::Channel};
 
 #[allow(dead_code)]
 #[path = "../forge-verify/process.rs"]
@@ -216,16 +216,20 @@ struct Audit {
     repairs: u64,
 }
 
-async fn audit(options: &Options, before: &Cut, expected: &BTreeMap<&str, usize>) -> Result<Audit> {
+async fn audit(
+    options: &Options,
+    before: &Cut,
+    expected: &BTreeMap<&str, usize>,
+    mut observe: impl AsyncFnMut(&str, &[&str]) -> Result<Value>,
+) -> Result<Audit> {
     let mut cursor = "-".to_owned();
     let mut first = None;
     let mut committed = BTreeSet::new();
+    let expected_size = BYTES.to_string();
     let mut last = String::new();
     let mut total = None;
     for _ in 0..options.count.div_ceil(PAGE).max(1) {
-        let page = options
-            .observe("quorum-inventory", &["receipts", "64", &cursor])
-            .await?;
+        let page = observe("quorum-inventory", &["receipts", "64", &cursor]).await?;
         let now = cut(&page)?;
         if now.epoch != before.epoch
             || now.generation != before.generation
@@ -258,7 +262,7 @@ async fn audit(options: &Options, before: &Cut, expected: &BTreeMap<&str, usize>
                 .ok_or("receipt revision missing")?
                 .parse::<i64>()?;
             if last.as_str() >= hash
-                || row["size"] != BYTES.to_string()
+                || row["size"].as_str() != Some(expected_size.as_str())
                 || !(before.revision < created && created <= now.revision)
                 || !committed.insert(index)
             {
@@ -269,7 +273,7 @@ async fn audit(options: &Options, before: &Cut, expected: &BTreeMap<&str, usize>
         match next_cursor(&page, remaining, &cursor)? {
             Some(next) => next.clone_into(&mut cursor),
             None => {
-                let status = options.observe("quorum-status", &[]).await?;
+                let status = observe("quorum-status", &[]).await?;
                 let repairs = status["repairs"].as_u64().ok_or("missing repair counter")?;
                 if !status_ok(&status, options, &now, committed.len()) {
                     return Err("receipt inventory and final catalog status disagree".into());
@@ -314,7 +318,7 @@ impl Phase {
         plan: &[Vec<usize>],
         batch_items: usize,
     ) -> Result<Report> {
-        if self.lanes.len() != plan.len() {
+        if self.lanes.len() != plan.len() || ports.len() != plan.len() {
             return Err("receipt wave lost a client result".into());
         }
         let elapsed = self.elapsed;
@@ -337,15 +341,27 @@ impl Phase {
             {
                 return Err(format!("client {client} RPC sequence differs from fixture").into());
             }
+            // Receipts use one channel per lane, including cross-reads.
+            // The selected endpoint is a lane index, even on a shared port.
+            if lane.endpoint != client {
+                return Err(format!("client {client} used an unassigned RPC endpoint").into());
+            }
             let mut endpoint = wave::Endpoint::default();
             let mut accepted = BTreeSet::new();
             for slot in lane.slots {
+                if slot.outcome.items.as_ref().is_some_and(|items| {
+                    slot.outcome.transport != Code::Ok || items.len() != slot.indices.len()
+                }) {
+                    return Err(
+                        format!("client {client} RPC item evidence contradicts its call").into(),
+                    );
+                }
                 samples.push(slot.ns);
                 endpoint.record(slot, &mut accepted);
             }
             bad |= endpoint.fatal.is_some();
             confirmed.extend(&accepted);
-            let port = ports[lane.endpoint];
+            let port = ports[client];
             let causes = exhaustion_by_router.entry(port).or_default();
             for (&reason, &count) in &endpoint.rpc_resource_exhausted {
                 *causes.entry(reason).or_default() += count;
@@ -377,6 +393,33 @@ struct Report {
     fatal: bool,
     elapsed: u64,
     value: Value,
+}
+
+fn readback_plan(
+    lanes: &[Vec<usize>],
+    acknowledged: &BTreeSet<usize>,
+    audit: Option<&Audit>,
+) -> Vec<Vec<usize>> {
+    lanes
+        .iter()
+        .map(|lane| {
+            lane.iter()
+                .copied()
+                .filter(|index| {
+                    acknowledged.contains(index)
+                        || audit.is_some_and(|audit| audit.committed.contains(index))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn trial_passed(count: usize, write: &Report, read: &Report, audit: Option<&Audit>) -> bool {
+    !write.fatal
+        && !read.fatal
+        && write.confirmed.len() == count
+        && read.confirmed == write.confirmed
+        && audit.is_some_and(|audit| audit.committed == write.confirmed && audit.repairs == 0)
 }
 
 pub(super) async fn run(args: &[String], mode: Mode) -> Result<Value> {
@@ -423,19 +466,11 @@ pub(super) async fn run(args: &[String], mode: Mode) -> Result<Value> {
 
     // Audit every receipt, including commits that never returned to the client.
     // There are no retries or writers between the timed wave and this cut.
-    let observed = audit(&options, &before, &expected).await;
-    let committed = observed.as_ref().ok().map(|audit| &audit.committed);
-    let accepted: Vec<Vec<_>> = lanes
-        .iter()
-        .map(|lane| {
-            lane.iter()
-                .copied()
-                .filter(|i| {
-                    write.confirmed.contains(i) || committed.is_some_and(|rows| rows.contains(i))
-                })
-                .collect()
-        })
-        .collect();
+    let observed = audit(&options, &before, &expected, async |verb, args| {
+        options.observe(verb, args).await
+    })
+    .await;
+    let accepted = readback_plan(&lanes, &write.confirmed, observed.as_ref().ok());
     let (elapsed, readback) = wave::run_lanes(
         &read_channels,
         &blobs,
@@ -450,13 +485,7 @@ pub(super) async fn run(args: &[String], mode: Mode) -> Result<Value> {
         lanes: readback,
     }
     .collect(&options, &readers, &accepted, BATCH)?;
-    let passed = !write.fatal
-        && !read.fatal
-        && write.confirmed.len() == options.count
-        && read.confirmed == write.confirmed
-        && observed
-            .as_ref()
-            .is_ok_and(|audit| audit.committed == write.confirmed && audit.repairs == 0);
+    let passed = trial_passed(options.count, &write, &read, observed.as_ref().ok());
     let total_ns = started.elapsed().as_nanos() as u64;
     let reconciliation = reconcile::run(
         &options,

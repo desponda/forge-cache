@@ -9,143 +9,14 @@ the service. Both read back in batches of up to 16.
 
 ## Run a fresh arm in a Linux guest
 
-Build on the guest architecture with the locked dependency cache. Stage
-these matching binaries and compatible etcd and etcdctl v3 binaries in
-`/host` in a disposable Linux guest. The [quorum setup](../../../../docs/QUORUM.md#start-a-disposable-cluster)
-uses etcd 3.7.5.
+Use the [Rust pressure launcher](../quorum-pressure/README.md) to start
+three voters, two routers and two triples of owners. It checks healthy
+runs, records partial failures, and can stop and restore an owner. It
+expects independent stores for every invocation. Use the same launcher
+and workload against each service version.
 
-```sh
-cargo build --locked --offline --release --jobs 1 \
-  --manifest-path native/service/Cargo.toml --bin forge-service --example quorum-load
-```
+For an existing disposable catalog, run the driver directly.
 
-The guest needs a private writable `/tmp` with at least 1 GiB available for
-the three voter directories, six owner stores and evidence. Reserve the
-loopback ports below, keep other clients and maintenance out of the guest,
-and enforce a five-minute timeout at the guest launcher. Save the next
-block as a shell script and run one arm per invocation. Run further arms
-only after the guest has exited. Export the evidence directory and console
-log before disposing of the guest.
-
-```sh
-#!/bin/sh
-set -eu
-umask 077
-export LC_ALL=C
-forge=/host/forge-service
-load=/host/quorum-load
-mode=${MODE:-receipts}
-clients=${CLIENTS:-4}
-first=${FIRST:-100000}
-count=${COUNT:-1024}
-owner_objects=${OWNER_OBJECTS:-4096}
-case "$mode" in receipts|singletons) ;; *) exit 2;; esac
-case "$clients" in 1|4|16) ;; *) exit 2;; esac
-root=$(mktemp -d /tmp/quorum-load.XXXXXXXX)
-printf 'evidence=%s\n' "$root"
-config=$root/bootstrap
-voters=19201,19202,19203
-endpoints=http://127.0.0.1:19201,http://127.0.0.1:19202,http://127.0.0.1:19203
-roster=voter1=http://127.0.0.1:19301,voter2=http://127.0.0.1:19302,voter3=http://127.0.0.1:19303
-
-cleanup() {
-    rc=$?
-    trap - EXIT
-    trap '' HUP INT TERM
-    jobs -p >"$root/jobs"
-    while IFS= read -r pid; do kill -TERM "$pid" 2>/dev/null || :; done <"$root/jobs"
-    wait
-    printf 'case_exit=%s evidence=%s\n' "$rc" "$root"
-    exit "$rc"
-}
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-
-clean() { env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$root" "$@"; }
-quorum() { clean FORGE_MIRROR_ACKS=2 TOKIO_WORKER_THREADS=2 "$forge" "$@"; }
-ready() {
-    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        grep -Fxq "127.0.0.1:$2" "$root/$1.out" && return 0
-        sleep 1
-    done
-    printf '%s did not report readiness\n' "$1" >&2
-    return 1
-}
-
-clean "$load" --help >"$root/help.out"
-for slot in 1 2 3; do
-    client=http://127.0.0.1:$((19200 + slot))
-    peer=http://127.0.0.1:$((19300 + slot))
-    env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$root" GOMAXPROCS=2 /host/etcd \
-        --name "voter$slot" --data-dir "$root/voter-$slot" \
-        --listen-client-urls "$client" --advertise-client-urls "$client" \
-        --listen-peer-urls "$peer" --initial-advertise-peer-urls "$peer" \
-        --initial-cluster "$roster" --initial-cluster-state new \
-        --initial-cluster-token "${root##*/}" --log-level warn \
-        --quota-backend-bytes 16777216 --max-wals 2 --max-snapshots 2 \
-        >"$root/voter-$slot.out" 2>"$root/voter-$slot.err" &
-done
-attempt=1
-until clean /host/etcdctl --endpoints="$endpoints" \
-    --dial-timeout=1s --command-timeout=2s endpoint health \
-    >"$root/voters-$attempt.log" 2>&1
-do
-    [ "$attempt" -lt 8 ] || exit 1
-    attempt=$((attempt + 1))
-    sleep 1
-done
-for slot in 1 2 3 4 5 6; do
-    mkdir "$root/owner-$slot"
-    env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$root" TOKIO_WORKER_THREADS=2 \
-        FORGE_MAX_BYTES=33554432 FORGE_MAX_OBJECTS="$owner_objects" FORGE_MAX_PARTS=8192 \
-        "$forge" "$root/owner-$slot" "$((19100 + slot))" \
-        >"$root/owner-$slot.out" 2>"$root/owner-$slot.err" &
-done
-for slot in 1 2 3 4 5 6; do ready "owner-$slot" "$((19100 + slot))"; done
-
-quorum quorum-init "$config" "$voters" 19101,19102,19103 19104,19105,19106 \
-    >"$root/init.out" 2>"$root/init.err"
-for port in 19000 19001; do
-    env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$root" TOKIO_WORKER_THREADS=2 \
-        FORGE_MIRROR_ACKS=2 "$forge" quorum-router "$config" "$port" \
-        >"$root/router-$port.out" 2>"$root/router-$port.err" &
-done
-for port in 19000 19001; do ready "router-$port" "$port"; done
-quorum quorum-health "$config" >"$root/health.json" 2>"$root/health.err"
-
-status=0
-clean "$load" "$mode" "$forge" "$config" 2 "$first" "$count" "$clients" 19000 19001 \
-    >"$root/load.json" 2>"$root/load.err" || status=$?
-printf '%s\n' "$status" >"$root/load.exit"
-quorum quorum-status "$config" >"$root/final-status.json" 2>"$root/final-status.err"
-exit "$status"
-```
-
-Save the script as `run-quorum-load.sh`. Run each command on a fresh guest.
-
-```sh
-MODE=receipts CLIENTS=4 sh ./run-quorum-load.sh
-MODE=singletons CLIENTS=4 sh ./run-quorum-load.sh
-```
-
-Repeat at `CLIENTS=1` and `CLIENTS=16` to change concurrency. Keep the first ID, object count,
-router order, enrolled ACK policy, quotas, volume type and guest allocation
-fixed within each pair. One client writes through the first router and reads
-through the second. Rotate the port order in alternate matched repetitions.
-
-Run an explicit capacity-limited arm on a fresh guest.
-
-```sh
-MODE=singletons CLIENTS=16 COUNT=512 OWNER_OBJECTS=64 sh ./run-quorum-load.sh
-```
-
-The six owners together can hold at most 384 objects even before counting replication.
-All 512 distinct objects cannot be durably acknowledged. Keep this arm
-separate from the normal-quota concurrency comparison. Check the emitted
-code counts before attributing a particular refusal to quota or RPC
-admission. A successful reconciliation does not clear any refusal.
-
-The exact CLI is
 `quorum-load {receipts|singletons} FORGE CONFIG ACKS FIRST COUNT CLIENTS PORT_A PORT_B [PORT_C [PORT_D]]`.
 Use absolute `FORGE` and `CONFIG` paths, distinct nonzero loopback router
 ports, ACK policy 2 or 3 matching enrollment, clients 1, 4 or 16, and a
@@ -240,6 +111,17 @@ SHA-256 over those bytes with `size_bytes=4096`. ID zero has digest
 `7147816e2988029fb21b6b455bb4e9760286cd952f918664c7b762ddc6ec08fe`.
 The workload checks that its requested IDs produce distinct digests.
 This is logical fixture distinctness and establishes no physical uniqueness.
+
+## Direct restored-owner check
+
+`quorum-load verify-restored-owner PORT PIN FIRST COUNT` checks the group 0
+subset of the same corpus for the [pressure launcher](../quorum-pressure/README.md#owner-outage).
+Use the catalog's original 64-character lowercase owner pin and the
+restored owner's loopback port. This is a read-only check for the initial
+two equal groups. It requires at least one affected ID, checks digest,
+size and exact bytes in batches of up to 16 without retries, and stops
+within a 30-second deadline. A complete exit-0 receipt lists the verified
+IDs and logical bytes separately from the measured load.
 
 ## Legacy routed replay
 

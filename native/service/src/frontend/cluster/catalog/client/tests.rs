@@ -1,5 +1,7 @@
 use super::*;
 
+mod receipt_conflict;
+
 const CLUSTER: u64 = 0x101;
 const VOTERS: [u64; 3] = [0x203, 0x201, 0x202];
 const REVISION: i64 = 39;
@@ -15,6 +17,7 @@ fn header(member: u64) -> Header {
 
 fn txn() -> Txn {
     Txn {
+        failure: Vec::new(),
         conditions: vec![Compare::missing(b"new")],
         ops: vec![
             Op::get(b"first"),
@@ -60,6 +63,7 @@ fn debt_key(size: u64) -> Vec<u8> {
 
 fn retire(key: Vec<u8>) -> Txn {
     Txn {
+        failure: Vec::new(),
         conditions: vec![Compare::revision(&key, 29)],
         ops: vec![Op::delete(key)],
     }
@@ -640,6 +644,7 @@ mod transport {
     async fn mutation_reply(answer: Answer) -> Result<Option<Vec<Option<Entry>>>, Status> {
         let fixture = Fixture::loopback(answer).await;
         let request = Txn {
+            failure: Vec::new(),
             conditions: vec![Compare::missing(b"new")],
             ops: vec![
                 Op::put(b"new".to_vec(), b"payload".to_vec()),
@@ -655,6 +660,7 @@ mod transport {
 
     fn burst_request(id: u8) -> Txn {
         Txn {
+            failure: Vec::new(),
             conditions: vec![],
             ops: vec![Op::put(vec![id], b"burst value".to_vec())],
         }
@@ -789,6 +795,7 @@ mod transport {
         spare.push(9);
         for value in [vec![0; MAX_WIRE], spare] {
             let request = fixture.client.transact(Txn {
+                failure: Vec::new(),
                 conditions: vec![],
                 ops: vec![Op::put(b"large".to_vec(), value)],
             });
@@ -953,6 +960,7 @@ mod transport {
     #[tokio::test]
     async fn read_retries_only_unavailable_and_selects_the_successful_voter() {
         let request = Txn {
+            failure: Vec::new(),
             conditions: vec![],
             ops: vec![Op::get(b"first")],
         };

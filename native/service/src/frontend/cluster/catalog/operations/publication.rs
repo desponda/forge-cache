@@ -1,6 +1,52 @@
 //! Immutable full-ack publications that are waiting at one router.
 //! A shared snapshot does not allow one caller to claim another's keys.
-use super::{Blob, Catalog, HashMap, RETRIES, Status, contention, record};
+use super::{Blob, Catalog, HashMap, RETRIES, Snapshot, Status, Txn, contention, invalid, record};
+
+/// A page never changes its keys between attempts. Retain at most one
+/// conflict response and consume it exactly once, through the same checks
+/// as an ordinary snapshot. Never expose those reads to another RPC.
+pub(super) struct PageRead<'a> {
+    catalog: &'a Catalog,
+    keys: &'a [Vec<u8>],
+    conflict: Option<super::super::client::Conflict>,
+}
+
+impl<'a> PageRead<'a> {
+    pub(super) fn new(catalog: &'a Catalog, keys: &'a [Vec<u8>]) -> Self {
+        Self {
+            catalog,
+            keys,
+            conflict: None,
+        }
+    }
+
+    pub(super) async fn snapshot(&mut self) -> Result<Snapshot, Status> {
+        let Some(mut cut) = self.conflict.take() else {
+            return self.catalog.snapshot(self.keys).await;
+        };
+        let usage = cut.rows.pop().flatten().ok_or_else(invalid)?;
+        let config = cut.rows.pop().flatten().ok_or_else(invalid)?;
+        let epoch = self.catalog.install(config, usage.created)?;
+        self.catalog
+            .checked_snapshot(epoch, usage, cut.rows, cut.revision)
+    }
+
+    pub(super) async fn commit(&mut self, attempt: usize, txn: Txn) -> Result<bool, Status> {
+        // No extra bytes on the uncontended path. The last attempt
+        // cannot use a further snapshot. Only a definite compare failure
+        // permits replanning, never an ambiguous transport failure.
+        if attempt == 0 || attempt + 1 == RETRIES {
+            return self
+                .catalog
+                .client
+                .transact(txn)
+                .await
+                .map(|reply| reply.is_some());
+        }
+        self.conflict = self.catalog.client.commit_receipts(txn, self.keys).await?;
+        Ok(self.conflict.is_none())
+    }
+}
 
 impl Catalog {
     pub(super) async fn publish_group(
@@ -19,8 +65,10 @@ impl Catalog {
             });
         }
 
-        for _ in 0..RETRIES {
-            let snapshot = self.blobs(&keys).await?;
+        let mut page_read = PageRead::new(self, &keys);
+        for attempt in 0..RETRIES {
+            let snapshot = page_read.snapshot().await?;
+            self.validate_receipts(&snapshot)?;
             if snapshot.epoch.revision != revision {
                 // A confirmed revision change sends each waiter back to its
                 // own placement and receipt-serial checks, without a commit.
@@ -54,7 +102,11 @@ impl Catalog {
                 .collect::<Vec<_>>();
             // The transaction includes CONFIG, USAGE and each missing key.
             // Only a definite compare failure can repeat the snapshot.
-            if writes.is_empty() || self.commit(&snapshot, writes, usage).await? {
+            if writes.is_empty()
+                || page_read
+                    .commit(attempt, Self::mutation(&snapshot, writes, usage))
+                    .await?
+            {
                 return Ok(results);
             }
         }

@@ -155,7 +155,7 @@ async fn queue_overflow_goes_direct_and_dropping_unpicked_waiter_recovers_capaci
         .map(|item| queued(gather.enter(7, item)))
         .collect::<Vec<_>>();
     assert!(matches!(
-        ready(Box::pin(gather.enter(7, &items[16])).as_mut()),
+        ready(std::pin::pin!(gather.enter(7, &items[16]))),
         Ok(Admission::Direct)
     ));
 

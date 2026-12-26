@@ -3,6 +3,7 @@
 //! applying a transaction at one revision and tracks every attempted mutation.
 
 mod abort_race;
+mod batch_admission;
 mod group_fences;
 mod group_handoff;
 mod group_quota;
@@ -171,8 +172,16 @@ enum Fault {
         lease: i64,
     },
     BumpUsage,
+    BumpThenReplace(Vec<Put>),
+    BumpUsageWithFailure(BadFailureReply),
     LoseReads,
     LoseReply,
+}
+
+enum BadFailureReply {
+    MissingRow,
+    WrongOrder,
+    LostReply,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -190,6 +199,7 @@ struct Ledger {
     fingerprint: Key,
     fault: Fault,
     calls: Calls,
+    failure_branches: Vec<Vec<Vec<u8>>>,
 }
 
 fn put(key: &[u8], value: Vec<u8>) -> Put {
@@ -222,6 +232,7 @@ impl Ledger {
             fingerprint: Sha256::digest(config).into(),
             fault: Fault::None,
             calls: Calls::default(),
+            failure_branches: Vec::new(),
         };
         let debt = two_copy.then(|| {
             put(
@@ -313,6 +324,57 @@ impl Ledger {
         self.rows.get_mut(CONFIG).unwrap().lease = lease;
     }
 
+    fn assert_failure_reads(&self, success: &[RequestOp], keys: &[Vec<u8>]) {
+        let Some((items, [config, usage])) = keys.split_last_chunk::<2>() else {
+            panic!("failure reads lack CONFIG and USAGE");
+        };
+        assert_eq!(config, CONFIG);
+        assert_eq!(usage, USAGE_KEY);
+        assert!(!items.is_empty() && keys.len() <= 64);
+        assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), keys.len());
+        let receipt = |key: &[u8]| {
+            key.strip_prefix(b"/forge/v1/b/")
+                .is_some_and(|tail| tail.len() == 40)
+        };
+        let degraded = success
+            .iter()
+            .any(|op| matches!(op, RequestOp::Put(put) if queue_key(&put.key)));
+        assert!(
+            success.iter().all(|op| {
+                matches!(op, RequestOp::Put(put) if put.key == USAGE_KEY ||
+                items.contains(&put.key) && (receipt(&put.key) ||
+                degraded && (put.key == FIXTURE_DEBT_KEY || queue_key(&put.key))))
+            }),
+            "a non-CAS mutation requested failure reads"
+        );
+        if degraded {
+            assert!(self.two_copy);
+            assert_eq!(items[0], FIXTURE_DEBT_KEY);
+            let (pairs, tail) = items[1..].as_chunks::<2>();
+            assert!(tail.is_empty() && !pairs.is_empty());
+            for [object, ticket] in pairs {
+                assert!(receipt(object) && queue_key(ticket));
+                assert_eq!(
+                    &object[b"/forge/v1/b/".len()..],
+                    &ticket[FIXTURE_DEBT_PREFIX.len()..]
+                );
+            }
+        } else {
+            assert!(items.iter().all(|key| receipt(key)));
+        }
+    }
+
+    fn point_read(&self, key: &[u8]) -> Reply {
+        let row = self.rows.get(key).cloned();
+        Reply {
+            op: Some(ResponseOp::Read(Read {
+                count: i64::from(row.is_some()),
+                rows: row.into_iter().collect(),
+                more: false,
+            })),
+        }
+    }
+
     fn transact(&mut self, index: usize, request: Txn) -> Result<TxnReply, Status> {
         let predicates: Vec<_> = request
             .conditions
@@ -381,12 +443,28 @@ impl Ledger {
             !write || ops.iter().all(|op| !matches!(op, RequestOp::Get(_))),
             "operations must use a separate snapshot"
         );
+        let failure: Vec<_> = request
+            .failure
+            .into_iter()
+            .map(|op| {
+                let Some(RequestOp::Get(get)) = op.op else {
+                    panic!("failure branch must contain only point reads");
+                };
+                assert!(get.end.is_empty() && (get.limit, get.revision, get.order) == (0, 0, 0));
+                get.key
+            })
+            .collect();
+        if !failure.is_empty() {
+            assert!(write, "a standalone read requested a failure branch");
+            self.assert_failure_reads(&ops, &failure);
+        }
         assert!(
             self.calls.reads + self.calls.writes.iter().sum::<usize>() < 32,
             "unexpected transaction loop"
         );
         if write {
             self.calls.writes[index] += 1;
+            self.failure_branches.push(failure.clone());
         } else {
             self.calls.reads += 1;
             if matches!(self.fault, Fault::LoseReads) {
@@ -409,11 +487,20 @@ impl Ledger {
                     self.rewrite_config(lease);
                     Fault::None
                 }
-                Fault::BumpUsage => {
+                Fault::BumpThenReplace(replacement) => {
+                    self.write([put(USAGE_KEY, self.rows[USAGE_KEY].value.clone())]);
+                    self.fault = Fault::Concurrent(replacement);
+                    Fault::None
+                }
+                fault @ (Fault::BumpUsage | Fault::BumpUsageWithFailure(_)) => {
                     let old = self.rows[USAGE_KEY].value.clone();
                     self.write([put(USAGE_KEY, old)]);
-                    self.fault = Fault::BumpUsage;
-                    Fault::None
+                    if !failure.is_empty() && matches!(fault, Fault::BumpUsageWithFailure(_)) {
+                        fault
+                    } else {
+                        self.fault = fault;
+                        Fault::None
+                    }
                 }
                 fault => fault,
             }
@@ -424,7 +511,21 @@ impl Ledger {
             .iter()
             .all(|compare| compare.matches(self.rows.get(&compare.key)));
         let responses = if !applied {
-            Vec::new()
+            let mut rows: Vec<_> = failure.iter().map(|key| self.point_read(key)).collect();
+            match fault {
+                Fault::BumpUsageWithFailure(BadFailureReply::MissingRow) => {
+                    rows.pop().expect("requested USAGE row");
+                }
+                Fault::BumpUsageWithFailure(BadFailureReply::WrongOrder) => {
+                    let len = rows.len();
+                    rows.swap(len - 1, len - 2);
+                }
+                Fault::BumpUsageWithFailure(BadFailureReply::LostReply) => {
+                    return Err(Status::unavailable("fixture lost the compare response"));
+                }
+                _ => {}
+            }
+            rows
         } else if write {
             if let Some((placement, previous)) = worker_claim {
                 assert_eq!(placement, self.rows[CONFIG].revision);
@@ -448,12 +549,7 @@ impl Ledger {
                         unreachable!("validated read-only operation");
                     };
                     let result = if get.end.is_empty() {
-                        let row = self.rows.get(&get.key).cloned();
-                        Read {
-                            count: i64::from(row.is_some()),
-                            rows: row.into_iter().collect(),
-                            more: false,
-                        }
+                        return self.point_read(&get.key);
                     } else {
                         // Model etcd's ascending half-open range. Count includes
                         // the whole suffix, even though at most 64 rows are sent.
@@ -969,11 +1065,16 @@ async fn definite_compare_conflicts_exhaust_the_fixed_retry_budget() {
         assert_eq!(
             ledger.calls,
             Calls {
-                reads: 8,
+                reads: if action { 8 } else { 2 },
                 writes: [8, 0, 0],
                 committed: 0
             }
         );
+        if action {
+            assert_eq!(ledger.failure_branches, vec![Vec::<Vec<u8>>::new(); 8]);
+        } else {
+            failure_reads::assert_eight_attempts(&ledger, &[object(FIRST)]);
+        }
         assert_eq!(ledger.rows.len(), 2);
         ledger.assert_accounting([0; 3]);
     }
@@ -1260,6 +1361,7 @@ async fn publication_rechecks_quota_when_a_concurrent_mutation_wins_after_prefli
 mod abort;
 mod boundary;
 mod expansion_race;
+mod failure_reads;
 mod growth;
 mod repair;
 mod repair_pages;

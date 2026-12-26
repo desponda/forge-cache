@@ -38,6 +38,13 @@ use super::{
     record::{self, DEBT_PREFIX, USAGE_KEY, Usage},
 };
 
+/// A failed comparison made no changes. The optional read set was
+/// returned at that same revision, never by a separate transport retry.
+pub(super) struct Conflict {
+    pub(super) revision: i64,
+    pub(super) rows: Vec<Option<Entry>>,
+}
+
 pub(super) struct Client {
     channels: [Channel; 3],
     active: AtomicUsize,
@@ -93,17 +100,22 @@ fn queueable(request: &Txn) -> bool {
                 .capacity()
                 .saturating_mul(size_of::<Compare>()),
         )
-        .saturating_add(request.ops.capacity().saturating_mul(size_of::<Op>()));
+        .saturating_add(request.ops.capacity().saturating_mul(size_of::<Op>()))
+        .saturating_add(request.failure.capacity().saturating_mul(size_of::<Op>()));
     let unused = |bytes: &Vec<u8>| bytes.capacity() - bytes.len();
-    let retained = request.ops.iter().fold(retained, |bytes, op| {
-        let spare = match &op.op {
-            Some(RequestOp::Get(get)) => unused(&get.key).saturating_add(unused(&get.end)),
-            Some(RequestOp::Put(put)) => unused(&put.key).saturating_add(unused(&put.value)),
-            Some(RequestOp::Delete(delete)) => unused(&delete.key),
-            None => 0,
-        };
-        bytes.saturating_add(spare)
-    });
+    let retained = request
+        .ops
+        .iter()
+        .chain(&request.failure)
+        .fold(retained, |bytes, op| {
+            let spare = match &op.op {
+                Some(RequestOp::Get(get)) => unused(&get.key).saturating_add(unused(&get.end)),
+                Some(RequestOp::Put(put)) => unused(&put.key).saturating_add(unused(&put.value)),
+                Some(RequestOp::Delete(delete)) => unused(&delete.key),
+                None => 0,
+            };
+            bytes.saturating_add(spare)
+        });
     retained <= MAX_QUEUED_TXN
 }
 
@@ -286,7 +298,8 @@ impl Client {
         &self,
         request: Txn,
     ) -> Result<(i64, Option<Vec<Option<Entry>>>), Status> {
-        if request.ops.is_empty()
+        if !request.failure.is_empty()
+            || request.ops.is_empty()
             || request.ops.len() > LIMIT + 2
             || request.conditions.len() > LIMIT + 3
             || request.ops.iter().any(|op| match &op.op {
@@ -321,6 +334,46 @@ impl Client {
         .await
     }
 
+    /// After contention the mutation can also request the next exact read
+    /// set on the failure branch. The wire request remains one write with
+    /// one attempt. A missing or malformed read set is not a comparison.
+    pub(super) async fn commit_receipts(
+        &self,
+        mut request: Txn,
+        keys: &[Vec<u8>],
+    ) -> Result<Option<Conflict>, Status> {
+        if !request.failure.is_empty()
+            || request.conditions.is_empty()
+            || request.conditions.len() > LIMIT + 3
+            || request.ops.is_empty()
+            || request.ops.len() > LIMIT + 2
+            || request
+                .ops
+                .iter()
+                .any(|op| !matches!(op.op, Some(RequestOp::Put(_))))
+            || keys.is_empty()
+            || keys.len() > LIMIT
+        {
+            return Err(Status::internal("invalid receipt compare transaction"));
+        }
+        request.failure = keys
+            .iter()
+            .map(|key| Op::get(key))
+            .chain([Op::get(CONFIG), Op::get(USAGE_KEY)])
+            .collect();
+        self.send(&request, TransactionMode::Write, |voter, reply| {
+            let revision = checked_header(self.cluster, voter, reply.header)?.revision;
+            if reply.applied {
+                validate_rows(&request.ops, reply.responses, revision)?;
+                Ok(None)
+            } else {
+                let rows = validate_rows(&request.failure, reply.responses, revision)?;
+                Ok(Some(Conflict { revision, rows }))
+            }
+        })
+        .await
+    }
+
     /// The generic transaction interface accepts deletes only for repair
     /// tickets. This operator path can delete exactly one typed action key
     /// together with its accounting, with no retry at the transport layer.
@@ -332,6 +385,7 @@ impl Client {
     ) -> Result<bool, Status> {
         let key = record::action_key(digest, size);
         let request = Txn {
+            failure: Vec::new(),
             conditions: vec![
                 Compare::value(CONFIG, config),
                 Compare::revision(CONFIG, config_revision),
@@ -527,11 +581,19 @@ fn validate(
             Err(invalid())
         };
     }
-    if reply.responses.len() != request.ops.len() {
+    validate_rows(&request.ops, reply.responses, h.revision).map(Some)
+}
+
+fn validate_rows(
+    ops: &[Op],
+    replies: Vec<Reply>,
+    revision: i64,
+) -> Result<Vec<Option<Entry>>, Status> {
+    if replies.len() != ops.len() {
         return Err(invalid());
     }
-    let mut rows = Vec::with_capacity(request.ops.len());
-    for (op, response) in request.ops.iter().zip(reply.responses) {
+    let mut rows = Vec::with_capacity(ops.len());
+    for (op, response) in ops.iter().zip(replies) {
         match (&op.op, response.op) {
             (Some(RequestOp::Get(get)), Some(ResponseOp::Read(mut r))) => {
                 if r.more || r.rows.len() > 1 || r.count != r.rows.len() as i64 {
@@ -539,7 +601,7 @@ fn validate(
                 }
                 let row = r.rows.pop();
                 if let Some(v) = &row
-                    && (v.key != get.key || !valid_entry(v, h.revision))
+                    && (v.key != get.key || !valid_entry(v, revision))
                 {
                     return Err(invalid());
                 }
@@ -552,7 +614,7 @@ fn validate(
             _ => return Err(invalid()),
         }
     }
-    Ok(Some(rows))
+    Ok(rows)
 }
 
 #[cfg(test)]

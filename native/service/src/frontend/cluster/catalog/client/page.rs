@@ -227,6 +227,7 @@ impl<'a> Page<'a> {
             Some(_) => return Err(self.collection.invalid_cursor()),
         };
         Ok(Txn {
+            failure: Vec::new(),
             conditions: vec![Compare::revision(CONFIG, self.epoch)],
             ops: vec![Op {
                 op: Some(RequestOp::Get(Range {

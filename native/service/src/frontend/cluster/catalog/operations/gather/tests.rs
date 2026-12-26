@@ -40,9 +40,7 @@ pub(super) fn idle<'a>(gather: &'a Gather, revision: i64, items: &[Blob]) -> Fli
     fn send<F: Future + Send>(future: F) -> F {
         future
     }
-    leader(ready(
-        Box::pin(send(gather.enter(revision, items))).as_mut(),
-    ))
+    leader(ready(std::pin::pin!(send(gather.enter(revision, items)))))
 }
 
 pub(super) fn completed(result: Result<Admission<'_>, Status>) -> bool {
@@ -85,7 +83,7 @@ async fn unsupported_shapes_use_direct_admission_without_queueing() {
         (1, (0..17).map(blob).collect()),
     ] {
         assert!(matches!(
-            ready(Box::pin(gather.enter(revision, &items)).as_mut()),
+            ready(std::pin::pin!(gather.enter(revision, &items))),
             Ok(Admission::Direct)
         ));
     }

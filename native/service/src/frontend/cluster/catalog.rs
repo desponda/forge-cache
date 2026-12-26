@@ -98,6 +98,7 @@ impl Catalog {
         // repeat with identical ports and identities may recover the file.
         // A different configuration can never take over a used namespace.
         let mut init = Txn {
+            failure: Vec::new(),
             conditions: vec![Compare::missing(CONFIG), Compare::missing(USAGE_KEY)],
             ops: vec![
                 Op::put(CONFIG.to_vec(), self.config.clone()),

@@ -156,10 +156,23 @@ where
     A: Message + Send + Sync + 'static,
     B: Message + Default + Send + Sync + 'static,
 {
+    unary_request(channel, path, Request::new(query), limit).await
+}
+
+pub(super) async fn unary_request<A, B>(
+    channel: Channel,
+    path: &'static str,
+    request: Request<A>,
+    limit: usize,
+) -> Result<B, Failure>
+where
+    A: Message + Send + Sync + 'static,
+    B: Message + Default + Send + Sync + 'static,
+{
     exchange(
         ServiceBuilder::new().map_response(inspect).service(channel),
         path,
-        query,
+        request,
         limit,
         RPC,
     )
@@ -169,7 +182,7 @@ where
 async fn exchange<A, B, T>(
     channel: T,
     path: &'static str,
-    query: A,
+    mut request: Request<A>,
     limit: usize,
     budget: Duration,
 ) -> Result<B, Failure>
@@ -184,7 +197,6 @@ where
     let mut client = Grpc::new(channel)
         .max_encoding_message_size(MAX_MESSAGE)
         .max_decoding_message_size(limit);
-    let mut request = Request::new(query);
     request.set_timeout(budget);
     let response = bounded(deadline, async {
         client

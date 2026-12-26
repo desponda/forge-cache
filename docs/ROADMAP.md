@@ -39,6 +39,12 @@ review together. An open branch or a local experiment leaves the relevant
 exit check open. Record the tested configuration, including any feature
 that had to be disabled, when updating the table.
 
+The [two-router burst trial](VERIFICATION.md#concurrent-batch-publication)
+now checks accepted writes, cross-router reads and every affected object
+directly on the repaired owner. Extend it to sustained traffic near the
+receipt limit on persistent disks. Include the one-client cost as well
+as overloaded traffic.
+
 ## Release checks
 
 | Order | Outcome | Evidence required to close it | State |

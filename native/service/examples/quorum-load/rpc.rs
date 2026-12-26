@@ -1,7 +1,8 @@
 use super::{Blob, Result, api};
 use std::{collections::HashSet, time::Duration};
 use tonic::{
-    Code,
+    Code, Request,
+    metadata::{Ascii, MetadataValue},
     transport::{Channel, Endpoint},
 };
 
@@ -9,6 +10,7 @@ const RPC: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(4);
 const MAX_MESSAGE: usize = 96 << 10;
 const SHA256: i32 = 1;
+const REPLICA: &str = "x-forge-static-replica-v1";
 const WRONG_MEMBER: &str = "wrong storage member";
 
 #[path = "rpc/strict.rs"]
@@ -20,11 +22,15 @@ const FIND_MISSING: &str =
 const UPDATE: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs";
 const READ: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs";
 
+pub(super) async fn channel(port: u16) -> Result<Channel> {
+    let endpoint =
+        Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?.connect_timeout(CONNECT);
+    Ok(tokio::time::timeout(CONNECT, endpoint.connect()).await??)
+}
+
 pub(super) async fn connect(port: u16) -> Result<Channel> {
     async fn connect_and_probe(port: u16) -> Result<Channel> {
-        let endpoint =
-            Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?.connect_timeout(CONNECT);
-        let channel = tokio::time::timeout(CONNECT, endpoint.connect()).await??;
+        let channel = channel(port).await?;
         let reply: api::ServerCapabilities = strict::unary(
             channel.clone(),
             CAPABILITIES,
@@ -234,15 +240,43 @@ fn check_write(response: api::BatchUpdateBlobsResponse, blobs: &[&Blob]) -> Obse
 }
 
 pub(super) async fn read(channel: Channel, blobs: &[&Blob]) -> Observation {
-    let input = api::BatchReadBlobsRequest {
-        digest_function: SHA256,
-        digests: blobs.iter().map(|blob| blob.digest.clone()).collect(),
-        ..Default::default()
-    };
-    match strict::unary(channel, READ, input, MAX_MESSAGE).await {
+    read_batch(channel, blobs, None).await
+}
+
+pub(super) async fn read_pinned(
+    channel: Channel,
+    blobs: &[&Blob],
+    pin: &MetadataValue<Ascii>,
+) -> Observation {
+    read_batch(channel, blobs, Some(pin)).await
+}
+
+async fn read_batch(
+    channel: Channel,
+    blobs: &[&Blob],
+    pin: Option<&MetadataValue<Ascii>>,
+) -> Observation {
+    match strict::unary_request(channel, READ, read_request(blobs, pin), MAX_MESSAGE).await {
         Ok(response) => check_read(response, blobs),
         Err(failure) => failed(failure, false),
     }
+}
+
+fn read_request(
+    blobs: &[&Blob],
+    pin: Option<&MetadataValue<Ascii>>,
+) -> Request<api::BatchReadBlobsRequest> {
+    let mut input = Request::new(api::BatchReadBlobsRequest {
+        digest_function: SHA256,
+        digests: blobs.iter().map(|blob| blob.digest.clone()).collect(),
+        ..Default::default()
+    });
+    if let Some(pin) = pin {
+        // Owners only advertise their pin on GetCapabilities. BatchRead
+        // uses the same strict completion checks as the routed read.
+        input.metadata_mut().insert(REPLICA, pin.clone());
+    }
+    input
 }
 
 fn check_read(response: api::BatchReadBlobsResponse, blobs: &[&Blob]) -> Observation {
@@ -386,6 +420,18 @@ mod tests {
             responses: vec![rows[0].clone(); 2],
         };
         assert!(check_write(duplicate, &[&a, &b]).fatal.is_some());
+    }
+
+    #[test]
+    fn direct_read_carries_one_pin_and_keeps_the_shared_digest_request() {
+        let blob = Blob::new(1);
+        let pin = MetadataValue::from_static("original-owner-pin");
+        let routed = read_request(&[&blob], None);
+        let direct = read_request(&[&blob], Some(&pin));
+        assert_eq!(routed.get_ref(), direct.get_ref());
+        assert_eq!(direct.get_ref().digests, [blob.digest]);
+        assert!(!routed.metadata().contains_key(REPLICA));
+        assert!(direct.metadata().get_all(REPLICA).iter().eq([&pin]));
     }
 
     #[test]

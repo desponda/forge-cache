@@ -88,10 +88,14 @@ async fn persistent_compare_conflicts_fail_the_entire_group() {
     assert_eq!(
         ledger.calls,
         Calls {
-            reads: 8,
+            reads: 2,
             writes: [8, 0, 0],
             committed: 0
         }
+    );
+    super::failure_reads::assert_eight_attempts(
+        &ledger,
+        &[object(FIRST), object(SECOND), object(THIRD)],
     );
     assert_unpublished(&ledger);
 }
