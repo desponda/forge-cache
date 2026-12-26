@@ -285,6 +285,15 @@ marker, then use `systemctl --user reset-failed "forge-team-owner@$N.service"` i
 limit was reached. Treat any audit error as unresolved until the original
 store is verified.
 
+## Plan maintenance
+
+For a planned service change, follow the [upgrade and rollback guide](TEAM_UPGRADE.md).
+Check which placement formats the previous build can open before you
+replace a member. To save the entire installation, [capture and verify
+a stopped copy](TEAM_RESTORE.md). Restore to a fresh directory and
+validate the original pins, pending repairs and a known build before
+resuming traffic. A restore discards acknowledgements newer than the cut.
+
 ## Restart and recover
 
 Use `systemctl --user restart forge-team-owner@2.service` or

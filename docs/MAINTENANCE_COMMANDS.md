@@ -142,9 +142,9 @@ The checker discovers command names from the service usage text and uses this JS
   "forms": [
     { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/reconcile_contract.rs", "text": "self.root.owner(&dir, port)" }] },
     { "id": "explain", "usage": "explain BEFORE.json AFTER.json", "prefix": ["explain"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_requires_exactly_two_paths_and_prints_usage()" }] },
-    { "id": "team-copy-capture", "usage": "team-copy capture SOURCE NEW_COPY", "prefix": ["team-copy", "capture"], "minArgs": 4, "maxArgs": 4, "evidence": [] },
-    { "id": "team-copy-verify", "usage": "team-copy verify SOURCE EXPECTED", "prefix": ["team-copy", "verify"], "minArgs": 4, "maxArgs": 4, "evidence": [] },
-    { "id": "team-copy-restore", "usage": "team-copy restore SOURCE EXPECTED NEW_ROOT", "prefix": ["team-copy", "restore"], "minArgs": 5, "maxArgs": 5, "evidence": [] },
+    { "id": "team-copy-capture", "usage": "team-copy capture SOURCE NEW_COPY", "prefix": ["team-copy", "capture"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"capture\", &source" }] },
+    { "id": "team-copy-verify", "usage": "team-copy verify SOURCE EXPECTED", "prefix": ["team-copy", "verify"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"verify\", &snapshot" }] },
+    { "id": "team-copy-restore", "usage": "team-copy restore SOURCE EXPECTED NEW_ROOT", "prefix": ["team-copy", "restore"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"restore\", &snapshot" }] },
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/ram_admission.rs", "text": "command.args([\"frontend\", &port.to_string(), \"0\"])" }] },
     { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },

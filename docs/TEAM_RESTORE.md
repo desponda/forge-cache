@@ -75,7 +75,8 @@ recovery point separately.
 In a separate isolated environment with the original service stopped,
 install the matching binaries and units. Confirm all role starts remain
 disabled during reconstruction. Use a new destination with an existing
-parent. Do not bootstrap, enroll, or start two copies of a catalog at
+private parent. If a verified tree must be renamed into the service path,
+keep both names on the same mount and verify the activated tree again. Do not bootstrap, enroll, or start two copies of a catalog at
 the same time. Never mix newer owners or voters into an older cut.
 Set `EXPECTED` from the external record, independent of the copy.
 
@@ -121,3 +122,26 @@ A byte-for-byte copy can preserve pre-existing damage. It needs a strict
 reopen and application checks. This procedure leaves online snapshots,
 independent physical media failure, power-loss testing and automatic
 freshness protection open.
+
+## Installed rehearsal
+
+One ARM64 Linux systemd guest used a disposable 1,792 MiB ext4 volume,
+etcd 3.7.5 and a six-owner installation. The service and helper came from
+`78080aa4ce9896bcac7e3b04e3f443948406d399`. Three boots exercised two
+different cuts of the same installation.
+
+| Check | Observed outcome |
+| --- | --- |
+| Capture with the kit running | The command refused the held marker and left the destination absent. An independent marker lock produced the same refusal. |
+| Quiescent capture | Both cuts had 21 files and 20 directories. Independent file, mode, length and digest lists matched. The later copy had 270,977,006 logical bytes and 5,591,040 allocated bytes. These are filesystem observations. |
+| Wrong cut or existing destination | The earlier copy failed verification and restore against the later receipt. Existing empty and nonempty targets remained intact. |
+| Full destination | A 2 MiB tmpfs returned `ENOSPC` without a final directory or success receipt. Retrying to ext4 succeeded. |
+| Later cut | Cold reopen preserved generation 3, placement revision 41, six owner identities, three voter identities, 28 receipts and 10 actions. Two canary actions and 18 assigned copies matched. A fresh Bazel output base with uploads disabled saw six hits and zero local executions. |
+| Earlier cut | Three repairs remained pending with three blobs absent on their intended owner. Starting the pool drained the queue. Both canary actions and all 18 assigned copies matched. |
+
+The first attempt exhausted the fixture's planned headroom before
+capture. The next reached activation but crossed a bind mount and
+failed its inode check. The completed run used a larger fixture and
+same-mount activation. It kept the source and both cuts for comparison.
+This demonstrates the stopped procedure on one host. Independent volumes
+and crash recovery after loss of power remain open.

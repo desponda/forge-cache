@@ -62,8 +62,8 @@ lock_ready() {
     private_dir "$root"
     private_file "$ready" ||
         die 'missing valid bootstrap completion marker; preserve the original state root'
-    # Keep this descriptor open across exec. Take it before the operator root
-    # lock so kit roles and the offline copy command use the same order.
+    # Keep this shared lock across exec so a stopped copy cannot race a
+    # running role. Both the root and marker lock attempts are nonblocking.
     exec 8<"$ready" || die 'could not open bootstrap completion marker for locking'
     flock -sn -E 75 8 || status=$?
     case $status in

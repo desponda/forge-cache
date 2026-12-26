@@ -157,6 +157,36 @@ independent rolling-loss drill also passed eight consecutive runs. These
 checks require a surviving ready worker. They cannot preserve a connection
 on an exiting process.
 
+### Stopped team recovery and warm reads
+
+On Linux use the [team helper](TEAM_CACHE.md) and disposable synthetic state.
+The CLI fixtures require a private filesystem with advisory locks and
+no-replace rename support.
+
+```sh
+bash deploy/team/test-kit.sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service team_copy::
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test team_copy
+```
+
+Check successful copies and refusals. The tests compare three- and
+six-owner trees, including binary data, empty directories, a sparse
+payload and per-owner options. They exercise an oversized sparse tree,
+interrupt both capture and restore, force a file-size error, hold
+installation locks, change the expected bytes and attempt to reuse
+existing destinations. An incomplete output must never replace a
+recovery point. Verify the original tree again after failure.
+
+For the installed run, follow [capture, verify and restore](TEAM_RESTORE.md).
+Check that an active role prevents capture. Reopen the new root with the
+original bootstrap, compare status, and verify outputs at every required
+owner. Preserve the receipt outside the copy. For compatibility checks
+use the [upgrade matrix](TEAM_UPGRADE.md). Run the [two-group RAM test](ROUTER_RAM.md#shared-listener-pool-acceptance)
+with three local voters. Verify owner RPC counts, eviction and cold
+reads after both workers restart.
+
 ### Installed service and cold reboot
 
 The [entrypoint suite](../test/team-entry/README.md) exercises fresh

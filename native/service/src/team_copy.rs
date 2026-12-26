@@ -691,7 +691,7 @@ fn publish_copy(
     expected: &str,
 ) -> Result<()> {
     ensure_absent(&target.path)?;
-    let stage_name = create_stage(&target.parent)?;
+    let stage_name = create_stage(&target.parent, &target.name)?;
     let stage_path = target.parent_path.join(&stage_name);
     let mut cleanup = StageCleanup {
         path: stage_path.clone(),
@@ -776,10 +776,14 @@ fn publish_copy(
     Ok(())
 }
 
-fn create_stage(parent: &File) -> Result<OsString> {
+fn create_stage(parent: &File, destination: &OsStr) -> Result<OsString> {
     for _ in 0..64 {
         let id = STAGE_ID.fetch_add(1, Ordering::Relaxed);
         let name = OsString::from(format!(".forge-team-copy-{}-{id}", std::process::id()));
+        // Until the final rename, the requested path must remain absent.
+        if name == destination {
+            continue;
+        }
         match mkdirat(parent, &name, Mode::from_raw_mode(0o700)) {
             Ok(()) => return Ok(name),
             Err(rustix::io::Errno::EXIST) => continue,

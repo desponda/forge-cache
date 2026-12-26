@@ -28,9 +28,13 @@ its readiness announcement.
 during that outage. The [rebuild procedure](QUORUM_REPLACE.md) handles
 one permanently lost volume in an active two-copy catalog. The
 [interruption check](VERIFICATION.md#recover-a-lost-team-volume) requires
-a fresh coverage scan after worker death. Next test upgrade and rollback
-on both sides of the route format change, and recover space during traffic. Shared filesystem
-limits and sustained etcd growth remain separate qualification work.
+a fresh coverage scan after worker death. The [upgrade rehearsal](TEAM_UPGRADE.md)
+distinguishes an executable rollback on the original placement from
+recovery after an identity change. A [stopped copy](TEAM_RESTORE.md)
+preserves all voter and owner trees at one cut. The [hot read test](ROUTER_RAM.md#shared-listener-pool-acceptance)
+observed zero extra payload RPCs on the owners during two warm samples.
+Next combine pressure, live storage loss and a cold restore on separate
+disks. Sustained metadata growth remains a separate qualification gate.
 
 [Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for
 receipt and action audits. At the 64 MiB action limit,

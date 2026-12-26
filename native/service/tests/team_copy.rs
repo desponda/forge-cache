@@ -3,6 +3,8 @@
 
 #[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
+#[path = "team_copy/pressure.rs"]
+mod pressure;
 #[path = "../examples/forge-verify/process.rs"]
 #[allow(dead_code)]
 mod process;
