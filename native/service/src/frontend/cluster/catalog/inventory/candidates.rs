@@ -7,9 +7,8 @@ use super::{
     Catalog, Collection, Entry, Kind, LIMIT, Output, Page, Result, Role, Snapshot, Status,
     authenticate_receipt, damaged, decode_pair, growth, json, record, row_identity, visit_actions,
 };
-use crate::action_record::Edge;
+use crate::{action_record::Edge, actions::OutputProfile};
 use serde_json::Value;
-
 use std::{
     io::{self, Write},
     time::Duration,
@@ -266,7 +265,7 @@ async fn observe(file: &str, limit: usize, plan: bool) -> Result<String> {
                 .await
         },
         |row| {
-            let pair = row_identity(Kind::Receipts, row, epoch.origin)?;
+            let pair = row_identity(Kind::Receipts, row, epoch.origin, OutputProfile::Standard)?;
             authenticate_receipt(row, &catalog.fingerprint)?;
             receipts.0.push(Receipt {
                 pair,
@@ -282,7 +281,7 @@ async fn observe(file: &str, limit: usize, plan: bool) -> Result<String> {
         let pair = decode_pair(&row.key, record::DEBT_PREFIX)?;
         if row.created <= epoch.origin
             || row.version - 1 > row.revision - row.created
-            || !Kind::Receipts.valid_size(pair.1)
+            || !Kind::Receipts.valid_size(pair.1, OutputProfile::Standard)
             || record::open(&row.key, &row.value)? != catalog.fingerprint
         {
             return Err(damaged());
@@ -532,7 +531,9 @@ mod tests {
             receipt(0x24, 16, 16),
         ]);
         let (action, _) = super::super::turnover_tests::tree_row(&[stdout, tree, leaf]);
-        let dependencies = super::super::action_row(&action).unwrap().dependencies;
+        let dependencies = super::super::action_row(&action, OutputProfile::Standard)
+            .unwrap()
+            .dependencies;
         receipts.protect(&dependencies).unwrap();
         receipts.protect(&[stdout]).unwrap();
         receipts.ticket(stdout, 10).unwrap();
@@ -681,7 +682,7 @@ mod tests {
         let tree = ([0x22; 32], 41);
         let nested = make_pair(0);
         let (row, _) = super::super::turnover_tests::tree_row(&[stdout, tree, nested]);
-        let action = super::super::action_row(&row).unwrap();
+        let action = super::super::action_row(&row, OutputProfile::Standard).unwrap();
         let mut receipts = Receipts(
             [stdout, tree]
                 .into_iter()

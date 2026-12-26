@@ -7,9 +7,12 @@ mod batch_admission;
 mod group_fences;
 mod group_handoff;
 mod group_quota;
+mod large_actions;
 mod rebuild_fence;
 mod replacement_debt;
 mod retire_action;
+#[cfg(target_os = "linux")]
+mod shared_large_read;
 mod turnover_race;
 
 use super::*;
@@ -722,14 +725,14 @@ struct Fixture {
 
 impl Fixture {
     async fn start(baseline: [u64; 3]) -> Self {
-        Self::start_profile(baseline, false).await
+        Self::start_profile(baseline, false, false).await
     }
 
     async fn start_two_copy(baseline: [u64; 3]) -> Self {
-        Self::start_profile(baseline, true).await
+        Self::start_profile(baseline, true, false).await
     }
 
-    async fn start_profile(baseline: [u64; 3], two_copy: bool) -> Self {
+    async fn start_profile(baseline: [u64; 3], two_copy: bool, large: bool) -> Self {
         let mut listeners = Vec::new();
         for _ in 0..3 {
             listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
@@ -742,7 +745,7 @@ impl Fixture {
             groups: vec![[1, 2, 3]],
             two_copy,
             members: Members {
-                large: false,
+                large,
                 ids: vec![[1; 32], [2; 32], [3; 32]],
                 generation: 1,
                 added: Vec::new(),

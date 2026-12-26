@@ -1,4 +1,4 @@
-use super::{Key, Kind, Result, record};
+use super::{Key, Kind, OutputProfile, Result, record};
 use std::fmt::Write;
 
 const DOMAIN: &[u8] = b"/forge/inventory-cursor/v1";
@@ -14,7 +14,7 @@ pub(super) struct Cursor {
     pub(super) after: Option<(Key, u64)>,
 }
 
-fn invalid() -> Box<dyn std::error::Error> {
+pub(super) fn invalid() -> Box<dyn std::error::Error> {
     "invalid quorum-inventory cursor; use - to start a new scan".into()
 }
 
@@ -69,7 +69,9 @@ impl Cursor {
         if epoch <= 0
             || cut < epoch
             || !(1..kind.count_limit()).contains(&remaining)
-            || !kind.valid_size(size)
+            // The immutable catalog profile is checked after opening the
+            // catalog and binding this token to its pinned fingerprint.
+            || !kind.valid_size(size, OutputProfile::Large)
         {
             return Err(invalid());
         }

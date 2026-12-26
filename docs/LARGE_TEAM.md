@@ -1,0 +1,154 @@
+# Fixed-roster large team cache
+
+This opt-in profile is for a fresh, trusted Linux loopback lab: three
+metadata voters, one or two dedicated owner triples, two acknowledgements,
+and two routers. Roles on one host share its disk, power and host failure
+domain. Use matching binaries. This profile has its own bootstrap and
+large-owner volumes; never convert or reuse a standard catalog or owners.
+The [large-object guide](LARGE_CLUSTER.md) defines the 128 MiB file,
+192 MiB distinct action closure, 64 MiB combined log and Tree limits.
+
+## Start a fresh roster
+
+From the checkout root, build the service. Use the same executable for all
+roles. This guide does not install systemd units or a service wrapper.
+
+```sh
+cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service
+FORGE="$PWD/native/service/target/release/forge-service"
+```
+
+Set `TEST_VOLUME` to an absolute path on an existing writable Linux mount.
+Keep voter data on its intended persistent paths. Use private, non-overlapping
+owner and router scratch directories.
+
+```sh
+umask 077
+LAB=$(mktemp -d "${TEST_VOLUME:?set TEST_VOLUME}/forge-large-team.XXXXXXXX") || exit 1
+chmod 700 "$LAB"
+CONFIG="$LAB/quorum.conf"
+SPOOL1="$LAB/router-1-scratch"
+SPOOL2="$LAB/router-2-scratch"
+mkdir "$LAB/owner-1" "$LAB/owner-2" "$LAB/owner-3" "$SPOOL1" "$SPOOL2" || exit 1
+```
+
+Start a fresh dedicated three-voter etcd 3.7.5 cluster using the
+[disposable-cluster procedure](QUORUM.md#start-a-disposable-cluster), with
+independent persistent voter directories and loopback client endpoints
+(e.g. `2379,2381,2383`). Do not attach this profile to a standard team's
+voter data or bootstrap.
+
+Run each owner command in its own terminal, setting `FORGE`, `LAB`,
+`OWNER_DIR` and `PORT` there. Use `owner-1` through `owner-3` on ports
+19101–19103; for six owners, create `owner-4` through `owner-6` and use
+ports 19104–19106. Start all selected owners before catalog initialization.
+
+```sh
+OWNER_DIR="$LAB/owner-1"
+PORT=19101
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_LARGE_BLOBS=1 \
+  FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  "$FORGE" "$OWNER_DIR" "$PORT"
+```
+
+After all owners are ready, initialize the three-owner roster once:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  "$FORGE" quorum-init-large "$CONFIG" 2379,2381,2383 19101,19102,19103
+```
+
+For six owners, append `19104,19105,19106` as the final argument. Do not
+rerun initialization. The bootstrap binds this profile and the two-ack
+policy; all routers and control commands need `FORGE_MIRROR_ACKS=2`.
+
+## Start routers and test two clients
+
+Use one terminal per router. Set `FORGE`, `CONFIG` and that router's
+exclusive absolute scratch directory (`SPOOL1` or `SPOOL2`) in each shell.
+The scratch filesystem must support `O_TMPFILE` and reopening through
+`/proc/self/fd`. Each router shares two scratch files of up to 128 MiB each
+between foreground requests and repair. Budget 256 MiB per router,
+512 MiB total. Repair can reserve at most one of the two files per router.
+Both routers may copy the same missing replica concurrently. Only one
+can retire the matching repair ticket.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" "$FORGE" quorum-router "$CONFIG" 19000
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="$SPOOL2" "$FORGE" quorum-router "$CONFIG" 19001
+```
+
+Both listeners are loopback-only. In the client shell set `FORGE`, `LAB`,
+`BAZEL` to standalone Bazel 7.6.1, and `TARGET` to a cacheable target that
+produces a regular file over 16 MiB. Also set `OUTPUT_REL` to that file's
+path relative to `bazel-bin`. Use separate
+output bases and route client A and B through different routers:
+
+```sh
+"$BAZEL" --batch --output_base="$LAB/client-a" build "$TARGET" \
+  --remote_cache=grpc://127.0.0.1:19000 --remote_upload_local_results=true \
+  --noexperimental_remote_cache_async --remote_download_outputs=all \
+  --execution_log_json_file="$LAB/client-a.json"
+"$BAZEL" --batch --output_base="$LAB/client-b" build "$TARGET" \
+  --remote_cache=grpc://127.0.0.1:19001 --noremote_upload_local_results \
+  --noexperimental_remote_cache_async --remote_download_outputs=all \
+  --execution_log_json_file="$LAB/client-b.json"
+"$FORGE" explain "$LAB/client-a.json" "$LAB/client-b.json"
+bin_a=$("$BAZEL" --batch --output_base="$LAB/client-a" info bazel-bin)
+bin_b=$("$BAZEL" --batch --output_base="$LAB/client-b" info bazel-bin)
+cmp "$bin_a/$OUTPUT_REL" "$bin_b/$OUTPUT_REL"
+```
+
+Require a remote hit for the action in the second execution log and exact
+materialized output bytes. Repeat with fresh output bases. This checks
+shared catalog use through separate clients and listeners; it is not a
+multi-host availability or performance result.
+
+## Strict restart and rollback
+
+Stop and reap both routers, then stop the owners and voters cleanly. Preserve
+the bootstrap, all voter state, every owner volume and both scratch paths.
+Restart voters on their original data directories. Restart each owner on its
+original port and directory with `FORGE_REQUIRE_EXISTING_STORE=1`, retaining
+`FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1`. Start both routers with
+the same config, ports, acknowledgement setting and their original scratch
+paths. Do not run `quorum-init-large` again.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_LARGE_BLOBS=1 \
+  FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=1 \
+  "$FORGE" "$OWNER_DIR" "$PORT"
+```
+
+Check health and capacity, then repeat the client test. For these controls
+keep the spool variable unset and use the immutable two-ack setting:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-status "$CONFIG"
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-health "$CONFIG"
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-capacity "$CONFIG"
+```
+
+For rollback, point clients back to the prior cache endpoint, then stop and
+reap these routers. Keep this profile's catalog and volumes intact; never
+open its bootstrap with a standard-profile or older binary.
+
+## Boundaries
+
+- One unavailable owner can leave a durable repair obligation after a
+  two-owner CAS acknowledgement. New action publication still requires
+  three verified dependency copies. Restore the original pinned volume and
+  check repair status before relying on new action hits.
+- Interrupted RPCs may need a client reconnect or retry. A large read can
+  try another pinned owner within its deadline, but completion of an
+  in-flight RPC is not guaranteed.
+- This first profile is fixed-roster: online append, replacement, rebuild,
+  reclaim, turnover and sweep are unsupported. Do not mix standard and
+  large owners or use retention, owner tracking, prefill or edges.
+- Keep `FORGE_LOCAL_VERIFY` unset. Scratch does not replace owner pins,
+  receipt checks, three-copy action publication, or streaming verification
+  and repair.
+- One machine is one failure domain. This is a lab profile, not production
+  qualification.

@@ -8,6 +8,7 @@
 //! replacement count and one-byte rebuild flag before the nested records,
 //! followed by that many (u64 LE generation, u8 slot, old pin, new pin) entries.
 //! V3 wraps the unchanged canonical placement record with the turnover state.
+//! The fixed-roster large profile accepts only its original base encoding.
 
 mod replacement;
 mod turnover;
@@ -62,7 +63,7 @@ impl Routes {
     }
 
     pub(super) fn decode(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
-        if bytes.starts_with(turnover::MAGIC) {
+        if !base.members.large && bytes.starts_with(turnover::MAGIC) {
             return Self::decode_turnover(base, bytes, listener);
         }
         Self::decode_legacy(base, bytes, listener)
@@ -76,6 +77,10 @@ impl Routes {
         let original = base.encode()?;
         if bytes == original.as_slice() {
             return Ok(Self::initial(base));
+        }
+
+        if base.members.large {
+            return Err(fixed_large_roster());
         }
 
         let body_len = bytes
@@ -251,6 +256,16 @@ impl Routes {
     }
 
     pub(super) fn version(&self) -> io::Result<i64> {
+        if self.current.large
+            && (self.current.generation != 1
+                || !self.current.added.is_empty()
+                || self.next.is_some()
+                || self.aborts != 0
+                || self.has_replacements()
+                || self.serial() != 0)
+        {
+            return Err(fixed_large_roster());
+        }
         self.placement_version()?
             .checked_add(i64::try_from(self.serial()).map_err(invalid)?)
             .ok_or_else(|| invalid("catalog transition counter exhausted"))
@@ -273,11 +288,14 @@ impl Routes {
 
     fn validate_members(&self, base: &Config, listener: u16) -> io::Result<()> {
         self.version()?;
+        if base.members.large && (self.current != base.members || !self.two_copy) {
+            return Err(fixed_large_roster());
+        }
         self.turnover.validate(base.two_copy, self.is_active())?;
         let validate = |members: &Members| -> io::Result<()> {
             let ports = members.ports(&base.groups).map_err(invalid)?;
             let mut pins = HashSet::with_capacity(ports.len() * 3);
-            if members.large
+            if members.large != base.members.large
                 || members.ids.len() != ports.len() * 3
                 || members
                     .ids
@@ -315,7 +333,8 @@ fn successor_generation(current: &Members) -> io::Result<u64> {
 }
 
 fn require_successor(current: &Members, next: &Members) -> io::Result<()> {
-    if next.generation != successor_generation(current)?
+    if next.large != current.large
+        || next.generation != successor_generation(current)?
         || next.added.len() >= MAX_GROUPS
         || next.ids.len() > MAX_GROUPS * 3
         || !next
@@ -334,9 +353,15 @@ fn require_successor(current: &Members, next: &Members) -> io::Result<()> {
     Ok(())
 }
 
+fn fixed_large_roster() -> io::Error {
+    invalid("large catalog requires its original fixed owner roster")
+}
+
 fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
+#[cfg(test)]
+mod large_tests;
 #[cfg(test)]
 mod tests;

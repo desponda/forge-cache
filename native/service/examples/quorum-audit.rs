@@ -1,10 +1,14 @@
-//! Audit a bounded etcdctl JSON snapshot before or after the fixed quorum race.
+//! Audit the fixed quorum race or shared large-cache fixture.
 #![forbid(unsafe_code)]
 
 #[path = "quorum-audit/corpus.rs"]
 mod corpus;
+#[path = "support/evidence_json.rs"]
+mod evidence_json;
 #[path = "quorum-audit/format.rs"]
 mod format;
+#[path = "quorum-audit/large.rs"]
+mod large;
 #[cfg(test)]
 #[path = "quorum-audit/tests.rs"]
 mod tests;
@@ -222,11 +226,40 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
 }
 
 fn run() -> Result<()> {
-    const USAGE: &str = "usage: quorum-audit CONFIG [--post-race] < ETCDCTL_RANGE_JSON";
+    const USAGE: &str = concat!(
+        "usage: quorum-audit CONFIG [--post-race] < ETCDCTL_RANGE_JSON\n",
+        "       quorum-audit large-health REPORT\n",
+        "       quorum-audit large-action empty|seeded STATUS RECEIPTS ACTIONS",
+    );
     let mut args = std::env::args_os().skip(1);
     let Some(path) = args.next() else {
         return Err(USAGE.into());
     };
+    if path == "large-health" {
+        let report = args.next().filter(|_| args.next().is_none()).ok_or(USAGE)?;
+        return large::health(&large::document(Path::new(&report))?);
+    }
+    if path == "large-action" {
+        let (Some(phase), Some(status), Some(receipts), Some(actions), None) = (
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+            args.next(),
+        ) else {
+            return Err(USAGE.into());
+        };
+        let phase = match phase.to_str() {
+            Some("empty") => large::Phase::Empty,
+            Some("seeded") => large::Phase::Seeded,
+            _ => return Err(USAGE.into()),
+        };
+        let status = large::document(Path::new(&status))?;
+        let receipts = large::document(Path::new(&receipts))?;
+        let actions = large::document(Path::new(&actions))?;
+        println!("{}", large::action(phase, &status, &receipts, &actions)?);
+        return Ok(());
+    }
     let post_race = match args.next() {
         None => false,
         Some(flag) if flag == "--post-race" && args.next().is_none() => true,

@@ -81,6 +81,7 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 | [Persistent local cache](docs/FIRST_BUILD.md#use-a-persistent-cache) | One router, a local action store and three managed owners | Reuse builds and rehearse an owner restart on one Linux host. |
 | [Team cache](docs/TEAM_CACHE.md#start-from-source) | Two router workers sharing a listener, three metadata voters and one owner triple | Rehearse repair, [backup and restore](docs/TEAM_RESTORE.md), and [upgrades](docs/TEAM_UPGRADE.md) with the systemd user kit. |
 | [Local cache for large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated large owners and separate scratch | Cache files through 128 MiB. The [Bazel trial](docs/VERIFICATION.md#persistent-large-files) checked a 128 MiB output and its 31-byte companion after a clean restart. |
+| [Shared cache for large files](docs/LARGE_TEAM.md) | Two routers, three voters and one or two dedicated owner triples | Try 128 MiB files with a shared catalog. [Bazel verified both outputs](docs/VERIFICATION.md#stop-a-storage-owner-between-lookup-and-download) after an owner stopped between a hit and the downloads. |
 
 To move from one disk or a local cache to the team setup, provision a
 fresh team catalog and owner volumes. Seed the new endpoint from a build

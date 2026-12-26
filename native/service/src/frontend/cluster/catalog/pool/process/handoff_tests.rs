@@ -35,7 +35,9 @@ fn launch() -> Launch {
         settings: Settings {
             env: Vec::new(),
             inventory: false,
+            scratch: None,
         },
+        scratch: None,
     }
 }
 

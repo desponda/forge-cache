@@ -226,10 +226,13 @@ fn assist_size_limit(spooled: bool, primary_size: u64) -> u64 {
 impl<'a> Worker<'a> {
     fn repair_spool(&self) -> Option<&'a SpoolLease> {
         let cluster = self.cluster;
-        if matches!(&self.retirement, Retirement::Local(_))
-            && cluster.tolerate_one
-            && cluster.staging.is_none()
-        {
+        let spooled = match &self.retirement {
+            Retirement::Local(_) => true,
+            Retirement::Catalog(_) => cluster.catalog().is_some_and(|catalog| catalog.large()),
+        };
+        // Catalog repairs share the foreground transfer budget. The
+        // existing spool admits at most one background file per router.
+        if spooled && cluster.tolerate_one && cluster.staging.is_none() {
             cluster.spool.as_ref()
         } else {
             None

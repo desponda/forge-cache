@@ -1,4 +1,4 @@
-//! Opt-in Bazel 7.6.1 deferred download across a planned owner shutdown.
+//! Opt-in Bazel 7.6.1 deferred downloads across a planned owner shutdown.
 use super::{CALL, Result, START, api, catalog::Catalog, connect, process, rpc};
 use crate::{support::TestRoot, wire::google::bytestream::ReadRequest};
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
@@ -88,6 +88,7 @@ struct Relay {
     task: JoinHandle<std::result::Result<(), tonic::transport::Error>>,
     addr: SocketAddrV4,
     observed: Arc<Mutex<Observed>>,
+    expected: usize,
 }
 
 impl Drop for Relay {
@@ -105,26 +106,56 @@ fn decode<M: Message + Default>(bytes: &[u8]) -> Option<M> {
     M::decode(payload).ok()
 }
 
-fn output_index(digests: &[api::Digest; COUNT], digest: &api::Digest) -> Option<usize> {
-    digests.iter().position(|candidate| candidate == digest)
+struct Outputs {
+    files: Vec<(String, api::Digest)>,
+    one_action: bool,
+}
+
+impl Outputs {
+    fn index(&self, digest: &api::Digest) -> Option<usize> {
+        self.files
+            .iter()
+            .position(|(_, candidate)| candidate == digest)
+    }
+
+    fn hit(&self, result: api::ActionResult, observed: &Mutex<Observed>) {
+        let count = if self.one_action { self.files.len() } else { 1 };
+        if result.exit_code != 0 || result.output_files.len() != count {
+            return;
+        }
+        let mut exact = BTreeSet::new();
+        for file in result.output_files {
+            let Some(index) = file.digest.as_ref().and_then(|digest| self.index(digest)) else {
+                return;
+            };
+            if !file.contents.is_empty()
+                || file.path.rsplit('/').next() != Some(self.files[index].0.as_str())
+                || !exact.insert(index)
+            {
+                return;
+            }
+        }
+        observed.lock().unwrap().hits.extend(exact);
+    }
 }
 
 fn observe_request(
     path: &str,
     bytes: &[u8],
-    digests: &[api::Digest; COUNT],
+    outputs: &Outputs,
     state: &Mutex<Observed>,
+    released_at_start: bool,
 ) -> Option<()> {
     let mut observed = state.lock().unwrap();
     match path {
         STREAM => {
             let request = decode::<ReadRequest>(bytes)?;
-            for (index, digest) in digests.iter().enumerate() {
+            for (index, (_, digest)) in outputs.files.iter().enumerate() {
                 let resource = format!("blobs/{}/{}", digest.hash, digest.size_bytes);
                 if request.resource_name == resource {
                     let full = request.read_offset == 0
                         && (request.read_limit == 0 || request.read_limit >= digest.size_bytes);
-                    record_read(&mut observed, index, full);
+                    record_read(&mut observed, index, full, released_at_start);
                     break;
                 }
             }
@@ -132,8 +163,8 @@ fn observe_request(
         BATCH => {
             let request = decode::<api::BatchReadBlobsRequest>(bytes)?;
             for digest in &request.digests {
-                if let Some(index) = output_index(digests, digest) {
-                    record_read(&mut observed, index, true);
+                if let Some(index) = outputs.index(digest) {
+                    record_read(&mut observed, index, true, released_at_start);
                 }
             }
         }
@@ -142,8 +173,8 @@ fn observe_request(
     Some(())
 }
 
-fn record_read(observed: &mut Observed, index: usize, full: bool) {
-    if !observed.released {
+fn record_read(observed: &mut Observed, index: usize, full: bool, released_at_start: bool) {
+    if !released_at_start {
         observed.early = true;
     } else if full {
         observed.reads.insert(index);
@@ -153,11 +184,14 @@ fn record_read(observed: &mut Observed, index: usize, full: bool) {
 async fn forward(
     mut request: http::Request<Body>,
     upstream: Channel,
-    digests: &[api::Digest; COUNT],
+    outputs: &Outputs,
     observed: &Mutex<Observed>,
 ) -> Option<http::Response<Body>> {
     let action = request.uri().path() == ACTION;
     if matches!(request.uri().path(), STREAM | BATCH) {
+        // Capture the gate before awaiting the request body. Flow control may
+        // delay decoding until after the shell releases the blocked action.
+        let released_at_start = observed.lock().unwrap().released;
         let body = Limited::new(
             std::mem::replace(request.body_mut(), Body::empty()),
             RPC_LIMIT,
@@ -169,7 +203,13 @@ async fn forward(
             return None;
         }
         let bytes = body.to_bytes();
-        observe_request(request.uri().path(), &bytes, digests, observed)?;
+        observe_request(
+            request.uri().path(),
+            &bytes,
+            outputs,
+            observed,
+            released_at_start,
+        )?;
         *request.body_mut() = Body::new(Full::new(bytes));
     }
     let reply = upstream.oneshot(request).await.ok()?;
@@ -190,16 +230,7 @@ async fn forward(
             statuses.next().is_some_and(|value| value == "0") && statuses.next().is_none()
         })
     {
-        let result = decode::<api::ActionResult>(&bytes)?;
-        if result.exit_code == 0
-            && let [file] = result.output_files.as_slice()
-            && file.contents.is_empty()
-            && let Some(digest) = &file.digest
-            && let Some(index) = output_index(digests, digest)
-            && file.path.rsplit('/').next() == Some(output_name(index).as_str())
-        {
-            observed.lock().unwrap().hits.insert(index);
-        }
+        outputs.hit(decode::<api::ActionResult>(&bytes)?, observed);
     }
     let body = tokio_stream::iter(
         std::iter::once(Ok::<_, Infallible>(Frame::data(bytes)))
@@ -212,7 +243,7 @@ async fn forward(
 }
 
 impl Relay {
-    async fn start(upstream: SocketAddrV4, digests: [api::Digest; COUNT]) -> Result<Self> {
+    async fn start(upstream: SocketAddrV4, outputs: Outputs, timeout: Duration) -> Result<Self> {
         let upstream = connect(upstream).await?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let std::net::SocketAddr::V4(addr) = listener.local_addr()? else {
@@ -220,12 +251,13 @@ impl Relay {
         };
         let observed = Arc::new(Mutex::new(Observed::default()));
         let state = observed.clone();
-        let digests = Arc::new(digests);
+        let expected = outputs.files.len();
+        let outputs = Arc::new(outputs);
         let service = service_fn(move |request| {
-            let (upstream, digests, state) = (upstream.clone(), digests.clone(), state.clone());
+            let (upstream, outputs, state) = (upstream.clone(), outputs.clone(), state.clone());
             async move {
                 let reply =
-                    tokio::time::timeout(CALL, forward(request, upstream, &digests, &state))
+                    tokio::time::timeout(timeout, forward(request, upstream, &outputs, &state))
                         .await
                         .ok()
                         .flatten()
@@ -245,12 +277,13 @@ impl Relay {
             task,
             addr,
             observed,
+            expected,
         })
     }
 
     fn validate(&self) -> Result<()> {
         let seen = self.observed.lock().unwrap();
-        if seen.early || seen.hits.len() != COUNT || seen.reads.len() != COUNT {
+        if seen.early || seen.hits.len() != self.expected || seen.reads.len() != self.expected {
             return Err(format!(
                 "deferred witness: {} verified action results, {} late digests, early read={}",
                 seen.hits.len(),
@@ -531,7 +564,15 @@ pub(super) async fn run(
         .await?
         .verify(&outputs, &[])
         .await?;
-    let relay = Relay::start(router, blobs.each_ref().map(|blob| blob.digest.clone())).await?;
+    let fixture_outputs = Outputs {
+        files: blobs
+            .iter()
+            .enumerate()
+            .map(|(i, blob)| (output_name(i), blob.digest.clone()))
+            .collect(),
+        one_action: false,
+    };
+    let relay = Relay::start(router, fixture_outputs, CALL).await?;
 
     let hold = lab.scratch.join("gate/hold");
     let entered = lab.scratch.join("gate/entered");
@@ -607,4 +648,144 @@ pub(super) async fn run(
     }
     println!("verified {COUNT} Bazel cache hits and deferred downloads across owner shutdown");
     Ok(())
+}
+
+/// The large-team shell owns startup, shutdown and Bazel. This reuses the
+/// local fixture's relay and independently observes the held build.
+#[tokio::test]
+#[ignore = "run through test/try-forge/large-team/run.sh --deferred"]
+async fn large_team_relay() -> Result<()> {
+    let gate = PathBuf::from(env::var_os("FORGE_DEFERRED_GATE").ok_or("missing deferred gate")?);
+    if !gate.is_absolute() || !fs::symlink_metadata(&gate)?.is_dir() {
+        return Err("expected a private absolute deferred gate directory".into());
+    }
+    let port: u16 = env::var("FORGE_DEFERRED_ROUTER")?.parse()?;
+    if port == 0 {
+        return Err("expected a loopback router port".into());
+    }
+    let outputs = Outputs {
+        one_action: true,
+        files: [
+            (
+                "artifact.bin",
+                "bbb10cc5eeae8eb20b4cf6474af9a94c4c1304b87d17eb23a611960db85df43c",
+                134_217_728,
+            ),
+            (
+                "companion.txt",
+                "3b37dfc249b1f6a13a981414097b13e374ab17df591eecb8f0b71d595e3dcfa5",
+                31,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, hash, size_bytes)| {
+            (
+                name.into(),
+                api::Digest {
+                    hash: hash.into(),
+                    size_bytes,
+                },
+            )
+        })
+        .collect(),
+    };
+    let relay = Relay::start(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        outputs,
+        Duration::from_secs(30),
+    )
+    .await?;
+    publish_marker(&gate, "port", &format!("{}\n", relay.addr.port()))?;
+    tokio::time::timeout(Duration::from_secs(270), async {
+        let mut hit = false;
+        let mut released = false;
+        loop {
+            {
+                let mut seen = relay.observed.lock().unwrap();
+                if seen.early {
+                    return Err("Bazel requested an output before the owner was stopped".into());
+                }
+                if !hit && seen.hits.len() == relay.expected {
+                    publish_marker(&gate, "hit", "verified action hit\n")?;
+                    hit = true;
+                }
+                if !released && gate.join("owner-stopped").is_file() {
+                    if !hit || !gate.join("entered").is_file() {
+                        return Err("owner stopped before the deferred hit and local gate".into());
+                    }
+                    seen.released = true;
+                    publish_marker(&gate, "released", "reads admitted after owner stop\n")?;
+                    released = true;
+                }
+            }
+            if gate.join("finished").is_file() {
+                if !released {
+                    return Err("deferred build finished before release".into());
+                }
+                return relay.validate();
+            }
+            if relay.task.is_finished() {
+                return Err("deferred relay exited unexpectedly".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    println!("\nVerified both deferred CAS read requests after owner shutdown.");
+    Ok(())
+}
+
+fn publish_marker(gate: &Path, name: &str, value: &str) -> io::Result<()> {
+    let temporary = gate.join(format!("{name}.tmp"));
+    fs::write(&temporary, value)?;
+    fs::rename(temporary, gate.join(name))
+}
+
+#[test]
+fn one_action_requires_both_exact_outputs_and_early_reads_are_sticky() {
+    let files = [
+        ("first", b"fixture".as_slice()),
+        ("second", b"sidecar".as_slice()),
+    ];
+    let outputs = Outputs {
+        files: files
+            .iter()
+            .map(|&(name, bytes)| (name.into(), rpc::Blob::new(bytes.to_vec()).digest))
+            .collect(),
+        one_action: true,
+    };
+    let result = api::ActionResult {
+        output_files: outputs
+            .files
+            .iter()
+            .map(|(name, digest)| api::OutputFile {
+                path: format!("bazel-out/bin/{name}"),
+                digest: Some(digest.clone()),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let seen = Mutex::new(Observed::default());
+    let mut missing = result.clone();
+    missing.output_files.pop();
+    outputs.hit(missing, &seen);
+    let mut wrong = result.clone();
+    wrong.output_files[1].digest.as_mut().unwrap().size_bytes += 1;
+    outputs.hit(wrong, &seen);
+    assert!(seen.lock().unwrap().hits.is_empty());
+
+    outputs.hit(result, &seen);
+    let mut observed = seen.lock().unwrap();
+    assert_eq!(observed.hits, BTreeSet::from([0, 1]));
+    let early_request = observed.released;
+    observed.released = true;
+    record_read(&mut observed, 0, true, early_request);
+    assert!(observed.reads.is_empty());
+    record_read(&mut observed, 0, false, true);
+    assert!(observed.reads.is_empty());
+    record_read(&mut observed, 0, true, true);
+    record_read(&mut observed, 1, true, true);
+    assert!(observed.early);
+    assert_eq!(observed.reads, BTreeSet::from([0, 1]));
 }

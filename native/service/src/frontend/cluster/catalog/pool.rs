@@ -1,5 +1,6 @@
 //! Two local catalog routers accepting directly from one inherited listener.
 mod process;
+mod scratch;
 
 use super::{Config, Policy, Role, bootstrap, policy, serve_config};
 use crate::local_cluster::{Nonblocking, Signals};
@@ -9,6 +10,7 @@ use rustix::{
     io::{FdFlags, fcntl_setfd},
     process::{Pid, Signal, getppid, set_parent_process_death_signal},
 };
+use scratch::Scratch;
 use sha2::{Digest, Sha256};
 use std::{
     error::Error,
@@ -30,11 +32,13 @@ const POLL: Duration = Duration::from_millis(25);
 const STABLE: Duration = Duration::from_secs(30);
 const DRAIN: Duration = Duration::from_secs(32);
 const REAP: Duration = Duration::from_secs(2);
+const SPOOL_SETTING: &str = "FORGE_CLUSTER_SPOOL_DIR";
 const BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
 
 struct Settings {
     env: Vec<(OsString, OsString)>,
     inventory: bool,
+    scratch: Option<PathBuf>,
 }
 
 impl Settings {
@@ -42,6 +46,7 @@ impl Settings {
         let mut settings = Self {
             env: Vec::new(),
             inventory: false,
+            scratch: None,
         };
         let mut two_copy = false;
         for (key, value) in vars {
@@ -49,6 +54,14 @@ impl Settings {
                 continue;
             }
             match key.to_str() {
+                Some(SPOOL_SETTING) => {
+                    if !Path::new(&value).is_absolute() || settings.scratch.is_some() {
+                        return Err("quorum-pool requires one absolute scratch directory".into());
+                    }
+                    settings.scratch = Some(PathBuf::from(value));
+                    // The supervisor gives each child just its assigned subdirectory.
+                    continue;
+                }
                 Some("FORGE_MIRROR_ACKS") if value == "2" => two_copy = true,
                 Some("FORGE_MIRROR_ACKS") => {
                     return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
@@ -78,6 +91,24 @@ impl Settings {
             return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
         }
         Ok(settings)
+    }
+
+    fn scratch_path(&self, large: bool) -> Result<Option<&Path>> {
+        match (large, self.scratch.as_deref()) {
+            (false, None) => Ok(None),
+            (false, Some(_)) => Err("standard quorum-pool cannot use a scratch directory".into()),
+            (true, None) => Err("large quorum-pool requires FORGE_CLUSTER_SPOOL_DIR".into()),
+            (true, Some(path)) => {
+                if self
+                    .env
+                    .iter()
+                    .any(|(key, value)| key == "FORGE_LOCAL_VERIFY" && value == "1")
+                {
+                    return Err("large quorum-pool does not support FORGE_LOCAL_VERIFY=1".into());
+                }
+                Ok(Some(path))
+            }
+        }
     }
 }
 
@@ -110,6 +141,7 @@ struct Launch {
     inode: u64,
     listener: TcpListener,
     settings: Settings,
+    scratch: Option<Scratch>,
 }
 
 pub(crate) async fn run(file: &str, port: &str) -> Result<()> {
@@ -124,7 +156,11 @@ pub(crate) async fn run(file: &str, port: &str) -> Result<()> {
     if file.to_str().is_none() {
         return Err("quorum-pool bootstrap path must be UTF-8".into());
     }
-    let (_, pin, _) = config(&file, addr)?;
+    let (config, pin, _) = config(&file, addr)?;
+    let scratch = settings
+        .scratch_path(config.members.large)?
+        .map(|path| Scratch::open(path, &file))
+        .transpose()?;
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let launch = Launch {
@@ -135,6 +171,7 @@ pub(crate) async fn run(file: &str, port: &str) -> Result<()> {
         inode: fstat(&listener)?.st_ino,
         listener,
         settings,
+        scratch,
     };
     let mut pool = Pool::default();
     let outcome = tokio::select! {
@@ -143,8 +180,13 @@ pub(crate) async fn run(file: &str, port: &str) -> Result<()> {
         result = pool.serve(&launch) => result,
     };
     // Only the workers can still hold the listener during graceful drain.
-    drop(launch);
+    let Launch {
+        listener, scratch, ..
+    } = launch;
+    drop(listener);
     let stopped = pool.stop().await;
+    // Hold the parent flock and slot inode pins until worker cleanup finishes.
+    drop(scratch);
     match (outcome, stopped) {
         (Err(error), Err(cleanup)) => Err(format!("{error}; worker cleanup: {cleanup}").into()),
         (outcome, stopped) => outcome.and(stopped),
@@ -179,20 +221,29 @@ pub(crate) async fn worker(
         return Err("quorum-pool supervisor disappeared".into());
     }
     let shutdown = crate::shutdown::Shutdown::install()?;
-    Settings::parse(std::env::vars_os())?;
+    let settings = Settings::parse(std::env::vars_os())?;
     let addr = address(port)?;
     let stdin = io::stdin();
     fcntl_setfd(&stdin, FdFlags::CLOEXEC)?;
     let listener = inherited(&stdin, addr, inode.parse()?)?;
     let (config, observed, policy) = config(Path::new(file), addr)?;
-    if observed != pin {
+    let (bootstrap_pin, scratch_pin) = pin
+        .split_once(':')
+        .map_or((pin, None), |(base, scratch)| (base, Some(scratch)));
+    if observed != bootstrap_pin {
         return Err("quorum-pool immutable bootstrap changed".into());
     }
+    let spool = match (settings.scratch_path(config.members.large)?, scratch_pin) {
+        (Some(path), Some(pin)) => Some(scratch::worker_lease(path, pin)?),
+        (None, None) => None,
+        _ => return Err("quorum-pool worker scratch identity does not match its profile".into()),
+    };
     serve_config(
         config,
         policy,
         shutdown,
         tokio::net::TcpListener::from_std(listener)?,
+        spool,
     )
     .await
 }

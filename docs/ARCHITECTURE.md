@@ -114,8 +114,9 @@ cover the network tradeoff on one host.
 For large artifacts a [dedicated Linux owner](decisions/0017-large-owner.md)
 can stage uploads to a private scratch file, verify content before publication
 and stream reads with a bounded chunk window. Its distinct index supports
-direct service or enrollment in a [loopback large-object cluster](LARGE_CLUSTER.md).
-Single-owner proxies and ordinary clusters use the standard 16 MiB limit.
+direct service, a [local large cluster](LARGE_CLUSTER.md), or a fresh
+[fixed-roster shared catalog](LARGE_TEAM.md). Single-owner proxies and
+standard clusters use the 16 MiB limit.
 
 The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback, either directly or through a stateless frontend connected to one local storage owner. Both roles use the same binary. The frontend opens no store. [Separate upload limits](decisions/0006-frontend-storage.md#loopback-prototype) keep rejected HTTP/2 request bodies from retaining buffered blobs and read capacity. It sends presence checks to the owner and can [share overlapping singleton reads](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) before dispatch. The optional HTTP dashboard exposes metadata and aggregate counters, including [upload queue and storage timing](decisions/0004-rust-reapi.md#upload-queue-timing). With owner retention enabled, [replacement counters](decisions/0005-offline-eviction.md#measuring-replacement-under-load) report item outcomes and queue work without acquiring the storage lock. The retaining owner [limits upload grouping](decisions/0005-offline-eviction.md#concurrent-upload-pressure) from the first flush using segment length and committed action bytes. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates. The [role decision](decisions/0006-frontend-storage.md) describes how combined and split deployments will share one product.
 
@@ -295,11 +296,25 @@ the digest and size. Tree descriptors still cross the network for decoding.
 This saves transfer and a second hash at the router. It retains the cost
 of a full read at the owner and requires a separate read for a download.
 
-A result can reference 192 MiB
-of distinct dependencies with a 64 MiB sublimit for distinct log blobs.
-Batch calls retain the 3 MiB aggregate limit. Direct owners and standard
-authorities keep the original 64 MiB dependency budget. Edges and
-shared-catalog routing remain outside the large profile.
+A result can reference 192 MiB of distinct dependencies with a 64 MiB
+sublimit for distinct log blobs. Batch calls retain the 3 MiB aggregate
+limit. Direct owners and standard authorities keep the 64 MiB dependency
+budget. Edges remain unsupported for large objects.
+
+The [fixed-roster large catalog](LARGE_TEAM.md) uses three voters, one or
+two dedicated owner triples and two acknowledgements. Each router has its
+own two-file scratch allowance of 256 MiB. A pool leases separate
+directories for its two workers. A degraded CAS acknowledgement commits
+its receipt and repair ticket together. Repair retires the ticket only
+after verifying all three pinned copies. Action publication still checks
+all three copies of every dependency, and lookup streams verification.
+The immutable roster is initialized with `quorum-init-large`; it is separate
+from the local large authority and does not use that authority's membership
+or replacement operations. A Debian ARM64/ext4 Bazel trial verified four
+remote hits for a 128 MiB file and 31-byte companion across two routers,
+one stopped owner, and strict owner-store reopen with the original voters
+still running. The trial used one VM on one physical host. Online append,
+owner replacement and volume changes are not supported in this profile.
 
 With [two acknowledgements](LARGE_REPAIR.md) the local authority can
 accept a write after a locally observed owner disconnect. It durably records

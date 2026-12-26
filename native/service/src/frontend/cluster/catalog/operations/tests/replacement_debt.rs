@@ -340,3 +340,103 @@ async fn turnover_carries_existing_debt_but_still_requires_its_exact_receipt() {
     assert_eq!(c.repair_snapshot().await.unwrap().1, 0);
     fixture.ledger().assert_accounting([1, 0, 0]);
 }
+
+#[tokio::test]
+async fn revision_fenced_admission_refuses_a_restored_roster_at_a_new_revision() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let catalog = &fixture.catalog;
+    let active = catalog.snapshot(&[]).await.unwrap().epoch;
+    let append = active
+        .routes
+        .begin(&catalog.base, [4, 5, 6], ADDED, 1)
+        .unwrap();
+    let pending = catalog.advance(&active, &append, None).await.unwrap();
+    let restored = catalog
+        .advance(&pending, &append.abort().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(restored.routes.current.ids, active.routes.current.ids);
+    assert_eq!(restored.routes.serial(), active.routes.serial());
+    assert!(restored.revision > active.revision);
+
+    let roster = roster(&BASE);
+    let before = mutations(&fixture);
+    for items in [&[FIRST][..], &[]] {
+        let failure = catalog
+            .enqueue_repairs_from_at(&roster, 0, active.revision, items)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), Code::Aborted);
+        assert_eq!(
+            failure.message(),
+            "degraded publication lost CONFIG revision"
+        );
+    }
+    assert_eq!(mutations(&fixture), before);
+    assert!(!fixture.ledger().rows.contains_key(&object(FIRST)));
+    assert!(
+        !fixture
+            .ledger()
+            .rows
+            .contains_key(&record::ticket(FIRST.0, FIRST.1))
+    );
+
+    catalog
+        .enqueue_repairs_from_at(&roster, 0, restored.revision, &[FIRST])
+        .await
+        .unwrap();
+    let page = catalog.repair_work(None).await.unwrap().unwrap();
+    assert_eq!(page.revision, restored.revision);
+    assert_eq!(page.tickets.len(), 1);
+    assert!(page.tickets.contains_key(&FIRST));
+}
+
+#[tokio::test]
+async fn revision_fenced_admission_retries_accounting_conflicts_only_on_the_admitted_route() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let catalog = &fixture.catalog;
+    let active = catalog.snapshot(&[]).await.unwrap().epoch;
+    let roster = roster(&BASE);
+    let append = active
+        .routes
+        .begin(&catalog.base, [4, 5, 6], ADDED, 1)
+        .unwrap();
+
+    fixture.fault(Fault::Concurrent(vec![put(
+        CONFIG,
+        append.encode(&catalog.base).unwrap(),
+    )]));
+    let before = mutations(&fixture);
+    let failure = catalog
+        .enqueue_repairs_from_at(&roster, 0, active.revision, &[FIRST])
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Code::Aborted);
+    assert_eq!(
+        failure.message(),
+        "degraded publication lost CONFIG revision"
+    );
+    assert_eq!(mutations(&fixture), (before.0 + 1, before.1));
+    assert!(!fixture.ledger().rows.contains_key(&object(FIRST)));
+
+    let pending = catalog.snapshot(&[]).await.unwrap().epoch;
+    let restored = catalog
+        .advance(&pending, &append.abort().unwrap(), None)
+        .await
+        .unwrap();
+    let usage = fixture.ledger().rows[USAGE_KEY].value.clone();
+    fixture.fault(Fault::Concurrent(vec![put(USAGE_KEY, usage)]));
+    let before = mutations(&fixture);
+    catalog
+        .enqueue_repairs_from_at(&roster, 0, restored.revision, &[FIRST])
+        .await
+        .unwrap();
+    assert_eq!(mutations(&fixture), (before.0 + 2, before.1 + 1));
+    let ledger = fixture.ledger();
+    assert_eq!(ledger.rows[CONFIG].revision, restored.revision);
+    assert_eq!(
+        ledger.rows[&object(FIRST)].revision,
+        ledger.rows[&record::ticket(FIRST.0, FIRST.1)].revision
+    );
+    ledger.assert_accounting([1, 0, 0]);
+}

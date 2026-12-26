@@ -7,7 +7,8 @@ use super::{
     record::{self, Key},
     wire::Entry,
 };
-use forge_service::store::OBJECT_LIMIT;
+use crate::actions::{OutputProfile, stored_dependencies_with_profile};
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, digest::Output};
 use std::{
@@ -56,11 +57,18 @@ impl Kind {
         }
     }
 
-    fn valid_size(self, size: u64) -> bool {
+    fn valid_size(self, size: u64, profile: OutputProfile) -> bool {
         match self {
-            Self::Receipts => (1..=OBJECT_LIMIT as u64).contains(&size),
+            Self::Receipts => (1..=object_limit(profile)).contains(&size),
             Self::Actions => i64::try_from(size).is_ok(),
         }
+    }
+}
+
+fn object_limit(profile: OutputProfile) -> u64 {
+    match profile {
+        OutputProfile::Standard => OBJECT_LIMIT as u64,
+        OutputProfile::Large => LARGE_OBJECT_LIMIT as u64,
     }
 }
 
@@ -96,13 +104,20 @@ async fn observe(
     limit: usize,
     continuation: Option<Cursor>,
 ) -> Result<String> {
-    let catalog = growth::open(file, Role::Operator).await?;
+    let catalog = growth::open(file, Role::Inspect).await?;
     let snapshot = catalog.snapshot(&[]).await?;
     let epoch = &snapshot.epoch;
+    let profile = catalog.action_profile();
     let collection = kind.collection();
     let offset = match continuation {
         Some(cursor) => {
             cursor.check(catalog.fingerprint, epoch.revision, snapshot.cut)?;
+            if cursor
+                .after
+                .is_some_and(|(_, size)| !kind.valid_size(size, profile))
+            {
+                return Err(cursor::invalid());
+            }
             cursor
         }
         None => Cursor {
@@ -144,7 +159,8 @@ async fn observe(
         }
         remaining -= rows.len() as u64;
         for row in rows {
-            let (key, size, summary) = summarize(kind, &row, epoch.origin, &catalog.fingerprint)?;
+            let (key, size, summary) =
+                summarize(kind, &row, epoch.origin, &catalog.fingerprint, profile)?;
             last = Some((key, size));
             action_value_bytes += row.value.len();
             after = Some(row.key);
@@ -208,6 +224,7 @@ async fn visit_actions(
     scan_actions(
         snapshot.usage,
         snapshot.epoch.origin,
+        catalog.action_profile(),
         async |bucket, cursor| {
             catalog
                 .client
@@ -227,6 +244,7 @@ async fn visit_actions(
 async fn scan_actions(
     usage: record::Usage,
     origin: i64,
+    profile: OutputProfile,
     mut page: impl AsyncFnMut(
         ActionBucket,
         Option<&[u8]>,
@@ -249,8 +267,8 @@ async fn scan_actions(
                 return Err(action_count_mismatch().into());
             }
             for row in rows {
-                row_identity(Kind::Actions, &row, origin)?;
-                let action = action_row(&row)?;
+                row_identity(Kind::Actions, &row, origin, profile)?;
+                let action = action_row(&row, profile)?;
                 bytes_left = bytes_left
                     .checked_sub(action.charged_bytes as u64)
                     .ok_or_else(action_bytes_mismatch)?;
@@ -300,11 +318,16 @@ fn damaged() -> Status {
     Status::data_loss("invalid inventory row")
 }
 
-fn row_identity(kind: Kind, row: &Entry, origin: i64) -> std::result::Result<(Key, u64), Status> {
+fn row_identity(
+    kind: Kind,
+    row: &Entry,
+    origin: i64,
+    profile: OutputProfile,
+) -> std::result::Result<(Key, u64), Status> {
     let (prefix, _) = kind.collection().bounds();
     let (key, size) = decode_pair(&row.key, prefix)?;
     if row.created <= origin
-        || !kind.valid_size(size)
+        || !kind.valid_size(size, profile)
         || row.version - 1 > row.revision - row.created
     {
         return Err(damaged());
@@ -325,12 +348,12 @@ struct ActionRow {
     dependencies: Vec<crate::action_record::Edge>,
 }
 
-fn action_row(row: &Entry) -> Result<ActionRow> {
+fn action_row(row: &Entry, profile: OutputProfile) -> Result<ActionRow> {
     let payload = record::open_action(&row.key, &row.value)?;
     let (result, _) = crate::action_record::split(payload)?;
-    let dependencies = crate::actions::stored_dependencies(payload)?;
+    let dependencies = stored_dependencies_with_profile(payload, profile)?;
     for &(key, size) in &dependencies {
-        if size > OBJECT_LIMIT as u64 || size == 0 && key != <Key>::from(Sha256::digest([])) {
+        if size > object_limit(profile) || size == 0 && key != <Key>::from(Sha256::digest([])) {
             return Err(damaged().into());
         }
     }
@@ -341,8 +364,14 @@ fn action_row(row: &Entry) -> Result<ActionRow> {
     })
 }
 
-fn summarize(kind: Kind, row: &Entry, origin: i64, fingerprint: &Key) -> Result<(Key, u64, Value)> {
-    let (key, size) = row_identity(kind, row, origin)?;
+fn summarize(
+    kind: Kind,
+    row: &Entry,
+    origin: i64,
+    fingerprint: &Key,
+    profile: OutputProfile,
+) -> Result<(Key, u64, Value)> {
+    let (key, size) = row_identity(kind, row, origin, profile)?;
     let mut summary = json!({
         "sha256": format!("{:x}", Output::<Sha256>::from(key)),
         "size": size.to_string(),
@@ -351,7 +380,7 @@ fn summarize(kind: Kind, row: &Entry, origin: i64, fingerprint: &Key) -> Result<
     match kind {
         Kind::Receipts => authenticate_receipt(row, fingerprint)?,
         Kind::Actions => {
-            let mut action = action_row(row)?;
+            let mut action = action_row(row, profile)?;
             action.dependencies.sort_unstable();
             let mut hash = Sha256::new().chain_update(b"forge-quorum-inventory-closure-v1\0");
             let mut bytes = 0_u64;

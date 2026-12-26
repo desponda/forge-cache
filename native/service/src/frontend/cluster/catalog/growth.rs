@@ -255,6 +255,11 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
 pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
     let policy = super::policy(role)?;
     let base = bootstrap(Path::new(file), &policy)?;
+    if base.members.large && role != Role::Inspect {
+        return Err(
+            "large catalogs currently require a fixed owner roster and immutable receipts".into(),
+        );
+    }
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(base.endpoints, &base.groups)?;
     let mut catalog = Catalog::new(&base)?;
@@ -264,7 +269,7 @@ pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
 }
 
 pub(crate) async fn status(file: &str) -> Result<()> {
-    let catalog = open(file, Role::Operator).await?;
+    let catalog = open(file, Role::Inspect).await?;
     let (snapshot, pending_repairs) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
     let worker = catalog.worker_revision(epoch).await?;
@@ -296,7 +301,7 @@ pub(crate) async fn status(file: &str) -> Result<()> {
 /// Never label a set of probe results with a different placement. Ordinary
 /// publications move the catalog revision, so fence the CONFIG key itself.
 async fn observe(file: &str) -> Result<(bool, serde_json::Value)> {
-    let catalog = open(file, Role::Operator).await?;
+    let catalog = open(file, Role::Inspect).await?;
     let start = catalog.snapshot(&[]).await?;
     let epoch = &start.epoch;
     let routes = &epoch.routes;

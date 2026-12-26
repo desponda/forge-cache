@@ -1,7 +1,7 @@
 //! Fixed three-voter etcd client. A linearizable read may try
 //! another voter. A sent mutation is never reissued on transport failure.
 use super::wire::*;
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use prost::Message;
 use std::{
     mem::size_of,
@@ -298,6 +298,26 @@ impl Client {
         &self,
         request: Txn,
     ) -> Result<(i64, Option<Vec<Option<Entry>>>), Status> {
+        self.transact_for_repair_profile(request, false).await
+    }
+
+    // Only the repair retirement path can authorize a large ticket delete.
+    // The caller takes the flag from the authenticated catalog bootstrap.
+    pub(super) async fn retire_tickets(
+        &self,
+        request: Txn,
+        large: bool,
+    ) -> Result<Option<Vec<Option<Entry>>>, Status> {
+        self.transact_for_repair_profile(request, large)
+            .await
+            .map(|(_, rows)| rows)
+    }
+
+    async fn transact_for_repair_profile(
+        &self,
+        request: Txn,
+        large: bool,
+    ) -> Result<(i64, Option<Vec<Option<Entry>>>), Status> {
         if !request.failure.is_empty()
             || request.ops.is_empty()
             || request.ops.len() > LIMIT + 2
@@ -307,7 +327,7 @@ impl Client {
                     !get.end.is_empty() || get.limit != 0 || get.order != 0 || get.revision != 0
                 }
                 Some(RequestOp::Delete(delete)) => {
-                    !valid_debt_key(&delete.key)
+                    !valid_debt_key(&delete.key, large)
                         || !request
                             .conditions
                             .iter()
@@ -542,11 +562,20 @@ impl Client {
     }
 }
 
-fn valid_debt_key(key: &[u8]) -> bool {
+pub(super) fn valid_debt_size(size: u64, large: bool) -> bool {
+    let limit = if large {
+        LARGE_OBJECT_LIMIT
+    } else {
+        OBJECT_LIMIT
+    };
+    (1..=limit as u64).contains(&size)
+}
+
+fn valid_debt_key(key: &[u8], large: bool) -> bool {
     key.strip_prefix(DEBT_PREFIX)
         .and_then(|suffix| suffix.get(32..))
         .and_then(|size| <[u8; 8]>::try_from(size).ok())
-        .is_some_and(|size| (1..=OBJECT_LIMIT as u64).contains(&u64::from_be_bytes(size)))
+        .is_some_and(|size| valid_debt_size(u64::from_be_bytes(size), large))
 }
 
 fn checked_header(cluster: u64, member: u64, header: Option<Header>) -> Result<Header, Status> {
@@ -619,3 +648,7 @@ fn validate_rows(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "client/large_debt_tests.rs"]
+mod large_debt_tests;

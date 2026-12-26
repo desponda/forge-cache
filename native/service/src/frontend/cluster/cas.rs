@@ -401,7 +401,10 @@ impl Cluster {
             LookupDispatch::Reserved(slots) => self.parallel_group(group, slots, call).await?,
             LookupDispatch::Serial => self.serial_lookup(group, kind, call).await?,
         };
-        let require_repair = checked_reply && self.tolerate_one;
+        // A shared receipt is already the durable publication gate, even
+        // after all three copies were verified and its ticket was retired.
+        // The catalog path unions unpublished keys with these owner misses.
+        let require_repair = checked_reply && self.tolerate_one && self.catalog().is_none();
         let ledger = (require_repair && replies.iter().any(Option::is_none))
             .then(|| self.local_actions().cloned())
             .transpose()?;

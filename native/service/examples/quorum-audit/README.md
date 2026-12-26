@@ -22,3 +22,30 @@ overwrites. The audit reports its winning router by round and reconciles
 usage with the byte lengths of the selected results.
 
 The executable consumes at most 128 KiB of JSON and a 4 KiB configuration file. It waits for stdin EOF and makes no requests or writes. Use the command deadline on the producer and require both processes to exit successfully. Its result describes a single catalog revision. The drill's separate replica and REAPI probes check stored payloads and availability.
+
+
+## Shared large-cache fixture
+
+Use the same example build for the
+[shared large-cache Bazel trial](../../../../test/try-forge/large-team/README.md).
+The verifier reads up to 32 KiB per regular report and rejects duplicate
+JSON fields or extra documents.
+
+```sh
+quorum-audit large-health REPORT
+quorum-audit large-action empty|seeded STATUS RECEIPTS ACTIONS
+```
+
+The health report must confirm the ordered pinned owner probes on ports
+19101–19103. The action audit requires zero repairs, one unchanged
+placement, and both complete inventories at one cut. Seeded evidence
+binds the fixed 128 MiB file and 31-byte companion to one action closure
+with an optional implicit empty log. Bazel may publish small auxiliary
+Action and Command records. A receipt matching the exact action key
+permits at most one additional small receipt. The reported rows retain
+both auxiliary keys for comparison after strict reopen. These reports
+do not expose a link from the Action to the Command, so the audit cannot
+independently identify the Command.
+
+`cargo test --offline --locked --manifest-path native/service/Cargo.toml --example quorum-audit large::tests`
+runs the offline evidence controls.
