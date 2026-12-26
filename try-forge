@@ -1,0 +1,104 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: ./try-forge [--help]
+
+Run the live-recovery Bazel trial on Linux with three Bazel jobs.
+Requires Cargo, rustc, and an installed standalone Bazel 7.6.1 binary.
+Set BAZEL to a binary path or command name to override bazel on PATH.
+Set CARGO_NET_OFFLINE=true to use cached Rust dependencies.
+CARGO_TARGET_DIR defaults to native/service/target in the checkout.
+A relative CARGO_TARGET_DIR is resolved from the calling directory.
+Set TMPDIR to an existing writable directory for trial scratch space.
+The Rust runner uses private scratch stores and a clean Bazel environment.
+EOF
+}
+
+fail() {
+    printf 'try-forge: %s\n' "$1" >&2
+    exit 1
+}
+
+case "$#:${1-}" in
+    0:) ;;
+    1:-h|1:--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+[ "$(uname -s)" = Linux ] || fail 'this trial requires Linux'
+unset CDPATH
+caller=$(pwd -P)
+scratch=${TMPDIR:-/tmp}
+case $scratch in
+    /*) ;;
+    *) scratch=$caller/$scratch ;;
+esac
+if [ ! -d "$scratch" ] || [ ! -w "$scratch" ] || [ ! -x "$scratch" ]; then
+    fail "TMPDIR must be an existing writable directory: $scratch"
+fi
+export TMPDIR=$scratch
+launcher=$(realpath -- "$0") || fail 'cannot locate the launcher'
+checkout=${launcher%/*}
+manifest=$checkout/native/service/Cargo.toml
+[ -f "$manifest" ] && [ -f "${manifest%/*}/Cargo.lock" ] || fail 'cannot find the service manifest and lockfile'
+
+find_executable() {
+    case $1 in
+        */*) executable=$1 ;;
+        *) executable=$(command -v "$1") || return 1 ;;
+    esac
+    case $executable in
+        /*) ;;
+        *) executable=$caller/$executable ;;
+    esac
+    [ -f "$executable" ] && [ -x "$executable" ] || return 1
+    printf '%s\n' "$executable"
+}
+
+bazel_path=$(find_executable "${BAZEL:-bazel}") || fail 'set BAZEL to an installed standalone Bazel 7.6.1 binary'
+bazel=$(realpath -- "$bazel_path") || fail 'cannot resolve the Bazel binary'
+for name in "${bazel_path##*/}" "${bazel##*/}"; do
+    case $name in
+        bazelisk|bazelisk-*|bazelisk.exe) fail 'set BAZEL to the standalone binary instead of Bazelisk' ;;
+    esac
+done
+
+# Check the Linux executable header and the bundled server before running
+# anything. The Rust runner owns the bounded version check.
+magic=$(LC_ALL=C od -A n -t x1 -N 4 "$bazel") || fail 'cannot read the Bazel binary'
+magic=$(printf '%s' "$magic" | LC_ALL=C tr -d '[:space:]')
+if [ "$magic" != 7f454c46 ] || ! LC_ALL=C grep -aFq 'A-server.jar' "$bazel"; then
+    fail 'set BAZEL to the path of an installed standalone Linux Bazel binary'
+fi
+
+cargo=$(find_executable cargo) || fail 'cargo is required on PATH'
+rustc=$(find_executable rustc) || fail 'rustc is required on PATH'
+case ${CARGO_TARGET_DIR-} in
+    '') target_dir=$checkout/native/service/target ;;
+    /*) target_dir=$CARGO_TARGET_DIR ;;
+    *) target_dir=$caller/$CARGO_TARGET_DIR ;;
+esac
+
+toolchain=$(cd "$checkout" && "$rustc" -vV) || fail 'cannot inspect the Rust toolchain'
+host=$(printf '%s\n' "$toolchain" | sed -n 's/^host: //p')
+case $host in
+    ''|*[!A-Za-z0-9_-]*) fail 'cannot determine the Rust host target' ;;
+esac
+
+# An explicit host target prevents Cargo configuration from selecting a
+# cross-built executable or leaving a stale native binary at this path.
+(
+    cd "$checkout"
+    exec "$cargo" build --locked --release --bin forge-service --example bazel-evidence \
+        --jobs 1 --target "$host" --manifest-path "$manifest" --target-dir "$target_dir"
+)
+release=$target_dir/$host/release
+service=$release/forge-service
+runner=$release/examples/bazel-evidence
+[ -f "$service" ] && [ -x "$service" ] && [ -f "$runner" ] && [ -x "$runner" ] ||
+    fail 'Cargo did not produce both release executables'
+
+exec env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$scratch" \
+    "$runner" run "$service" "$bazel" --live-recovery --jobs=3

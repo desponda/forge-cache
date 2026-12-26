@@ -11,19 +11,40 @@ host. The [production gates](PRODUCTION.md) govern promotion. Local loopback,
 multiple guest kernels and independent hardware are three different levels
 of evidence. A passing trial qualifies only the configuration it ran.
 
-## Build order
+## Candidate and work in parallel
 
-Finish the first open row before promoting the next. Storage, client and
-verification work can proceed in parallel on separate branches. Merge
-evidence with each change and leave the next failing check here. A feature
-counts toward a profile only if it works with the other features in that
-profile.
+The target for a team is the [shared catalog](QUORUM.md). Start with
+three metadata voters, two router processes at one client address, one
+triple of standard owners, two acknowledgements with durable repair debt,
+and bounded RAM per router. Gate the first rehearsal on a trusted Linux
+host. Expand to a second triple with the client running. Repeat on separate
+hosts before making an availability claim. Prove the default three-copy
+policy separately.
+
+The [local authority](REPLACE_LIVE.md) is useful for trying the product.
+Its replacement procedure cannot change shared membership. In particular,
+a local replacement followed by a successful quorum restart in a different
+test does not prove the team can replace a lost drive.
+
+| Delivery | Acceptance check | Current obstacle |
+| --- | --- | --- |
+| Install and understand a build | Start from a clean checkout, run the trial, attach a project, and explain cold, warm and edited actions from real logs. | The launcher passed in a clean Linux guest. Repeat the persistent workspace walkthrough on the team profile. |
+| Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | The [endpoint drill](QUORUM_DRILL.md) switches a test relay. Establish the same behavior on the installed service. |
+| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | The shared catalog stops at 65,536 receipts or 16,384 actions and has no reclamation protocol. Free disk on an owner cannot raise those limits. |
+
+Each delivery has an implementation owner and a separate verifier. Bring
+the command, failure cases, documentation and reproducible evidence through
+review together. An open branch or a local experiment leaves the relevant
+exit check open. Record the tested configuration, including any feature
+that had to be disabled, when updating the table.
+
+## Release checks
 
 | Order | Outcome | Evidence required to close it | State |
 | --- | --- | --- | --- |
-| 1 | Replace a failed volume without stopping the router | Keep verified reads and writes moving during copy, reject incomplete action results, interrupt and resume or restore, drain the repair queue and reopen on the new volume. | [Local recovery](REPLACE_LIVE.md) in verification |
-| 2 | See it work in one command | Start an isolated Linux trial. Run Bazel cold and warm in separate output bases. Kill a storage process. Edit an input, verify hits and new outputs, replace with an empty volume, add a group live, then start cold from the surviving volumes. Verify materialized bytes and the directly assigned replicas. | In progress. [Growth](BAZEL_GROWTH.md) and [offline rebuild](BAZEL_REBUILD.md) run separately. |
-| 3 | Operate a real team cache | Explain hits and changed inputs from two local build logs. Follow an output to its copies. Show a bounded hot read avoiding storage. Check pressure, repair progress and limits in one place. Document recovery and an upgrade rehearsal from a clean installation. | [First build](FIRST_BUILD.md), [inventory](CLUSTER_DASHBOARD.md), [RAM](ROUTER_RAM.md) and [diagnosis](CACHE_DIAGNOSIS.md) still need a combined trial. |
+| 1 | Replace a failed volume without stopping the router | Keep verified reads and writes moving during copy, reject incomplete action results, interrupt and resume or restore, drain the repair queue and reopen on the new volume. | [Local recovery](REPLACE_LIVE.md) passed the single-host replacement and strict-reopen checks. Shared membership replacement remains open. |
+| 2 | See it work in one command | Start an isolated Linux trial. Verify Bazel hits and output bytes through owner loss, an edit, live replacement, expansion and strict reopen. Check the assigned copies directly. | [Run `./try-forge`](FIRST_BUILD.md#try-forge-cache). The [complete launcher passed](VERIFICATION.md#combined-bazel-recovery-trial) from clean source exports in one ARM64 Linux guest on ext4. |
+| 3 | Operate a real team cache | Explain hits and changed inputs from two local build logs. Follow an output to its copies. Show a bounded hot read avoiding storage. Check pressure, repair progress and limits in one place. Document recovery and an upgrade rehearsal from a clean installation. | [First build](FIRST_BUILD.md) includes [offline log diagnosis](CACHE_DIAGNOSIS.md#compare-two-builds-offline). A combined trial with [inventory](CLUSTER_DASHBOARD.md), [RAM](ROUTER_RAM.md), pressure and upgrade recovery remains open. |
 | 4 | Sustain cold writes and cheap warm reads | Run the paired workload below. Preserve every acknowledgement on strict reopen. Demonstrate bounded disk and memory under mixed fills, eviction and repair. Recover usable capacity with the router serving. | [Storage accounting](MEASURING_WRITES.md) and [retention](RETENTION_COST.md) cover individual configurations. Integrated cost and pressure are open. |
 | 5 | Survive losing a machine | Run at least two routers with a metadata quorum and three distinct storage hosts. Remove a host during writes. Verify acknowledged reads, forward progress on unaffected groups, explicit refusal where policy requires it, repair, replacement, online expansion and restore from backup. | [Guest trials](GUEST_DISKS.md) share one physical failure domain. Hardware qualification is open. |
 | 6 | Rehearse the candidate | Freeze one supported deployment matrix. Repeat install, rollback, backup, capacity expansion, host replacement and full restart on both supported Linux architectures. Reconcile every acknowledged item and publish workload, limits, failures and remaining risks. | Blocked on earlier rows, the remaining [production gates](PRODUCTION.md) and owner selection of license terms. |

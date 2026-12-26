@@ -49,6 +49,7 @@ service=native/service/target/debug/forge-service
 "$replay" run "$service" "$BAZEL" --rolling-restart
 "$replay" run "$service" "$BAZEL" --weighted-growth
 "$replay" run "$service" "$BAZEL" --live-growth
+"$replay" run "$service" "$BAZEL" --live-recovery
 "$replay" run "$service" "$BAZEL" --rebuild
 "$replay" run "$service" "$BAZEL" --jobs=1 --tree-outputs
 "$replay" run "$service" "$BAZEL" --tree-shards
@@ -64,6 +65,7 @@ Select at most one mode in addition to the optional jobs flag.
 | `--rolling-restart` | A two-ack router serves warm builds and an edit while one owner in each triple is stopped. The fixture reopens both owners on their original ports. |
 | `--weighted-growth` | Stops the original fleet to append a weight-two triple, then exercises moved outputs through an owner outage and repair. [Growth guide](GROWTH.md) |
 | `--live-growth` | Appends a triple while the original fleet stays up. A direct ByteStream canary checks a moved bundle on one router connection before and after activation and during a new-owner outage. The mode ends with a strict reopen. [Growth guide](GROWTH.md) |
+| `--live-recovery` | Edits an input during owner loss, replaces the volume, appends a triple and verifies copies and cache hits after strict reopen. [One-command launch and recorded results](../../../../docs/VERIFICATION.md#combined-bazel-recovery-trial) |
 | `--rebuild` | A strict cluster replaces a failed mirror. The fixture checks the old and new owner pins and materializes cached outputs with the replacement as the affected group's only live owner. [Rebuild guide](../../../../docs/BAZEL_REBUILD.md) |
 | `--tree-outputs` | One strict three-owner group serves a declared directory artifact and its downstream consumer. |
 | `--tree-shards` | The same replay uses two equal, strict three-owner groups. Offline checks verify the assigned copies and off-group absence before and after strict reopen. |

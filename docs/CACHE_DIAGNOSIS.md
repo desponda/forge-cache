@@ -1,15 +1,41 @@
 # Diagnose a remote cache build
 
-Start with the [first build](FIRST_BUILD.md) or keep the execution logs for
-two builds of the same target in separate, fresh Bazel output bases. Keep
-the inputs, flags and remote endpoint fixed. Keep logs, digests and action
-names private.
+## Compare two builds offline
 
-A remote hit has `cacheHit: true` and the runner `remote cache hit`. A local
-runner with `cacheHit: false` means the action ran locally. Confirm it was
-cacheable and uploaded on the first build. Check whether its inputs or
-execution settings changed. A successful build alone cannot tell you
-whether a remote lookup succeeded.
+Use Bazel 7 and two fresh output bases so Bazel's local incremental state
+does not skip the actions you want to compare. Use the same target, flags,
+inputs and remote endpoint for a warm-cache comparison. If investigating
+an edit, make only that edit between the builds. For a local cache, start
+with the [first build](FIRST_BUILD.md). Set `service` to the Forge binary,
+`target` to the Bazel label and `remote_cache` to your trusted cache URL.
+Compare the logs after both Bazel builds exit successfully.
+
+```sh
+umask 077
+logs=$(mktemp -d) || exit 1
+bazel --output_base="$logs/base-before" build "$target" \
+  --remote_cache="$remote_cache" \
+  --execution_log_json_file="$logs/before.json" &&
+bazel --output_base="$logs/base-after" build "$target" \
+  --remote_cache="$remote_cache" \
+  --execution_log_json_file="$logs/after.json" &&
+"$service" explain "$logs/before.json" "$logs/after.json"
+```
+
+The first lines count observed remote hits, disk hits, local executions,
+remote executions and unknown outcomes separately in each log. A hit
+requires a recognized cache-hit runner and `cacheHit: true`. For an
+execution runner, an omitted `cacheHit` uses Bazel's default `false`.
+Use the input changes near the top of the detail list to find source or
+generated paths that differ. Changes in command or environment are shown
+without values. Runner transitions appear beside the corresponding action
+and do not count as action changes. Repeated identities are ambiguous.
+
+The tool reads completed JSON execution logs locally, up to 32 MiB and
+32,768 spawn records per file. It reports only recorded actions and caps
+the detail list. Keep the logs and report private because target labels
+and paths can be sensitive. Diagnosing a remote lookup or upload failure
+requires separate Bazel or cache-service evidence.
 
 ## Follow one output through the cache
 

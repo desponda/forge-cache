@@ -33,6 +33,8 @@ mod process;
 #[cfg(target_os = "linux")]
 mod rebuild;
 #[cfg(target_os = "linux")]
+mod recovery;
+#[cfg(target_os = "linux")]
 mod replacement;
 #[cfg(target_os = "linux")]
 mod rolling;
@@ -57,7 +59,7 @@ const USAGE: &str = concat!(
     "bazel-evidence tree-edit ROOT\n",
     "bazel-evidence tree-verify ROOT control|cold|warm|edit|reopen\n",
     "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
-    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild|--tree-outputs|--tree-shards]",
+    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--live-recovery|--rebuild|--tree-outputs|--tree-shards]",
 );
 
 #[cfg(unix)]
@@ -81,6 +83,7 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
             "--rolling-restart" => Mode::RollingRestart,
             "--weighted-growth" => Mode::WeightedGrowth,
             "--live-growth" => Mode::LiveGrowth,
+            "--live-recovery" => Mode::LiveRecovery,
             "--rebuild" => Mode::Rebuild,
             "--tree-outputs" => Mode::TreeOutputs,
             "--tree-shards" => Mode::TreeShards,

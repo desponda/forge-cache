@@ -695,6 +695,60 @@ file bytes and checks which actions executed locally. Use dedicated disk
 counters for write cost. Neither Bazel timings nor output sizes measure
 device writes.
 
+### Combined Bazel recovery trial
+
+On Linux with standalone Bazel 7.6.1 and cached Rust dependencies, use
+`CARGO_NET_OFFLINE=true ./try-forge`. Verify the shell entrypoint separately
+with `sh test/try-forge/smoke.sh`. [First-build guide](FIRST_BUILD.md)
+
+On ARM64 Linux with ext4, the full shell command passed on fresh exports
+of `315f4dfb` and `df0ba15d`. The first built from an empty target directory.
+The second reused compiler outputs and rebuilt the changed service. Both
+ran unprivileged with native Rust and Cargo 1.101.0, GCC 12.2, cached locked
+dependencies, standalone Bazel 7.6.1 and three build jobs. Each phase used a
+fresh output base and verified six outputs. Phases expecting only hits
+disabled uploads.
+
+| Build | Remote hits | Local executions |
+| --- | ---: | ---: |
+| Cold | 0 | 6 |
+| Warm | 6 | 0 |
+| Owner stopped | 6 | 0 |
+| Admin input edited during outage | 4 | 2 |
+| Edited inputs replayed | 6 | 0 |
+| After live replacement and expansion | 6 | 0 |
+| After strict reopen | 6 | 0 |
+
+Before replacement, the trial requires at least two pending repairs across
+the cluster. The aggregate count does not identify which outputs need repair.
+Verified reads on the same connection are sampled while awaiting maintenance.
+Those samples do not establish overlap with the copy itself.
+
+The run verified 24 assigned copies directly and a fresh frontend reported
+three verified cold fills and 24 RAM hits. Cache files occupied 6,568 KiB
+across 11 stores, including 596 KiB on the retired volume. The footprint
+counts filesystem blocks allocated to the payload and index files. The
+trial exercises process loss on one host. Independent host loss and power-loss
+recovery remain open.
+
+### Offline Bazel execution log diagnosis
+
+Run the [first-build comparisons](FIRST_BUILD.md#cache-a-build-from-your-project)
+or verify the command with local execution-log fixtures.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test explain_build
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service explain::tests
+```
+
+Require two remote hits, one local execution and one action with a changed
+input in the three-action CLI fixture. Also check disk and unknown counts,
+malformed-log refusal, redaction and bounded detail output. These fixtures
+exercise the log reader and report. The build and restart checks verify the
+actual outputs independently.
+
 ## Native process loss
 
 On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local filesystem with inotify. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.
@@ -703,10 +757,11 @@ Every acknowledged upload must survive. The eight valid items in a single interr
 
 ## Supervised local cluster
 
-Run the [first build](FIRST_BUILD.md) with the managed launcher. Expect
-three local actions, then three remote hits before and after strict
-reopen. Warm builds disable uploads. Try [digest lookup](CLUSTER_DASHBOARD.md)
-with a bundle hash from the result. The Linux dashboard tests check
+The [first-build guide](FIRST_BUILD.md#cache-a-build-from-your-project) uses
+the managed launcher for a persistent project cache. For the earlier
+three-bundle fixture, see `9b08c212:docs/FIRST_BUILD.md`. Its warm builds
+disabled uploads. Try [digest lookup](CLUSTER_DASHBOARD.md) with a known
+output hash. The Linux dashboard tests check
 index hits, gaps, unreachable owners, terminal errors and the new assigned
 group after a live append. To separate a local execution from an unavailable
 remote or a missing payload, use the [diagnosis guide](CACHE_DIAGNOSIS.md).

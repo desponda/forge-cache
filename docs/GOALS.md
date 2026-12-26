@@ -8,6 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [persistent first build](FIRST_BUILD.md#cache-a-build-from-your-project)
+uses `forge-service explain` to compare cold, warm and strict-reopen Bazel logs.
+The [diagnosis tests](VERIFICATION.md#offline-bazel-execution-log-diagnosis)
+verify cache outcome counts and changed inputs. The combined team-cache trial
+with pressure, repair and upgrade rehearsal remains open.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory
@@ -298,8 +304,9 @@ digest on its assigned triple without scanning other shards. The [capacity comma
 and dashboard identify the limiting owner by byte, object and part quota.
 A missing answer suppresses group headroom. Test foreground latency during
 concurrent inspection, expansion and repair on independent volumes.
-Use the [first build](FIRST_BUILD.md) to connect reported metadata to
-actual Bazel hits after a restart.
+Use the [first build](FIRST_BUILD.md) for a persistent project cache and a
+read-only replay after restart. The [combined Bazel recovery trial](VERIFICATION.md#combined-bazel-recovery-trial)
+checks hits, replica bytes and RAM fills on one Linux host.
 
 The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves one expiring snapshot with indexed chunk bytes and interior gaps. A two-page fixture verifies stable totals during an upload. Measure startup scan time across catalog sizes. Measure foreground latency, index growth and failed page requests with inspection disabled, idle and active. Report unknown provenance explicitly.
 
