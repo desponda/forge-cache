@@ -701,9 +701,13 @@ On Linux with standalone Bazel 7.6.1 and cached Rust dependencies, use
 `CARGO_NET_OFFLINE=true ./try-forge`. Verify the shell entrypoint separately
 with `sh test/try-forge/smoke.sh`. [First-build guide](FIRST_BUILD.md)
 
-A single ARM64 Linux guest on ext4 ran the Rust `--live-recovery` mode
-directly with three Bazel jobs. Each phase used a fresh output base and
-verified six outputs. Every phase expecting only hits disabled uploads.
+On ARM64 Linux with ext4, the full shell command passed on fresh exports
+of `315f4dfb` and `df0ba15d`. The first built from an empty target directory.
+The second reused compiler outputs and rebuilt the changed service. Both
+ran unprivileged with native Rust and Cargo 1.101.0, GCC 12.2, cached locked
+dependencies, standalone Bazel 7.6.1 and three build jobs. Each phase used a
+fresh output base and verified six outputs. Phases expecting only hits
+disabled uploads.
 
 | Build | Remote hits | Local executions |
 | --- | ---: | ---: |
@@ -724,8 +728,8 @@ The run verified 24 assigned copies directly and a fresh frontend reported
 three verified cold fills and 24 RAM hits. Cache files occupied 6,568 KiB
 across 11 stores, including 596 KiB on the retired volume. The footprint
 counts filesystem blocks allocated to the payload and index files. The
-trial exercises process loss on one host. A clean Linux run through the
-outer launcher, independent host loss and power-loss recovery remain open.
+trial exercises process loss on one host. Independent host loss and power-loss
+recovery remain open.
 
 ### Offline Bazel execution log diagnosis
 
