@@ -93,7 +93,7 @@ case ${0##*/} in
                     forge-team-backend.target) : >"$FIXTURE/backend" ;;
                     forge-team-pool.service)
                         if [[ ! -f $FIXTURE/pool ]]; then
-                            if ! diff -u "$FIXTURE/expected" <(sort "$FIXTURE/events") >&2; then
+                            if ! sort "$FIXTURE/events" | diff -u "$FIXTURE/expected" - >&2; then
                                 echo 'pool started before all required owner readiness records' >&2
                                 exit 1
                             fi
@@ -141,7 +141,7 @@ cold_start() {
         return 1
     fi
     grep -Fxq 'grpc://127.0.0.1:19000' "$fixture/out"
-    cmp "$fixture/expected" <(sort "$fixture/events")
+    sort "$fixture/events" | cmp "$fixture/expected" -
     [[ $(grep -Fxc '127.0.0.1:19102' "$fixture/probes") == 2 ]]
     # Check the actual absolute deadline passed by the launcher. SECONDS
     # can tick once between establishing the deadline and the first wait.
