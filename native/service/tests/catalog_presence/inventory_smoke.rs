@@ -130,7 +130,7 @@ impl Endpoint for InventoryVoter {
             .unwrap()
             .range
             .unwrap();
-        assert_eq!(request.order, 1);
+        assert_eq!(request.order, 0, "inventory must avoid a server-side sort");
         assert_eq!(
             request.revision, 10,
             "continuation must stay on the old cut"

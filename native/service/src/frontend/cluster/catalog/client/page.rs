@@ -96,8 +96,10 @@ impl<'a> Page<'a> {
                     end: end.to_vec(),
                     limit: self.limit as i64,
                     revision: self.cut.unwrap_or(0),
-                    // ASCEND with the default sort target, KEY.
-                    order: 1,
+                    // Historical inventory relies on the backend's natural
+                    // key order so the server can apply LIMIT without sorting
+                    // the suffix. Validate ordering on every response.
+                    order: if self.cut.is_some() { 0 } else { 1 },
                 })),
             }],
         })
