@@ -4,10 +4,14 @@ use super::wire::*;
 use forge_service::store::OBJECT_LIMIT;
 use prost::Message;
 use std::{
+    mem::size_of,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::{Instant, timeout, timeout_at},
+};
 use tonic::{Code, Status, client::Grpc, codegen::http::uri::PathAndQuery, transport::Channel};
 use tonic_prost::ProstCodec;
 
@@ -17,6 +21,9 @@ const TXN: &str = "/etcdserverpb.KV/Txn";
 const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
 const ATTEMPT: Duration = Duration::from_millis(1800);
 const MAX_WIRE: usize = (1 << 20) + (32 << 10);
+const WAIT: Duration = Duration::from_millis(250);
+const MAX_WAITERS: usize = 16;
+const MAX_QUEUED_TXN: usize = MAX_WIRE + (32 << 10);
 pub(super) const LIMIT: usize = 64;
 use super::record::DEBT_PREFIX;
 
@@ -24,6 +31,7 @@ pub(super) struct Client {
     channels: [Channel; 3],
     active: AtomicUsize,
     slots: Semaphore,
+    waiters: Semaphore,
     cluster: u64,
     voters: [u64; 3],
 }
@@ -33,6 +41,40 @@ fn invalid() -> Status {
 }
 fn unavailable() -> Status {
     Status::unavailable("metadata quorum unavailable")
+}
+
+fn busy() -> Status {
+    Status::resource_exhausted("metadata RPC limit")
+}
+
+fn queueable(request: &Txn) -> bool {
+    let wire = request.encoded_len();
+    if wire > MAX_WIRE {
+        return false;
+    }
+    // Wire length bounds used key/value bytes, including Compare's fields
+    // which its constructors allocate to length. Also charge the outer
+    // vectors and unused capacity of caller-owned operation buffers.
+    let retained = wire
+        .saturating_add(size_of::<Txn>())
+        .saturating_add(
+            request
+                .conditions
+                .capacity()
+                .saturating_mul(size_of::<Compare>()),
+        )
+        .saturating_add(request.ops.capacity().saturating_mul(size_of::<Op>()));
+    let unused = |bytes: &Vec<u8>| bytes.capacity() - bytes.len();
+    let retained = request.ops.iter().fold(retained, |bytes, op| {
+        let spare = match &op.op {
+            Some(RequestOp::Get(get)) => unused(&get.key).saturating_add(unused(&get.end)),
+            Some(RequestOp::Put(put)) => unused(&put.key).saturating_add(unused(&put.value)),
+            Some(RequestOp::Delete(delete)) => unused(&delete.key),
+            None => 0,
+        };
+        bytes.saturating_add(spare)
+    });
+    retained <= MAX_QUEUED_TXN
 }
 
 fn channel(port: u16) -> Channel {
@@ -128,6 +170,7 @@ impl Client {
             channels: ports.map(channel),
             active: AtomicUsize::new(0),
             slots: Semaphore::new(4),
+            waiters: Semaphore::new(MAX_WAITERS),
             cluster,
             voters,
         }
@@ -252,10 +295,7 @@ impl Client {
         read: bool,
         validate: impl Fn(u64, TxnReply) -> Result<T, Status>,
     ) -> Result<T, Status> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("metadata RPC limit"))?;
+        let _slot = self.admit(request).await?;
         let start = self.active.load(Ordering::Relaxed);
         for offset in 0..if read { 3 } else { 1 } {
             let i = (start + offset) % 3;
@@ -272,6 +312,29 @@ impl Client {
             return Ok(result);
         }
         Err(unavailable())
+    }
+
+    async fn admit(&self, request: &Txn) -> Result<SemaphorePermit<'_>, Status> {
+        if let Ok(slot) = self.slots.try_acquire() {
+            return Ok(slot);
+        }
+        let until = Instant::now() + WAIT;
+        if !queueable(request) {
+            return Err(Status::resource_exhausted("metadata transaction too large"));
+        }
+        // Reserve only a wait position. The transaction remains borrowed
+        // and unencoded until it receives an active slot from Tokio's FIFO.
+        let _waiting = self.waiters.try_acquire().map_err(|_| busy())?;
+        let slot = timeout_at(until, self.slots.acquire())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())?;
+        // Acquisition may be ready when an expired future is polled again.
+        // In that case drop the granted slot without starting an RPC.
+        if Instant::now() >= until {
+            return Err(busy());
+        }
+        Ok(slot)
     }
 }
 

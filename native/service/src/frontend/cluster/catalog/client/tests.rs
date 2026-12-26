@@ -595,6 +595,7 @@ mod transport {
                     channels,
                     active: AtomicUsize::new(0),
                     slots: Semaphore::new(4),
+                    waiters: Semaphore::new(MAX_WAITERS),
                     cluster: CLUSTER,
                     voters: VOTERS,
                 },
@@ -650,6 +651,156 @@ mod transport {
         assert_eq!(fixture.counts(), [1, 0, 0]);
         assert_eq!(fixture.observed[0].first_bytes(), expected);
         reply
+    }
+
+    fn burst_request(id: u8) -> Txn {
+        Txn {
+            conditions: vec![],
+            ops: vec![Op::put(vec![id], b"burst value".to_vec())],
+        }
+    }
+
+    async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    #[tokio::test]
+    async fn transaction_waits_for_a_brief_active_burst_in_fifo_order() {
+        let fixture = Fixture::loopback(Answer::Success).await;
+        // Stand in for four occupied RPCs without depending on voter latency.
+        let held = fixture.client.slots.try_acquire_many(3).unwrap();
+        let release = fixture.client.slots.try_acquire().unwrap();
+        let first = fixture.client.transact(burst_request(1));
+        let second = fixture.client.transact(burst_request(2));
+        tokio::pin!(first, second);
+        assert!(
+            poll_once(first.as_mut()).await.is_pending(),
+            "first burst request was refused"
+        );
+        assert!(poll_once(second.as_mut()).await.is_pending());
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+
+        drop(release);
+        // Neither a younger waiter nor a new fast-path caller may take
+        // the released slot from the oldest waiter.
+        assert!(poll_once(second.as_mut()).await.is_pending());
+        let newcomer = fixture.client.transact(burst_request(3));
+        tokio::pin!(newcomer);
+        assert!(poll_once(newcomer.as_mut()).await.is_pending());
+        timeout(ATTEMPT, first).await.unwrap().unwrap().unwrap();
+        timeout(ATTEMPT, second).await.unwrap().unwrap().unwrap();
+        timeout(ATTEMPT, newcomer).await.unwrap().unwrap().unwrap();
+        drop(held);
+        assert_eq!(fixture.counts(), [3, 0, 0]);
+        let observed = fixture.observed[0].0.lock().unwrap();
+        for (request, id) in observed.iter().zip([1, 2, 3]) {
+            assert_eq!(request.encode_to_vec(), burst_request(id).encode_to_vec());
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_queue_overflow_is_immediate_and_cancellation_releases_capacity() {
+        let fixture = Fixture::loopback(Answer::Success).await;
+        let active = fixture.client.slots.try_acquire_many(4).unwrap();
+        let mut waiting = (0..16)
+            .map(|id| Box::pin(fixture.client.transact(burst_request(id))))
+            .collect::<Vec<_>>();
+        for request in &mut waiting {
+            assert!(poll_once(request.as_mut()).await.is_pending());
+        }
+        assert_eq!(fixture.client.waiters.available_permits(), 0);
+        let overflow = fixture.client.transact(burst_request(16));
+        tokio::pin!(overflow);
+        let Poll::Ready(Err(error)) = poll_once(overflow.as_mut()).await else {
+            panic!("the seventeenth waiter was not refused immediately");
+        };
+        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(error.message(), "metadata RPC limit");
+        drop(waiting.remove(0));
+        assert_eq!(fixture.client.waiters.available_permits(), 1);
+        let replacement = fixture.client.transact(burst_request(17));
+        tokio::pin!(replacement);
+        assert!(poll_once(replacement.as_mut()).await.is_pending());
+        assert_eq!(fixture.client.waiters.available_permits(), 0);
+        drop(waiting);
+        assert_eq!(fixture.client.waiters.available_permits(), 15);
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+
+        drop(active);
+        timeout(ATTEMPT, replacement)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixture.client.waiters.available_permits(), 16);
+        assert_eq!(fixture.client.slots.available_permits(), 4);
+        assert_eq!(fixture.counts(), [1, 0, 0]);
+        assert_eq!(
+            fixture.observed[0].first_bytes(),
+            burst_request(17).encode_to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_waiters_never_dispatch_even_if_capacity_returns_before_poll() {
+        let fixture = Fixture::loopback(Answer::Success).await;
+        let active = fixture.client.slots.try_acquire_many(4).unwrap();
+        let stalled = fixture.client.transact(burst_request(1));
+        let released_late = fixture.client.transact(burst_request(2));
+        tokio::pin!(stalled, released_late);
+        assert!(poll_once(stalled.as_mut()).await.is_pending());
+        assert!(poll_once(released_late.as_mut()).await.is_pending());
+
+        // Arm both waits before letting their absolute deadlines pass.
+        tokio::time::sleep_until(Instant::now() + WAIT).await;
+        let Poll::Ready(Err(stalled)) = poll_once(stalled.as_mut()).await else {
+            panic!("the stalled request did not expire");
+        };
+        assert_eq!(stalled.code(), Code::ResourceExhausted);
+        assert_eq!(stalled.message(), "metadata RPC limit");
+        drop(active);
+        // The semaphore granted a slot, but the task had already expired.
+        let Poll::Ready(Err(late)) = poll_once(released_late.as_mut()).await else {
+            panic!("the expired request was allowed to dispatch");
+        };
+        assert_eq!(late.code(), Code::ResourceExhausted);
+        assert_eq!(late.message(), "metadata RPC limit");
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+        assert_eq!(fixture.client.waiters.available_permits(), 16);
+        assert_eq!(fixture.client.slots.available_permits(), 4);
+        fixture
+            .client
+            .transact(burst_request(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixture.counts(), [1, 0, 0]);
+        assert_eq!(
+            fixture.observed[0].first_bytes(),
+            burst_request(3).encode_to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_requests_are_refused_before_reserving_a_wait_position() {
+        let fixture = Fixture::loopback(Answer::Success).await;
+        let _active = fixture.client.slots.try_acquire_many(4).unwrap();
+        let mut spare = Vec::with_capacity(MAX_QUEUED_TXN + 1);
+        spare.push(9);
+        for value in [vec![0; MAX_WIRE], spare] {
+            let request = fixture.client.transact(Txn {
+                conditions: vec![],
+                ops: vec![Op::put(b"large".to_vec(), value)],
+            });
+            tokio::pin!(request);
+            let Poll::Ready(Err(error)) = poll_once(request.as_mut()).await else {
+                panic!("the oversized transaction entered the queue");
+            };
+            assert_eq!(error.code(), Code::ResourceExhausted);
+            assert_eq!(error.message(), "metadata transaction too large");
+            assert_eq!(fixture.client.waiters.available_permits(), 16);
+        }
+        assert_eq!(fixture.counts(), [0, 0, 0]);
     }
 
     #[tokio::test]
