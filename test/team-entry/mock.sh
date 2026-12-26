@@ -255,7 +255,10 @@ case $tool in
         else printf '%s\n' Linux
         fi
         ;;
-    rustc) printf 'rustc 1.89.0\nhost: x86_64-unknown-linux-gnu\n' ;;
+    rustc)
+        if [ "$mode" = rustc-fails ]; then exit 1; fi
+        printf 'rustc 1.89.0\nhost: x86_64-unknown-linux-gnu\n'
+        ;;
     git)
         case "$*" in
             *--show-toplevel*) printf '%s\n' "$checkout" ;;

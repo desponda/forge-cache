@@ -20,7 +20,8 @@ capacity report. Login startup is never enabled here.
 HELP
 }
 
-die() { printf 'team-cache: %s\n' "$*" >&2; exit 1; }
+progress() { printf 'team-cache: %s\n' "$1" >&2; }
+die() { progress "$*"; exit 1; }
 
 case "$#:${1-}" in
     1:-h|1:--help) usage; exit 0 ;;
@@ -65,6 +66,7 @@ for dir in "$HOME/.config" "$HOME/.config/systemd" "$units" "$HOME/.local" "$bin
     fi
 done
 for cmd in timeout systemctl cmp stat flock; do need "$cmd"; done
+if [[ $action == start ]]; then progress 'Checking systemd and local prerequisites.'; fi
 control show-environment >/dev/null || die 'cannot reach the systemd user manager'
 
 same_file() {
@@ -260,7 +262,13 @@ if [[ $action != start ]]; then
     exit
 fi
 
-for cmd in cargo rustc cc ar env sed mkdir mktemp cp chmod ln rm sleep journalctl systemd-analyze sync; do need "$cmd"; done
+for cmd in cargo rustc; do
+    command -v "$cmd" >/dev/null || die "$cmd is missing. Install Rust 1.89 or newer and put $cmd on PATH."
+done
+for cmd in cc ar; do
+    command -v "$cmd" >/dev/null || die "$cmd is missing. Install a native C compiler and archiver."
+done
+for cmd in env sed mkdir mktemp cp chmod ln rm sleep journalctl systemd-analyze sync; do need "$cmd"; done
 manifest=$checkout/native/service/Cargo.toml
 [[ -f $manifest && -f ${manifest%/*}/Cargo.lock ]] || die 'run from a complete source checkout'
 check_kit_files optional
@@ -274,6 +282,11 @@ ctl_version=$(timeout --kill-after=2s 10s env -i PATH=/usr/bin:/bin "$bin/etcdct
     die 'cannot read the installed etcdctl version'
 [[ ${etcd_version%%$'\n'*} == 'etcd Version: 3.7.5' && ${ctl_version%%$'\n'*} == 'etcdctl version: 3.7.5' ]] ||
     die 'use matching etcd and etcdctl version 3.7.5 in ~/.local/bin'
+toolchain=$(cd "$checkout" && rustc -vV) ||
+    die 'rustc could not start. Install or select a working native Rust toolchain.'
+host=$(printf '%s\n' "$toolchain" | sed -n 's/^host: //p')
+[[ $host =~ ^[a-zA-Z0-9_]+-([a-zA-Z0-9_]+-)*linux-[a-zA-Z0-9_]+$ ]] ||
+    die 'Rust must target the local Linux host'
 
 mkdir -p -- "$state_parent"
 exec 9<"$state_parent"
@@ -297,10 +310,7 @@ case ${CARGO_TARGET_DIR-} in
     /*) target=$CARGO_TARGET_DIR ;;
     *) target=$caller/$CARGO_TARGET_DIR ;;
 esac
-toolchain=$(cd "$checkout" && rustc -vV) || die 'cannot inspect the local Rust toolchain'
-host=$(printf '%s\n' "$toolchain" | sed -n 's/^host: //p')
-[[ $host =~ ^[a-zA-Z0-9_]+-([a-zA-Z0-9_]+-)*linux-[a-zA-Z0-9_]+$ ]] ||
-    die 'Rust must target the local Linux host'
+progress 'Preparing the release service with Cargo. A first build can take a while.'
 (cd "$checkout" && cargo build --locked --release --jobs 1 --target "$host" --target-dir "$target" --manifest-path "$manifest" --bin forge-service) >&2 ||
     die 'source build failed; no team store was bootstrapped'
 artifact=$target/$host/release/forge-service
@@ -318,6 +328,7 @@ control daemon-reload >&2 || die 'cannot reload the user manager'
 check_unit_paths installed
 
 if ((fresh)); then
+    progress 'Preparing the initial team stores and pinned roster.'
     wants=$(control show "$backend" --property=Wants --value) || die 'cannot check fresh backend dependencies'
     read -r -a wanted_units <<< "$wants"
     for unit in "${wanted_units[@]}"; do
@@ -337,6 +348,7 @@ if ((fresh)); then
     trap 'exit 130' INT
     trap 'exit 143' TERM
 fi
+progress 'Waiting for the team endpoint and health checks.'
 control start "$backend" >&2 || die 'backend start failed; see the team unit journals'
 if ((fresh)); then
     for slot in 1 2 3; do wait_ready "forge-team-owner@$slot.service" "127.0.0.1:$((19100 + slot))" >/dev/null; done

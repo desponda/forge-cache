@@ -1,4 +1,6 @@
-# Contributing to Forge Cache
+# Contributing to Kiln
+
+<a name="contributing-to-forge-cache"></a>
 
 Small fixes, clearer instructions, and reproducible regression tests are
 welcome. Start with one observable behavior. Check the
@@ -26,7 +28,7 @@ cargo build --locked --manifest-path native/service/Cargo.toml --bin forge-servi
 ```
 
 Add `--offline` once the locked dependencies are cached. To exercise a
-real build, follow the [disposable Bazel trial](docs/FIRST_BUILD.md#try-forge-cache)
+real build, follow the [disposable Bazel trial](docs/FIRST_BUILD.md#try-kiln)
 with standalone Bazel 7.6.1. The [tooling guide](docs/TOOLING.md) lists
 the additional tools needed for specific tests.
 

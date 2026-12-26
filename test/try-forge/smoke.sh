@@ -1,7 +1,13 @@
 #!/bin/sh
-# Launcher contract only. Cargo, rustc and the built runner are local doubles.
+# Default checks use local doubles. Real Bazel coverage is opt-in.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)
+. "$repo/test/try-forge/project.sh"
+case "$#:${1-}" in
+    0:) ;;
+    2:--real-quickstart) real_project_quickstart "$2"; exit ;;
+    *) printf 'Usage: sh test/try-forge/smoke.sh [--real-quickstart /absolute/path/to/bazel]\n' >&2; exit 2 ;;
+esac
 root=$(mktemp -d "${TMPDIR:-/tmp}/forge-launcher.XXXXXXXX")
 launch_pid=
 cleanup() {
@@ -36,7 +42,10 @@ cat >"$tools/rustc" <<'MOCK'
 set -eu
 [ "$PWD" = "$MOCK_CHECKOUT" ]
 case "$#:${1-}:${2-}" in
-    1:-vV:) printf 'rustc 1.89.0\nhost: aarch64-unknown-linux-gnu\n' ;;
+    1:-vV:)
+        [ "${MOCK_RUSTC_EXIT:-0}" = 0 ] || exit "$MOCK_RUSTC_EXIT"
+        printf 'rustc 1.89.0\nhost: aarch64-unknown-linux-gnu\n'
+        ;;
     2:--print:sysroot)
         [ "${MOCK_SYSROOT_EXIT:-0}" = 0 ] || exit "$MOCK_SYSROOT_EXIT"
         printf '%s\n' "$MOCK_SYSROOT"
@@ -76,7 +85,7 @@ case \${FORGE_CLUSTER_SPOOL_DIR+x} in
         [ -n "\$FORGE_CLUSTER_SPOOL_DIR" ]
         case \$FORGE_CLUSTER_SPOOL_DIR in /*) ;; *) exit 1 ;; esac
         [ -d "\$FORGE_CLUSTER_SPOOL_DIR" ] && [ ! -L "\$FORGE_CLUSTER_SPOOL_DIR" ]
-        [ "\$(realpath -e -- "\$FORGE_CLUSTER_SPOOL_DIR")" != "\$(realpath -e -- "\$2")" ]
+        [ "\$(realpath -- "\$FORGE_CLUSTER_SPOOL_DIR")" != "\$(realpath -- "\$2")" ]
         ;;
     '') ;;
     *) exit 1 ;;
@@ -118,6 +127,7 @@ set -eu
 [ -d "$TMPDIR" ]
 case $TMPDIR in /*) ;; *) exit 1 ;; esac
 printf '%s\n' "$@" >"$0.args"
+printf '%s\n' '  warm                6 remote     0 local      1.20 s'
 MOCK
 printf '\177ELF\000A-server.jar\000' >"$tools/bazel"
 printf '\177ELF\000BAZELISK_BASE_URL\000' >"$tools/bazelisk-linux-arm64"
@@ -131,7 +141,13 @@ check_run() {
     target=$1
     bazel=$2
     release=$target/aarch64-unknown-linux-gnu/release
-    "$launcher"
+    "$launcher" >"$root/trial.stdout" 2>"$root/trial.stderr"
+    printf '%s\n' '  warm                6 remote     0 local      1.20 s' >"$root/expected"
+    cmp "$root/expected" "$root/trial.stdout"
+    printf '%s\n' 'try-forge: Checking local prerequisites.' \
+        'try-forge: Preparing the release service and trial runner with Cargo. A first build can take a while.' \
+        'try-forge: Starting the Bazel trial. The warm build reports the first verified remote hits.' >"$root/expected"
+    cmp "$root/expected" "$root/trial.stderr"
     printf '%s\n' build --locked --release --bin forge-service --example bazel-evidence \
         --jobs 1 --target aarch64-unknown-linux-gnu --manifest-path "$checkout/native/service/Cargo.toml" \
         --target-dir "$target" >"$root/expected"
@@ -164,13 +180,17 @@ check_run "$root/absolute output" "$tools/bazel"
 release=$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release
 rm "$release/examples/bazel-evidence.args" "$checkout/cargo.args"
 status=0
-MOCK_CARGO_EXIT=23 "$launcher" || status=$?
+MOCK_CARGO_EXIT=23 "$launcher" >"$root/trial.stdout" 2>"$root/trial.stderr" || status=$?
 [ "$status" = 23 ]
+[ ! -s "$root/trial.stdout" ]
+grep -Fq 'Preparing the release service and trial runner' "$root/trial.stderr"
+if grep -Fq 'Starting the Bazel trial' "$root/trial.stderr"; then exit 1; fi
 [ ! -e "$release/examples/bazel-evidence.args" ]
 rm "$checkout/cargo.args"
 
 for bad in "$root/no-bazel" "$tools/wrapper" "$tools/aliased-bazel" "$tools/renamed-bazel"; do
-    if BAZEL=$bad "$launcher" >"$root/error" 2>&1; then exit 1; fi
+    if BAZEL=$bad "$launcher" >"$root/trial.stdout" 2>"$root/error"; then exit 1; fi
+    [ ! -s "$root/trial.stdout" ]
     grep -Fq 'standalone' "$root/error"
     [ ! -e "$checkout/cargo.args" ]
 done
@@ -220,10 +240,33 @@ cmp "$root/expected" "$checkout/cargo.args"
 no_bazel_tools="$root/no-bazel-tools"
 mkdir "$no_bazel_tools"
 for name in uname cargo rustc; do ln -s "$tools/$name" "$no_bazel_tools/$name"; done
-for name in realpath sed mkdir cp chmod env stat find grep cmp cat rm sleep ln; do
+for name in realpath sed mkdir cp chmod env stat find grep cmp cat rm sleep ln od tr; do
     command_path=$(command -v "$name")
     ln -s "$command_path" "$no_bazel_tools/$name"
 done
+
+refuse_toolchain() {
+    diagnostic=$1
+    shift
+    if env "$@" "$launcher" >"$root/trial.stdout" 2>"$root/error"; then exit 1; fi
+    [ ! -s "$root/trial.stdout" ] && [ ! -e "$checkout/cargo.args" ]
+    grep -Fq "$diagnostic" "$root/error"
+}
+rm -f "$checkout/cargo.args"
+refuse_toolchain 'rustc could not start.' MOCK_RUSTC_EXIT=11
+rm "$no_bazel_tools/rustc"
+refuse_toolchain 'rustc is missing.' "PATH=$no_bazel_tools" "BAZEL=$tools/bazel"
+ln -s "$tools/rustc" "$no_bazel_tools/rustc"
+rm "$no_bazel_tools/cargo"
+refuse_toolchain 'Cargo is missing.' "PATH=$no_bazel_tools" "BAZEL=$tools/bazel"
+ln -s "$tools/cargo" "$no_bazel_tools/cargo"
+
+status=0
+PATH=$no_bazel_tools BAZEL=$tools/bazel MOCK_CARGO_EXIT=23 "$launcher" \
+    >"$root/trial.stdout" 2>"$root/error" || status=$?
+[ "$status" = 23 ] && [ ! -s "$root/trial.stdout" ]
+grep -Fq 'install a native C toolchain or configure Cargo to use yours' "$root/error"
+
 check_cache_launch() {
     mode=$1
     cache=$2
@@ -243,6 +286,7 @@ check_cache_launch() {
     cmp "$root/expected" "$checkout/service.env"
     printf '%s\n' '127.0.0.1:19092 inventory=127.0.0.1:19093' >"$root/expected"
     cmp "$root/expected" "$root/cache.stdout"
+    grep -Fq 'Preparing the release service with Cargo.' "$root/cache.stderr"
     grep -Fq -- "--$mode-cache" "$root/cache.stderr"
     grep -Fq "$cache" "$root/cache.stderr"
     # The environment comparison above pins every native setting. Also
@@ -250,6 +294,12 @@ check_cache_launch() {
     grep -Fq 'Two acknowledgements with repair, 32 MiB second-hit RAM cache.' "$root/cache.stderr"
     grep -Fq 'Wait for the service readiness line.' "$root/cache.stderr"
     grep -Fq -- '--remote_cache=grpc://127.0.0.1:19092' "$root/cache.stderr"
+    grep -Fq -- '--remote_instance_name= --noremote_cache_compression' "$root/cache.stderr"
+    grep -Fq -- '--remote_accept_cached=true --remote_upload_local_results=true' "$root/cache.stderr" || {
+        printf 'Printed build command must override disabled cache reads and uploads.\n' >&2
+        exit 1
+    }
+    grep -Fxq "  service='$caller/relative target with spaces/aarch64-unknown-linux-gnu/release/forge-service'" "$root/cache.stderr"
     grep -Eiq 'dashboard|inventory' "$root/cache.stderr"
     grep -Eiq 'Ctrl[-+]?C' "$root/cache.stderr"
     grep -Fq -- '--resume-cache' "$root/cache.stderr"
@@ -551,4 +601,121 @@ status=0
 grep -Fq 'mock native strict startup refused empty store' "$root/cache.stderr"
 grep -Fxq "FORGE_CLUSTER_SPOOL_DIR=$large_spool" "$checkout/service.env"
 [ -z "$(find "$empty_large_resume" -mindepth 1 -print -quit)" ]
-printf '%s\n' 'try-forge launcher checks passed'
+
+# Run the commands exactly as printed in the guide, using private doubles.
+(
+    PATH=/usr/bin:/bin:/sbin
+    project_blocks "$root/project-doc"
+    . "$root/project-doc/settings"
+    . "$root/project-doc/functions"
+    export BAZEL="$root/project bazel"
+    service="$root/project 'forge'"
+    target=//:fixture
+    output="$PWD/bazel-bin/fixture with spaces"
+    printf '%s\n' 'build --remote_instance_name=team-builds --remote_cache_compression' \
+        'build --remote_accept_cached=false --remote_upload_local_results=false' \
+        'build --experimental_convenience_symlinks=ignore --symlink_prefix=ci-' >.bazelrc
+    mkdir "$root/stale project outputs"
+    printf '%s\n' fixture >"$root/stale project outputs/fixture with spaces"
+    ln -s "$root/stale project outputs" bazel-bin
+    cat >"$BAZEL" <<'MOCK'
+#!/bin/sh
+set -eu
+# Model workspace defaults and their command-line overrides. A real Kiln
+# router refuses a named instance, including in GetCapabilities.
+grep -Fxq 'build --remote_instance_name=team-builds --remote_cache_compression' .bazelrc
+grep -Fxq 'build --remote_accept_cached=false --remote_upload_local_results=false' .bazelrc
+grep -Fxq 'build --experimental_convenience_symlinks=ignore --symlink_prefix=ci-' .bazelrc
+instance=team-builds
+compression=1
+symlinks=ignore
+prefix=ci-
+for arg do
+    case $arg in
+        --remote_instance_name=*) instance=${arg#*=} ;;
+        --noremote_cache_compression) compression=0 ;;
+        --remote_cache_compression) compression=1 ;;
+        --experimental_convenience_symlinks=*) symlinks=${arg#*=} ;;
+        --symlink_prefix=*) prefix=${arg#*=} ;;
+    esac
+done
+if [ -n "$instance" ] || [ "$compression" -ne 0 ]; then
+    printf 'Private fixture expected the default instance and identity encoding.\n' >&2
+    exit 1
+fi
+[ "$#" -eq 17 ]
+[ "$1 $3" = '--batch build' ]
+case $2 in --output_base=/*) base=${2#*=} ;; *) exit 1 ;; esac
+phase=${base##*/}
+[ "$4 $5 $6" = '--remote_cache=grpc://127.0.0.1:19092 --remote_instance_name= --noremote_cache_compression' ]
+[ "$7 $8 $9" = '--remote_executor= --disk_cache= --noexperimental_remote_cache_async' ]
+shift 9
+[ "$1 $2" = '--experimental_convenience_symlinks=normal --symlink_prefix=bazel-' ]
+shift 2
+[ "$1 $2" = "--remote_download_outputs=all --execution_log_json_file=${base%/*}/$phase.json" ]
+shift 2
+[ "$3 $4" = '-- //:fixture' ]
+case $phase:$1:$2 in
+    seed:--noremote_accept_cached:--remote_upload_local_results) ;;
+    warm:--remote_accept_cached:--noremote_upload_local_results|\
+    reopened:--remote_accept_cached:--noremote_upload_local_results|\
+    unindexed:--remote_accept_cached:--noremote_upload_local_results|\
+    fallback:--remote_accept_cached:--noremote_upload_local_results|\
+    changed:--remote_accept_cached:--noremote_upload_local_results|\
+    stale:--remote_accept_cached:--noremote_upload_local_results) ;;
+    *) exit 1 ;;
+esac
+mkdir -p "$base/bin"
+printf '%s\n' "$phase" >"${base%/*}/$phase.json"
+if [ "$phase" = stale ]; then exit 0; fi
+contents=fixture
+if [ "$phase" = changed ]; then contents=wrong; fi
+printf '%s\n' "$contents" >"$base/bin/fixture with spaces"
+printf '%s\n' 'internal note outside the spawn log' >"$base/bin/internal.txt"
+if [ "$symlinks" = normal ]; then ln -sfn "$base/bin" "${prefix}bin"; fi
+MOCK
+    cat >"$service" <<'MOCK'
+#!/bin/sh
+set -eu
+[ "$#" -eq 3 ]
+[ "$1" = explain ]
+[ "$(cat "$2")" = seed ]
+case $(cat "$3") in
+    warm|reopened|unindexed|changed) local_runs=0 ;;
+    fallback) local_runs=1 ;;
+    *) exit 1 ;;
+esac
+printf 'Bazel spawn log comparison\nAfter outcomes | remote hits: 1 | disk hits: 0 | local executions: %s | remote executions: 0 | unknown outcomes: 0\n' "$local_runs"
+MOCK
+    chmod +x "$BAZEL" "$service"
+    . "$root/project-doc/seed"
+    seed_internal=$(output=bazel-bin/internal.txt proof_output seed)
+    . "$root/project-doc/warm" >"$root/project.stdout"
+    digest=$(printf '%s\n' fixture | sha256sum)
+    grep -Fxq "Confirm selected digest in inventory: http://$inventory/lookup?hash=${digest%% *}" "$root/project.stdout"
+    inventory=127.0.0.1:19094
+    proof_hit reopened >"$root/project.stdout"
+    grep -Fxq "Confirm selected digest in inventory: http://$inventory/lookup?hash=${digest%% *}" "$root/project.stdout"
+
+    # The same warm hit report can accompany an output outside the spawn log.
+    (
+        output=bazel-bin/internal.txt
+        seed_output=$seed_internal
+        proof_hit unindexed
+    ) >"$root/project.stdout"
+    internal=$(printf '%s\n' 'internal note outside the spawn log' | sha256sum)
+    [ "${internal%% *}" != "${digest%% *}" ]
+    grep -Fq 'After outcomes | remote hits: 1 | disk hits: 0 | local executions: 0' "$root/project.stdout"
+    grep -Fxq "Confirm selected digest in inventory: http://$inventory/lookup?hash=${internal%% *}" "$root/project.stdout"
+
+    rejects_proof() {
+        if proof_hit "$1" >"$root/project.stdout" 2>"$root/project.stderr"; then exit 1; fi
+        if grep -Fq 'Confirm selected digest in inventory:' "$root/project.stdout"; then exit 1; fi
+        grep -Fq "$2" "$root/project.stderr"
+    }
+    rejects_proof warm 'Proof output base already exists'
+    rejects_proof fallback 'Expected remote hits with zero executions'
+    rejects_proof stale 'Expected a nonempty file from the stale output base'
+    rejects_proof changed 'Output bytes differ from the seed build'
+)
+printf '%s\n' 'try-forge launcher and project proof checks passed'

@@ -52,7 +52,8 @@ FORGE_MIRROR_ACKS=2 "$service" quorum-reclaim preview "$CONFIG" "$GENERATION" "$
 ```
 
 `explain` compares two completed Bazel execution logs locally. It can run
-while the cache serves builds. [Collect and compare logs](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
+while the cache serves builds. Use the output selector for a private,
+digest-based report. [Collect and compare logs](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
 
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
@@ -176,6 +177,7 @@ The checker discovers command names from the service usage text and uses this JS
   "usageSource": "native/service/src/main.rs",
   "forms": [
     { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/reconcile_contract.rs", "text": "self.root.owner(&dir, port)" }] },
+    { "id": "explain-output", "usage": "explain --output SHA256 SIZE BEFORE.json AFTER.json", "prefix": ["explain", "--output"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_output_accepts_exact_digest_and_redacts_local_names()" }] },
     { "id": "explain", "usage": "explain BEFORE.json AFTER.json", "prefix": ["explain"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_requires_exactly_two_paths_and_prints_usage()" }] },
     { "id": "team-copy-capture", "usage": "team-copy capture SOURCE NEW_COPY", "prefix": ["team-copy", "capture"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"capture\", &source" }] },
     { "id": "team-copy-verify", "usage": "team-copy verify SOURCE EXPECTED", "prefix": ["team-copy", "verify"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"verify\", &snapshot" }] },

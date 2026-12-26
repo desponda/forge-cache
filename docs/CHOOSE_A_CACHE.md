@@ -8,7 +8,7 @@ share a physical failure domain.
 
 | You want to | Start here | Plan for |
 | --- | --- | --- |
-| See a real cache hit | Run [`./try-forge`](FIRST_BUILD.md#try-forge-cache). | A disposable six-action Bazel project. The trial cleans up after itself. |
+| See a real cache hit | Run [`./try-forge`](FIRST_BUILD.md#try-kiln). | A disposable six-action Bazel project. The trial cleans up after itself. |
 | Speed up repeated local builds | Run [`./try-forge --new-cache DIR`](FIRST_BUILD.md#use-a-persistent-cache) from the checkout. | A foreground router, three owner processes, two write acknowledgements and repair. Choose an absent directory and preserve it between sessions. |
 | Cache output files larger than 16 MiB | Run [`./try-forge --new-large-cache DIR SPOOL`](FIRST_BUILD.md#cache-a-project-with-large-file-outputs). | Files through 128 MiB, a separate scratch directory and three verified copies of every output to publish an action. |
 | Try the shared catalog and grow it | Follow the [team setup](TEAM_CACHE.md#start-from-source) and run `./team-cache start`. | Three metadata voters, two workers, systemd user units and standard storage triples. Rehearse a live append before onboarding a workload. |

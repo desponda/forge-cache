@@ -43,6 +43,11 @@ const CAP: u64 = (HOLE_END + SHARED) as u64;
 const MAX_OBJECTS: u64 = 12;
 const MAX_PARTS: u64 = 16;
 
+// Another fixture spawning a process can keep a segment lock alive between
+// fork and exec. Isolate those process lifetimes so we can require immediate
+// strict reopen after each drop, including during fixture creation.
+static TOPOLOGY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Fixture {
     root: TestRoot,
     dir: PathBuf,
@@ -233,6 +238,7 @@ async fn stop(mut owner: Service, client: Client) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_owner_reuses_only_audited_whole_blocks_and_recovers_acks() {
+    let _topology = TOPOLOGY.lock().await;
     let fixture = Fixture::new();
 
     let owner = fixture.start(false);
@@ -336,6 +342,7 @@ fn rejected(root: &TestRoot, command: Command, case: &str) {
 
 #[test]
 fn gap_reuse_refuses_incompatible_roles_before_readiness() {
+    let _topology = TOPOLOGY.blocking_lock();
     let fixture = Fixture::new();
     for (name, flag, value) in [
         ("create-or-open", "FORGE_REQUIRE_EXISTING_STORE", "0"),
@@ -376,6 +383,7 @@ fn gap_reuse_refuses_incompatible_roles_before_readiness() {
 
 #[test]
 fn gap_reuse_fails_closed_on_damaged_live_data_or_unpublished_tail() {
+    let _topology = TOPOLOGY.blocking_lock();
     let fixture = Fixture::new();
     let path = fixture.dir.join("payload.v1.seg");
     let file = OpenOptions::new().write(true).open(&path).unwrap();
@@ -411,6 +419,7 @@ fn gap_reuse_fails_closed_on_damaged_live_data_or_unpublished_tail() {
 
 #[tokio::test]
 async fn dedicated_reuse_owner_rejects_actions_even_with_valid_output() {
+    let _topology = TOPOLOGY.lock().await;
     let fixture = Fixture::new();
     // Leave append headroom so an action can fit if the dedicated-mode
     // restriction is ignored. The same command works without the opt-in.

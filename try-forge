@@ -25,8 +25,10 @@ The Rust runner uses private scratch stores and a clean Bazel environment.
 EOF
 }
 
+progress() { printf 'try-forge: %s\n' "$1" >&2; }
+
 fail() {
-    printf 'try-forge: %s\n' "$1" >&2
+    progress "$1"
     exit 1
 }
 
@@ -73,7 +75,8 @@ find_executable() {
 }
 
 check_bazel() {
-    bazel_path=$(find_executable "${BAZEL:-bazel}") || fail 'set BAZEL to an installed standalone Bazel 7.6.1 binary'
+    bazel_path=$(find_executable "${BAZEL:-bazel}") ||
+        fail 'Bazel executable missing. Install standalone Bazel 7.6.1 or set BAZEL to its path.'
     bazel=$(realpath -- "$bazel_path") || fail 'cannot resolve the Bazel binary'
     for name in "${bazel_path##*/}" "${bazel##*/}"; do
         case $name in
@@ -94,6 +97,7 @@ require_cache_root() {
         fail "cache root must be a real directory: $cache_root"
 }
 
+progress 'Checking local prerequisites.'
 case $mode in
     new-cache|resume-cache|new-large-cache|resume-large-cache)
         cache_path=$2
@@ -134,15 +138,16 @@ case $mode in
     *) check_bazel ;;
 esac
 
-cargo=$(find_executable cargo) || fail 'cargo is required on PATH'
-rustc=$(find_executable rustc) || fail 'rustc is required on PATH'
+cargo=$(find_executable cargo) || fail 'Cargo is missing. Install Rust 1.89 or newer and put cargo on PATH.'
+rustc=$(find_executable rustc) || fail 'rustc is missing. Install Rust 1.89 or newer and put rustc on PATH.'
 case ${CARGO_TARGET_DIR-} in
     '') target_dir=$checkout/native/service/target ;;
     /*) target_dir=$CARGO_TARGET_DIR ;;
     *) target_dir=$caller/$CARGO_TARGET_DIR ;;
 esac
 
-toolchain=$(cd "$checkout" && "$rustc" -vV) || fail 'cannot inspect the Rust toolchain'
+toolchain=$(cd "$checkout" && "$rustc" -vV) ||
+    fail 'rustc could not start. Install or select a working native Rust toolchain.'
 host=$(printf '%s\n' "$toolchain" | sed -n 's/^host: //p')
 case $host in
     ''|*[!A-Za-z0-9_-]*) fail 'cannot determine the Rust host target' ;;
@@ -166,14 +171,27 @@ fi
 
 # An explicit host target prevents Cargo configuration from selecting a
 # cross-built executable or leaving a stale native binary at this path.
-build_release() (
-    cd "$checkout"
-    exec "$cargo" build --locked --release --bin forge-service "$@" \
-        --jobs 1 --target "$host" --manifest-path "$manifest" --target-dir "$target_dir"
-)
+build_release() {
+    (
+        cd "$checkout" || exit
+        exec "$cargo" build --locked --release --bin forge-service "$@" \
+            --jobs 1 --target "$host" --manifest-path "$manifest" --target-dir "$target_dir"
+    ) && return
+    build_status=$?
+    if ! command -v cc >/dev/null || ! command -v ar >/dev/null; then
+        progress 'If Cargo reports a missing linker or archiver, install a native C toolchain or configure Cargo to use yours.'
+    fi
+    return "$build_status"
+}
 case $mode in
-    new-cache|resume-cache|new-large-cache|resume-large-cache) build_release >&2 ;;
-    *) build_release --example bazel-evidence ;;
+    new-cache|resume-cache|new-large-cache|resume-large-cache)
+        progress 'Preparing the release service with Cargo. A first build can take a while.'
+        build_release >&2
+        ;;
+    *)
+        progress 'Preparing the release service and trial runner with Cargo. A first build can take a while.'
+        build_release --example bazel-evidence
+        ;;
 esac
 release=$target_dir/$host/release
 service=$release/forge-service
@@ -202,8 +220,13 @@ case $mode in
                 printf '\nFiles up to 128 MiB. Action publication requires three verified copies.'
             fi
             printf '\nTwo acknowledgements with repair, 32 MiB second-hit RAM cache.\n'
-            printf 'Wait for the service readiness line. Then run this in your workspace.\n  bazel build //... --remote_cache=grpc://127.0.0.1:19092\n'
+            printf 'Wait for the service readiness line. Then build a cacheable target from your workspace.\n'
+            printf '  bazel build --remote_cache=grpc://127.0.0.1:19092 --remote_instance_name= --noremote_cache_compression %s //path/to:target\n' \
+                '--remote_accept_cached=true --remote_upload_local_results=true'
             printf 'For the dashboard, open http://HOST:PORT from the readiness line’s inventory=HOST:PORT field.\n'
+            printf 'For the hit check in docs/FIRST_BUILD.md, copy this into your workspace shell.\n  service='
+            shell_word "$service"
+            printf '\n'
             printf 'Press Ctrl-C to stop. To resume, run\n  '
             shell_word "$launcher"
             if [ -n "$spool_root" ]; then
@@ -238,4 +261,5 @@ if [ "$mode" = workspace ]; then
 else
     set -- run "$service" "$bazel" --live-recovery --jobs=3
 fi
+progress 'Starting the Bazel trial. The warm build reports the first verified remote hits.'
 exec env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$scratch" "$runner" "$@"
