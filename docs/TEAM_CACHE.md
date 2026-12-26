@@ -100,6 +100,9 @@ login and linger policy.
 
 ## Attach and verify a workspace
 
+Follow the [team acceptance rehearsal](TEAM_ACCEPTANCE.md) for verified Bazel
+hits, an owner outage, repair, a six-owner append and strict restart.
+
 Choose a local Bazel target that produces regular file outputs. Run
 the same target from two fresh output bases to distinguish a remote
 hit from a locally reused result.
