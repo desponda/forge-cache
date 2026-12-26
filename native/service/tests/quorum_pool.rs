@@ -106,6 +106,20 @@ fn quorum_pool_refuses_zero_port_and_invalid_bootstrap() {
     assert!(!diagnostic.contains("usage:"), "{bad}");
 }
 
+#[test]
+fn quorum_pool_worker_requires_an_inherited_listener() {
+    let root = TestRoot::new().unwrap();
+    let error = refusal(
+        service("quorum-pool-worker")
+            .env("FORGE_MIRROR_ACKS", "2")
+            .arg(std::process::id().to_string())
+            .arg(root.path().join("unused.conf"))
+            .args(["19079", "1", &"0".repeat(64)]),
+    );
+    // The bounded CLI helper supplies /dev/null on stdin.
+    assert!(error.contains("inherited quorum-pool listener"), "{error}");
+}
+
 struct LivePool {
     process: Managed,
     socket: PathBuf,
@@ -192,10 +206,9 @@ async fn exercise() -> Result<()> {
         unreachable!()
     };
     let contested = refusal(&mut pool(&catalog.config, addr.port()));
+    let address_in_use = rustix::io::Errno::ADDRINUSE.raw_os_error();
     assert!(
-        contested
-            .to_ascii_lowercase()
-            .contains("address already in use"),
+        contested.contains(&format!("(os error {address_in_use})")),
         "{contested}"
     );
     assert!(TcpStream::connect_timeout(&addr.into(), CALL).is_ok());

@@ -94,9 +94,10 @@ pub(super) async fn seed(channel: &Channel, item: &Item) -> Result<()> {
         .into_inner();
     let [row]: [_; 1] = reply.responses.try_into().expect("one write receipt");
     assert_eq!(row.digest.as_ref(), Some(&item.digest));
+    // The service omits the per-item status on success.
     assert_eq!(
         row.status.as_ref().map_or(0, |status| status.code),
-        0,
+        Code::Ok as i32,
         "{row:?}"
     );
     let result = item.result();

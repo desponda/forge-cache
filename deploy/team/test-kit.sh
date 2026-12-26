@@ -65,6 +65,7 @@ set -eu
 case $1 in
     prepare-member)
         [[ $# == 2 && -d $2 && -z ${FORGE_REQUIRE_EXISTING_STORE+x} ]]
+        [[ $2 != */partial-state/owner-5 ]] || exit 1
         : >"$2/payload.v1.seg"
         echo mock-index >"$2/index.v1.redb"
         printf '%064d\n' 1
@@ -120,12 +121,15 @@ run bootstrap
 refuses 'new state root' bootstrap
 [[ $(run voter 1) == 'strict voter1' ]]
 [[ $(run owner 2) == 'strict owner' ]]
+refuses 'owned mode-0700 directory' owner 4
+[[ ! -e $root/owner-4 && ! -e $root/extra.claimed ]]
 mv "$root/voter-3/member/wal/fake.wal" "$tmp/kept-wal"
 refuses 'missing original WAL' voter 3
 [[ ! -e $root/voter-3/member/wal/fake.wal ]]
 mv "$tmp/kept-wal" "$root/voter-3/member/wal/fake.wal"
 
 refuses 'missing original quorum.conf' pool
+refuses 'missing original quorum.conf' prepare-extra
 run enroll
 refuses 'quorum.conf already exists' enroll
 [[ $(cat "$root/quorum.conf") == mock-config ]]
@@ -135,6 +139,34 @@ if run check >"$tmp/out"; then
     exit 1
 fi
 [[ $(cat "$tmp/out") == $'mock-status\nmock-degraded-health\nmock-capacity' ]]
+
+original=$root
+root=$tmp/partial-state
+cp -a -- "$original" "$root"
+if run prepare-extra >"$tmp/out"; then
+    echo 'partial extra provisioning should fail' >&2
+    exit 1
+fi
+[[ -d $root/extra.claimed && ! -e $root/extra.complete && ! -d $root/owner-6 ]]
+refuses 'additional owner triple is incomplete' owner 4
+refuses 'preserve existing extra owner directory' prepare-extra
+[[ ! -e $root/owner-5/index.v1.redb ]]
+root=$original
+
+[[ $(run prepare-extra) == mock-status ]]
+for slot in 4 5 6; do
+    [[ $(run owner "$slot") == 'strict owner' ]]
+    [[ $(run owner "$slot") == 'strict owner' ]]
+done
+refuses 'preserve existing extra owner directory' prepare-extra
+[[ $(run pool) == 127.0.0.1:19000 ]]
+mv "$root/owner-5/payload.v1.seg" "$tmp/kept-payload"
+if run owner 5 >"$tmp/out"; then
+    echo 'extra owner without its payload should fail strict reopen' >&2
+    exit 1
+fi
+[[ ! -s $tmp/out && ! -e $root/owner-5/payload.v1.seg ]]
+mv "$tmp/kept-payload" "$root/owner-5/payload.v1.seg"
 
 mv "$root/bootstrap.complete" "$tmp/kept-marker"
 ln -s "$tmp/kept-marker" "$root/bootstrap.complete"

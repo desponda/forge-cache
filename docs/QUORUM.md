@@ -148,12 +148,18 @@ separately for each deployment.
   fence. Concurrent updates to one key can both succeed in order. Read the
   authoritative result after an ambiguous response. Blind replay could
   overwrite a newer result.
-* Per router, the catalog admits four simultaneous metadata transactions.
-  The per-endpoint attempt budget is 1.8 seconds. Read-only requests can try
-  another pinned endpoint on unavailability. Mutations receive no automatic
-  transport replay. Latency across all pages and retries can be longer.
-  Loss of a voter majority can block routed reads of published data as
-  well as fresh writes. The owner copies alone cannot authorize visibility.
+* Each catalog client admits four simultaneous metadata transactions and
+  up to 16 FIFO waiters for at most 250 ms. Queue overflow and expiration
+  return `RESOURCE_EXHAUSTED` before contacting a voter. Queued transactions
+  have the existing 1 MiB plus 32 KiB wire limit and a 1 MiB plus 64 KiB
+  retained transaction budget, or at most 17 MiB per client's full queue
+  excluding allocator overhead and the caller's other RPC state. Waiting
+  creates no encoded request or clone. The per-endpoint attempt budget
+  remains 1.8 seconds. Read-only requests can try another pinned endpoint
+  on unavailability. Mutations receive no automatic transport replay.
+  Latency across all pages and attempts can be longer. Loss of a voter
+  majority can block routed reads of published data as well as fresh
+  writes. The owner copies alone cannot authorize visibility.
 * Fixed live limits are 65,536 blob receipts, 16,384 actions, 1 MiB per
   encoded action and 64 MiB of total action payload. Owners keep the
   16 MiB standard object limit and their own byte, object and part quotas.
