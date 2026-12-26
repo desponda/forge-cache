@@ -8,68 +8,68 @@ including etcd client and peer ports, binds to IPv4 loopback. Processes
 with access to that loopback interface can use the services. Run the
 client workspace on the same host and network namespace.
 
-Use a matching release of `forge-service` with `prepare-member`,
-`quorum-capacity` and `quorum-pool`, plus etcd and etcdctl **3.7.5**.
-Use a Linux systemd user manager, Bash 4.4 or later, GNU coreutils, and util-linux
-`flock`. This guide starts services for the current user only. It uses
-the [two-ack quorum profile](QUORUM.md#enroll-a-two-copy-catalog) with
-one initial owner triple, one optional append, standard 16 MiB objects and
-a 3 MiB batch limit.
+Use an unprivileged Linux account with systemd user services, Rust 1.89 or
+newer, a native C compiler and archiver, Bash 4.4 or later, GNU coreutils,
+util-linux `flock` and iproute2 `ss` for fresh provisioning. Supply trusted
+executable etcd and etcdctl **3.7.5** in `~/.local/bin`. Keep the current
+user's journal available for the pool and owner readiness checks. The kit
+uses the [two-ack quorum profile](QUORUM.md#enroll-a-two-copy-catalog)
+with one initial owner triple, one optional append, standard 16 MiB
+objects and a 3 MiB batch limit.
 
-## Provision once
+## Start from source
 
-The kit uses `~/.local/bin/{forge-service,etcd,etcdctl}` for trusted
-executables, `~/.local/state/forge-team-cache` for state and
-`~/.local/libexec/forge-team-cache` for the operator script. Use a
-persistent filesystem for state and confirm the intended mount before
-bootstrap and recovery. The state root itself must be absent for bootstrap.
-The three owner directories and three voter directories are separate
-beneath it. Keep the bootstrap file `quorum.conf` in the root.
-
-From the checkout, copy the exact units and executable into the current
-user's directories.
+Use a persistent filesystem and check the intended mount and
+[space and memory budget](#budget-and-qualify) first. From the checkout:
 
 ```sh
-mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/libexec" "$HOME/.local/state"
-install -m 0755 deploy/team/forge-team-cache "$HOME/.local/libexec/forge-team-cache"
-install -m 0644 deploy/team/forge-team-{backend.target,extra.target,voter@.service,owner@.service,pool.service} \
-  "$HOME/.config/systemd/user/"
-systemd-analyze --user verify \
-  "$HOME/.config/systemd/user/forge-team-backend.target" \
-  "$HOME/.config/systemd/user/forge-team-pool.service"
-systemctl --user daemon-reload
+./team-cache start
+```
 
+The command checks the local prerequisites, builds the locked native
+service, and installs matching files in `~/.local/bin`, `~/.local/libexec`
+and `~/.config/systemd/user`. It refuses mismatched files, overridden
+units and occupied initial ports. Cargo can fetch its locked dependencies.
+Use `CARGO_NET_OFFLINE=true ./team-cache start` with a populated cache.
+Provide the Rust toolchain and etcd binaries before running it.
+
+On first use, the kit prepares owner identities, bootstraps three voters,
+starts the backend, enrolls the original pins and starts the pool. The
+first successful invocation prints `grpc://127.0.0.1:19000` after the pool
+and catalog checks pass. Subsequent starts reuse the matching files and
+strictly reopen the preserved volumes. Keep the
+`~/.local/state/forge-team-cache` directory and its `quorum.conf` intact.
+A changed source build or modified unit needs separate operator review.
+
+```sh
+./team-cache status
+journalctl --user -u forge-team-pool.service -n 30
+./team-cache stop
+```
+
+`status` shows pool activity and probes status, owner health and capacity.
+`stop` stops the pool and its backend units and keeps the data. Startup
+at login follows the existing user manager policy. The command leaves
+unit enablement and linger settings alone.
+
+For the explicit operator commands later in this guide, define this
+function in the Bash shell where you will run them:
+
+```bash
 team_cache() {
   "$HOME/.local/libexec/forge-team-cache" \
     "$HOME/.local/state/forge-team-cache" "$HOME/.local/bin" "$@"
 }
-
-team_cache bootstrap
-systemctl --user start forge-team-backend.target
-team_cache enroll
-systemctl --user start forge-team-pool.service
-team_cache check
 ```
 
-Use Bash for this command block. `bootstrap` prepares each owner identity
-offline, temporarily starts three new voters, checks their health and reaps
-them before marking the layout complete. If bootstrap fails, preserve the
-partial root and diagnose the process output. The kit refuses further
-bootstrap on an existing root.
-
-The backend target starts strict voter and owner units independently.
-A voter requires its existing nonempty backend and WAL. An owner uses
-`FORGE_REQUIRE_EXISTING_STORE=1`, so loss of its original file pair or
-member ID stops startup. Owners expose pinned inventory and capacity
-using `FORGE_PREFILL_SOURCE=1`. `enroll` waits for all three voters
-to pass health checks through the cold election, then runs one
-`quorum-init` with `FORGE_MIRROR_ACKS=2` to pin all six identities.
-Wait for the owners to report readiness if the first enrollment
-cannot reach them. Enrollment refuses to overwrite `quorum.conf`. If the result is ambiguous, preserve
-the state. With no file present, retry only with the same voters, owners
-and port order. With a file present, start the pool and run `check`.
-An incomplete file calls for diagnosis using the
-[quorum recovery contract](QUORUM.md#start-a-disposable-cluster).
+If bootstrap or enrollment fails, preserve the original state root and
+inspect the unit journals. The entry point refuses a root with a missing
+bootstrap marker or catalog file. For a completed bootstrap with no
+`quorum.conf`, verify the original voter and owner units, ports and
+volumes before attempting the explicit `team_cache enroll` operation.
+An ambiguous enrollment or incomplete catalog file calls for diagnosis
+using the [quorum recovery contract](QUORUM.md#start-a-disposable-cluster).
+Wait for the current unit start when consulting readiness logs.
 
 | Role | Ports | Persistent directories |
 | --- | --- | --- |
@@ -92,11 +92,6 @@ are ready. View it for the current start with
 `journalctl --user -u forge-team-pool.service -n 30`. Confirm the
 application path with a real workspace. The `check` commands probe
 metadata and owners directly. They do not send a request through the pool.
-
-To start the pool with the user manager after subsequent logins, optionally
-run `systemctl --user enable forge-team-pool.service`. The pool unit pulls
-in its backend target. User-manager lifetime follows the host's existing
-login and linger policy.
 
 ## Attach and verify a workspace
 
