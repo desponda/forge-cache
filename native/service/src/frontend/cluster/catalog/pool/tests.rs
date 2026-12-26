@@ -99,7 +99,11 @@ fn pool_accepts_scratch_only_for_the_large_profile() {
         ("FORGE_LOCAL_VERIFY", "1"),
     ])
     .unwrap();
-    assert!(local_verify.scratch_path(true).is_err());
+    assert_eq!(
+        local_verify.scratch_path(true).unwrap(),
+        Some(Path::new("/scratch"))
+    );
+    assert!(local_verify.scratch_path(false).is_err());
     for bad in [
         vec![("FORGE_MIRROR_ACKS", "2"), (SPOOL_SETTING, "relative")],
         vec![("FORGE_MIRROR_ACKS", "2"), (SPOOL_SETTING, "")],

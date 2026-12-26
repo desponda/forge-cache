@@ -25,6 +25,15 @@ use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 
+/// Only an action hit may use the large catalog's compact owner proof.
+/// CAS presence checks and mutations retain their existing transfer rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DependencyCheck {
+    ActionHit,
+    Presence,
+    Publish,
+}
+
 // Leave time for fallback and downstream delivery even if a peer stalls.
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
@@ -996,20 +1005,22 @@ impl Cluster {
         &self,
         key: [u8; 32],
         size: u64,
-        publish: bool,
+        check: DependencyCheck,
     ) -> Result<bool, Status> {
         self.check_stream_replacement_profile()?;
         let _permit = self.stream_permit().await?;
         if size > self.verification_limit() as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let at_owner = if publish {
-            self.verify_mutations_at_owner()
-        } else {
-            self.local_verify
+        let at_owner = match check {
+            DependencyCheck::Publish => self.verify_mutations_at_owner(),
+            DependencyCheck::Presence => self.local_verify,
+            DependencyCheck::ActionHit => {
+                self.local_verify || self.catalog().is_some_and(|c| c.large_action_proofs())
+            }
         };
         let plan = Plan::verify_only(key, size, at_owner);
-        if !publish {
+        if check != DependencyCheck::Publish {
             self.fetch_verified(&plan, None).await?;
             return Ok(false);
         }

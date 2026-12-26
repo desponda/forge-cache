@@ -325,6 +325,8 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_LARGE_BLOBS=1 \
 ```
 
 Allow only the recovery workflow to use the candidate until selection.
+If the serving routers or pool use `FORGE_LOCAL_VERIFY=1`, add it to the
+candidate owner before starting it and keep it set on strict reopen.
 Obtain `NEW_PIN` from the candidate's direct REAPI
 `Capabilities/GetCapabilities` response, using the default instance.
 For example, with an already installed `grpcurl` and the checkout's
@@ -358,7 +360,7 @@ For a supervised pool, leave both `worker-0` and `worker-1` dedicated to
 that pool. The coordinator leases its own directory exclusively and can
 reserve one anonymous file up to 128 MiB. Leave separate space for owner
 staging, durable copies, indexes and filesystem headroom.
-Keep `FORGE_LOCAL_VERIFY` unset. The scratch
+Keep `FORGE_LOCAL_VERIFY` unset on the coordinator. The scratch
 filesystem must support `O_TMPFILE` and read-only reopen through
 `/proc/self/fd`.
 

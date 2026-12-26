@@ -132,6 +132,70 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-health "$
 env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-capacity "$CONFIG"
 ```
 
+## Verify action dependencies without changing data transfers
+
+`FORGE_LOCAL_VERIFY` is an optional, per-process setting for this shared
+large profile. It defaults off. To enable it, start or restart **every
+dedicated large owner first** with `FORGE_LOCAL_VERIFY=1`, retaining
+`FORGE_LARGE_BLOBS=1` and the owner's original volume and port. On an
+existing roster, use strict reopen. Keep the setting off on catalog
+operator and copy-worker commands. For a fresh roster, add it to each
+initial owner command above and retain `FORGE_REQUIRE_EXISTING_STORE=0`.
+Do not pass it to `quorum-init-large`:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C \
+  FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 \
+  FORGE_LOCAL_VERIFY=1 FORGE_REQUIRE_EXISTING_STORE=1 \
+  "$FORGE" "$OWNER_DIR" "$PORT"
+```
+
+Repeat for every enrolled owner. Also configure each destination owner
+before append and each replacement owner before enrollment. Wait for the
+owners to report ready before restarting a `quorum-router` or
+`quorum-pool` with the setting. Keep the large profile's existing
+two-ack and spool settings:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LOCAL_VERIFY=1 FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" \
+  "$FORGE" quorum-router "$CONFIG" 19000
+
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LOCAL_VERIFY=1 FORGE_CLUSTER_SPOOL_DIR="$SPOOL2" \
+  "$FORGE" quorum-pool "$CONFIG" 19001
+```
+
+The router checks `ContentVerifier/Verify` once for each responding
+pinned owner during startup, using the implicit empty blob. The pool
+passes the setting to both workers and their replacements; each worker
+performs its own startup check. A strict reopen can retain the existing
+allowance for one disconnected pin. Every responding owner must have the
+verifier and return a well-formed proof for its pinned identity, or the
+router refuses startup. This probe checks service capability; it does not
+prove that any particular action output exists.
+
+On every `GetActionResult` lookup, the router requests a fresh pinned proof
+for each file dependency, including files at or below 16 MiB. The owner
+reads and hashes the complete file before returning its compact digest
+and size proof. The router checks the single receipt, pinned identity,
+clean stream trailers and the final catalog epoch before returning the
+action. A missing file or invalid proof cannot establish a dependency. If
+no eligible pinned owner supplies a valid proof, or the final fence fails,
+the lookup returns an error; it does not return an unchecked action or
+write catalog metadata. Tree descriptors are still downloaded and decoded
+to find file leaves.
+
+This option does not change CAS downloads: they still stream and verify
+the requested payload bytes. Action publication, repair, append, growth
+and replacement continue their existing full-byte verification paths.
+Presence, RAM and the startup probe are never used as payload proof.
+Standard catalogs and guest-lab roles are unchanged. To roll back,
+restart routers or pools with this flag unset or `0` first, then restart
+owners with it unset or `0`, preserving their original identities and
+strict-reopen settings. Check the two-client action hit and materialized
+output above after rollout and again after rollback.
+
 For rollback, point clients back to the prior cache endpoint, then stop and
 reap these routers. Keep this profile's catalog and volumes intact; never
 open its bootstrap with a standard-profile or older binary.
@@ -150,9 +214,10 @@ open its bootstrap with a standard-profile or older binary.
   only with compatible readers and a large recovery coordinator. Reclaim,
   turnover and sweep are unsupported. Do not mix standard and large owners
   or use retention, owner tracking, prefill or edges.
-- Keep `FORGE_LOCAL_VERIFY` unset. Scratch does not replace owner pins,
-  receipt checks, three-copy action publication, or streaming verification
-  and repair.
+- `FORGE_LOCAL_VERIFY` stays off unless explicitly enabled on every large
+  owner before the serving router or pool. Its scope is fresh action lookup
+  dependency proof only; it does not replace owner pins, receipt checks,
+  three-copy action publication, payload downloads, repair or growth.
 - One machine is one failure domain. This is a lab profile, not production
   qualification.
 

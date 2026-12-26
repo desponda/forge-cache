@@ -64,7 +64,7 @@ pub(super) struct Catalog {
     base: Config,
     listener: u16,
     observer: Option<(u16, Arc<super::metrics::Metrics>)>,
-    // Process-local copy worker policy. Never encoded in the catalog.
+    // Process-local verification policy. Never encoded in the catalog.
     local_verify: bool,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
@@ -78,6 +78,12 @@ pub(in crate::frontend::cluster) struct RepairPage {
 impl Catalog {
     pub(in crate::frontend::cluster) fn large(&self) -> bool {
         self.base.members.large
+    }
+
+    // Large routers may ask an owner to verify action outputs in place.
+    // Never pass this option on to CAS, publication or repair operations.
+    pub(in crate::frontend::cluster) fn large_action_proofs(&self) -> bool {
+        self.large() && self.local_verify
     }
 
     fn new(config: &Config) -> io::Result<Self> {
@@ -171,6 +177,7 @@ enum Role {
 
 struct Policy {
     two_copy: bool,
+    serving: bool,
     local_verify: bool,
 }
 
@@ -215,7 +222,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         }
     }
     let local_verify = crate::local_verification()?;
-    // Only standard serving routers use the loopback owner check.
+    // Only local serving routers can opt into large action proofs.
     // Guest copy workers opt in separately for the growth experiment.
     let serving = role == Role::Router;
     #[cfg(feature = "guest-lab")]
@@ -231,6 +238,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     }
     Ok(Policy {
         two_copy,
+        serving,
         local_verify,
     })
 }
@@ -242,7 +250,7 @@ fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     }
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog_profile(config.members.large)?;
-    if config.members.large && policy.local_verify {
+    if config.members.large && policy.local_verify && !policy.serving {
         return Err(
             "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY".into(),
         );
@@ -377,7 +385,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         debt: None,
         tolerate_one: config.two_copy,
         early_fallback: false,
-        local_verify: catalog.local_verify,
+        local_verify: catalog.local_verify && !config.members.large,
         spool: None,
         ram: None,
         proofs: Arc::default(),
