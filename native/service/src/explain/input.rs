@@ -99,6 +99,12 @@ impl DigestClaims {
         })
     }
 
+    pub(super) fn identity<'a>(&self, action: &'a Action) -> Option<(&'a str, u64)> {
+        let digest = action.digest.as_ref()?;
+        self.is_unique(digest)
+            .then_some((&digest.hash, digest.size))
+    }
+
     pub(super) fn is_unique(&self, digest: &ActionDigest) -> bool {
         self.0.get(&digest.hash) == Some(&false)
     }
@@ -433,11 +439,9 @@ pub(super) fn parse_selected(text: &str, selection: Selection<'_>) -> Result<Log
         let cache_hit = row.get("cacheHit");
         log.outcomes[Outcome::from_log(runner, cache_hit) as usize] += 1;
         log.noncacheable += usize::from(cacheable == Some(false));
-        let digest = if matches!(selection, Selection::All) {
-            log.digest_claims.observe(&row)
-        } else {
-            None
-        };
+        // Any row can make the selected producer's hash ambiguous, including
+        // unkeyed records and rows before the selected output.
+        let digest = log.digest_claims.observe(&row);
         let key = key(&row);
         let selected = match &selection {
             Selection::All => false,
@@ -508,7 +512,11 @@ pub(super) fn parse_selected(text: &str, selection: Selection<'_>) -> Result<Log
             return Err("execution log exceeds 100000 indexed input entries".into());
         }
         action.insert(Some(Action {
-            digest,
+            digest: if selected || matches!(selection, Selection::All) {
+                digest
+            } else {
+                None
+            },
             inputs: paths.and_then(|rows| inputs(rows)),
             cas_inputs: if selected {
                 paths

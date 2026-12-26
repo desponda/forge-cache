@@ -3,15 +3,9 @@
 # ordered member pins, and an empty private coordinator scratch directory.
 
 _copy_claim() {
-    local line count='[1-9][0-9]{0,14}' natural='(0|[1-9][0-9]{0,14})' expected
-    (( $(wc -c <"$1") <= 4096 && $(wc -l <"$1") == 1 )) || return 1
-    line=$(cat -- "$1") || return 1
-    expected='^\{"aborts":0,"acks":2,"actions":'$count',"destination":null,"generation":2'
-    expected+=',"groups":\[\[19101,19102,19103\]\],"objects":'$count',"rebuilding_slot":1,"repairs":'$natural
-    expected+=',"revision":('$count'),"state":"rebuilding","weight":null,"worker_revision":('$count')\}$'
-    [[ $line =~ $expected ]] || return 1
-    local placement=${BASH_REMATCH[2]} worker=${BASH_REMATCH[3]}
-    ((worker > placement)) || return 1
+    local values placement worker
+    values=$(ledger_status_fields "$1" 2 rebuilding) || return 1
+    read -r placement _ _ _ worker <<<"$values"
     printf '%s %s\n' "$placement" "$worker"
 }
 
@@ -33,7 +27,7 @@ run_copy() {
         now=$(_actor_clock) || die 'cannot read guest uptime'
         (( now < claiming )) || die 'replacement did not claim within 20 seconds'
         if quorum quorum-status >"$start_status" 2>"$run/during-start.err" &&
-            before=$(_copy_claim "$start_status"); then
+            before=$(_copy_claim "$start_status" 2>>"$run/during-start.err"); then
             now=$(_actor_clock) || die 'cannot read guest uptime'
             (( now < claiming )) || die 'replacement claim observation arrived too late'
             break
@@ -43,14 +37,13 @@ run_copy() {
 
     actors_prove
     cat "$start_status"
-    build during 19001 overlap 0 || die 'strict publication during replacement failed'
-    build during-hit 19000 overlap 1 || die 'cross-router hit during replacement failed'
+    build during 19001 overlap 0
+    build during-hit 19000 overlap 1
     quorum quorum-status >"$end_status" || die 'cannot observe replacement after the two builds'
     after=$(_copy_claim "$end_status") || die 'both builds did not finish during a claimed rebuild'
     [[ $before == "$after" ]] || die 'placement or worker claim changed across the two builds'
     actors_prove
     cat "$end_status"
-    ledger_during
 
     now=$(_actor_clock) || die 'cannot read guest uptime'
     (( now < finished )) || die 'replacement exceeded its 150-second window'
