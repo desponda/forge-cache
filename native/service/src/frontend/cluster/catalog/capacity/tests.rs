@@ -91,19 +91,13 @@ fn failed_fenced_or_unknown_sample_cannot_supply_group_disk_headroom() {
         (
             Ok(CapacityResponse {
                 segment_writable: false,
-                ..known.clone()
+                ..known
             }),
             false,
         ),
         (Ok(disk(Some(20), None)), true),
     ] {
-        let (complete, group) = owner_group(
-            0,
-            PORTS,
-            1,
-            65_536,
-            [Ok(known.clone()), middle, Ok(known.clone())],
-        );
+        let (complete, group) = owner_group(0, PORTS, 1, 65_536, [Ok(known), middle, Ok(known)]);
         assert!(!complete);
         assert!(group["filesystem_available_bytes"].is_null());
         assert_eq!(!group["quota_headroom"].is_null(), quota_known);

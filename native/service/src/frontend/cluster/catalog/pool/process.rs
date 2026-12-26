@@ -261,6 +261,20 @@ pub(super) fn ready_line(
     }
 }
 
+pub(super) fn report(message: fmt::Arguments<'_>) {
+    let Ok(stderr) = Nonblocking::new(io::stderr()) else {
+        return;
+    };
+    let line = format!("quorum-pool: {message}");
+    let mut end = line.len().min(STDERR_LIMIT - 1);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bytes = line.as_bytes()[..end].to_vec();
+    bytes.push(b'\n');
+    let _ = stderr.write(&bytes);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,18 +318,4 @@ mod tests {
         worker.kill_and_reap().await.unwrap();
         assert!(worker.child.try_wait().unwrap().is_some());
     }
-}
-
-pub(super) fn report(message: fmt::Arguments<'_>) {
-    let Ok(stderr) = Nonblocking::new(io::stderr()) else {
-        return;
-    };
-    let line = format!("quorum-pool: {message}");
-    let mut end = line.len().min(STDERR_LIMIT - 1);
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut bytes = line.as_bytes()[..end].to_vec();
-    bytes.push(b'\n');
-    let _ = stderr.write(&bytes);
 }
