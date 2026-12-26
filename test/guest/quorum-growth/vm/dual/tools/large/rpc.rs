@@ -29,15 +29,46 @@ pub(super) fn envelope(message: &[u8]) -> Bytes {
     wire.into()
 }
 
-pub(super) async fn call(
+/// One HTTP/2 connection. A lost connection must fail every subsequent
+/// request in a held-client probe, without an implicit client retry.
+pub(super) struct Session<'a> {
+    pub(super) target: Target<'a>,
+    sender: SendRequest<Bytes>,
+    _driver: super::super::Driver,
+}
+
+impl<'a> Session<'a> {
+    pub(super) async fn open(target: Target<'a>) -> Result<Self> {
+        let (sender, driver, _) = connect(target.endpoint, LARGE_WINDOW).await?;
+        Ok(Self {
+            target,
+            sender,
+            _driver: driver,
+        })
+    }
+
+    pub(super) async fn call(
+        &self,
+        path: &str,
+        request: impl Iterator<Item = Bytes>,
+        code: u8,
+        check: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        exchange(self.sender.clone(), self.target, path, request, code, check).await
+    }
+}
+
+async fn call(
     target: Target<'_>,
     path: &str,
     request: impl Iterator<Item = Bytes>,
     code: u8,
     check: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
-    let (sender, _driver, _) = connect(target.endpoint, LARGE_WINDOW).await?;
-    exchange(sender, target, path, request, code, check).await
+    Session::open(target)
+        .await?
+        .call(path, request, code, check)
+        .await
 }
 
 async fn exchange(

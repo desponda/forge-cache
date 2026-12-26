@@ -208,3 +208,80 @@ An earlier attempt kept a loopback relay listening over the absent
 backend. The worker observed a broken pipe and refused startup. The
 lab now omits that listener until the candidate is ready. An endpoint
 that accepts and then closes remains a distinct, ambiguous failure.
+
+## Hold a router connection across live owner loss
+
+Use this separate third boot to test a read-only cache hit across the
+forced stop of owner 4 (guest slot 5, port 19104). Start with the twelve
+original image templates, `node1/disk.img` through `node12/disk.img`.
+Build the stock service, probe and dual tools from the same clean checkout
+using the first command block through `"$dual/build.sh"`. Then, from the
+repository root with the same environment and shared lock, stage a new trial.
+
+```bash
+(
+  set -eu
+  dual=test/guest/quorum-growth/vm/dual
+  trial="$SCRATCH/held-hit"
+  "$dual/stage.sh" --large-live-loss "$trial" "$SCRATCH/stock" \
+    "$BOOT" "$ETCD" "$TEMPLATES" "$SCRATCH/dual-tools"
+  "$dual/run.sh" --live-loss "$trial" "$LOCK"
+  "$dual/verify.sh" --live-loss "$trial"
+)
+```
+
+The run performs fresh expansion and strict reopen before starting
+`live-loss` under the same lock. The final command rechecks the hashes and
+transcripts without booting guests. Staging records the exact
+`shared-large-live-loss-v1 owner=4` selector in `inputs/live-loss-plan`
+and `live-loss/bin/live-loss-plan`. The third share has its own
+`live-loss-inputs.sha256` manifest. The third boot reuses all twelve trial
+images. The host requires at least 16 GiB RAM, 3.5 GiB free physical scratch
+at the start and 1 GiB before each boot. Each host phase has a 310-second
+deadline. Allow separate space for offline build artifacts.
+
+Require exit zero and `DUAL_LIVE_LOSS_VERIFIED`. A completed trial includes
+all of the following evidence in order:
+
+1. **Before the stop.** The controller in guest 1 validates generation 2
+   and runs `large-cold`. Its 22 rows cover both routers and all 12 direct
+   assigned copies. The controller then opens one HTTP/2 connection to
+   router A in guest 11. On that connection, three exact file reads and
+   the dependent action hit produce `large-live-warm`. The host requires
+   that report and at least 1 MiB returned through A's owner-4 relay.
+   The counter covers all of A's routed traffic since this boot,
+   including the earlier cold probe. Direct owner reads bypass the
+   router relay. This establishes activity on that route. It cannot
+   identify which replica served a particular client request.
+2. **The cut.** The host fences guest 5 on the private LAN and confirms
+   its forced stop before publishing `owner4-cut`. The two router relays
+   close their owner-4 listeners and drain their pumps. The host
+   publishes `owner4-routes-closed` only after both closure receipts.
+3. **After the cut.** The original HTTP/2 connection returns the exact
+   file and sidecar and the client exits successfully. The controller
+   confirms the four warm rows are byte-identical and publishes only
+   the two new rows as `large-live-held`. The separate
+   `large-disk-loss` probe returns ten routed results through both
+   routers and nine direct surviving copies, for 19 rows. CONFIG bytes
+   and revision stay unchanged, with four CAS receipts, one action, zero
+   repairs and a cleared worker. The final verifier checks that both
+   original router pools kept their parent, worker and listener
+   identities and that the surviving guests shut down normally.
+
+The held client has 20 seconds to produce the warm prefix and a
+54-second total deadline. Each separate cold or degraded probe has
+32 seconds. Each capture is bounded to 16 KiB of newline-terminated
+JSONL without object payloads.
+
+If the trial stalls before the cut, compare `live-loss/node1.log` with
+`live-loss/node11.log` and the phase's `host.err` and `host.running`.
+Look for a complete `large-live-warm` block and
+`DUAL_OWNER4_RELAY slot=11 … state=warm bytes=…`. A complete warm
+client report alone cannot release the cut. A relay witness from router B
+also cannot satisfy the A-side gate. Keep the failed trial and use a new
+stage for another attempt.
+
+The result covers RPCs issued on one retained connection before and
+after a controlled guest stop on a shared physical host. The cut happens
+between completed requests. Replacement, writes under loss, interrupted
+RPCs, independent host failure and power loss require separate trials.

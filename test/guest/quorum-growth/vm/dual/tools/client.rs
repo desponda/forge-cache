@@ -286,11 +286,14 @@ async fn main() -> Result<()> {
             println!("DUAL_COPY owner={slot} id={id} bytes={BYTES} sha256={sha}");
             Ok(())
         }
+        [verb, bootstrap, route] if verb == "large-live-stream" => {
+            large::live_stream(Path::new(bootstrap), Path::new(route)).await
+        }
         [verb, bootstrap, route] => {
             let phase = large::Phase::parse(verb).ok_or_else(|| invalid("unknown client verb"))?;
             large::run(phase, Path::new(bootstrap), Path::new(route)).await
         }
-        _ => Err(invalid("usage: client held | direct OWNER ID | large-{seed,pending,active,cold} BOOTSTRAP ROUTE").into()),
+        _ => Err(invalid("usage: client held | direct OWNER ID | large-{seed,pending,active,cold,disk-loss,disk-candidate,disk-recovered,live-stream} BOOTSTRAP ROUTE").into()),
     }
 }
 

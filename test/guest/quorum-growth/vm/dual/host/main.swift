@@ -88,7 +88,8 @@ func largeGuestLogs(_ dir: URL, phase: String) throws -> [GuestConsole] {
     try (1...slots).map { slot in
         let data = try bounded(dir.appendingPathComponent("node\(slot).log"))
         let console = try PendingConsole(data)
-        try require(console.complete, "truncated large console at slot \(slot)")
+        try require(console.complete || (phase == "live-loss" && slot == 5),
+                    "truncated large console at slot \(slot)")
         let boot = try words(required(console.lines, "DUAL_BOOT "))
         try require(boot.count == 3 && boot["slot"] == String(slot) && boot["phase"] == phase &&
                     bootID(boot["boot"] ?? ""), "invalid large boot at slot \(slot)")
@@ -108,6 +109,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     let large: Bool
     let originalDisk: (URL, String)?
     let recovery: RecoveryCut?
+    let liveLoss: RecoveryCut?
     var spaceCheck = DispatchTime.now()
     let start = DispatchTime.now()
     var networks = [LAN](), guests = [VZVirtualMachine](), captures = [SerialCapture]()
@@ -122,7 +124,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         self.phase = phase
         self.large = large
         dir = root.appendingPathComponent(phase, isDirectory: true)
-        try require(try bounded(dir.appendingPathComponent("bin/settings"), phase == "disk-loss" ? 10 : 7) == Data("\(phase)\n".utf8), "phase setting mismatch")
+        try require(try bounded(dir.appendingPathComponent("bin/settings"), 10) == Data("\(phase)\n".utf8), "phase setting mismatch")
         let profile = root.appendingPathComponent("inputs/profile")
         let phaseProfile = dir.appendingPathComponent("bin/profile")
         if large {
@@ -156,7 +158,13 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             try require(large, "disk-loss requires shared large")
             try validateDiskLossStage(root)
         }
-        let markers = freshMarks.filter { !$0.hasPrefix("@") } + ["catalog.conf", "host.log"] + (phase == "disk-loss" ? diskLossMarks + ["recovery-pins"] : [])
+        if phase == "live-loss" {
+            try require(large, "live-loss requires shared large")
+            try validateLiveLossStage(root)
+            try absent(root.appendingPathComponent("inputs/disk-loss-plan"))
+        }
+        let markers = (freshMarks + (phase == "live-loss" ? liveLossMarks : [])).filter { !$0.hasPrefix("@") }
+            + ["catalog.conf", "host.log"] + (phase == "disk-loss" ? diskLossMarks + ["recovery-pins"] : [])
         for marker in Set(markers) {
             let url = marker == "host.log" ? dir.appendingPathComponent(marker) : dir.appendingPathComponent("bin/\(marker)")
             try absent(url)
@@ -182,10 +190,11 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         let pin: String?
         var previousBoots = Set<String>()
         recovery = phase == "disk-loss" ? try recoveryCut(root) : nil
-        if let recovery {
-            try require(recovery.disks == originalIDs, "disk-loss trial differs from verified reopen disks")
-            pin = sha(recovery.bootstrap)
-            previousBoots = recovery.boots
+        liveLoss = phase == "live-loss" ? try recoveryCut(root) : nil
+        if let prior = recovery ?? liveLoss {
+            try require(prior.disks == originalIDs, "third phase differs from verified reopen disks")
+            pin = sha(prior.bootstrap)
+            previousBoots = prior.boots
         } else if phase == "reopen" && large {
             let previous = try previousLargePhase(root, disks: ids)
             pin = previous.0
@@ -195,7 +204,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             try require(previous.disks == ids, "reopen does not use the fresh disks")
             pin = previous.pin
         } else { pin = nil }
-        evidence = Evidence(phase: phase, expectedBootstrap: pin, large: large, previousBoots: previousBoots, recovery: recovery)
+        evidence = Evidence(phase: phase, expectedBootstrap: pin, large: large, previousBoots: previousBoots, recovery: recovery, liveLoss: liveLoss)
         super.init()
     }
 
@@ -312,7 +321,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
     func guestDidStop(_ vm: VZVirtualMachine) {
         guard !failing, let index = guests.firstIndex(where: { $0 === vm }) else { return }
-        if index == 11 && cut { return }
+        if cut && (liveLoss == nil ? index == 11 : index == 4) { return }
         guard index == 0 || evidence.readyToStop else {
             fail(Failure("slot \(index+1) stopped before stop marker"))
             return
@@ -353,6 +362,31 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         }
     }
 
+    func forceStopOwner4(warmSlot: Int, bytes: Int) throws {
+        let vm = guests[4]
+        try require(liveLoss != nil && !cut && started.count == slots && stopped.isEmpty && vm.canStop,
+                    "owner4 is not a live cut target with all peers running")
+        cut = true
+        let boot = evidence.boots[4], disk = ids[4]
+        event("HOST_OWNER4_CUT_REQUEST slot=5 boot=\(boot) disk=\(disk) warm_slot=\(warmSlot) warm_bytes=\(bytes)")
+        networks[1].queue.sync { _ = networks[1].excluded.insert(5) }
+        vm.stop { error in
+            guard !self.failing else { return }
+            do {
+                if let error { throw error }
+                try require(vm.state == .stopped, "owner4 did not stop")
+                try self.evidence.owner4StopConfirmed()
+                try self.captures[4].closeWriter()
+                self.event("HOST_OWNER4_STOP slot=5 boot=\(boot) disk=\(disk)")
+                self.recordStop(4)
+                try self.mark("owner4-cut")
+            } catch { self.fail(error) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            if !self.evidence.owner4Stopped { self.fail(Failure("owner4 force-stop deadline")) }
+        }
+    }
+
     func monitor() {
         guard !failing else { return }
         do {
@@ -377,6 +411,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                     try bytes.write(to: dir.appendingPathComponent("bin/catalog.conf"), options: .withoutOverwriting)
                     try mark("bootstrap-ready")
                 case .stopB: try forceStopB()
+                case .stopOwner4(let slot, let bytes): try forceStopOwner4(warmSlot: slot, bytes: bytes)
                 case .startCandidate:
                     try require(recovery != nil && guests[4].state == .stopped && consoles[4].isEmpty &&
                                 !started.contains(4), "candidate already started")
@@ -424,7 +459,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
 do {
     let args = CommandLine.arguments
-    try require(args.count >= 2, "usage: host launch[-large] ROOT fresh|reopen / host launch-large ROOT disk-loss / host verify[-large|-disk-loss] ROOT / host self-test")
+    try require(args.count >= 2, "usage: host launch[-large] ROOT fresh|reopen / host launch-large ROOT disk-loss|live-loss / host verify[-large|-disk-loss|-live-loss] ROOT / host self-test")
     switch args[1] {
     case "self-test" where args.count == 2:
         try selfTest()
@@ -443,11 +478,13 @@ do {
         try verifyRun(URL(fileURLWithPath: args[2], isDirectory: true))
     case "verify-disk-loss" where args.count == 3:
         try verifyDiskLoss(URL(fileURLWithPath: args[2], isDirectory: true))
+    case "verify-live-loss" where args.count == 3:
+        try verifyLiveLoss(URL(fileURLWithPath: args[2], isDirectory: true))
     case "verify-large" where args.count == 3:
         try verifyLarge(URL(fileURLWithPath: args[2], isDirectory: true))
     case let command where ["launch", "launch-large"].contains(command) &&
         args.count == 4 && (["fresh", "reopen"].contains(args[3]) ||
-            (command == "launch-large" && args[3] == "disk-loss")):
+            (command == "launch-large" && ["disk-loss", "live-loss"].contains(args[3]))):
         let launcher = try Launcher(root: URL(fileURLWithPath: args[2], isDirectory: true),
                                     phase: args[3], large: command == "launch-large")
         try launcher.configure()

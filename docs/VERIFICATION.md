@@ -439,6 +439,7 @@ capture and transcripts. Run them from the checkout root.
   set -e
   cd test/guest/quorum-growth/vm/dual
   sh tests/disk-loss.sh
+  sh tests/live-loss.sh
   bash tests/large-launch.sh
   bash tests/large-transcripts.sh
   bash tests/pool-capture.sh
@@ -453,8 +454,21 @@ one machine. This test covers a clean restart.
 To lose a volume, run the [third boot on a blank disk](../test/guest/quorum-growth/vm/dual/large/README.md#replace-a-missing-disk-after-cold-restart).
 Require nine direct reads and ten results across two routers before
 starting the new owner. Require all twelve copies after replacement.
-This passed at revision 13 on one host. Keep live interruption and
-independent hardware as separate checks.
+This passed at revision 13 on one host.
+
+Use a fresh stage for the [live stop between the action hit and the downloads](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss).
+At revision 10 the host stopped guest 5 after the warm report and a
+router A witness of at least 1 MiB returned by owner 4. The same client
+connection then read the 16,777,253-byte file and the 97-byte sidecar.
+The ten routed results and nine surviving direct copies matched.
+The third boot took 16.170 s including startup and shutdown on one ARM64
+Mac. This duration does not measure failover latency.
+
+Two earlier attempts stopped before the cut. The first had no routed
+payload witness. The second buffered the held client's warm rows until
+exit. Require the real launcher capture test as well as the shell
+transcript cases. Interruption during an RPC, independent hardware and
+writes during the outage remain separate checks.
 
 ### Recover a large owner volume
 

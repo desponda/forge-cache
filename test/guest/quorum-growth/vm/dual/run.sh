@@ -2,11 +2,14 @@
 # Explicit operator action. Staging and verification never enter this path.
 set -euo pipefail
 umask 077
-disk_loss=0
-if [[ ${1:-} == --disk-loss ]]; then disk_loss=1; shift; fi
+extra_phase=
+case "${1:-}" in
+    --disk-loss) extra_phase=disk-loss; shift ;;
+    --live-loss) extra_phase=live-loss; shift ;;
+esac
 here=${0:A:h}
 [[ $# == 2 && -d "$1" && ! -L "$1" && -f "$2" && ! -L "$2" ]] || {
-    print -u2 -- "usage: $0 [--disk-loss] STAGED_TRIAL SHARED_WORKER_LOCK"
+    print -u2 -- "usage: $0 [--disk-loss|--live-loss] STAGED_TRIAL SHARED_WORKER_LOCK"
     exit 2
 }
 root=${1:A}
@@ -28,17 +31,26 @@ if [[ -e "$root/inputs/profile" || -L "$root/inputs/profile" ]]; then
         exit 2
     fi
 fi
-if ((disk_loss)); then
-    [[ "$launch_verb" == launch-large && -f "$root/disk-loss-inputs.sha256" &&
-        ! -L "$root/disk-loss-inputs.sha256" ]] || exit 2
-    (cd "$root" && shasum -a 256 -c disk-loss-inputs.sha256 --quiet)
-fi
+check_extra() {
+    [[ "$launch_verb" == launch-large && -f "$root/$extra_phase-inputs.sha256" &&
+        ! -L "$root/$extra_phase-inputs.sha256" ]] || exit 2
+    if [[ "$extra_phase" == live-loss ]]; then
+        for marker in inputs/live-loss-plan live-loss/bin/live-loss-plan; do
+            [[ -f "$root/$marker" && ! -L "$root/$marker" ]] &&
+                printf 'shared-large-live-loss-v1 owner=4\n' | cmp -s - "$root/$marker" || exit 2
+        done
+    fi
+    (cd "$root" && shasum -a 256 -c "$extra_phase-inputs.sha256" --quiet)
+}
 phases=(fresh reopen)
-if ((disk_loss)); then phases+=(disk-loss); fi
+if [[ -n "$extra_phase" ]]; then
+    check_extra
+    phases+=("$extra_phase")
+fi
 for phase in "${phases[@]}"; do
-    if [[ "$phase" == disk-loss ]]; then
+    if [[ "$phase" == "$extra_phase" ]]; then
         "$here/verify.sh" "$root"
-        (cd "$root" && shasum -a 256 -c disk-loss-inputs.sha256 --quiet)
+        check_extra
     fi
     check
     dir="$root/$phase"
@@ -63,8 +75,8 @@ for phase in "${phases[@]}"; do
         exit "$result"
     fi
 done
-if ((disk_loss)); then
-    "$here/verify.sh" --disk-loss "$root"
+if [[ -n "$extra_phase" ]]; then
+    "$here/verify.sh" "--$extra_phase" "$root"
 else
     "$here/verify.sh" "$root"
 fi

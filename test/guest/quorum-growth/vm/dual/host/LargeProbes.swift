@@ -53,6 +53,10 @@ private func largeProbePlan(_ verb: String) throws -> [LargeProbe] {
             + directLargeProbes("read", .late, 1...6)
     case "large-disk-candidate":
         return [LargeProbeKey.file, .sidecar, .late].flatMap { directLargeProbes("missing", $0, 4...4) }
+    case "large-live-warm":
+        return Array(repeating: ("read", "a", .file), count: 3) + [("get_action", "a", .action)]
+    case "large-live-held":
+        return [("read", "a", .file), ("read", "a", .sidecar)]
     case "large-active", "large-cold", "large-disk-loss", "large-disk-recovered":
         var plan: [LargeProbe] = []
         for router in ["a", "b"] {

@@ -32,6 +32,10 @@ large_probe() {
         fail "missing client report for $1"
     # Keep client stdout from forging or delimiting controller evidence.
     awk '/^DUAL_/ { exit 1 }' "$out/$1.out" || fail "invalid client report for $1"
+    if [ "$#" = 3 ]; then
+        [ "$(wc -l <"$out/$1.out")" -eq "$3" ] || fail "wrong $1 report count"
+        [ ! -s "$out/$1.err" ] || growth_failed_job "$1" unexpected-stderr
+    fi
     report "$1"
 }
 
@@ -58,7 +62,7 @@ case "$phase" in
         catalog init init
         complete init 24 4096
         ;;
-    reopen|disk-loss)
+    reopen|disk-loss|live-loss)
         [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ "$(wc -c <"$receipt")" -le 160 ] ||
             fail 'missing or invalid fresh controller receipt'
         spool_empty "$copy_spool"
@@ -123,6 +127,9 @@ else
     if [ "$phase" = disk-loss ]; then
         . /host/disk-loss.sh
         disk_loss_controller
+    elif [ "$phase" = live-loss ]; then
+        . /host/live-loss.sh
+        live_loss_controller
     else
         large_probe large-cold "$out/large-committed.bin"
     fi

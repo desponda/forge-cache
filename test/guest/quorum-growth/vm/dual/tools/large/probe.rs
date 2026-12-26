@@ -8,6 +8,9 @@ use tokio::time::timeout;
 
 #[path = "action.rs"]
 mod action_response;
+#[path = "live.rs"]
+mod live;
+pub(super) use live::run as live_stream;
 #[path = "pins.rs"]
 mod pins;
 #[path = "rpc.rs"]
@@ -56,21 +59,17 @@ impl Phase {
             Self::DiskRecovered => "large-disk-recovered",
         }
     }
+}
 
-    fn emit(self, op: &str, target: Target<'_>, blob: Blob, code: u8) {
-        // Every interpolated string is a fixed token or a validated hex pin.
-        let pin = target
-            .pin
-            .map_or("null".to_owned(), |pin| format!("\"{pin}\""));
-        println!(
-            "{{\"verb\":\"{}\",\"op\":\"{op}\",\"via\":\"{}\",\"key\":\"{}\",\"sha256\":\"{}\",\"size\":{},\"pin\":{pin},\"code\":{code}}}",
-            self.verb(),
-            target.label,
-            blob.label,
-            blob.sha,
-            blob.size
-        );
-    }
+fn emit(verb: &str, op: &str, target: Target<'_>, blob: Blob, code: u8) {
+    // Every interpolated string is a fixed token or a validated hex pin.
+    let pin = target
+        .pin
+        .map_or("null".to_owned(), |pin| format!("\"{pin}\""));
+    println!(
+        "{{\"verb\":\"{}\",\"op\":\"{op}\",\"via\":\"{}\",\"key\":\"{}\",\"sha256\":\"{}\",\"size\":{},\"pin\":{pin},\"code\":{code}}}",
+        verb, target.label, blob.label, blob.sha, blob.size
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -183,28 +182,36 @@ fn integer(message: &mut Vec<u8>, tag: u8, value: usize) {
 }
 
 async fn read(phase: Phase, target: Target<'_>, blob: Blob, code: u8) -> Result<()> {
+    let session = rpc::Session::open(target).await?;
+    read_on(phase.verb(), &session, blob, code).await
+}
+
+async fn read_on(verb: &str, session: &rpc::Session<'_>, blob: Blob, code: u8) -> Result<()> {
+    let target = session.target;
     let mut offset = 0;
     let mut expected = vec![0; CHUNK];
     let request = frame(0x0a, blob.name().as_bytes()).into();
-    let frames = rpc::call(target, READ, std::iter::once(request), code, |message| {
-        let data = data_field(message)?;
-        if data.len() > CHUNK || data.len() > blob.size - offset {
-            return Err(invalid("read exceeded the requested bytes").into());
-        }
-        let want = &mut expected[..data.len()];
-        blob.fill(offset, want);
-        if data != &*want {
-            return Err(invalid("read returned different fixture bytes").into());
-        }
-        offset += data.len();
-        Ok(())
-    })
-    .await
-    .map_err(|error| format!("{} {}: {error}", target.label, blob.label))?;
+    let frames = session
+        .call(READ, std::iter::once(request), code, |message| {
+            let data = data_field(message)?;
+            if data.len() > CHUNK || data.len() > blob.size - offset {
+                return Err(invalid("read exceeded the requested bytes").into());
+            }
+            let want = &mut expected[..data.len()];
+            blob.fill(offset, want);
+            if data != &*want {
+                return Err(invalid("read returned different fixture bytes").into());
+            }
+            offset += data.len();
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("{} {}: {error}", target.label, blob.label))?;
     if (code == 0 && offset != blob.size) || (code != 0 && frames != 0) {
         return Err(invalid("incomplete exact read or nonempty missing reply").into());
     }
-    phase.emit(
+    emit(
+        verb,
         if code == 0 { "read" } else { "missing" },
         target,
         blob,
@@ -236,7 +243,8 @@ async fn write(target: Target<'_>, blob: Blob) -> Result<()> {
     });
     let mut reply = Vec::new();
     integer(&mut reply, 0x08, blob.size);
-    unary(target, WRITE, requests, |message| {
+    let session = rpc::Session::open(target).await?;
+    unary(&session, WRITE, requests, |message| {
         if message != reply {
             return Err(invalid("wrong committed upload size").into());
         }
@@ -247,18 +255,19 @@ async fn write(target: Target<'_>, blob: Blob) -> Result<()> {
 }
 
 async fn unary(
-    target: Target<'_>,
+    session: &rpc::Session<'_>,
     path: &str,
     requests: impl Iterator<Item = bytes::Bytes>,
     check: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut check = Some(check);
-    let count = rpc::call(target, path, requests, 0, |message| {
-        check
-            .take()
-            .ok_or_else(|| invalid("duplicate unary result"))?(message)
-    })
-    .await?;
+    let count = session
+        .call(path, requests, 0, |message| {
+            check
+                .take()
+                .ok_or_else(|| invalid("duplicate unary result"))?(message)
+        })
+        .await?;
     if count != 1 {
         return Err(invalid("missing unary result").into());
     }
@@ -266,6 +275,12 @@ async fn unary(
 }
 
 async fn action(phase: Phase, target: Target<'_>, put: bool) -> Result<()> {
+    let session = rpc::Session::open(target).await?;
+    action_on(phase.verb(), &session, put).await
+}
+
+async fn action_on(verb: &str, session: &rpc::Session<'_>, put: bool) -> Result<()> {
+    let target = session.target;
     let mut request = Vec::new();
     field(&mut request, 0x12, &ACTION.digest());
     let (path, op) = if put {
@@ -277,14 +292,14 @@ async fn action(phase: Phase, target: Target<'_>, put: bool) -> Result<()> {
         (GET_ACTION, "get_action")
     };
     unary(
-        target,
+        session,
         path,
         std::iter::once(rpc::envelope(&request)),
         action_response::verify,
     )
     .await
     .map_err(|error| format!("{} {op}: {error}", target.label))?;
-    phase.emit(op, target, ACTION, 0);
+    emit(verb, op, target, ACTION, 0);
     Ok(())
 }
 
@@ -354,7 +369,7 @@ pub(super) async fn run(phase: Phase, bootstrap: &Path, route: &Path) -> Result<
             Phase::Seed => {
                 for blob in [FILE, SIDECAR] {
                     write(a, blob).await?;
-                    phase.emit("write", a, blob, 0);
+                    emit(phase.verb(), "write", a, blob, 0);
                 }
                 action(phase, a, true).await?;
                 action(phase, b, false).await?;
@@ -368,10 +383,10 @@ pub(super) async fn run(phase: Phase, bootstrap: &Path, route: &Path) -> Result<
                 }
                 let (late, stationary) = tokio::join!(write(a, LATE), write(b, STATIONARY));
                 if late.is_ok() {
-                    phase.emit("write", a, LATE, 0);
+                    emit(phase.verb(), "write", a, LATE, 0);
                 }
                 if stationary.is_ok() {
-                    phase.emit("write", b, STATIONARY, 0);
+                    emit(phase.verb(), "write", b, STATIONARY, 0);
                 }
                 late?;
                 stationary?;

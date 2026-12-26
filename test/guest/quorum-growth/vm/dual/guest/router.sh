@@ -15,6 +15,9 @@ cmp -s /host/catalog.conf "$config" || fail 'router bootstrap differs'
 if [ "${DUAL_PHASE:-}" = disk-loss ]; then
     . /host/disk-loss.sh
     disk_loss_relay_start
+elif [ "${DUAL_PHASE:-}" = live-loss ]; then
+    . /host/live-loss.sh
+    live_loss_relay_start
 else
     launch relay 65536 /host/relay "$role"
     expect_line relay "^LAB_RELAY_READY role=$role$" 8
@@ -144,6 +147,8 @@ fi
 if [ "${DUAL_PHASE:-}" = disk-loss ]; then
     disk_loss_relay_open
     if [ "$slot" = 11 ]; then disk_loss_router; fi
+elif [ "${DUAL_PHASE:-}" = live-loss ]; then
+    live_loss_relay_cut
 fi
 if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = reopen ]; then probe routed verify 254 10; fi
 bounded_marker stop 282
@@ -160,7 +165,10 @@ if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
 fi
 stop_server router-pool TERM 0 36
 stop_server relay TERM 143 5
-if [ "${DUAL_PHASE:-}" = disk-loss ]; then disk_loss_relay_receipts open; fi
+case "${DUAL_PHASE:-}" in
+    disk-loss) disk_loss_relay_receipts open ;;
+    live-loss) live_loss_relay_flush ;;
+esac
 if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
     router_spool_empty "$router_spool"
     printf 'DUAL_LARGE_SPOOL slot=%s boot=%s path=%s empty=1\n' "$slot" "$boot" "$router_spool"

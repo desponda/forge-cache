@@ -16,5 +16,9 @@ if live_log router-pool; then
     exit 1
 fi
 live_log relay
-if live_log grow; then exit 1; fi
+# The held probe must expose four progress lines before it can finish.
+live_log large-live-stream
+if live_log large-cold || live_log large-disk-loss || live_log grow; then exit 1; fi
+growth_live_relay=0
+if live_log large-live-stream || live_log relay; then exit 1; fi
 echo 'disk-backed pool uses bounded pipe capture'
