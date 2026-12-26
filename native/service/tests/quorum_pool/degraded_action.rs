@@ -23,6 +23,9 @@ mod protocol;
 #[path = "../quorum_large_loss/voters.rs"]
 mod voters;
 
+#[path = "degraded_pool.rs"]
+mod degraded_pool;
+
 const MAX_CONFIG: usize = 4096;
 const CAPTURE: usize = 16 << 10;
 const LOST: usize = 2;
@@ -102,7 +105,7 @@ fn rows(voters: &Voters) -> Result<Rows> {
     let revision = reply["header"]["revision"].as_i64().expect("cut revision");
     let entries = reply["kvs"].as_array().expect("catalog rows");
     assert!(reply["more"].is_null() || reply["more"] == false);
-    assert!(entries.len() < 12);
+    assert!(!entries.is_empty() && entries.len() < 12);
     assert_eq!(reply["count"], entries.len());
     let mut rows = Rows::new();
     for entry in entries {

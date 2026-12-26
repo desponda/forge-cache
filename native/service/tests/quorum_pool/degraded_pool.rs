@@ -1,16 +1,20 @@
 //! The opt-in must reach both initial and replacement workers.
-use super::super::{assert_released, path_identity};
-use super::{
-    ActionResult, CALL, Digest, LivePool, Process, Result, SPOOL, START, TestRoot, Value, api,
-    catalog, connect, fs, get, owner, pool_command, process, put, reserve, timeout, triple,
+use super::super::super::{assert_released, path_identity};
+use super::super::{
+    ActionResult, CALL, LivePool, Process, Result, SPOOL, START, TestRoot, api, catalog, connect,
+    fs, get, owner, pool_command, process, put, reserve, timeout, triple,
 };
-use crate::{child, wire};
+use super::{
+    ACTIVE_CONFIG as CONFIG, CAPTURE, DEBT_COUNT as DEBT, LOST, Rows, Voters, digest, format,
+    ledger_key,
+    protocol::{Blob, client, read, status, write},
+    rows,
+};
+use crate::child;
 use prost::Message as _;
-use protocol::{Blob, client, read, status, write};
 use rustix::process::Signal;
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::BTreeMap,
     io::ErrorKind,
     net::{SocketAddr, SocketAddrV4},
     path::Path,
@@ -19,66 +23,6 @@ use std::{
 };
 use tokio::net::TcpStream;
 use tonic::Code;
-use voters::Voters;
-
-#[allow(dead_code)]
-#[path = "../../examples/quorum-audit/format.rs"]
-mod format;
-#[path = "../large_two_ack/protocol.rs"]
-mod protocol;
-#[path = "../quorum_large_loss/voters.rs"]
-mod voters;
-
-const CAPTURE: usize = 16 << 10;
-const MAX_CONFIG: usize = 4096;
-const CONFIG: &[u8] = b"/forge/v1/config";
-const DEBT: &[u8] = b"/forge/v1/debt";
-const LOST: usize = 2;
-type Rows = BTreeMap<Vec<u8>, Value>;
-
-fn rows(voters: &Voters) -> Result<Rows> {
-    let scan: Value = serde_json::from_slice(&voters.snapshot()?)?;
-    let entries = scan["kvs"].as_array().expect("catalog entries");
-    assert!(!entries.is_empty() && entries.len() < 12);
-    assert_eq!(scan["count"], entries.len());
-    assert!(scan["more"].is_null() || scan["more"] == false);
-    let cut = scan["header"]["revision"].as_i64().expect("catalog cut");
-    let mut rows = Rows::new();
-    for entry in entries {
-        let key = format::base64(entry["key"].as_str().expect("catalog key"), 64)?;
-        assert!((1..=cut).contains(&revision(entry, "create_revision")));
-        assert!(
-            (revision(entry, "create_revision")..=cut).contains(&revision(entry, "mod_revision"))
-        );
-        assert!(revision(entry, "version") > 0);
-        assert!(
-            rows.insert(key, entry.clone()).is_none(),
-            "duplicate catalog row"
-        );
-    }
-    Ok(rows)
-}
-
-fn revision(row: &Value, name: &str) -> i64 {
-    row[name]
-        .as_i64()
-        .unwrap_or_else(|| panic!("missing {name}: {row}"))
-}
-
-fn contents(row: &Value) -> Result<Vec<u8>> {
-    format::base64(row["value"].as_str().expect("catalog value"), MAX_CONFIG)
-}
-
-fn key(prefix: &[u8], blob: &Blob) -> Vec<u8> {
-    [prefix, &blob.key, &(blob.size as u64).to_be_bytes()].concat()
-}
-
-fn digest(blob: &Blob) -> Digest {
-    Digest {
-        hash: format::hex(blob.key),
-        size_bytes: blob.size as i64,
-    }
-}
 
 fn pool_args(config: &Path, address: SocketAddrV4, spool: &Path, opt_in: bool) -> Command {
     let mut command = pool_command(config, address);
@@ -97,25 +41,22 @@ fn assert_publication(
     fingerprint: &[u8],
 ) -> Result<()> {
     let action = &ledger[action_key];
-    assert_eq!(revision(action, "version"), 1);
+    assert_eq!(action.version, 1);
+    assert_eq!(action.created, action.modified);
     assert_eq!(
-        revision(action, "create_revision"),
-        revision(action, "mod_revision")
-    );
-    assert_eq!(
-        format::payload(action_key, &contents(action)?)?,
+        format::payload(action_key, &action.bytes)?,
         result.encode_to_vec()
     );
     assert_eq!(
-        format::payload(ticket_key, &contents(&ledger[ticket_key])?)?,
+        format::payload(ticket_key, &ledger[ticket_key].bytes)?,
         fingerprint
     );
     assert_eq!(
-        format::payload(DEBT, &contents(&ledger[DEBT])?)?,
+        format::payload(DEBT, &ledger[DEBT].bytes)?,
         1u64.to_be_bytes()
     );
     assert!(
-        revision(&ledger[ticket_key], "mod_revision") < revision(action, "create_revision"),
+        ledger[ticket_key].modified < action.created,
         "ticket must be durable before action publication"
     );
     Ok(())
@@ -167,10 +108,10 @@ async fn exercise() -> Result<()> {
     let blob = Blob::new(1, (64 << 10) + 17);
     let first = Blob::new(2, 41);
     let second = Blob::new(3, 43);
-    let first_key = key(b"/forge/v1/a/", &first);
-    let second_key = key(b"/forge/v1/a/", &second);
-    let ticket_key = key(b"/forge/v1/d/", &blob);
-    let receipt_key = key(b"/forge/v1/b/", &blob);
+    let first_key = ledger_key(b"/forge/v1/a/", &first);
+    let second_key = ledger_key(b"/forge/v1/a/", &second);
+    let ticket_key = ledger_key(b"/forge/v1/d/", &blob);
+    let receipt_key = ledger_key(b"/forge/v1/b/", &blob);
     let original = ActionResult {
         output_files: vec![api::OutputFile {
             path: "artifact.bin".into(),
@@ -188,13 +129,13 @@ async fn exercise() -> Result<()> {
     write(&mut client(channel.clone()), &blob).await;
     status(&mut client(channel), None, &blob, true).await;
     let seeded = rows(&voters)?;
-    assert_eq!(contents(&seeded[CONFIG])?, bootstrap);
+    assert_eq!(seeded[CONFIG].bytes, bootstrap);
     assert_eq!(
-        format::payload(&receipt_key, &contents(&seeded[&receipt_key])?)?,
+        format::payload(&receipt_key, &seeded[&receipt_key].bytes)?,
         &fingerprint[..]
     );
     assert_eq!(
-        format::payload(DEBT, &contents(&seeded[DEBT])?)?,
+        format::payload(DEBT, &seeded[DEBT].bytes)?,
         0u64.to_be_bytes()
     );
     for new in [&first_key, &second_key, &ticket_key] {
@@ -266,11 +207,8 @@ async fn exercise() -> Result<()> {
     assert_eq!(published[CONFIG], seeded[CONFIG]);
     assert_eq!(published[&receipt_key], seeded[&receipt_key]);
     let ticket = &published[&ticket_key];
-    assert_eq!(revision(ticket, "version"), 1);
-    assert_eq!(
-        revision(ticket, "create_revision"),
-        revision(ticket, "mod_revision")
-    );
+    assert_eq!(ticket.version, 1);
+    assert_eq!(ticket.created, ticket.modified);
 
     let replacement = pool.replacement(&victim, &survivor).await;
     assert_ne!(replacement.pid, victim.pid);
@@ -303,16 +241,10 @@ async fn exercise() -> Result<()> {
     assert_eq!(final_cut[&receipt_key], seeded[&receipt_key]);
     assert_eq!(final_cut[&first_key], published[&first_key]);
     let renewed = &final_cut[&ticket_key];
-    assert_eq!(
-        revision(renewed, "create_revision"),
-        revision(ticket, "create_revision")
-    );
-    assert_eq!(
-        revision(renewed, "version"),
-        revision(ticket, "version") + 1
-    );
-    assert!(revision(renewed, "mod_revision") > revision(ticket, "mod_revision"));
-    assert_eq!(contents(renewed)?, contents(ticket)?);
+    assert_eq!(renewed.created, ticket.created);
+    assert_eq!(renewed.version, ticket.version + 1);
+    assert!(renewed.modified > ticket.modified);
+    assert_eq!(renewed.bytes, ticket.bytes);
     assert_eq!(fs::read(&config)?, bootstrap);
     assert_eq!(pool.process.output().0, format!("{address}\n"));
 
