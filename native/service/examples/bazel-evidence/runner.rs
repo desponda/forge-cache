@@ -56,10 +56,27 @@ fn run_in(parent: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -> Re
     let scratch = Scratch::new(parent)?;
     let result = run_scenario(scratch.path(), owner, bazel, jobs, mode);
     let cleanup = scratch.remove();
+    finish_run(mode, result, cleanup, io::stdout().lock())
+}
+
+fn finish_run(
+    mode: Mode,
+    result: Result<()>,
+    cleanup: Result<()>,
+    mut output: impl io::Write,
+) -> Result<()> {
     match (result, cleanup) {
         (Ok(()), result) | (result, Ok(())) => result,
         (Err(error), Err(cleanup)) => Err(format!("{error}; {cleanup}")),
+    }?;
+    if mode == Mode::LiveRecovery {
+        writeln!(
+            output,
+            "Verified the build and all 24 assigned copies on one Linux host."
+        )
+        .map_err(|err| format!("write recovery summary: {err}"))?;
     }
+    Ok(())
 }
 
 fn executable(path: &Path) -> Result<PathBuf> {

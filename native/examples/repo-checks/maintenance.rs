@@ -27,6 +27,7 @@ const GUIDES: &[&str] = &[
 // of the usage and inventory so removing both still exposes stale examples.
 const BARE_COMMANDS: &[&str] = &[
     "maintenance",
+    "explain",
     "scrub",
     "reconcile",
     "reclaim",
@@ -513,6 +514,47 @@ mod tests {
         let source = format!("{launcher_error}\n\"usage: forge-service {full}\"");
         assert_eq!(service_usage(&source), Some(full.as_str()));
         assert_eq!(service_usage(&launcher_error), None);
+    }
+
+    #[test]
+    fn explain_inventory_checks_exact_usage_and_documented_arity() {
+        let (data, _) = inventory(
+            include_str!("../../../docs/MAINTENANCE_COMMANDS.md"),
+            "maintenance-cli-inventory",
+            "missing machine-readable CLI inventory",
+        )
+        .unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let expected = "explain BEFORE.json AFTER.json";
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let entry = form(forms, &["explain", "before", "after"]).unwrap();
+        assert_eq!(entry["usage"], expected);
+        assert!(usage.split(" | ").any(|command| command == expected));
+
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.shell(
+            "forge-service explain before.json after.json",
+            "build guide",
+        );
+        assert!(scan.errors.is_empty());
+        assert_eq!(scan.documented, ["explain"].into());
+        scan.shell(
+            "explain before.json\nforge-service explain before.json after.json extra.json",
+            "build guide",
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "build guide: missing arguments for explain: got 2, need 3",
+                "build guide: extra arguments for explain: got 4, max 3",
+            ]
+        );
     }
 
     #[test]

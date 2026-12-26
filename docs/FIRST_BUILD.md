@@ -74,13 +74,14 @@ printed paths and run `"$service" cluster-health "$root/actions"` to check
 the three owner identities. Expect `full`.
 [Dashboard](CLUSTER_DASHBOARD.md) · [Health](HEALTH.md)
 
-Run a warm build with a fresh output base and uploads disabled. Compare the
-two logs locally. Expect remote hits for the cacheable actions you seeded.
+After the cold build exits successfully, run a warm build with a fresh output
+base and uploads disabled. Compare the logs only after a successful warm
+build. Expect remote hits for the cacheable actions you seeded.
 
 ```sh
 "$bazel_bin" --batch --output_base="$check/warm" build --remote_cache="$endpoint" \
   --noremote_upload_local_results --remote_download_outputs=all \
-  --execution_log_json_file="$check/warm.json" //:target
+  --execution_log_json_file="$check/warm.json" //:target &&
 "$service" explain "$check/cold.json" "$check/warm.json"
 ```
 
@@ -97,13 +98,14 @@ FORGE_REQUIRE_EXISTING_STORE=1 FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=0 
   "$service" local-cluster "$root" 19092 19101 19102 19103
 ```
 
-After readiness, return to the project shell. Use a fresh output base and
-disable uploads so the check cannot repopulate the cache.
+After readiness, return to the project shell. Use the log from a successful
+warm build. Use a fresh output base and disable uploads so the check cannot
+repopulate the cache.
 
 ```sh
 "$bazel_bin" --batch --output_base="$check/reopen" build --remote_cache="$endpoint" \
   --noremote_upload_local_results --remote_download_outputs=all \
-  --execution_log_json_file="$check/reopen.json" //:target
+  --execution_log_json_file="$check/reopen.json" //:target &&
 "$service" explain "$check/warm.json" "$check/reopen.json"
 ```
 

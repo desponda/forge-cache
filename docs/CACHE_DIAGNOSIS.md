@@ -8,16 +8,17 @@ inputs and remote endpoint for a warm-cache comparison. If investigating
 an edit, make only that edit between the builds. For a local cache, start
 with the [first build](FIRST_BUILD.md). Set `service` to the Forge binary,
 `target` to the Bazel label and `remote_cache` to your trusted cache URL.
+Compare the logs after both Bazel builds exit successfully.
 
 ```sh
 umask 077
-logs=$(mktemp -d)
+logs=$(mktemp -d) || exit 1
 bazel --output_base="$logs/base-before" build "$target" \
   --remote_cache="$remote_cache" \
-  --execution_log_json_file="$logs/before.json"
+  --execution_log_json_file="$logs/before.json" &&
 bazel --output_base="$logs/base-after" build "$target" \
   --remote_cache="$remote_cache" \
-  --execution_log_json_file="$logs/after.json"
+  --execution_log_json_file="$logs/after.json" &&
 "$service" explain "$logs/before.json" "$logs/after.json"
 ```
 

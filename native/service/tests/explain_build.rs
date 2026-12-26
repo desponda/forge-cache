@@ -195,3 +195,28 @@ fn malformed_or_truncated_logs_fail_without_a_partial_report() {
         );
     }
 }
+
+#[test]
+fn explain_requires_exactly_two_paths_and_prints_usage() {
+    let usage = "usage: forge-service explain BEFORE.json AFTER.json";
+    for args in [
+        ["explain"].as_slice(),
+        &["explain", "before.json"],
+        &["explain", "before.json", "after.json", "extra.json"],
+    ] {
+        let output = process::output(
+            Command::new(env!("CARGO_BIN_EXE_forge-service"))
+                .env_clear()
+                .args(args),
+            Duration::from_secs(5),
+            4096,
+        )
+        .expect("explain usage must be bounded");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            format!("Error: {usage:?}")
+        );
+    }
+}

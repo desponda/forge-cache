@@ -487,6 +487,37 @@ fi
 }
 
 #[test]
+fn recovery_success_line_requires_both_the_scenario_and_cleanup() {
+    let mut output = Vec::new();
+    for (scenario, cleanup, expected) in [
+        (
+            Ok(()),
+            Err("scratch cleanup failed".into()),
+            "scratch cleanup failed",
+        ),
+        (Err("scenario failed".into()), Ok(()), "scenario failed"),
+        (
+            Err("scenario failed".into()),
+            Err("scratch cleanup failed".into()),
+            "scenario failed; scratch cleanup failed",
+        ),
+    ] {
+        assert_eq!(
+            finish_run(Mode::LiveRecovery, scenario, cleanup, &mut output).unwrap_err(),
+            expected
+        );
+        assert!(output.is_empty());
+    }
+    finish_run(Mode::Standalone, Ok(()), Ok(()), &mut output).unwrap();
+    assert!(output.is_empty());
+    finish_run(Mode::LiveRecovery, Ok(()), Ok(()), &mut output).unwrap();
+    assert_eq!(
+        output,
+        b"Verified the build and all 24 assigned copies on one Linux host.\n"
+    );
+}
+
+#[test]
 fn cleanup_recovers_read_only_directories_without_following_symlinks() {
     let outside = Scratch::new(&env::temp_dir()).unwrap();
     let sentinel = outside.path().join("sentinel");
