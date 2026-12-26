@@ -130,7 +130,9 @@ async fn batch_upload(channel: &Channel, object: &Blob) -> Result<(), Status> {
         .into_inner();
     let [item]: [_; 1] = reply.responses.try_into().expect("one item");
     assert_eq!(item.digest, Some(object.digest.clone()));
-    assert_eq!(item.status.expect("explicit item status").code, 0);
+    // The router elides the default OK status. Every explicit failure must
+    // still fail here even if the top-level gRPC response succeeded.
+    assert_eq!(item.status.unwrap_or_default().code, Code::Ok as i32);
     Ok(())
 }
 
