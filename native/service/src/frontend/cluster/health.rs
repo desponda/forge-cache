@@ -326,7 +326,7 @@ impl CapabilityPin {
         match pins.next() {
             None => Identity::Missing,
             Some(value)
-                if value == &self.identity
+                if value == self.identity
                     && pins.next().is_none()
                     && !metadata.contains_key(other) =>
             {

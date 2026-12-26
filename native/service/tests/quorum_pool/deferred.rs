@@ -655,8 +655,7 @@ pub(super) async fn run(
 #[tokio::test]
 #[ignore = "run through test/try-forge/large-team/run.sh --deferred"]
 async fn large_team_relay() -> Result<()> {
-    let gate =
-        PathBuf::from(env::var_os("FORGE_DEFERRED_GATE").ok_or("missing deferred gate")?);
+    let gate = PathBuf::from(env::var_os("FORGE_DEFERRED_GATE").ok_or("missing deferred gate")?);
     if !gate.is_absolute() || !fs::symlink_metadata(&gate)?.is_dir() {
         return Err("expected a private absolute deferred gate directory".into());
     }
@@ -680,7 +679,13 @@ async fn large_team_relay() -> Result<()> {
         ]
         .into_iter()
         .map(|(name, hash, size_bytes)| {
-            (name.into(), api::Digest { hash: hash.into(), size_bytes })
+            (
+                name.into(),
+                api::Digest {
+                    hash: hash.into(),
+                    size_bytes,
+                },
+            )
         })
         .collect(),
     };
@@ -738,7 +743,10 @@ fn publish_marker(gate: &Path, name: &str, value: &str) -> io::Result<()> {
 
 #[test]
 fn one_action_requires_both_exact_outputs_and_early_reads_are_sticky() {
-    let files = [("first", b"fixture".as_slice()), ("second", b"sidecar".as_slice())];
+    let files = [
+        ("first", b"fixture".as_slice()),
+        ("second", b"sidecar".as_slice()),
+    ];
     let outputs = Outputs {
         files: files
             .iter()
