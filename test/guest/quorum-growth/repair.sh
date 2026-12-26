@@ -44,9 +44,12 @@ repair_trial() {
     check_debt outage-live 6
     if [ "$pooled" = 1 ]; then
         running router-pool || fail 'pool supervisor exited before worker fault'
-        launch pool-respawn 4096 /host/quorum-growth-probe guest-pool respawn "$running_pid" "$out/router-pool.err"
+        launch pool-respawn 4096 /host/quorum-growth-probe guest-pool "$pool_fault" "$running_pid" "$out/router-pool.err"
         complete pool-respawn 65 4096
         mark "pool_worker_respawned endpoint=127.0.0.1:$router_a"
+        if [ "$pool_fault" = continuity ]; then
+            mark "pool_continuity_verified endpoint=127.0.0.1:$router_a"
+        fi
     else
         stop_server router-a-initial KILL 137
         stop_server router-b-initial KILL 137

@@ -53,7 +53,7 @@ const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic|restage ROUT
     quorum-growth-probe pending-loss PHASE ORDER ROUTER_A_PORT ROUTER_B_PORT BEFORE [AFTER]\n\
     quorum-growth-probe direct OLD_PORTS NEW_PORTS WEIGHT FIRST COUNT\n\
     quorum-growth-probe guest-direct WEIGHT FIRST COUNT (guest-lab only)\n\
-    quorum-growth-probe guest-pool seed|verify FIRST COUNT | outage | respawn PID READY_LOG (Linux guest-lab only)\n\
+    quorum-growth-probe guest-pool seed|verify FIRST COUNT | outage | respawn|continuity PID READY_LOG (Linux guest-lab only)\n\
     Direct takes two comma-separated triples of distinct owner ports. It\n\
     verifies three exact copies on each key's current group. moved_items\n\
     counts keys assigned to the incoming group, including later writes.\n\
@@ -136,7 +136,7 @@ enum Command {
     Outage([u16; 2]),
     PendingLoss(pending_loss::Options),
     #[cfg(all(target_os = "linux", feature = "guest-lab"))]
-    PoolRespawn(u32, std::path::PathBuf),
+    PoolRespawn(u32, std::path::PathBuf, bool),
 }
 
 impl Command {
@@ -149,10 +149,13 @@ impl Command {
             #[cfg(all(target_os = "linux", feature = "guest-lab"))]
             ["guest-pool", "outage"] => Ok(Self::Outage([pooled::PORT; 2])),
             #[cfg(all(target_os = "linux", feature = "guest-lab"))]
-            ["guest-pool", "respawn", parent, log] => Ok(Self::PoolRespawn(
-                u32::try_from(decimal(parent)?)?,
-                (*log).into(),
-            )),
+            ["guest-pool", mode @ ("respawn" | "continuity"), parent, log] => {
+                Ok(Self::PoolRespawn(
+                    u32::try_from(decimal(parent)?)?,
+                    (*log).into(),
+                    *mode == "continuity",
+                ))
+            }
             ["guest-pool", ..] => {
                 Err(failure("invalid guest-pool command or missing Linux guest-lab build").into())
             }
@@ -185,7 +188,9 @@ impl Command {
             Self::Outage(ports) => outage::run(ports).await,
             Self::PendingLoss(options) => pending_loss::run(options).await,
             #[cfg(all(target_os = "linux", feature = "guest-lab"))]
-            Self::PoolRespawn(parent, log) => pooled::respawn(parent, &log).await,
+            Self::PoolRespawn(parent, log, continuous) => {
+                pooled::respawn(parent, &log, continuous).await
+            }
         }
     }
 }

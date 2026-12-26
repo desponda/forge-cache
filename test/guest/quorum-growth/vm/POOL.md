@@ -86,3 +86,43 @@ voter was down. Reopen verified nine objects and actions on both client
 channels and 27 direct copies. All guests exited cleanly and the six
 bridge receipts reported zero drops. Re-running the verifier produced
 the same report. This was a correctness run on one physical host.
+
+## Sample continuity during worker loss
+
+The earlier paired run bracketed replacement with exact reads. To test
+an in-flight request, stage an additional empty regular file
+`bin/continuity-mode` in both phases, alongside the two existing mode
+markers. The launcher and disk handoff are the same. The boot script
+selects `guest-pool-repair` when this marker is absent and
+`guest-pool-continuity` for the fresh phase when it is present.
+
+The continuity probe holds a verified 16 KiB HTTP/2 response prefix
+on the worker selected for SIGKILL. It matches the established local
+socket to that worker and withholds stream credit, so the original
+response cannot complete before the kill. It then requires a transport
+failure and performs one exact read from zero through a new connection
+to the same endpoint. The survivor must complete that retry and accept
+a duplicate CAS write to an already published object on the healthy
+triple. The probe also verifies that object's bytes, write status and
+action via a separate channel. Samples before and after the fault use
+the same CAS replay. A failed write fails the drill and is never
+replayed by the workload.
+
+The probe checks the live child roster before and after the retry and
+the concurrent write. Both must fit entirely between the old worker's
+exit and the appearance of a replacement process. The three CAS
+replays use ID 262, already included in the ordinary cold audit. The
+legacy eight writes, six repair rows, and retained-volume checks still
+run. This is a bounded sample of successful service through the
+survivor and a measured interruption of one connection. It does not
+estimate general availability or mutation latency.
+
+Use the matching offline verifier command. Its `pool_continuity`
+evidence ties the transport failure, retry and three write acknowledgments
+to the original control boot and worker identities. All timestamps
+are microseconds on the one probe clock.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- pooled-continuity "$ROOT"
+```

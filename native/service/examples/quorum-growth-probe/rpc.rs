@@ -225,6 +225,39 @@ impl Router {
         })
     }
 
+    #[cfg(all(target_os = "linux", feature = "guest-lab"))]
+    pub(super) async fn reread_stream(&mut self, record: &Record) -> Result<()> {
+        use super::wire::google::bytestream::ReadRequest;
+
+        timeout(RPC, async {
+            let mut stream = self
+                .streams
+                .read(request(ReadRequest {
+                    resource_name: format!(
+                        "blobs/{}/{}",
+                        record.digest.hash, record.digest.size_bytes
+                    ),
+                    read_offset: 0,
+                    read_limit: 0,
+                }))
+                .await?
+                .into_inner();
+            let mut remaining = record.data.as_slice();
+            while let Some(frame) = stream.message().await? {
+                if frame.data.is_empty() || !remaining.starts_with(&frame.data) {
+                    return Err(failure("continuity retry returned wrong ByteStream bytes").into());
+                }
+                remaining = &remaining[frame.data.len()..];
+            }
+            if !remaining.is_empty() {
+                return Err(failure("continuity retry ended with missing ByteStream bytes").into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| failure("continuity ByteStream retry deadline"))?
+    }
+
     pub(super) async fn require_missing(&mut self, digests: &[api::Digest]) -> Result<()> {
         let reply = rpc(
             self.port,
