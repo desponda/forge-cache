@@ -131,6 +131,44 @@ fn attributes_changed_input_and_counts_hits_and_local_executions() {
         ),
         "missing one local execution count: {report}"
     );
+    assert!(
+        report.contains("Keys matched: 3 | changed: 1 |"),
+        "{report}"
+    );
+}
+
+#[test]
+fn distinguishes_recorded_strategies_and_treats_only_omitted_false_as_default() {
+    let cases = [
+        ("remote_hit", "remote cache hit", Some(json!(true))),
+        ("disk_hit", "disk cache hit", Some(json!(true))),
+        ("local_default", "linux-sandbox", None),
+        ("remote_execution", "remote", Some(json!(false))),
+        ("hit_without_flag", "remote cache hit", None),
+        ("bad_boolean", "local", Some(json!("false"))),
+        ("conflicting", "processwrapper-sandbox", Some(json!(true))),
+        ("unknown", "private strategy name", Some(json!(true))),
+    ];
+    let after = cases
+        .into_iter()
+        .map(|(name, runner, hit)| {
+            let mut row = spawn(name, CHANGED, 5, false);
+            row["runner"] = json!(runner);
+            if let Some(hit) = hit {
+                row["cacheHit"] = hit;
+            } else {
+                row.as_object_mut().unwrap().remove("cacheHit");
+            }
+            row.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output = explain("", &after);
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("After outcomes | remote hits: 1 | disk hits: 1 | local executions: 1 | remote executions: 1 | unknown outcomes: 4"), "{report}");
+    assert!(report.contains("Records before/after: 0/8"));
+    assert!(!report.contains("private strategy name"));
 }
 
 #[test]

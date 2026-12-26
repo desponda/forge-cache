@@ -49,7 +49,7 @@ fn diagnoses_changed_action_from_spawn_sequence_and_keeps_private_fields_out() {
         "explicitly noncacheable: 0/1",
         "Keys matched: 2 | changed: 1 | incomplete evidence: 0",
         "\"//src:bin\" \"CppCompile\" output",
-        "changed command, environment, runner, cacheable flag",
+        "changed command, environment",
         "changed \"src/main.cc\"",
         "added \"src/extra.h\"",
         "runner=local, cacheable=no",
@@ -102,7 +102,8 @@ fn separates_missing_evidence_and_duplicate_identities_from_byte_changes() {
     assert!(got.contains("unkeyed: 0/1"));
     assert!(got.contains("Keys matched: 1 | changed: 0 | incomplete evidence: 1 | ambiguous: 1 | before only: 1 | after only: 1"));
     assert!(got.contains("ambiguous identity"));
-    assert!(got.contains("unknown runner, logged cacheHit, input evidence"));
+    assert!(got.contains("unknown input evidence"));
+    assert!(got.contains("runner=unknown, cacheable=yes, logged cacheHit=unknown"));
     assert!(!got.contains("unrecognized private runner"));
 }
 
@@ -140,4 +141,26 @@ fn bounds_details_and_escapes_control_characters() {
     assert!(got.contains("bad\\n\\u{1b}0000"));
     assert!(!got.contains('\u{1b}'));
     assert!(got.len() <= REPORT_LIMIT);
+}
+
+#[test]
+fn input_change_precedes_earlier_cache_observation_rows() {
+    let mut before: Vec<_> = (0..ROW_LIMIT + 1)
+        .map(|i| row(&format!("000-{i:04}.o")))
+        .collect();
+    let mut after = before.clone();
+    for action in &mut after {
+        action["runner"] = json!("remote cache hit");
+        action["cacheHit"] = json!(true);
+    }
+    let edited = row("zzz-edited.o");
+    let mut edited_after = edited.clone();
+    edited_after["inputs"][0]["path"] = json!("edited.h");
+    before.push(edited);
+    after.push(edited_after);
+    let got = report(&parse(&before), &parse(&after));
+    let detail = got.lines().find(|line| line.starts_with('"')).unwrap();
+    assert!(detail.contains("zzz-edited.o") && detail.contains("added \"edited.h\""));
+    assert!(got.contains("changed: 1 | incomplete evidence: 0"));
+    assert!(got.contains("Detail rows omitted: 2"));
 }

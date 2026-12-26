@@ -8,7 +8,7 @@ use std::{fmt::Write as _, path::Path};
 
 #[path = "explain/input.rs"]
 mod input;
-use input::{Action, Key, Log};
+use input::{Action, Key, Log, Outcome};
 
 const REPORT_LIMIT: usize = 32 * 1024;
 const ROW_LIMIT: usize = 48;
@@ -29,9 +29,9 @@ struct Findings {
     before_only: usize,
     after_only: usize,
     ambiguous: usize,
-    rows: usize,
     omitted: usize,
-    details: String,
+    input_changes: Vec<String>,
+    other_details: Vec<String>,
 }
 
 fn preview(text: &str) -> String {
@@ -42,8 +42,13 @@ fn preview(text: &str) -> String {
     }
 }
 
-fn note(findings: &mut Findings, key: &Key, message: &str) {
-    if findings.rows == ROW_LIMIT {
+fn note(findings: &mut Findings, key: &Key, message: &str, input_changed: bool) {
+    let details = if input_changed {
+        &mut findings.input_changes
+    } else {
+        &mut findings.other_details
+    };
+    if details.len() == ROW_LIMIT {
         findings.omitted += 1;
         return;
     }
@@ -67,12 +72,7 @@ fn note(findings: &mut Findings, key: &Key, message: &str) {
             format!(" (+{rest} more)")
         },
     );
-    if findings.details.len() + row.len() > REPORT_LIMIT - 1024 {
-        findings.omitted += 1;
-    } else {
-        findings.rows += 1;
-        findings.details.push_str(&row);
-    }
+    details.push(row);
 }
 
 fn compare_field<T: Eq>(
@@ -137,6 +137,15 @@ fn observations(action: &Action) -> String {
     format!("runner={runner}, cacheable={cacheable}, logged cacheHit={hit}")
 }
 
+fn outcomes(log: &Log) -> String {
+    Outcome::LABELS
+        .into_iter()
+        .zip(log.outcomes)
+        .map(|(label, count)| format!("{label}: {count}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn matched(findings: &mut Findings, key: &Key, before: &Action, after: &Action) {
     findings.matched += 1;
     let mut changed = Vec::new();
@@ -155,27 +164,6 @@ fn matched(findings: &mut Findings, key: &Key, before: &Action, after: &Action) 
         &mut changed,
         &mut unknown,
     );
-    compare_field(
-        before.runner.as_ref(),
-        after.runner.as_ref(),
-        "runner",
-        &mut changed,
-        &mut unknown,
-    );
-    compare_field(
-        before.cacheable.as_ref(),
-        after.cacheable.as_ref(),
-        "cacheable flag",
-        &mut changed,
-        &mut unknown,
-    );
-    compare_field(
-        before.hit.as_ref(),
-        after.hit.as_ref(),
-        "logged cacheHit",
-        &mut changed,
-        &mut unknown,
-    );
     let inputs = compare_inputs(before, after);
     if inputs.as_ref().is_none_or(|diff| diff.unknown != 0) {
         unknown.push("input evidence");
@@ -184,12 +172,19 @@ fn matched(findings: &mut Findings, key: &Key, before: &Action, after: &Action) 
     let same = changed.is_empty() && changed_inputs == 0;
     findings.changed += usize::from(!same);
     findings.incomplete += usize::from(!unknown.is_empty());
-    if same && unknown.is_empty() && before.cacheable == Some(true) && before.hit == Some(true) {
+    if same
+        && unknown.is_empty()
+        && before.cacheable == Some(true)
+        && after.cacheable == Some(true)
+        && before.hit == Some(true)
+        && after.hit == Some(true)
+        && before.runner == after.runner
+    {
         return;
     }
 
     let mut message = if same {
-        "no differences in comparable fields".into()
+        "no differences in comparable action fields".into()
     } else {
         "changed".to_owned()
     };
@@ -211,7 +206,7 @@ fn matched(findings: &mut Findings, key: &Key, before: &Action, after: &Action) 
         observations(before),
         observations(after)
     );
-    note(findings, key, &message);
+    note(findings, key, &message, changed_inputs != 0);
 }
 
 fn report(before: &Log, after: &Log) -> String {
@@ -225,11 +220,17 @@ fn report(before: &Log, after: &Log) -> String {
                     &mut findings,
                     key,
                     &format!("observed in before only | {}", observations(prior)),
+                    false,
                 );
             }
             _ => {
                 findings.ambiguous += 1;
-                note(&mut findings, key, "ambiguous identity (multiple records)");
+                note(
+                    &mut findings,
+                    key,
+                    "ambiguous identity (multiple records)",
+                    false,
+                );
             }
         }
     }
@@ -244,18 +245,42 @@ fn report(before: &Log, after: &Log) -> String {
                 &mut findings,
                 key,
                 &format!("observed in after only | {}", observations(action)),
+                false,
             );
         } else {
             findings.ambiguous += 1;
-            note(&mut findings, key, "ambiguous identity (multiple records)");
+            note(
+                &mut findings,
+                key,
+                "ambiguous identity (multiple records)",
+                false,
+            );
+        }
+    }
+    let mut details = String::new();
+    let mut shown = 0;
+    for row in findings
+        .input_changes
+        .into_iter()
+        .chain(findings.other_details)
+    {
+        if shown < ROW_LIMIT && details.len() + row.len() <= REPORT_LIMIT - 1024 {
+            details.push_str(&row);
+            shown += 1;
+        } else {
+            findings.omitted += 1;
         }
     }
     format!(
         "Bazel spawn log comparison\n\
+         After outcomes | {}\n\
+         Before outcomes | {}\n\
          Records before/after: {}/{} | unkeyed: {}/{} | explicitly noncacheable: {}/{}\n\
          Keys matched: {} | changed: {} | incomplete evidence: {} | ambiguous: {} | before only: {} | after only: {}\n\
          Remote lookup and upload outcomes require separate evidence.\n{}\
          Detail rows omitted: {}\n",
+        outcomes(after),
+        outcomes(before),
         before.records,
         after.records,
         before.unkeyed,
@@ -268,7 +293,7 @@ fn report(before: &Log, after: &Log) -> String {
         findings.ambiguous,
         findings.before_only,
         findings.after_only,
-        findings.details,
+        details,
         findings.omitted,
     )
 }

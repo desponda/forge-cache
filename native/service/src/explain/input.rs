@@ -34,11 +34,52 @@ pub(super) struct Action {
     pub(super) cacheable: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Outcome {
+    RemoteHit,
+    DiskHit,
+    LocalExecution,
+    RemoteExecution,
+    Unknown,
+}
+
+impl Outcome {
+    pub(super) const LABELS: [&str; 5] = [
+        "remote hits",
+        "disk hits",
+        "local executions",
+        "remote executions",
+        "unknown outcomes",
+    ];
+
+    fn from_log(runner: Option<&str>, cache_hit: Option<&Value>) -> Self {
+        match (runner, cache_hit.map(Value::as_bool)) {
+            (Some("remote cache hit"), Some(Some(true))) => Self::RemoteHit,
+            (Some("disk cache hit"), Some(Some(true))) => Self::DiskHit,
+            (Some("remote"), None | Some(Some(false))) => Self::RemoteExecution,
+            (
+                Some(
+                    "local"
+                    | "linux-sandbox"
+                    | "darwin-sandbox"
+                    | "windows-sandbox"
+                    | "processwrapper-sandbox"
+                    | "worker"
+                    | "sandboxed-worker",
+                ),
+                None | Some(Some(false)),
+            ) => Self::LocalExecution,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Log {
     pub(super) records: usize,
     pub(super) unkeyed: usize,
     pub(super) noncacheable: usize,
+    pub(super) outcomes: [usize; Outcome::LABELS.len()],
     pub(super) actions: BTreeMap<Key, Option<Action>>,
 }
 
@@ -216,6 +257,9 @@ pub(super) fn parse(mut text: &str) -> Result<Log, String> {
         json::unique(record).map_err(|err| format!("record {}: {err}", log.records))?;
         text = rest;
         let cacheable = row["cacheable"].as_bool();
+        let runner = runner(&row);
+        let cache_hit = row.get("cacheHit");
+        log.outcomes[Outcome::from_log(runner, cache_hit) as usize] += 1;
         log.noncacheable += usize::from(cacheable == Some(false));
         let Some(key) = key(&row) else {
             log.unkeyed += 1;
@@ -237,8 +281,8 @@ pub(super) fn parse(mut text: &str) -> Result<Log, String> {
             inputs: paths.and_then(|rows| inputs(rows)),
             command: command(&row),
             env: environment(&row),
-            runner: runner(&row),
-            hit: row["cacheHit"].as_bool(),
+            runner,
+            hit: cache_hit.and_then(Value::as_bool),
             cacheable,
         }));
     }
