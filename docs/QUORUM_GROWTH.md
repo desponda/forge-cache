@@ -450,8 +450,10 @@ availability remain open.
 Use this procedure in a disposable Linux loopback lab with a catalog
 created by `quorum-init-large` and the [direct large setup](LARGE_TEAM.md).
 Use append-capable binaries for both routers or pool workers and the
-coordinator. Fixed-roster binaries cannot participate. The installed team
-kit and the local `grow-live` command have separate operating procedures.
+coordinator. Fixed-roster binaries cannot participate. Follow the
+[installed team procedure](TEAM_CACHE.md#append-a-large-owner-triple)
+for the systemd user kit or the [local procedure](LARGE_CLUSTER.md#append-a-triple-while-serving)
+for the foreground authority.
 
 The operation adds one fresh dedicated large owner triple per run to the
 existing roster and retains the original voters, bootstrap, pins, catalog

@@ -79,16 +79,17 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 | --- | --- | --- |
 | [Single disk](docs/README.md#rust-service) · [Helm](deploy/helm/forge-cache/README.md) | One server and one volume | Keep the setup small when a cache outage is acceptable. |
 | [Persistent local cache](docs/FIRST_BUILD.md#use-a-persistent-cache) | One router, a local action store and three managed owners | Reuse builds and rehearse an owner restart on one Linux host. |
-| [Team cache](docs/TEAM_CACHE.md#start-from-source) | One endpoint, two router workers, three etcd processes and three storage nodes | Rehearse repair, [backup and restore](docs/TEAM_RESTORE.md), and [upgrades](docs/TEAM_UPGRADE.md) with the systemd user kit. |
+| [Standard team cache](docs/TEAM_CACHE.md#start-from-source) | One endpoint, two router workers, three etcd voters and an initial storage triple | Share files through 16 MiB. Rehearse repair, [backup and restore](docs/TEAM_RESTORE.md), and [upgrades](docs/TEAM_UPGRADE.md) with the systemd user kit. |
 | [Local cache for large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated large owners and separate scratch | Cache files through 128 MiB. The [Bazel trial](docs/VERIFICATION.md#persistent-large-files) checked a 128 MiB output and its 31-byte companion after a clean restart. |
-| [Shared cache for large files](docs/LARGE_TEAM.md) | Two routers, a shared catalog and dedicated storage in groups of three | Try 128 MiB files with a shared catalog. [Bazel verified both outputs](docs/VERIFICATION.md#stop-a-storage-owner-between-lookup-and-download) after an owner stopped between a hit and the downloads. |
+| [Large team cache](docs/TEAM_CACHE.md#install-the-large-profile) | The same shared endpoint with a fresh large catalog, dedicated owners and private worker scratch | Share files through 128 MiB. [Verify a hit after restart](docs/FIRST_BUILD.md#verify-an-installed-large-team-cache). The large profile has no supported backup or restore workflow. |
 
 To move from one disk or a local cache to the team setup, provision a
 fresh team catalog and owner volumes. Seed the new endpoint from a build
 and verify a warm hit before switching clients. The installed team kit
 supports one live append from three to six owners at the same client
-address. Check headroom and finish repairs before preparing the append.
-[Team growth procedure](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
+address. Check headroom and finish repairs before growing a
+[standard team](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
+or a [large team](docs/TEAM_CACHE.md#append-a-large-owner-triple).
 
 ### What survives a failure?
 
@@ -106,8 +107,10 @@ If two stop, a request can fail even with every file on disk.
 [Local setups work without etcd](docs/CHOOSE_A_CACHE.md#do-i-need-etcd). The
 [deferred-download trial](docs/VERIFICATION.md#deferred-bazel-downloads)
 verified all 16 downloads after one owner stopped between action lookup
-and file fetch, with router RAM disabled. These trials cover process loss
-on one host. Independent hardware, power-loss recovery and sustained
+and file fetch, with router RAM disabled. The
+[large-file trial](docs/VERIFICATION.md#stop-a-storage-owner-between-lookup-and-download)
+verified a 128 MiB output and its companion after the same kind of interruption.
+These trials cover process loss on one host. Independent hardware, power-loss recovery and sustained
 pressure remain [production gates](docs/PRODUCTION.md).
 
 ### Before sizing a cache

@@ -1,8 +1,9 @@
-//! Offline provisioning for a fresh standard replacement owner.
+//! Offline provisioning for dedicated owner volumes.
 
 use crate::{OwnerProfile, Store, open_owner_store};
+use forge_service::store::LARGE_INDEX_FILE;
 use rustix::{
-    fs::{Mode, OFlags, open, openat},
+    fs::{AtFlags, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with, unlinkat},
     process::geteuid,
 };
 use sha2::{Sha256, digest::Output};
@@ -16,25 +17,11 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PAYLOAD: &str = "payload.v1.seg";
 const INDEX: &str = "index.v1.redb";
+const LARGE_STAGE: &str = ".prepare-large-member";
 
 pub(super) fn run(path: &str) -> Result<()> {
-    if std::env::vars_os().any(|(name, _)| name.as_encoded_bytes().starts_with(b"FORGE_")) {
-        return Err("prepare-member requires all FORGE_ settings to be unset".into());
-    }
-
-    let directory = File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let metadata = directory.metadata()?;
-    let uid = geteuid().as_raw();
-    if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-        return Err(
-            "prepare-member requires a private directory owned by the effective user".into(),
-        );
-    }
-    directory.try_lock()?;
+    let (directory, metadata) = open_directory(path)?;
+    let uid = metadata.uid();
     // Keep file operations rooted in the opened directory even if a pathname
     // moves during the command. The standard Store still takes the segment lock.
     let pinned = fd_path(&directory);
@@ -85,6 +72,89 @@ pub(super) fn run(path: &str) -> Result<()> {
         store.ensure_member_id()?
     };
 
+    finish(path, &metadata, store, id)
+}
+
+/// Provision a new large volume. Existing stores belong to strict owner
+/// startup, even if they are empty. An interrupted provision is left for
+/// inspection rather than being adopted or overwritten.
+pub(super) fn run_large(path: &str) -> Result<()> {
+    let path = path.trim_end_matches('/');
+    if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+        return Err("prepare-member --large requires a named directory leaf".into());
+    }
+    let (directory, metadata) = open_directory(path)?;
+    let pinned = fd_path(&directory);
+    if fs::read_dir(&pinned)?.next().transpose()?.is_some() {
+        return Err("prepare-member --large requires an empty dedicated directory".into());
+    }
+    // Check the same staging prerequisites as the serving large owner.
+    // With "." as the final component, O_NOFOLLOW can still protect the
+    // directory open without treating the procfs descriptor as the leaf.
+    drop(crate::bytestream::Budget::open_with_floor(
+        &Path::new(&pinned).join("."),
+        0,
+    )?);
+
+    // Create the pair and its identity in a private child. A direct owner
+    // may not take this command's directory lock, so CreateOrOpen in the
+    // destination could otherwise adopt a concurrently initialized pair.
+    mkdirat(&directory, LARGE_STAGE, Mode::from_raw_mode(0o700))?;
+    let stage = File::from(openat(
+        &directory,
+        LARGE_STAGE,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let mut store = open_owner_store(&fd_path(&stage), false, OwnerProfile::Large, None)?;
+    let id = store.ensure_member_id()?;
+    publish_large_pair(&directory, &stage, || {})?;
+    finish(path, &metadata, store, id)
+}
+
+fn publish_large_pair(
+    directory: &File,
+    stage: &File,
+    before_index: impl FnOnce(),
+) -> io::Result<()> {
+    // Publish the shared segment first. Either store opener refuses a
+    // partial pair, and neither rename can overwrite a competing writer.
+    renameat_with(stage, PAYLOAD, directory, PAYLOAD, RenameFlags::NOREPLACE)?;
+    directory.sync_all()?;
+    before_index();
+    renameat_with(
+        stage,
+        LARGE_INDEX_FILE,
+        directory,
+        LARGE_INDEX_FILE,
+        RenameFlags::NOREPLACE,
+    )?;
+    unlinkat(directory, LARGE_STAGE, AtFlags::REMOVEDIR)?;
+    directory.sync_all()
+}
+
+fn open_directory(path: &str) -> Result<(File, fs::Metadata)> {
+    if std::env::vars_os().any(|(name, _)| name.as_encoded_bytes().starts_with(b"FORGE_")) {
+        return Err("prepare-member requires all FORGE_ settings to be unset".into());
+    }
+
+    let directory = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let metadata = directory.metadata()?;
+    let uid = geteuid().as_raw();
+    if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(
+            "prepare-member requires a private directory owned by the effective user".into(),
+        );
+    }
+    directory.try_lock()?;
+    Ok((directory, metadata))
+}
+
+fn finish(path: &str, metadata: &fs::Metadata, store: Store, id: [u8; 32]) -> Result<()> {
     let named = Path::new(path).symlink_metadata()?;
     if !named.is_dir() || (named.dev(), named.ino()) != (metadata.dev(), metadata.ino()) {
         return Err("prepare-member directory changed during provisioning".into());
@@ -129,4 +199,78 @@ fn require_empty(store: &Store) -> Result<()> {
         return Err("prepare-member requires an empty standard owner store".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cas_dir::Dir;
+    use std::fs::OpenOptions;
+
+    #[test]
+    fn large_publish_refuses_a_competing_index_after_syncing_the_segment() {
+        let destination = Dir::new();
+        let stage_path = destination.0.join(LARGE_STAGE);
+        fs::create_dir(&stage_path).unwrap();
+        let directory = File::open(&destination.0).unwrap();
+        let stage = File::open(&stage_path).unwrap();
+        let mut store = Store::open_large(&stage_path, 1 << 20, 16, 64, false).unwrap();
+        let member = store.ensure_member_id().unwrap();
+        let staged_index = stage_path.join(LARGE_INDEX_FILE);
+        let segment_inode = fs::metadata(stage_path.join(PAYLOAD)).unwrap().ino();
+        let index_inode = fs::metadata(&staged_index).unwrap().ino();
+        let payload = destination.0.join(PAYLOAD);
+        let index = destination.0.join(LARGE_INDEX_FILE);
+        let competitor_bytes = b"independent competing index";
+        let mut competitor_inode = None;
+
+        let error = publish_large_pair(&directory, &stage, || {
+            assert_eq!(fs::metadata(&payload).unwrap().ino(), segment_inode);
+            assert!(!index.try_exists().unwrap());
+            assert!(!stage_path.join(PAYLOAD).try_exists().unwrap());
+            // A different writer claiming the destination need not take the
+            // provisioning directory lock. Its existing entry must survive.
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&index)
+                .unwrap();
+            file.write_all(competitor_bytes).unwrap();
+            file.sync_all().unwrap();
+            competitor_inode = Some(file.metadata().unwrap().ino());
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        drop(store);
+        assert_eq!(Some(fs::metadata(&index).unwrap().ino()), competitor_inode);
+        assert_eq!(fs::read(&index).unwrap().as_slice(), competitor_bytes);
+        assert_eq!(fs::metadata(&staged_index).unwrap().ino(), index_inode);
+        assert_eq!(fs::metadata(&payload).unwrap().ino(), segment_inode);
+        assert_eq!(fs::metadata(&payload).unwrap().len(), 0);
+
+        // Preserve the competing file separately to expose the interrupted
+        // pair, then verify both open modes refuse to complete it.
+        let retained = Dir::new();
+        fs::rename(&index, retained.0.join(LARGE_INDEX_FILE)).unwrap();
+        for strict in [false, true] {
+            assert!(Store::open_large(&destination.0, 1 << 20, 16, 64, strict).is_err());
+            assert!(!index.try_exists().unwrap());
+        }
+        assert!(Store::open_existing(&destination.0, 1 << 20, 16, 64).is_err());
+        assert!(!destination.0.join(INDEX).try_exists().unwrap());
+
+        // Read the preserved matching pair on a separate disposable volume.
+        // The failed destination itself had no successful handoff.
+        let recovered = Dir::new();
+        fs::copy(&payload, recovered.0.join(PAYLOAD)).unwrap();
+        fs::copy(&staged_index, recovered.0.join(LARGE_INDEX_FILE)).unwrap();
+        let store = Store::open_large(&recovered.0, 1 << 20, 16, 64, true).unwrap();
+        assert_eq!(store.member_id().unwrap(), Some(member));
+        assert_eq!(
+            fs::read(retained.0.join(LARGE_INDEX_FILE))
+                .unwrap()
+                .as_slice(),
+            competitor_bytes
+        );
+    }
 }

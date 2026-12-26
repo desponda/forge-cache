@@ -54,7 +54,11 @@ offline and the catalog stayed unchanged through those reads.
 also cover a rebuild arriving while both large upload slots are busy.
 Next run the
 [replaceable disk trial](decisions/0030-replaceable-data-volumes.md)
-under sustained traffic on independent hosts.
+under sustained traffic on independent hosts. The [installed repair and append drills](VERIFICATION.md#installed-large-team)
+passed with real Bazel and a systemd user manager. A separate guest
+refused a missing mount and a mismatched volume marker. The installed
+kit keeps voters and owners together. Keep it on persistent storage
+while qualifying replaceable data disks with separate voters.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.

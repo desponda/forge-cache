@@ -7,39 +7,22 @@ export PATH=/usr/bin:/bin
 
 die() { printf 'forge-team-cache: %s\n' "$*" >&2; exit 1; }
 
-[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|check|pool|voter SLOT|owner SLOT'
+[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|prepare-replacement SLOT|volume-check|check|summary|pool|voter SLOT|owner SLOT'
 root=$1 bin=$2 action=$3
 shift 3
 [[ $root == /* && $root != / && $bin == /* ]] || die 'ROOT and BIN_DIR must be absolute paths'
 [[ $(uname -s) == Linux ]] || die 'Linux is required'
-forge=$bin/forge-service
-etcd=$bin/etcd
-ctl=$bin/etcdctl
-config=$root/quorum.conf
-ready=$root/bootstrap.complete
-mark=forge-team-cache-v1
-extra_mark=forge-team-cache-extra-v1
-extra_claim=$root/extra.claimed
-extra_ready=$root/extra.complete
-ports=2379,2381,2383
-endpoints=http://127.0.0.1:2379,http://127.0.0.1:2381,http://127.0.0.1:2383
-peers=voter1=http://127.0.0.1:2380,voter2=http://127.0.0.1:2382,voter3=http://127.0.0.1:2384
-owners=19101,19102,19103
-router=19000
-
-clean=(env -i PATH="$PATH" LC_ALL=C)
-bounded=(timeout --kill-after=2s 30s)
 slot=''
 case $action in
     voter)
         [[ $# == 1 && $1 == [123] ]] || die 'voter requires SLOT 1, 2 or 3'
         slot=$1
         ;;
-    owner)
-        [[ $# == 1 && $1 == [1-6] ]] || die 'owner requires SLOT 1 through 6'
+    owner|prepare-replacement)
+        [[ $# == 1 && $1 == [1-6] ]] || die "$action requires SLOT 1 through 6"
         slot=$1
         ;;
-    bootstrap|enroll|prepare-extra|check|pool)
+    bootstrap|enroll|prepare-extra|volume-check|check|summary|pool)
         [[ $# == 0 ]] || die "$action takes no extra arguments"
         ;;
     *) die "unknown command $action" ;;
@@ -57,6 +40,78 @@ marker() {
         [[ $(cat -- "$1") == "$2" ]]
 }
 
+# Opt in from outside the data mount, so a missing mount cannot remove
+# the requirement along with its data. Never initialize either marker here.
+volume_guard() {
+    local policy=$bin/.forge-team-data-volume parent=${root%/*} leaf=${root##*/}
+    local id mounts mount_id options held device outside policy_device
+    if [[ ! -e $policy && ! -L $policy ]]; then
+        [[ $action != volume-check && $action != prepare-replacement &&
+            ! -e $parent/.forge-team-data-volume &&
+            ! -L $parent/.forge-team-data-volume ]] ||
+            die 'installed data-volume requirement is missing'
+        return
+    fi
+    private_file "$policy" && [[ $(stat -c '%a:%s' -- "$policy") == 600:37 ]] ||
+        die 'invalid installed data-volume requirement'
+    id=$(cat -- "$policy")
+    [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+        die 'invalid installed data-volume identity'
+    [[ -n $leaf && $leaf != . && $leaf != .. ]] || die 'expected a named state root on the data volume'
+    [[ $(realpath -e -- "$parent") == "$parent" ]] ||
+        die 'required data-volume mount path is missing or not canonical'
+    # An exact mount-point lookup prevents falling back to an ancestor.
+    # Additional mount IDs would let a role escape the enrolled mount.
+    mounts=$(timeout -k 1s 3s findmnt --mountpoint "$parent" --submounts --noheadings --raw --output ID,OPTIONS) ||
+        die 'required data-volume mount is absent or cannot be verified'
+    read -r mount_id options <<< "$mounts"
+    [[ $mounts != *$'\n'* && $mount_id =~ ^[1-9][0-9]*$ &&
+        ,$options, == *,rw,* && ,$options, != *,ro,* ]] ||
+        die 'required data volume is read-only, has nested mounts, or has an invalid mount identity'
+    exec 7<"$parent" || die 'could not pin the required data volume'
+    held=$(awk '$1 == "mnt_id:" { print $2 }' /proc/self/fdinfo/7) ||
+        die 'could not read the pinned data-volume mount identity'
+    device=$(stat -Lc %d -- /proc/self/fd/7) && outside=$(stat -c %d -- "$parent/..") &&
+        policy_device=$(stat -c %d -- "$policy") ||
+        die 'could not determine the data-volume filesystem device'
+    [[ $held == "$mount_id" && /proc/self/fd/7 -ef $parent && $device != "$outside" ]] ||
+        die 'required data-volume mount changed or shares its parent filesystem'
+    [[ $device != "$policy_device" ]] || die 'installed data-volume requirement must be outside the data filesystem'
+    marker /proc/self/fd/7/.forge-team-data-volume "$id" &&
+        [[ $(stat -c %a -- /proc/self/fd/7/.forge-team-data-volume) == 600 ]] ||
+        die 'required data-volume marker is missing or different'
+    case $action in
+        # Pool scratch already pins its directory by inode and needs a
+        # canonical path without procfs symlinks.
+        pool|volume-check) ;;
+        *) root=/proc/self/fd/7/$leaf ;;
+    esac
+}
+
+volume_guard
+if [[ $action == volume-check ]]; then exit 0; fi
+
+forge=$bin/forge-service
+etcd=$bin/etcd
+ctl=$bin/etcdctl
+config=$root/quorum.conf
+ready=$root/bootstrap.complete
+standard_mark=forge-team-cache-v1
+large_mark=forge-team-cache-large-v1
+mark=$standard_mark
+scratch=$root/router-scratch
+profile=standard
+extra_mark=forge-team-cache-extra-v1
+extra_claim=$root/extra.claimed
+extra_ready=$root/extra.complete
+ports=2379,2381,2383
+endpoints=http://127.0.0.1:2379,http://127.0.0.1:2381,http://127.0.0.1:2383
+peers=voter1=http://127.0.0.1:2380,voter2=http://127.0.0.1:2382,voter3=http://127.0.0.1:2384
+owners=19101,19102,19103
+router=19000
+
+clean=(env -i PATH="$PATH" LC_ALL=C)
+bounded=(timeout --kill-after=2s 30s)
 lock_ready() {
     local status=0
     private_dir "$root"
@@ -73,12 +128,22 @@ lock_ready() {
     esac
     [[ /proc/self/fd/8 -ef $ready ]] ||
         die 'bootstrap completion marker changed while opening; preserve the original state root'
-    marker "$ready" "$mark" ||
+    if marker "$ready" "$large_mark"; then
+        profile=large
+        extra_mark=forge-team-cache-large-extra-v1
+    elif ! marker "$ready" "$standard_mark"; then
         die 'missing valid bootstrap completion marker; preserve the original state root'
+    fi
 }
 
 check_config() {
     private_file "$config" && [[ -s $config ]] || die 'missing original quorum.conf; enrollment is explicit'
+}
+
+check_extra_owner() {
+    private_dir "$extra_claim"
+    marker "$extra_ready" "$extra_mark" ||
+        die 'additional owner triple is incomplete; preserve its original volumes'
 }
 
 check_voter() {
@@ -162,6 +227,19 @@ wait_voters() {
 
 bootstrap() {
     local n etcd_version ctl_version
+    local -a prepare=(prepare-member)
+    case ${FORGE_TEAM_PROFILE-standard} in
+        standard) ;;
+        large)
+            profile=large
+            mark=$large_mark
+            prepare+=(--large)
+            [[ ${root%/*} == /proc/self/fd/7 ||
+                $(realpath -e -- "${root%/*}") == "${root%/*}" ]] ||
+                die 'large team bootstrap requires a canonical, nonsymlink state parent'
+            ;;
+        *) die 'FORGE_TEAM_PROFILE must be standard or large' ;;
+    esac
     executable "$forge"
     executable "$etcd"
     executable "$ctl"
@@ -175,9 +253,13 @@ bootstrap() {
     private_dir "$root"
     exec 9<"$root"
     flock -n 9 || die 'state root is busy'
+    if [[ $profile == large ]]; then
+        # The pool validates and locks these two pre-existing private slots.
+        mkdir -m 700 -- "$scratch" "$scratch/worker-0" "$scratch/worker-1"
+    fi
     for n in 1 2 3; do
         mkdir -m 700 -- "$root/owner-$n" "$root/voter-$n"
-        "${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$root/owner-$n" >/dev/null
+        "${bounded[@]}" "${clean[@]}" "$forge" "${prepare[@]}" "$root/owner-$n" >/dev/null
     done
 
     trap 'stop_bootstrap_voters || :' EXIT
@@ -207,14 +289,21 @@ case $action in
         ;;
     owner)
         executable "$forge"
-        if ((slot > 3)); then
-            private_dir "$extra_claim"
-            marker "$extra_ready" "$extra_mark" ||
-                die 'additional owner triple is incomplete; preserve its original volumes'
-        fi
+        if ((slot > 3)); then check_extra_owner; fi
         dir=$root/owner-$slot
         private_dir "$dir"
         reuse_gaps=$root/owner-$slot.reuse-gaps
+        if [[ $profile == large ]]; then
+            [[ ! -e $reuse_gaps && ! -L $reuse_gaps ]] || die 'gap reuse is unsupported on large team owners'
+            private_file "$dir/payload.v1.seg" &&
+                private_file "$dir/index.large.v1.redb" && [[ -s $dir/index.large.v1.redb ]] &&
+                [[ ! -e $dir/index.v1.redb && ! -L $dir/index.v1.redb ]] ||
+                die "missing or mixed dedicated large owner pair in $dir; preserve the volume"
+            exec "${clean[@]}" TOKIO_WORKER_THREADS=2 FORGE_REQUIRE_EXISTING_STORE=1 \
+                FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 \
+                FORGE_MAX_BYTES=1073741824 FORGE_MAX_OBJECTS=65536 FORGE_MAX_PARTS=262144 \
+                "$forge" "$dir" "$((19100 + slot))"
+        fi
         if [[ -e $reuse_gaps || -L $reuse_gaps ]]; then
             private_file "$reuse_gaps" && [[ $(stat -c %a -- "$reuse_gaps") == 600 ]] &&
                 printf '%s\n' forge-team-reuse-gaps-v1 | cmp -s -- "$reuse_gaps" - ||
@@ -233,8 +322,30 @@ case $action in
         flock -n 9 || die 'enrollment already in progress'
         [[ ! -e $config && ! -L $config ]] || die 'quorum.conf already exists; preserve it and run check'
         wait_voters >&2
-        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-init "$config" "$ports" "$owners"
+        init=quorum-init
+        if [[ $profile == large ]]; then init=quorum-init-large; fi
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" "$init" "$config" "$ports" "$owners"
         check_config
+        ;;
+    prepare-replacement)
+        [[ $profile == standard ]] || die 'guarded replacement preparation requires a standard team'
+        executable "$forge"
+        check_config
+        exec 9<"$root"
+        flock -n 9 || die 'another operator command owns the state root'
+        if ((slot > 3)); then check_extra_owner; fi
+        port=$((19100 + slot))
+        occupied=$(timeout --kill-after=1s 3s ss -H -ltn "( sport = :$port )") ||
+            die 'could not check the replacement owner listener port'
+        [[ -z $occupied ]] || die 'the replacement owner port is already occupied'
+        dir=$root/owner-$slot
+        mkdir -m 700 -- "$dir" || die 'replacement requires an absent owner directory; preserve existing state'
+        pin=$("${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir") ||
+            die 'replacement provisioning failed; preserve the incomplete directory'
+        [[ $pin =~ ^[0-9a-f]{64}$ && $pin =~ [1-9a-f] ]] ||
+            die 'invalid prepared identity; preserve the replacement directory'
+        timeout --kill-after=2s 20s sync -f -- "$root"
+        printf '%s\n' "$pin"
         ;;
     prepare-extra)
         executable "$forge"
@@ -246,23 +357,73 @@ case $action in
             [[ ! -e $dir && ! -L $dir ]] || die "preserve existing extra owner directory $dir"
         done
         [[ ! -e $extra_ready && ! -L $extra_ready ]] || die 'extra triple already prepared; preserve its volumes'
-        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config"
+        prepare=(prepare-member)
+        pins=()
+        if [[ $profile == large ]]; then
+            # Missing local paths can mean lost volumes, even when the
+            # catalog has already prepared or committed those owner ports.
+            # Read the native compact status before claiming any new paths.
+            status=$("${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config") ||
+                die 'cannot confirm the large catalog placement; preserve the existing state'
+            [[ $status == '{'*'}' && $status != *$'\n'* &&
+                $status == *'"acks":2,'* &&
+                $status == *'"state":"active",'* &&
+                $status == *'"destination":null,'* &&
+                $status == *'"groups":[['"$owners"']],'* ]] ||
+                die 'large extra provisioning requires the original active owner triple with no pending attempt'
+            prepare+=(--large)
+            occupied=$(timeout --kill-after=1s 3s ss -H -ltn \
+                '( sport = :19104 or sport = :19105 or sport = :19106 )') ||
+                die 'could not check the extra owner listener ports'
+            [[ -z $occupied ]] || die 'an extra owner listener port is already occupied'
+            printf '%s\n' "$status"
+        else
+            "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config"
+        fi
         mkdir -m 700 -- "$extra_claim" || die 'extra triple already claimed; preserve the original state'
         timeout --kill-after=2s 20s sync -f -- "$root"
         for n in 4 5 6; do
             dir=$root/owner-$n
             mkdir -m 700 -- "$dir"
-            "${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir" >/dev/null
+            if [[ $profile == large ]]; then
+                pin=$("${bounded[@]}" "${clean[@]}" "$forge" "${prepare[@]}" "$dir")
+                [[ $pin =~ ^[0-9a-f]{64}$ && $pin =~ [1-9a-f] ]] ||
+                    die "invalid prepared identity for owner-$n; preserve the incomplete triple"
+                for other in "${pins[@]}"; do
+                    [[ $pin != "$other" ]] || die 'extra owner identities must be distinct'
+                done
+                pins+=("$pin")
+            else
+                "${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir" >/dev/null
+            fi
         done
         timeout --kill-after=2s 20s sync -f -- "$root"
         (set -o noclobber; printf '%s\n' "$extra_mark" >"$extra_ready")
         timeout --kill-after=2s 20s sync -f -- "$root"
+        if [[ $profile == large ]]; then
+            for n in 4 5 6; do
+                printf 'slot=%s port=%s pin=%s\n' "$n" "$((19100+n))" "${pins[n-4]}"
+            done
+        fi
         ;;
     pool)
         executable "$forge"
         check_config
+        if [[ $profile == large ]]; then
+            private_dir "$scratch"
+            private_dir "$scratch/worker-0"
+            private_dir "$scratch/worker-1"
+            exec "${clean[@]}" TOKIO_WORKER_THREADS=2 FORGE_MIRROR_ACKS=2 \
+                FORGE_CLUSTER_SPOOL_DIR="$scratch" "$forge" quorum-pool "$config" "$router"
+        fi
         exec "${clean[@]}" FORGE_MIRROR_ACKS=2 FORGE_FRONTEND_RAM_BYTES=33554432 \
             FORGE_FRONTEND_RAM_ADMISSION=second-hit "$forge" quorum-pool "$config" "$router"
+        ;;
+    summary)
+        private_file "$forge" && [[ -x $forge ]] ||
+            die 'restore the original installed forge-service executable before running summary'
+        check_config
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-summary "$config"
         ;;
     check)
         executable "$forge"

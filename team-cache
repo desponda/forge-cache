@@ -13,6 +13,8 @@ units and kit. Supply etcd and etcdctl 3.7.5 in ~/.local/bin before starting.
 Requires Rust 1.89+, a native C toolchain, Bash 4.4+, systemd user services,
 GNU coreutils, util-linux flock, and iproute2 ss for fresh provisioning.
 Cargo uses the configured registry cache (CARGO_NET_OFFLINE=true for offline).
+Set FORGE_TEAM_PROFILE=large on the first start for dedicated large owners.
+An existing installation always uses its recorded profile.
 The team endpoint is grpc://127.0.0.1:19000. State stays in
 ~/.local/state/forge-team-cache. A repeated start strictly reopens that state.
 Status provides scriptable diagnostics. Summary provides a human-readable
@@ -29,6 +31,12 @@ case "$#:${1-}" in
     *) usage >&2; exit 2 ;;
 esac
 action=$1
+requested_profile=${FORGE_TEAM_PROFILE-}
+case $requested_profile in
+    ''|standard|large) ;;
+    *) die 'FORGE_TEAM_PROFILE must be standard or large' ;;
+esac
+profile=${requested_profile:-standard}
 ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) ||
     die 'Bash 4.4 or later is required'
 [[ $(uname -s) == Linux && $EUID != 0 ]] || die 'run as an unprivileged Linux user'
@@ -46,6 +54,8 @@ bin=$HOME/.local/bin
 forge=$bin/forge-service
 kit=$HOME/.local/libexec/forge-team-cache
 state_parent=$HOME/.local/state
+storage_policy=$bin/.forge-team-data-volume
+volume_marker=$state_parent/.forge-team-data-volume
 root=$state_parent/forge-team-cache
 units=$HOME/.config/systemd/user
 backend=forge-team-backend.target
@@ -58,6 +68,10 @@ unit_names=("$backend" "$extra" "$pool" "${backend_roles[@]}" forge-team-owner@{
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 control() { timeout --kill-after=2s 75s systemctl --user "$@"; }
 run_kit() { "$kit" "$root" "$bin" "$@"; }
+check_volume() {
+    "$source_kit/forge-team-cache" "$root" "$bin" volume-check ||
+        die 'required data volume is unavailable; preserve the installation'
+}
 
 # User systemd services and the kit use the documented literal home paths.
 for dir in "$HOME/.config" "$HOME/.config/systemd" "$units" "$HOME/.local" "$bin" "$HOME/.local/libexec" "$state_parent"; do
@@ -108,9 +122,17 @@ check_unit_paths() {
 check_state() {
     [[ -d $root && ! -L $root && -O $root && $(stat -c %a -- "$root") == 700 ]] &&
         [[ -f $root/bootstrap.complete && ! -L $root/bootstrap.complete && -O $root/bootstrap.complete ]] &&
-        printf 'forge-team-cache-v1\n' | cmp -s -- "$root/bootstrap.complete" - &&
         [[ -s $root/quorum.conf && -f $root/quorum.conf && ! -L $root/quorum.conf && -O $root/quorum.conf ]] ||
         die 'team state is missing or incomplete; preserve it and see docs/TEAM_CACHE.md'
+    if printf '%s\n' forge-team-cache-v1 | cmp -s -- "$root/bootstrap.complete" -; then
+        profile=standard
+    elif printf '%s\n' forge-team-cache-large-v1 | cmp -s -- "$root/bootstrap.complete" -; then
+        profile=large
+    else
+        die 'unknown team profile marker; preserve the existing installation'
+    fi
+    [[ -z $requested_profile || $requested_profile == "$profile" ]] ||
+        die 'requested profile does not match the existing installation'
 }
 
 # Publish each file in the same directory by a hard link that cannot replace
@@ -147,7 +169,7 @@ current_ready() {
 }
 
 wait_ready() {
-    local unit=$1 address=$2 id until=$((SECONDS + 30))
+    local unit=$1 address=$2 id until=${3:-$((SECONDS + 30))}
     while ((SECONDS < until)); do
         if id=$(current_ready "$unit" "$address"); then
             printf '%s\n' "$id"
@@ -246,14 +268,9 @@ if [[ $action != start ]]; then
         # endpoint has disappeared. Keep that diagnostic output in all cases.
         id=$(current_ready "$pool" '127.0.0.1:19000') || id=
         result=0
-        if [[ $action == summary ]]; then
-            [[ -f $forge && ! -L $forge && -O $forge && -x $forge ]] ||
-                die 'restore the original installed forge-service executable before running summary'
-            timeout --kill-after=2s 30s env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
-                "$forge" quorum-summary "$root/quorum.conf" || result=$?
-        else
-            run_kit check || result=$?
-        fi
+        observer=check
+        if [[ $action == summary ]]; then observer=summary; fi
+        run_kit "$observer" || result=$?
         [[ -n $id ]] || die 'team pool is inactive or lacks current readiness'
         [[ $(current_ready "$pool" '127.0.0.1:19000') == "$id" ]] ||
             die "pool invocation or readiness changed during the $action check"
@@ -288,7 +305,13 @@ host=$(printf '%s\n' "$toolchain" | sed -n 's/^host: //p')
 [[ $host =~ ^[a-zA-Z0-9_]+-([a-zA-Z0-9_]+-)*linux-[a-zA-Z0-9_]+$ ]] ||
     die 'Rust must target the local Linux host'
 
-mkdir -p -- "$state_parent"
+volume_required=0
+if [[ -e $storage_policy || -L $storage_policy || -e $volume_marker || -L $volume_marker ]]; then
+    volume_required=1
+    check_volume
+else
+    mkdir -p -- "$state_parent"
+fi
 exec 9<"$state_parent"
 flock -n 9 || die 'another team-cache command is running'
 fresh=0
@@ -305,6 +328,17 @@ else
     [[ -z $occupied ]] || die 'a team listener port is already occupied; preserve existing services'
 fi
 
+if [[ $profile == large ]]; then
+    [[ $(realpath -e -- "$HOME") == "$HOME" ]] ||
+        die 'large team installation requires a canonical, nonsymlink home path'
+    if ((!fresh)); then
+        for dir in "$root/router-scratch"{,/worker-0,/worker-1}; do
+            [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] ||
+                die "missing or invalid installed scratch directory $dir; preserve the installation"
+        done
+    fi
+fi
+
 case ${CARGO_TARGET_DIR-} in
     '') target=$checkout/native/service/target ;;
     /*) target=$CARGO_TARGET_DIR ;;
@@ -313,6 +347,13 @@ esac
 progress 'Preparing the release service with Cargo. A first build can take a while.'
 (cd "$checkout" && cargo build --locked --release --jobs 1 --target "$host" --target-dir "$target" --manifest-path "$manifest" --bin forge-service) >&2 ||
     die 'source build failed; no team store was bootstrapped'
+if ((volume_required)); then
+    # A first build can outlast the mount verified above. Recheck before
+    # publishing files or starting units, with the original directory lock.
+    check_volume
+    [[ /proc/self/fd/9 -ef $state_parent ]] ||
+        die 'required data volume changed while preparing the service; preserve the installation'
+fi
 artifact=$target/$host/release/forge-service
 [[ -f $artifact && -x $artifact ]] || die 'Cargo did not produce the native service executable'
 check_file 755 "$artifact" "$forge" optional
@@ -339,7 +380,7 @@ if ((fresh)); then
     done
     check_stopped "$((SECONDS + 15))" "${unit_names[@]}" ||
         die 'the fresh team installation requires all existing team units to be cleanly stopped'
-    run_kit bootstrap >&2 || die 'bootstrap failed; preserve the state root and follow docs/TEAM_CACHE.md'
+    FORGE_TEAM_PROFILE=$profile run_kit bootstrap >&2 || die 'bootstrap failed; preserve the state root and follow docs/TEAM_CACHE.md'
     check_stopped "$((SECONDS + 15))" "${unit_names[@]}" ||
         die 'team units changed during bootstrap; preserve the state root'
     fresh_units=("$backend" "${backend_roles[@]}")
@@ -348,8 +389,33 @@ if ((fresh)); then
     trap 'exit 130' INT
     trap 'exit 143' TERM
 fi
+# The owner templates use Type=exec. If enabled, the extra target can
+# complete its start before the pinned large owner listeners are ready.
+wait_extra=0
+if [[ $profile == large ]] && ((!fresh)) && ! current_ready "$pool" '127.0.0.1:19000' >/dev/null; then
+    wants=$(control show "$backend" --property=Wants --value) ||
+        die 'cannot check cold backend dependencies'
+    read -r -a wanted_units <<< "$wants"
+    for unit in "${wanted_units[@]}"; do
+        if [[ $unit == "$extra" ]]; then
+            [[ -d $root/extra.claimed && ! -L $root/extra.claimed && -O $root/extra.claimed &&
+                $(stat -c %a -- "$root/extra.claimed") == 700 &&
+                -f $root/extra.complete && ! -L $root/extra.complete && -O $root/extra.complete &&
+                $(stat -c %h -- "$root/extra.complete") == 1 ]] &&
+                printf '%s\n' forge-team-cache-large-extra-v1 | cmp -s -- "$root/extra.complete" - ||
+                die 'enabled extra target has no complete large owner provision; preserve the volumes'
+            wait_extra=1
+        fi
+    done
+fi
 progress 'Waiting for the team endpoint and health checks.'
 control start "$backend" >&2 || die 'backend start failed; see the team unit journals'
+if ((wait_extra)); then
+    deadline=$((SECONDS + 30))
+    for slot in 4 5 6; do
+        wait_ready "forge-team-owner@$slot.service" "127.0.0.1:$((19100 + slot))" "$deadline" >/dev/null
+    done
+fi
 if ((fresh)); then
     for slot in 1 2 3; do wait_ready "forge-team-owner@$slot.service" "127.0.0.1:$((19100 + slot))" >/dev/null; done
     run_kit enroll >&2 || die 'enrollment failed; preserve the original state and any quorum.conf'

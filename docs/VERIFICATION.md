@@ -595,9 +595,9 @@ failure.
 
 ## Persistent team service
 
-The [Linux team service](TEAM_CACHE.md) uses three voters, two router workers,
-one shared listener, one or two triples of standard storage owners and a
-two-acknowledgement catalog. Run the [Bazel rehearsal](TEAM_ACCEPTANCE.md)
+The [standard installed team](TEAM_CACHE.md#start-from-source) uses three
+voters, two router workers, one shared listener, one or two triples of
+storage owners and a two-acknowledgement catalog. Run the [Bazel rehearsal](TEAM_ACCEPTANCE.md)
 in a disposable environment. Also run the following from a Linux checkout
 with the locked dependencies cached. The final drill requires absolute paths
 in `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to etcd and etcdctl 3.7.5.
@@ -612,6 +612,64 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --exact \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
+
+### Installed large team
+
+Run these on disposable, unprivileged Linux accounts with a working
+systemd user manager, etcd and etcdctl 3.7.5 in `~/.local/bin`, the
+locked Cargo inputs and a native Rust toolchain. Set `BAZEL` to standalone
+Bazel 7.6.1 and `EVIDENCE_PARENT` to a private directory. Use a fresh account
+per trial. Keep an absolute `CARGO_TARGET_DIR` across all starts in a run.
+To prebuild the auditor and the same service target the installer uses:
+
+```sh
+export CARGO_TARGET_DIR=/absolute/path/to/reused-target
+checkout_host=$(rustc -vV | sed -n 's/^host: //p')
+cargo build --offline --locked --release --jobs 1 --target "$checkout_host" \
+  --manifest-path native/service/Cargo.toml --example quorum-audit &&
+cargo build --offline --locked --release --jobs 1 --target "$checkout_host" \
+  --manifest-path native/service/Cargo.toml --bin forge-service
+QUORUM_AUDIT="$CARGO_TARGET_DIR/$checkout_host/release/examples/quorum-audit"
+```
+
+Use absolute paths for all three script arguments. After prebuilding,
+leave at least 3 GiB free for the basic and repair runs or 4 GiB for the
+append run on each filesystem containing the login home or the evidence
+directory. Use matching append-capable sources for the append run.
+
+```sh
+test/team-cache/large.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
+test/team-cache/large.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT" --repair
+test/team-cache/large-growth.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
+```
+
+The drills check exact Bazel outputs, pinned placement and strict reopen.
+The repair run checks acknowledged data and retirement of repair debt.
+The append run checks migration to newly assigned owners, listener
+continuity and six-owner cold restart. These are separate one-host tests.
+The large installation has no stopped-copy or restore workflow.
+
+On ARM64 Linux with a real systemd user manager and ext4, the repair
+and append drills passed in separate guests. After repair the matching
+action went from one local execution to one remote hit. The growth run
+moved all four receipts (134,218,522 logical bytes). After a full stop
+and restart, generation two reported four objects, one action and zero
+repairs. Each appended owner served the expected output in isolation.
+Build the auditor and service separately as above. Cargo can produce a
+different binary when building an example in the same invocation.
+Compare the installed executable with the final service target.
+
+For the [mount rehearsal](TEAM_CACHE.md#require-an-installed-data-mount),
+use a separate disposable volume and record the bootstrap checksum and
+the device and inode of all three payload and index pairs. After a clean
+stop, unmount the volume. Check that the launcher and direct owner and
+voter unit starts refuse service and leave the underlying directory
+empty. Remount the volume. Preserve the original marker while testing a
+different valid UUID, and require both units to refuse it. Restore the
+original marker before restarting. Check the original bootstrap,
+membership and all six file identities. This passed on a third guest.
+This check covers a missing or incorrect mount during startup. It does
+not simulate the machine losing power during a write.
 
 ### Successive worker failures at the readiness boundary
 
@@ -677,7 +735,10 @@ reads after both workers restart.
 
 The [entrypoint suite](../test/team-entry/README.md) exercises fresh
 enrollment, partial failure, repeated start, stale pool status and stop
-using local fixtures. Run it as a regular Linux user.
+using local fixtures. Run it as a regular Linux user. Its mount policy
+cases simulate missing or replaced storage during installer startup.
+Qualification of the actual mount and direct user-unit refusal requires
+a separate Linux guest trial.
 
 In a separate ARM64 Linux guest, the [source installer](TEAM_CACHE.md#start-from-source)
 at `4a66bff0` built the locked service with native Rust and started the

@@ -76,6 +76,7 @@ run() (
         XDG_STATE_HOME="$home/.local/state" CARGO_NET_OFFLINE=true \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$fixture/no-user-bus" \
         DBUS_SYSTEM_BUS_ADDRESS="unix:path=$fixture/no-system-bus" \
+        FORGE_TEAM_PROFILE="${team_profile-}" \
         ./team-cache "$@"
 )
 
@@ -259,6 +260,7 @@ printf '%s\n' \
     'team-cache: Waiting for the team endpoint and health checks.' >"$fixture/progress.expected"
 grep '^team-cache:' "$fixture/stderr" >"$fixture/progress.observed"
 cmp -s "$fixture/progress.expected" "$fixture/progress.observed" || fail 'first-start progress differs'
+if grep -q '^kit:volume-check$' "$fixture/events"; then fail 'guard-off start checked for a dedicated mount'; fi
 before '^etcd:version$' '^kit:bootstrap$'
 before '^etcdctl:version$' '^kit:bootstrap$'
 before '^cargo:build .*--locked' '^kit:bootstrap$'
@@ -401,6 +403,170 @@ fi
 stopped
 grep -Fxq 'partial quorum bootstrap' "$state/quorum.conf" || fail 'discarded ambiguous enrollment state'
 unchanged_unrelated
+
+case_setup large-bootstrap-fails
+team_profile=large
+mode bootstrap-fails
+refuses 'bootstrap|provision' start
+cp "$state/owner-1/preserve" "$fixture/preserved"
+prior=$(mutations)
+mode normal
+refuses 'state is missing or incomplete' start
+[ "$(mutations)" = "$prior" ] || fail 'large restart retried an incomplete bootstrap'
+cmp "$fixture/preserved" "$state/owner-1/preserve" || fail 'large retry changed the preserved root'
+[ ! -e "$state/bootstrap.complete" ] && [ ! -e "$state/quorum.conf" ] || fail 'retry enrolled incomplete state'
+team_profile=
+
+volume_marker=.forge-team-data-volume
+enroll_volume() {
+    mkdir -p "${state%/*}"
+    printf '%s\n' '2876102b-56af-4ad5-b35e-27d9d39d968a' >"$home/.local/bin/$volume_marker"
+    cp "$home/.local/bin/$volume_marker" "${state%/*}/$volume_marker"
+}
+no_install_work() {
+    [ ! -s "$fixture/stdout" ] || fail 'data-volume refusal printed an endpoint'
+    if grep -Eq '^(cargo:|kit:(bootstrap|enroll)|systemctl:(daemon-reload|start):)' "$fixture/events"; then
+        fail 'data-volume refusal allowed build, provisioning or service startup'
+    fi
+}
+case_setup mount-missing
+printf '%s\n' '2876102b-56af-4ad5-b35e-27d9d39d968a' >"$home/.local/bin/$volume_marker"
+mode mount-unavailable
+refuses 'required data volume is unavailable' start
+[ ! -e "${state%/*}" ] || fail 'missing mount created state parent'
+no_install_work
+
+case_setup mount-policy-interrupted
+enroll_volume
+mv "$home/.local/bin/$volume_marker" "$fixture/operator-copy"
+refuses 'required data volume is unavailable' start
+no_install_work
+[ ! -e "$state" ] || fail 'lone volume marker allowed provisioning'
+
+case_setup mount-lost-during-build
+enroll_volume
+mode mount-lost-during-build
+refuses 'required data volume is unavailable' start
+before '^kit:volume-check$' '^cargo:build'
+[ ! -e "$home/.local/bin/forge-service" ] && [ ! -e "$state" ] || fail 'published service or state after mount loss'
+if grep -Eq '^(kit:(bootstrap|enroll)|systemctl:(daemon-reload|start):)' "$fixture/events"; then
+    fail 'mounted preflight was trusted after the build'
+fi
+
+case_setup mount-swapped-during-build
+enroll_volume
+mode mount-swapped-during-build
+refuses 'required data volume changed while preparing' start
+[ "$(grep -c '^kit:volume-check$' "$fixture/events")" -eq 2 ] || fail 'mount swap did not reach the second check'
+[ ! -e "$home/.local/bin/forge-service" ] && [ ! -e "$state" ] || fail 'published service or state on replacement'
+[ ! -e "$fixture/original-state-parent/forge-team-cache" ] || fail 'provisioned the detached state parent'
+if grep -Eq '^(kit:(bootstrap|enroll)|systemctl:(daemon-reload|start):)' "$fixture/events"; then
+    fail 'matching marker allowed a different state parent after the build'
+fi
+
+case_setup mount-stopped
+enroll_volume
+team_profile=large
+succeeds start
+before '^kit:volume-check$' '^cargo:build'
+succeeds stop
+stopped
+cp "$state/quorum.conf" "$fixture/config.original"
+cp "$state/owner-1/preserve" "$fixture/owner.original"
+: >"$fixture/events"
+mode mount-unavailable
+refuses 'required data volume is unavailable' start
+no_install_work
+mode normal
+succeeds start
+[ "$(grep -c '^kit:volume-check$' "$fixture/events")" -ge 3 ] || fail 'mount was not rechecked on reopen'
+if grep -Eq '^kit:(bootstrap|enroll)$' "$fixture/events"; then fail 'mounted restart provisioned again'; fi
+cmp "$fixture/config.original" "$state/quorum.conf"
+cmp "$fixture/owner.original" "$state/owner-1/preserve"
+succeeds stop
+stopped
+
+case_setup mount-observation-live
+enroll_volume
+succeeds start
+succeeds status
+succeeds summary
+cp "$state/quorum.conf" "$fixture/config.original"
+rm "${state%/*}/$volume_marker"
+for fault in missing mismatched; do
+    if [ "$fault" = mismatched ]; then
+        printf '%s\n' '5e510287-fde1-4fc8-91fa-f75ce459cded' >"${state%/*}/$volume_marker"
+    fi
+    : >"$fixture/events"
+    for observation in status summary; do
+        refuses 'required data-volume marker is missing or different' "$observation"
+        [ ! -s "$fixture/stdout" ] || fail "$observation emitted a report with a $fault marker"
+    done
+    if grep -q '^forge:quorum-summary' "$fixture/events"; then fail 'summary bypassed the mount policy'; fi
+    [ -f "$fixture/active-pool" ] && [ -f "$fixture/active-backend" ] ||
+        fail 'observation stopped the live installation'
+    [ -z "$(mutations)" ] || fail 'observation mutated the installation'
+    cmp "$fixture/config.original" "$state/quorum.conf"
+done
+succeeds stop
+stopped
+cmp "$fixture/config.original" "$state/quorum.conf"
+
+case_setup mount-bootstrap-interrupted
+enroll_volume
+mode bootstrap-fails
+refuses 'bootstrap failed' start
+cp "$state/owner-1/preserve" "$fixture/owner.original"
+: >"$fixture/events"
+mode normal
+refuses 'state is missing or incomplete' start
+grep -qx 'kit:volume-check' "$fixture/events" || fail 'partial rerun skipped mount validation'
+no_install_work
+cmp "$fixture/owner.original" "$state/owner-1/preserve"
+[ ! -e "$state/bootstrap.complete" ] && [ ! -e "$state/quorum.conf" ] ||
+    fail 'interrupted guarded bootstrap was adopted'
+team_profile=
+
+case_setup standard-then-large
+succeeds start
+succeeds stop
+stopped
+cp "$state/quorum.conf" "$fixture/config.original"
+prior=$(mutations)
+team_profile=large
+refuses 'requested profile does not match' start
+[ "$(mutations)" = "$prior" ] || fail 'large opt-in repurposed standard state'
+cmp "$fixture/config.original" "$state/quorum.conf" || fail 'large opt-in rewrote the standard bootstrap'
+grep -Fxq forge-team-cache-v1 "$state/bootstrap.complete" || fail 'standard marker changed'
+team_profile=
+
+case_setup large
+team_profile=large
+succeeds start
+printf '%s\n' 'grpc://127.0.0.1:19000' | cmp -s - "$fixture/stdout" || fail 'large start stdout differs from the ready endpoint'
+grep -Fq 'Preparing the initial team stores' "$fixture/stderr" || fail 'large start omitted fresh provisioning progress'
+grep -Fxq forge-team-cache-large-v1 "$state/bootstrap.complete" || fail 'large installer lost the profile'
+succeeds stop
+stopped
+team_profile=standard
+prior=$(mutations)
+refuses 'requested profile does not match' start
+[ "$(mutations)" = "$prior" ] || fail 'profile mismatch mutated the installation'
+team_profile=
+mv "$state/router-scratch/worker-0" "$fixture/retained-scratch"
+ln -s "$fixture/retained-scratch" "$state/router-scratch/worker-0"
+refuses 'missing or invalid installed scratch directory' start
+[ "$(mutations)" = "$prior" ] || fail 'invalid scratch mutated the installation'
+rm "$state/router-scratch/worker-0"
+mv "$fixture/retained-scratch" "$state/router-scratch/worker-0"
+succeeds start
+printf '%s\n' 'grpc://127.0.0.1:19000' | cmp -s - "$fixture/stdout" || fail 'large restart stdout differs from the ready endpoint'
+if grep -Fq 'Preparing the initial team stores' "$fixture/stderr"; then fail 'large restart announced fresh provisioning'; fi
+succeeds status
+[ "$(grep -c '^kit:bootstrap$' "$fixture/events")" -eq 1 ] || fail 'large restart bootstrapped again'
+[ "$(grep -c '^kit:enroll$' "$fixture/events")" -eq 1 ] || fail 'large restart enrolled again'
+succeeds stop
+stopped
 
 [ "$contract_status" -eq 0 ] || exit "$contract_status"
 printf '%s\n' 'team-cache offline entrypoint checks passed'

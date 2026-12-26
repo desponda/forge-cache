@@ -576,14 +576,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("team-copy requires Linux".into());
     }
     if matches!(args.as_slice(), [_, cmd, ..] if cmd == "prepare-member") {
-        let [_, _, dir] = args.as_slice() else {
-            return Err("usage: forge-service prepare-member DIR".into());
+        let (dir, large) = match args.as_slice() {
+            [_, _, dir] if dir != "--large" => (dir, false),
+            [_, _, flag, dir] if flag == "--large" => (dir, true),
+            _ => return Err("usage: forge-service prepare-member [--large] DIR".into()),
         };
         #[cfg(target_os = "linux")]
-        return prepare_member::run(dir);
+        {
+            if large {
+                return prepare_member::run_large(dir);
+            }
+            return prepare_member::run(dir);
+        }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = dir;
+            let _ = (dir, large);
             return Err("prepare-member requires Linux".into());
         }
     }

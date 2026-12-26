@@ -210,6 +210,14 @@ build() {
     case $artifact in "$checkout/"*|"$fixture/"*) ;; *) unexpected "cargo target $artifact" ;; esac
     mkdir -p "${artifact%/*}"
     cp "$fixture/bin/forge-double" "$artifact"
+    case $mode in
+        mount-lost-during-build) : >"$fixture/mount-lost" ;;
+        mount-swapped-during-build)
+            mv "$home/.local/state" "$fixture/original-state-parent"
+            mkdir "$home/.local/state"
+            cp "$fixture/original-state-parent/.forge-team-data-volume" "$home/.local/state/"
+            ;;
+    esac
 }
 
 kit() {
@@ -217,6 +225,26 @@ kit() {
         unexpected "$*"
     event "kit:$3"
     case $3 in
+        check|summary)
+            policy=$2/.forge-team-data-volume
+            marker=$home/.local/state/.forge-team-data-volume
+            if [ -e "$policy" ] || [ -e "$marker" ]; then
+                [ -f "$policy" ] && cmp -s "$policy" "$marker" ||
+                    { printf '%s\n' 'required data-volume marker is missing or different' >&2; return 1; }
+            fi
+            ;;
+    esac
+    case $3 in
+        summary)
+            [ -s "$state/quorum.conf" ] || return 1
+            env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2                 "$2/forge-service" quorum-summary "$state/quorum.conf"
+            ;;
+        volume-check)
+            [ "$mode" != mount-unavailable ] && [ ! -e "$fixture/mount-lost" ] &&
+                [ -f "$2/.forge-team-data-volume" ] &&
+                cmp -s "$2/.forge-team-data-volume" "$home/.local/state/.forge-team-data-volume" ||
+                { printf '%s\n' 'stub data-volume verification failed' >&2; return 1; }
+            ;;
         bootstrap)
             [ ! -e "$state" ] || unexpected 'bootstrapping over an existing root'
             mkdir -m 700 "$state" "$state/owner-1"
@@ -225,7 +253,15 @@ kit() {
                 printf '%s\n' 'stub bootstrap provisioning failed' >&2
                 return 1
             fi
-            printf '%s\n' forge-team-cache-v1 >"$state/bootstrap.complete"
+            case ${FORGE_TEAM_PROFILE-} in
+                standard) marker=forge-team-cache-v1 ;;
+                large)
+                    marker=forge-team-cache-large-v1
+                    mkdir -m 700 "$state/router-scratch" "$state/router-scratch/worker-0" "$state/router-scratch/worker-1"
+                    ;;
+                *) unexpected 'missing or invalid explicit bootstrap profile' ;;
+            esac
+            printf '%s\n' "$marker" >"$state/bootstrap.complete"
             ;;
         enroll)
             [ -s "$state/bootstrap.complete" ] && [ -f "$fixture/active-backend" ] &&
