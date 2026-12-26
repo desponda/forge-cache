@@ -40,6 +40,11 @@ jobs:
         run: |
           cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
           cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+      - name: Check the Linux trial and persistent service launchers
+        if: runner.os == 'Linux'
+        run: |
+          sh test/try-forge/smoke.sh
+          bash deploy/team/test-kit.sh
       - name: Verify the service image fixtures and render the chart offline
         if: runner.os == 'Linux'
         run: |
