@@ -157,6 +157,8 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     let recovery: RecoveryCut?
     let liveLoss: RecoveryCut?
     let restart: Owner4Restart?
+    let bazelRuntime: String?
+    var bazelRepair: Bool { bazelRuntime != nil }
     var rejoinCapture: SerialCapture?
     var stoppedOwner4Digest: String?
     var spaceCheck = DispatchTime.now()
@@ -222,8 +224,12 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                 try absent(dir.appendingPathComponent("bin/\(name)"))
             }
             try absent(dir.appendingPathComponent(owner4RejoinLog))
+            bazelRuntime = try bazelRepairMode(root) ? bazelRepairRuntime(root) : nil
+        } else {
+            bazelRuntime = nil
         }
-        restart = phase == "live-repair" ? Owner4Restart() : nil
+        let bazel = bazelRuntime != nil
+        restart = phase == "live-repair" ? Owner4Restart(bazel: bazel) : nil
         let marks = ["live-loss", "live-repair"].contains(phase) ? liveLossMarks : []
         let rejoinMarks = restart == nil ? [] : owner4RejoinMarks + ["owner4-restart-boot"]
         let markers = (freshMarks + marks + rejoinMarks).filter { !$0.hasPrefix("@") }
@@ -267,7 +273,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             try require(previous.disks == ids, "reopen does not use the fresh disks")
             pin = previous.pin
         } else { pin = nil }
-        evidence = Evidence(phase: phase, expectedBootstrap: pin, large: large, previousBoots: previousBoots, recovery: recovery, liveLoss: liveLoss)
+        evidence = Evidence(phase: phase, expectedBootstrap: pin, large: large, previousBoots: previousBoots, recovery: recovery, liveLoss: liveLoss, bazel: bazel)
         super.init()
     }
 
@@ -303,6 +309,10 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             cfg.cpuCount = routed ? 3 : 1
             let memory = large ? (routed ? 2048 : slot <= 7 ? 896 : 640) : (routed ? 1536 : 640)
             cfg.memorySize = UInt64(memory) << 20
+            if bazelRepair && slot == 1 {
+                cfg.cpuCount = bazelRepairControllerCPUs
+                cfg.memorySize = UInt64(bazelRepairControllerMemoryMiB) << 20
+            }
             let loader = VZLinuxBootLoader(kernelURL: root.appendingPathComponent("Image"))
             loader.initialRamdiskURL = root.appendingPathComponent("initrd")
             loader.commandLine = "console=hvc0 quiet rdinit=/forge-init panic=0 forgeid=\(slot) forgegroups=4"
@@ -349,7 +359,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         for index in guests.indices where recovery == nil || index != 4 {
             startGuest(index)
         }
-        let duration = restart == nil ? 310 : 240
+        let duration = bazelRepair ? bazelRepairPhaseSeconds : restart == nil ? 310 : 240
         let deadlineBase = restart == nil ? DispatchTime.now() : start
         DispatchQueue.main.asyncAfter(deadline: deadlineBase + .seconds(duration)) {
             self.fail(Failure("\(duration)s phase deadline"), status: 124)

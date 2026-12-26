@@ -13,7 +13,7 @@ mod live;
 pub(super) use live::run as live_stream;
 #[path = "repair_live.rs"]
 mod repair_live;
-pub(super) use repair_live::run as live_repair;
+pub(super) use repair_live::{run as live_repair, run_bazel as bazel_live_repair};
 #[path = "pins.rs"]
 mod pins;
 #[path = "rpc.rs"]

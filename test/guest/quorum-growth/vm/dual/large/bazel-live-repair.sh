@@ -31,8 +31,10 @@
 #   controller deadline. Budget before the cut includes up to 475 s for
 #   prepare/preflight/seed/warm alone. The router cut wait needs 610 s,
 #   route reopen 325 s from cut and the final stop wait the pilot budget.
-#   Give the other roles sufficient stop/supervision time too. Scope these
-#   clock and transcript changes to the opt-in. No stock timeout changes.
+#   Owner and voter supervision also allows 950 s on this selector.
+#   The relay binary needs an opt-in 980 s process limit and 325 s session
+#   limit to carry the held client across the outage. A shell wait cannot
+#   extend those internal limits. Keep the stock 300 s and 90 s limits.
 #
 # Evidence order on stdout:
 #   prepare, preflight, seed, DUAL_BAZEL_CATALOG, warm, stock warm report,
@@ -203,7 +205,7 @@ bazel_live_repair_controller() {
     : >"$repair_prefix"
     repair_lines=0
     repair_started=$(seconds)
-    launch large-live-repair 16384 /host/client large-live-repair "$config" "$out/large-committed.bin"
+    launch large-live-repair 16384 /host/client large-bazel-live-repair "$config" "$out/large-committed.bin"
     repair_wait_gate read-prefixes "$((repair_started+52))"
     ! repair_marker_seen owner4-cut && ! repair_marker_seen owner4-routes-closed ||
         fail 'owner cut before warm report'

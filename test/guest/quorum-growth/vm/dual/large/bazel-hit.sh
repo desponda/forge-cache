@@ -75,6 +75,7 @@ done
 scratch=/data/bazel-hit
 jail=$scratch/root
 config=/data/catalog.conf
+tools=${DUAL_TOOLS_DIR:-/host}
 boot=$(cat /proc/sys/kernel/random/boot_id)
 seconds() { cut -d. -f1 /proc/uptime; }
 started=$(seconds)
@@ -187,7 +188,7 @@ run_bazel() {
 }
 catalog_status() {
     timeout -k 1 7 env -i PATH="$PATH" LC_ALL=C FORGE_MIRROR_ACKS=2 \
-        /host/forge-service guest-quorum-status --large "$config" >"$1"
+        "$tools/forge-service" guest-quorum-status --large "$config" >"$1"
     [ "$(wc -c <"$1")" -le 4096 ] && [ "$(wc -l <"$1")" -eq 1 ] ||
         fail 'invalid catalog status framing'
     grep -F '"acks":2,' "$1" | grep -F '"generation":2,' |
@@ -198,7 +199,7 @@ catalog_status() {
     grep -Fq "\"revision\":$revision," "$1" || fail 'placement revision changed'
 }
 catalog_rows() {
-    (ulimit -f 64; timeout -k 1 7 env -i PATH="$PATH" LC_ALL=C /host/etcdctl \
+    (ulimit -f 64; timeout -k 1 7 env -i PATH="$PATH" LC_ALL=C "$tools/etcdctl" \
         --endpoints=http://198.51.100.2:19201,http://198.51.100.3:19202,http://198.51.100.4:19203 \
         --dial-timeout=1s --command-timeout=4s --write-out=json \
         get "$@" --consistency=l)
@@ -261,7 +262,7 @@ esac
 output=$jail$output_link/artifact.bin
 [ -f "$output" ] && [ ! -L "$output" ] && [ "$(wc -c <"$output")" -eq "$size" ] &&
     [ "$(sha "$output")" = "$digest" ] || fail 'output differs from independent artifact'
-timeout -k 1 10 env -i PATH="$PATH" LC_ALL=C /host/forge-service explain "$log" "$log" >"$evidence/explain"
+timeout -k 1 10 env -i PATH="$PATH" LC_ALL=C "$tools/forge-service" explain "$log" "$log" >"$evidence/explain"
 grep -Eq '^Records before/after: 1/1 ' "$evidence/explain"
 grep -Fxq "After outcomes | remote hits: $hit | disk hits: 0 | local executions: $((1-hit)) | remote executions: 0 | unknown outcomes: 0" \
     "$evidence/explain" || fail 'execution log did not prove the expected runner'

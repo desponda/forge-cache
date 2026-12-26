@@ -292,11 +292,14 @@ async fn main() -> Result<()> {
         [verb, bootstrap, route] if verb == "large-live-repair" => {
             large::live_repair(Path::new(bootstrap), Path::new(route)).await
         }
+        [verb, bootstrap, route] if verb == "large-bazel-live-repair" => {
+            large::bazel_live_repair(Path::new(bootstrap), Path::new(route)).await
+        }
         [verb, bootstrap, route] => {
             let phase = large::Phase::parse(verb).ok_or_else(|| invalid("unknown client verb"))?;
             large::run(phase, Path::new(bootstrap), Path::new(route)).await
         }
-        _ => Err(invalid("usage: client held | direct OWNER ID | large-{seed,pending,active,cold,disk-loss,disk-candidate,disk-recovered,live-stream,live-repair} BOOTSTRAP ROUTE").into()),
+        _ => Err(invalid("usage: client held | direct OWNER ID | large-{seed,pending,active,cold,disk-loss,disk-candidate,disk-recovered,live-stream,live-repair,bazel-live-repair} BOOTSTRAP ROUTE").into()),
     }
 }
 

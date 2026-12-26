@@ -12,8 +12,8 @@ func verifiedWarmBytes(_ console: GuestConsole, slot: Int, repairing: Bool) thro
 }
 
 func repairHostReceipt(_ host: [String], _ consoles: [GuestConsole],
-                       _ rejoin: GuestConsole, _ cut: RecoveryCut) throws -> Int {
-    let (disks, duration) = try hostReceipt(host, "live-repair", consoles, large: true, rejoin: rejoin)
+                       _ rejoin: GuestConsole, _ cut: RecoveryCut, bazel: Bool = false) throws -> Int {
+    let (disks, duration) = try hostReceipt(host, "live-repair", consoles, large: true, rejoin: rejoin, bazel: bazel)
     try require(disks == cut.disks && !cut.boots.contains(rejoin.boot) &&
                 !consoles.contains { $0.boot == rejoin.boot },
                 "rejoin changed a disk or reused an earlier boot")
@@ -43,17 +43,21 @@ private func restartConsole(_ dir: URL, original: GuestConsole) throws -> GuestC
 
 func verifyLiveRepair(_ root: URL) throws {
     try validateLiveRepairStage(root)
+    let bazel = try bazelRepairMode(root)
     let cut = try recoveryCut(root)
     let dir = root.appendingPathComponent("live-repair")
     let logs = try largeGuestLogs(dir, phase: "live-repair")
     let rows = logs.map(\.rows)
+    if bazel {
+        try verifyBazelRepairPrepare(rows[0], boot: logs[0].boot, runtime: bazelRepairRuntime(root))
+    }
     let current = try (1...slots).map { try diskID(root.appendingPathComponent("fresh/images/node\($0)/disk.img")) }
     try require(current == cut.disks, "owner4 repair requires all original disk images")
     try require(try verifiedLargeManifest(dir, "live-repair", rows) == cut.manifest,
                 "repair executables differ from earlier boots")
     let rejoin = try restartConsole(dir, original: logs[4])
     let host = try lines(dir.appendingPathComponent("host.log"))
-    let duration = try repairHostReceipt(host, logs, rejoin, cut)
+    let duration = try repairHostReceipt(host, logs, rejoin, cut, bazel: bazel)
     let bin = dir.appendingPathComponent("bin")
     for marker in liveRepairMarks where !marker.hasPrefix("@") {
         _ = try bounded(bin.appendingPathComponent(marker), 0)
@@ -61,7 +65,7 @@ func verifyLiveRepair(_ root: URL) throws {
     try require(try bounded(bin.appendingPathComponent("owner4-restart-boot"), 37) ==
                 Data("\(logs[4].boot)\n".utf8), "rejoin did not consume the stopped owner's boot")
     var evidence = Evidence(phase: "live-repair", expectedBootstrap: sha(cut.bootstrap),
-                            large: true, previousBoots: cut.boots, liveLoss: cut)
+                            large: true, previousBoots: cut.boots, liveLoss: cut, bazel: bazel)
     let beforeStop = rows.map { $0.filter { !$0.hasPrefix("FORGE_VM_EXIT=") } }
     guard case .mark("peers-ready")? = try evidence.next(beforeStop, replay: true),
           case .bootstrap(_, let bootstrap)? = try evidence.next(beforeStop, replay: true),

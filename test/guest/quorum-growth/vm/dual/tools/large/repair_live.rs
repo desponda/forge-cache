@@ -5,7 +5,8 @@ use super::{
 };
 use std::{
     error::Error,
-    io::{self, Write},
+    fs::{self, File},
+    io::{self, Read, Write},
     path::Path,
     time::Duration,
 };
@@ -24,6 +25,38 @@ const CUT: &str = "/host/owner4-cut";
 const CLOSED: &str = "/host/owner4-routes-closed";
 const REPAIRED: &str = "/host/owner4-repair-complete";
 const CALL_LIMIT: Duration = Duration::from_secs(25);
+
+const BAZEL_SELECTOR: &str = "/host/bazel-live-repair-plan";
+const BAZEL_PLAN: &[u8] = b"shared-large-bazel-live-repair-v1 owner=4\n";
+
+struct Limits {
+    experiment: Duration,
+    repaired_marker: Duration,
+}
+
+const STOCK: Limits = Limits {
+    experiment: Duration::from_secs(175),
+    repaired_marker: Duration::from_secs(68),
+};
+
+const BAZEL: Limits = Limits {
+    experiment: Duration::from_secs(300),
+    repaired_marker: Duration::from_secs(193),
+};
+
+fn require_bazel_plan(path: &Path) -> Result<()> {
+    let size = BAZEL_PLAN.len() as u64;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() != size {
+        return Err(invalid("expected the staged Bazel live-repair selector").into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(size + 1).read_to_end(&mut bytes)?;
+    if bytes != BAZEL_PLAN {
+        return Err(invalid("wrong Bazel live-repair selector").into());
+    }
+    Ok(())
+}
 
 fn barrier(name: &str) -> Result<()> {
     println!("{{\"event\":\"gate\",\"name\":\"{name}\"}}");
@@ -219,7 +252,16 @@ async fn check_both(phase: &str, a: &rpc::Session<'_>, b: &rpc::Session<'_>) -> 
 }
 
 pub(crate) async fn run(bootstrap: &Path, route: &Path) -> Result<()> {
-    timeout(Duration::from_secs(175), async {
+    run_with_limits(bootstrap, route, STOCK).await
+}
+
+pub(crate) async fn run_bazel(bootstrap: &Path, route: &Path) -> Result<()> {
+    require_bazel_plan(Path::new(BAZEL_SELECTOR))?;
+    run_with_limits(bootstrap, route, BAZEL).await
+}
+
+async fn run_with_limits(bootstrap: &Path, route: &Path, limits: Limits) -> Result<()> {
+    timeout(limits.experiment, async {
         let roster = pins::read(Phase::Cold, bootstrap, route)?
             .ok_or_else(|| invalid("missing active repair roster"))?;
         for path in [CUT, CLOSED, REPAIRED] {
@@ -278,7 +320,7 @@ pub(crate) async fn run(bootstrap: &Path, route: &Path) -> Result<()> {
             return Err(invalid("repair completion preceded degraded acknowledgement").into());
         }
         barrier("degraded-ack")?;
-        marker(REPAIRED, Duration::from_secs(68)).await?;
+        marker(REPAIRED, limits.repaired_marker).await?;
 
         let rejoined = owner(&roster.pins, LOST_SLOT);
         let pin = timeout(CALL_LIMIT, rpc::prove_owner(rejoined))
@@ -302,6 +344,33 @@ pub(crate) async fn run(bootstrap: &Path, route: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::mix;
+
+    #[test]
+    fn bazel_plan_requires_exact_bytes_in_a_regular_file() {
+        let dir =
+            std::env::temp_dir().join(format!("forge-bazel-repair-plan-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("plan");
+        assert!(require_bazel_plan(&path).is_err());
+        assert!(require_bazel_plan(&dir).is_err());
+        for wrong in [
+            &BAZEL_PLAN[..BAZEL_PLAN.len() - 1],
+            b"shared-large-bazel-live-repair-v1 owner=5\n",
+            b"shared-large-bazel-live-repair-v1 owner=4\n\n",
+        ] {
+            fs::write(&path, wrong).unwrap();
+            assert!(require_bazel_plan(&path).is_err());
+        }
+        fs::write(&path, BAZEL_PLAN).unwrap();
+        require_bazel_plan(&path).unwrap();
+        #[cfg(unix)]
+        {
+            let alias = dir.join("alias");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            assert!(require_bazel_plan(&alias).is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn repair_object_is_distinct_and_in_the_failed_triple() {
