@@ -46,8 +46,18 @@ pub(crate) async fn retire_action(
     Ok(())
 }
 
+// ByteStream releases transfer memory before publication. Keep its voter
+// transactions independent even when other streamed uploads are stalled.
+#[derive(Clone, Copy)]
+pub(super) enum Publication<'a> {
+    Batch(&'a [(record::Key, u64)]),
+    Stream(&'a [(record::Key, u64); 1]),
+}
+
 pub(super) struct Catalog {
     client: Client,
+    // Process-local, never carries payloads or durable metadata across revisions.
+    publications: operations::gather::Gather,
     config: Vec<u8>,
     fingerprint: [u8; 32],
     base: Config,
@@ -72,6 +82,7 @@ impl Catalog {
         let fingerprint = Sha256::digest(&config).into();
         Ok(Self {
             client,
+            publications: Default::default(),
             config,
             fingerprint,
             base,
@@ -87,6 +98,7 @@ impl Catalog {
         // repeat with identical ports and identities may recover the file.
         // A different configuration can never take over a used namespace.
         let mut init = Txn {
+            failure: Vec::new(),
             conditions: vec![Compare::missing(CONFIG), Compare::missing(USAGE_KEY)],
             ops: vec![
                 Op::put(CONFIG.to_vec(), self.config.clone()),
@@ -101,6 +113,28 @@ impl Catalog {
         self.client.transact(init).await?;
         self.ready().await
     }
+}
+
+// Give admission tests a real local quorum role without contacting voters.
+#[cfg(test)]
+pub(super) fn batch_wait_catalog(groups: Vec<super::Ports>, two_copy: bool) -> Arc<Catalog> {
+    let ids = (1..=groups.len() * 3).map(|id| [id as u8; 32]).collect();
+    Arc::new(
+        Catalog::new(&Config {
+            cluster_id: 100,
+            member_ids: [1, 2, 3],
+            endpoints: [19901, 19902, 19903],
+            groups,
+            two_copy,
+            members: Members {
+                large: false,
+                generation: 1,
+                ids,
+                added: Vec::new(),
+            },
+        })
+        .unwrap(),
+    )
 }
 
 impl Cluster {

@@ -36,6 +36,11 @@ physical failure domains, concurrent foreground writes through loss and
 rejoin, bounded log and database growth, catalog backup and restore, pressure
 on the shared usage record, and agreement after a topology change. Include
 network, log, database and stranded owner bytes in amplification results.
+The [batch pressure trial](VERIFICATION.md#concurrent-batch-publication)
+isolates concurrent CAS clients. Repeat on durable media with traffic
+from real builds, including ByteStream writes, cancellation, a slow voter,
+different router counts and queues at their limits. Report declined
+items and ambiguous outcomes alongside latency for successful requests.
 The [loopback endpoint drills](QUORUM_DRILL.md) check a switch between
 requests and an interrupted read. Require an explicit failed first RPC,
 a verified whole read through the standby and a successful cold audit.

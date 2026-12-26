@@ -189,6 +189,9 @@ pub(super) struct Txn {
     pub conditions: Vec<Compare>,
     #[prost(message, repeated, tag = "2")]
     pub ops: Vec<Op>,
+    // Only an exact-key read set may run on a failed receipt compare.
+    #[prost(message, repeated, tag = "3")]
+    pub failure: Vec<Op>,
 }
 
 #[derive(Clone, Message)]

@@ -1,5 +1,64 @@
 # Verification and benchmark protocol
 
+## Concurrent batch publication
+
+Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
+and [admission decision](decisions/0029-batch-publication.md). Run each
+arm in its own Linux guest with 4 ARM64 vCPUs, 4 GiB RAM, an empty 1 GiB
+tmpfs, three 3.7.5 voters, six 32 MiB owners and two routers. Require two
+acks, no router RAM and the same capacity probe settings on both arms.
+Use the release musl binaries. Only the service changes. The baseline
+source at `64fee985` matches `76387e23` for the service and its locked
+dependencies. Keep the new launcher and load driver for both.
+
+Pass `healthy MODE CLIENTS 100000 COUNT` after the output directory.
+Each input is 4096 bytes. Run baseline, candidate, candidate, baseline
+for each row pair. Each cell lists the two observations in run order
+within its arm. Readback counts cover the timed opposite-router wave.
+Write time covers the whole wave, including refused requests. Compare
+acknowledged work alongside wall time.
+
+| Mode | Clients | Offered | Service | Acknowledged | Read back | Write ms | Write RPC p99 ms |
+| --- | ---: | ---: | --- | --- | --- | --- | --- |
+| singletons | 1 | 128 | baseline | 128, 128 | 128, 128 | 120.3, 120.4 | 1.3, 1.4 |
+| singletons | 1 | 128 | candidate | 128, 128 | 128, 128 | 129.4, 134.4 | 1.6, 2.0 |
+| singletons | 4 | 512 | baseline | 511, 510 | 511, 510 | 234.2, 237.3 | 4.2, 4.6 |
+| singletons | 4 | 512 | candidate | 512, 512 | 512, 512 | 227.6, 224.9 | 3.2, 3.1 |
+| singletons | 16 | 512 | baseline | 390, 376 | 193, 227 | 231.0, 285.5 | 14.2, 17.4 |
+| singletons | 16 | 512 | candidate | 512, 512 | 512, 512 | 107.8, 110.1 | 5.6, 5.3 |
+| receipts | 16 | 512 | baseline | 256, 256 | 256, 256 | 17.6, 18.5 | 14.3, 15.3 |
+| receipts | 16 | 512 | candidate | 512, 512 | 512, 512 | 21.9, 23.4 | 15.3, 19.5 |
+
+All audited receipt counts matched acknowledgements. A separate
+reconciliation verified the remaining 197 and 149 acknowledged objects
+in the two 16-client singleton baseline runs. Both runs still failed.
+The candidate took longer to finish the batched waves while accepting
+twice as many objects. Short one-client writes slowed down as well.
+
+Repeat singletons with one client and 1,024 items in the same order,
+then reverse the order for a second block. All eight waves completed.
+The first block took 984.8 and 948.0 ms on the baseline and 798.8 and
+795.1 ms on the candidate. The reversed block took 846.6 and 868.5 ms
+on the baseline and 964.7 and 966.8 ms on the candidate. Both middle
+pairs were faster than their outer controls. The sign changed with
+order, so this trial cannot isolate a one-client improvement.
+
+Repeat with `owner-down singletons 16 100000 512`. Kill owner 19101
+before the first write. The earlier queue-only version missed one
+acknowledgement in four of six trials. A bounded pause after conflicts
+still failed two of eight. With the failed-compare read enabled, all
+eight fresh trials acknowledged, cataloged and read all 512 objects.
+Each had exactly 249 repair tickets, so the inner healthy verdict
+correctly failed. After strict reopen, debt reached zero in 5.08–5.14 s.
+In each trial the launcher then read 1,019,904 bytes across the 249
+affected objects directly from the original pinned store. It required
+byte equality, pinned health and a final catalog audit with data
+traffic stopped. All eight outer recovery verdicts passed.
+
+These runs cover short bursts on one machine. They exclude disk flush
+costs on real storage, independent host loss, tail latency under prolonged
+load and the performance of an entire build.
+
 ## Recover space after team growth
 
 Use disposable Linux volumes. Run the [owner procedure](QUORUM_RECLAIM.md).

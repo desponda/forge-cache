@@ -1,6 +1,12 @@
 //! Bounded two-router loopback workload with routed REAPI observations.
 #![forbid(unsafe_code)]
 
+#[path = "quorum-load/corpus.rs"]
+mod corpus;
+#[path = "quorum-load/direct.rs"]
+mod direct;
+#[path = "quorum-load/receipts.rs"]
+mod receipts;
 #[path = "quorum-load/rpc.rs"]
 mod rpc;
 #[path = "quorum-load/wave.rs"]
@@ -15,8 +21,8 @@ mod wire {
     tonic::include_proto!("api");
 }
 
+use corpus::{BYTES, MAX_ITEMS, VERSION};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     env,
@@ -30,9 +36,6 @@ use tonic::transport::Channel;
 use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-const VERSION: &str = "forge-quorum-load-v1";
-const MAX_ITEMS: usize = 4096;
-const BYTES: usize = 4 << 10;
 const BATCH: usize = 16;
 const RUN_LIMIT: Duration = Duration::from_secs(180);
 const USAGE: &str = "usage: quorum-load PORT_A PORT_B FIRST COUNT CLIENTS\n\
@@ -105,19 +108,10 @@ struct Blob {
 
 impl Blob {
     fn new(id: u64) -> Self {
-        let mut data = b"forge-quorum-load-v1\0".to_vec();
-        data.extend(id.to_le_bytes());
-        let mut state = id ^ 0x0874_9f73_2a8d_a4ea;
-        while data.len() < BYTES {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let x = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            let word = (x ^ (x >> 31)).to_le_bytes();
-            data.extend_from_slice(&word[..word.len().min(BYTES - data.len())]);
-        }
+        let data = corpus::payload(id);
         Self {
             digest: api::Digest {
-                hash: format!("{:x}", Sha256::digest(&data)),
+                hash: format!("{:x}", corpus::digest(&data)),
                 size_bytes: BYTES as i64,
             },
             data,
@@ -203,15 +197,25 @@ async fn run(options: Options) -> Result<Value> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     async fn execute() -> Result<bool> {
-        let args: Vec<_> = env::args().skip(1).take(6).collect();
+        let args: Vec<_> = env::args().skip(1).take(receipts::MAX_ARGS + 1).collect();
         if args == ["--help"] {
-            println!("{USAGE}");
+            println!("{USAGE}\n\n{}\n\n{}", receipts::USAGE, direct::USAGE);
             return Ok(true);
         }
-        let options = Options::parse(&args)?;
-        let report = tokio::time::timeout(RUN_LIMIT, run(options))
-            .await
-            .map_err(|_| "180-second fixture deadline; outstanding writes may have committed")??;
+        let report = tokio::time::timeout(RUN_LIMIT, async {
+            match args.as_slice() {
+                [mode, rest @ ..] if mode == "receipts" => {
+                    receipts::run(rest, receipts::Mode::Batches).await
+                }
+                [mode, rest @ ..] if mode == "singletons" => {
+                    receipts::run(rest, receipts::Mode::Singletons).await
+                }
+                [mode, rest @ ..] if mode == "verify-restored-owner" => direct::run(rest).await,
+                _ => run(Options::parse(&args)?).await,
+            }
+        })
+        .await
+        .map_err(|_| "180-second fixture deadline; outstanding writes may have committed")??;
         let mut out = io::stdout().lock();
         serde_json::to_writer(&mut out, &report)?;
         writeln!(out)?;
