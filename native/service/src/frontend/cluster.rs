@@ -13,7 +13,7 @@ pub(crate) use catalog::growth::{
 pub(crate) use catalog::pool::{
     fail as quorum_pool_fail, run as quorum_pool, worker as quorum_pool_worker,
 };
-pub(crate) use catalog::{init as quorum_init, run as quorum_router};
+pub(crate) use catalog::{init as quorum_init, quorum_capacity, run as quorum_router};
 pub(super) mod dashboard;
 mod debt_wire;
 mod edge_repair;

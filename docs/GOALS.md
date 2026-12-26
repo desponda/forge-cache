@@ -14,6 +14,12 @@ The [diagnosis tests](VERIFICATION.md#offline-bazel-execution-log-diagnosis)
 verify cache outcome counts and changed inputs. The combined team-cache trial
 with pressure, repair and upgrade rehearsal remains open.
 
+[Quorum capacity](QUORUM_CAPACITY.md) exposes catalog quotas and pinned
+owner space under one placement fence. Verify the command against the
+same recovery deployment before using its observations as an operating
+signal. Shared filesystem limits and sustained etcd growth remain
+separate qualification work.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory

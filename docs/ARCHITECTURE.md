@@ -75,6 +75,12 @@ repair debt and checks the placement revision. If the revision changed,
 discard the observation. Probe responses describe independent instants,
 so a healthy report cannot authorize a write or establish payload integrity.
 
+[Quorum capacity](QUORUM_CAPACITY.md) applies the same placement fence
+to pinned owner capacity probes. The final linearizable catalog read
+returns usage and repair accounting together. Each owner reports its
+store quotas and separately sampled filesystem space. Group minima
+remain distinct from catalog quota headroom and device-wide capacity.
+
 ## Reopening a volume
 
 When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.

@@ -242,7 +242,7 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
     Ok(())
 }
 
-async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
+pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
     let policy = super::policy(role)?;
     let base = bootstrap(Path::new(file), &policy)?;
     #[cfg(feature = "guest-lab")]

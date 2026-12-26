@@ -72,11 +72,21 @@ pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
 type Observation = (bool, Vec<Value>, Option<Value>);
 type Outcomes = HashMap<u16, (&'static str, u128)>;
 
-struct Plan<'a> {
-    ports: Vec<Ports>,
-    ids: &'a [[u8; 32]],
-    current: Placement,
-    destination: Option<(u16, usize)>,
+pub(super) struct Plan<'a> {
+    pub(super) ports: Vec<Ports>,
+    pub(super) ids: &'a [[u8; 32]],
+    pub(super) current: Placement,
+    pub(super) destination: Option<(u16, usize)>,
+}
+
+impl Plan<'_> {
+    pub(super) fn current_buckets(&self) -> Vec<usize> {
+        let mut buckets = vec![0; self.current.weights().len()];
+        for &group in self.current.buckets() {
+            buckets[usize::from(group)] += 1;
+        }
+        buckets
+    }
 }
 
 pub(super) fn checked_ports(
@@ -97,7 +107,7 @@ pub(super) fn checked_ports(
     Ok(ports)
 }
 
-fn plan<'a>(
+pub(super) fn plan<'a>(
     members: &'a members::Members,
     base: &[Ports],
     pending: Option<&'a members::Members>,
@@ -169,10 +179,7 @@ pub(super) async fn observe(
 }
 
 fn report(plan: &Plan<'_>, outcomes: &Outcomes) -> Observation {
-    let mut buckets = vec![0; plan.current.weights().len()];
-    for &group in plan.current.buckets() {
-        buckets[usize::from(group)] += 1;
-    }
+    let buckets = plan.current_buckets();
     let full = outcomes.values().all(|(status, _)| *status == "ok");
     let groups = plan
         .ports

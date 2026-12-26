@@ -22,6 +22,12 @@ etcd and etcdctl binaries. The [guest trial](../test/guest/quorum/GUEST.md)
 requires a separate disposable environment and preserved volumes. Keep
 the operator, process and guest results separate.
 
+[Quorum capacity](QUORUM_CAPACITY.md#verification) checks exact headroom
+with three real loopback owners and three synthetic catalog voters. Stop
+one owner and require exit 1 with the unchanged catalog accounting,
+unknown group headroom, and usable samples for both survivors. The real
+voter deployment remains a separate acceptance run.
+
 For [online catalog expansion](QUORUM_GROWTH.md), follow the
 [loopback and ten-guest procedures](../test/guest/quorum-growth/README.md).
 Verify a destination miss after a complete foreground acknowledgement,

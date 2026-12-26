@@ -524,7 +524,7 @@ mod membership {
     }
 }
 
-fn startup_commands(path: &Path, port: u16, target: &str) -> [Command; 7] {
+fn startup_commands(path: &Path, port: u16, target: &str) -> [Command; 8] {
     let growth = |verb| {
         let mut command = command(verb, path);
         command.args(["1", "1", target]);
@@ -537,6 +537,7 @@ fn startup_commands(path: &Path, port: u16, target: &str) -> [Command; 7] {
         router(path, port),
         command("quorum-status", path),
         command("quorum-health", path),
+        command("quorum-capacity", path),
         growth("quorum-prepare"),
         growth("quorum-grow"),
         growth("quorum-abort"),

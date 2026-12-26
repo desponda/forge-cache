@@ -1,6 +1,8 @@
 //! Shared cluster profile. The same owners serve the bytes. A
 //! quorum receipt is the publication point for a whole object, and the
 //! only mutable action state is in the same replicated catalog.
+mod capacity;
+pub(crate) use capacity::capacity as quorum_capacity;
 mod client;
 mod config;
 pub(super) mod growth;

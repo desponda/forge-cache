@@ -90,8 +90,11 @@ together. A policy mismatch calls for correcting the process configuration.
 
 Run [`quorum-health CONFIG`](QUORUM_HEALTH.md) with the enrolled policy
 to inspect owner identities in the active and prepared placements.
-`quorum-status` reports the catalog state and repair count. Neither
-command exercises a build client or reads the indexed payloads.
+`quorum-status` reports the catalog state and repair count. Use
+[quorum capacity](QUORUM_CAPACITY.md) to compare catalog quota headroom
+with each pinned standard owner's quotas and filesystem space. Preserve
+its JSON on a degraded exit. These probes leave client and payload
+verification to the recovery drills.
 
 The [endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md)
 test one stable client address across a router replacement. The client
