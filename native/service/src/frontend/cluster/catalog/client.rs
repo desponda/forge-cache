@@ -318,7 +318,7 @@ impl Client {
             ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), usage.encode())],
         };
         Ok(self
-            .send(&request, false, |voter, reply| {
+            .send(&request, TransactionMode::Write, |voter, reply| {
                 validate(self.cluster, voter, &request, reply)
             })
             .await?
