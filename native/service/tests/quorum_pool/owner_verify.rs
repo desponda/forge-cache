@@ -1,4 +1,7 @@
 //! Real-voter acceptance for optional owner-side file action verification.
+#[path = "owner_verify_restart.rs"]
+mod restart;
+
 use super::{
     CALL, CAPTURE, Item, LivePool, Result, START, TestRoot, api, catalog::Catalog, connect,
     pool_wire, process, rpc, service, until,

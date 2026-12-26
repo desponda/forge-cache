@@ -1,5 +1,11 @@
 # Two quorum routers on one loopback endpoint
 
+To avoid downloading file outputs for action checks, enable the
+[owner verifier](QUORUM.md#verify-files-without-downloading-them)
+on every owner before starting the pool with `FORGE_LOCAL_VERIFY=1`.
+The setting applies to both workers and any successors. Keep it off
+when evaluating the default streamed path.
+
 `quorum-pool CONFIG PORT` runs two independent Linux quorum routers on one
 IPv4 loopback listener. Both workers accept connections from the same socket.
 An HTTP/2 connection stays with the worker that accepted it. When a worker
@@ -44,8 +50,8 @@ independently. Set `FORGE_INVENTORY_PORT=0` for one ephemeral loopback
 stderr readiness line. The address may change on restart, and counters
 start at zero.
 Leave the setting unset to disable metrics. A fixed inventory port and
-other `FORGE_*` settings outside the pool's acknowledgement, RAM and
-inventory options fail startup, even when set to an empty or disabled value.
+other `FORGE_*` settings outside the pool's acknowledgement, RAM,
+owner verification and inventory options fail startup, even when set to an empty or disabled value.
 Scope these settings to the pool process. See the
 [operator command inventory](MAINTENANCE_COMMANDS.md) and
 [native settings](NATIVE_CONFIG.md#quorum-lab).

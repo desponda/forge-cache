@@ -52,13 +52,16 @@ against an empty catalog. Use a separate bootstrap file and empty catalog
 namespace to choose a different policy. Keep the original file with the
 catalog on restart and recovery.
 
-For quorum commands, `FORGE_LOCAL_VERIFY=1` is available only on
-`quorum-grow` and `quorum-resume`, including their `guest-` forms in a
-`guest-lab` build. Init, router, status, prepare and abort accept unset
-or `0`. Set the flag on the worker invocation after enabling it on all
-three standard destination owners. This works with either enrolled
-acknowledgement policy. The worker still requires all three destination
-copies. [Rollout and recovery](QUORUM.md#verify-on-the-destination-owners)
+For quorum commands, enable `FORGE_LOCAL_VERIFY=1` on the standard
+loopback `quorum-router` or `quorum-pool` only after enabling it on
+**all** enrolled and pending owners. It is independent of the flag
+on `quorum-grow` and `quorum-resume`. Those copy workers, including
+their `guest-` forms in a `guest-lab` build, need all three destination
+owners enabled and still require three verified destination copies.
+Other quorum commands, including guest routers, accept unset or `0`.
+The setting is per process. Either acknowledgement policy can use it.
+[Serving rollout](QUORUM.md#verify-files-without-downloading-them) ·
+[Copy worker rollout](QUORUM.md#verify-on-the-destination-owners)
 
 Unset the following variables for quorum commands. Any presence,
 including a disabled or empty value, causes refusal.
@@ -93,8 +96,8 @@ metrics listeners, reported on stderr at each worker's readiness. Its RAM
 settings (`FORGE_FRONTEND_RAM_BYTES`, `FORGE_FRONTEND_RAM_ADMISSION` and
 `FORGE_FRONTEND_RAM_COALESCE`) apply per worker. Budget twice the configured
 cache capacity across the pool, plus both workers' transport and metadata
-costs. The pool refuses any other `FORGE_*` setting, including
-`FORGE_LOCAL_VERIFY=0` and owner-only settings.
+costs. The pool also accepts `FORGE_LOCAL_VERIFY=0` or `1`. Keep
+owner-only settings out of the supervisor environment.
 
 ### Quorum two-copy repair
 
@@ -299,7 +302,7 @@ The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_
 
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
-| `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Standard owners, ordinary local cluster authorities, and quorum grow and resume workers. Enable the required owners first. Local authorities use it for action output checks and secondary repair copies. Quorum workers use it for destination checks. Copies still stream payloads. Disable it on the calling authority or worker first when rolling back. Edges, single-owner frontends, retaining stores, large-blob owners and authorities, and other quorum commands reject enablement. |
+| `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Standard owners, ordinary local authorities, loopback quorum routers and pools, and quorum grow and resume workers. Enable the required owners first. Authorities and routers can check outputs on the owners. Copy workers use it for destination checks. Copies still stream payloads. Disable it on all consuming processes first when rolling back. Edges, single-owner frontends, retaining stores, large-blob owners and authorities, and other quorum commands reject enablement. |
 | `FORGE_CLUSTER_SPOOL_DIR` | Unset (standard profile) | Existing absolute scratch path separate from the action directory | Explicit `cluster ACTION_DIR PORT P1,P2,P3 ...` only. Selects the [128 MiB router profile](LARGE_ROUTER.md) with dedicated pinned large owners. Requires exclusive scratch, `O_TMPFILE` and read-only reopen through `/proc/self/fd`. Leave local verification, early read fallback and edge repair off. Other commands reject this variable, including an empty value. |
 | `FORGE_CLUSTER_DASHBOARD` | Unset (`0`, disabled) | `0` or `1` | `1` requires `cluster`, `cluster-current` or `local-cluster`, plus a valid `FORGE_INVENTORY_PORT`. Enables read-only views on that loopback listener. Invalid values are rejected before startup. |
 | `FORGE_EDGE_REPAIR` | `0` | `0` or `1` | Enable on both the local authority and edges with `FORGE_MIRROR_ACKS=2` to [record degraded writes](EDGE.md). Ignored by standalone owners and frontends. |
@@ -530,7 +533,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend or serving router", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_LOCAL_VERIFY", "role": "standard owner, ordinary local cluster authority and quorum copy worker", "default": "0", "accepted": "0 or 1", "restrictions": "quorum-grow and quorum-resume, including guest-lab aliases, can enable it after all destination owners. Other quorum commands, frontends, edges, retaining stores and large-blob owners and authorities refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "quorum routers do not support local verification" }] },
+    { "name": "FORGE_LOCAL_VERIFY", "role": "standard owner, ordinary local cluster authority, loopback quorum router or pool, and quorum copy worker", "default": "0", "accepted": "0 or 1", "restrictions": "Enable required owners first. Standard quorum routers and pools accept it, as do quorum-grow and quorum-resume including guest-lab aliases. Guest routers, other quorum commands, standalone frontends, edges, retaining stores and large-blob profiles refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "FORGE_LOCAL_VERIFY is unsupported for this quorum role" }] },
     { "name": "FORGE_CLUSTER_SPOOL_DIR", "role": "explicit cluster authority with pinned large owners", "default": "unset (standard profile)", "accepted": "existing absolute scratch directory separate from the action directory", "restrictions": "exclusive directory, O_TMPFILE and read-only reopening through /proc/self/fd; three acknowledgements by default, local repair with FORGE_MIRROR_ACKS=2; local verification, early read fallback and edge repair must be disabled", "source": "native/service/src/frontend/cluster/large.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster requires local repair and streaming verification" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster does not support FORGE_CLUSTER_READ_FALLBACK" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster requires a separate absolute scratch directory" }] },
     { "name": "FORGE_EDGE_REPAIR", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "requires two acknowledgements on the authority and edge", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_PARALLEL", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "Parallel ByteStream writes, status, CAS presence and batch reads. Serial batch updates use bounded unary admission.", "source": "native/service/src/frontend/cluster.rs" },

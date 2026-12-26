@@ -398,7 +398,7 @@ fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
         (
             "FORGE_LOCAL_VERIFY",
             "1",
-            "quorum routers do not support local verification",
+            "FORGE_LOCAL_VERIFY is unsupported for this quorum role",
         ),
         (
             "FORGE_LOCAL_VERIFY",
@@ -433,7 +433,7 @@ fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
 }
 
 #[test]
-fn local_verification_opt_in_is_reserved_for_quorum_copy_workers() {
+fn only_copy_workers_accept_local_verification_among_quorum_operators() {
     let root = TestRoot::new().unwrap();
     let path = root.path().join("absent.conf");
     let args = ["1", "1", "19104,19105,19106", "42"];
@@ -448,7 +448,7 @@ fn local_verification_opt_in_is_reserved_for_quorum_copy_workers() {
                     if worker {
                         "No such file or directory"
                     } else {
-                        "quorum routers do not support local verification"
+                        "FORGE_LOCAL_VERIFY is unsupported for this quorum role"
                     },
                 ),
                 ("2", "FORGE_LOCAL_VERIFY must be 0 or 1"),

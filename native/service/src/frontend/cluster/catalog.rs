@@ -178,7 +178,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     #[cfg(feature = "guest-lab")]
     let serving = serving && !crate::guest::router_active();
     if local_verify && !serving && role != Role::CopyWorker {
-        return Err("quorum routers do not support local verification".into());
+        return Err("FORGE_LOCAL_VERIFY is unsupported for this quorum role".into());
     }
     Ok(Policy {
         two_copy,
