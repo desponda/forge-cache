@@ -226,6 +226,7 @@ fn history_limit_preserves_every_retired_pin_and_keeps_append_available() {
     let routes = reopen(&base, &routes);
     assert_eq!(routes.current.generation, 33);
     assert_eq!(routes.version().unwrap(), 65);
+    assert_eq!(routes.replacement_budget(), (32, 32));
     assert!(routes.begin_replacement(&base, 0, old, [102; 32]).is_err());
     assert!(
         routes

@@ -94,7 +94,13 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
         &["absent.conf", "1", "1", "19101,19102,19103"],
         &["absent.conf", "1", "1", "19101,19102,19103", "42"],
         &["absent.conf", "1", "1", "19101,19102,19103", "42"],
-        &["absent.conf", "2", "19101", ACTION_HASH, ACTION_HASH],
+        &[
+            "absent.conf",
+            "2",
+            "19101",
+            ACTION_HASH,
+            "0202020202020202020202020202020202020202020202020202020202020202",
+        ],
         &["absent.conf", "3", "19101", ACTION_HASH, "42"],
     ];
     for (verb, complete) in OPERATORS.into_iter().zip(tails) {

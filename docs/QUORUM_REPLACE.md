@@ -40,6 +40,16 @@ env -i PATH="$PATH" LC_ALL=C FORGE_MIRROR_ACKS=2 forge-service \
   quorum-capacity "$CONFIG"
 ```
 
+Check `replacement_history.remaining` before retiring a disk. The catalog
+keeps each retired identity to prevent reuse. It permits 32 replacements
+in total across **all** groups, including the current rebuild. Rebuilding
+the selected member again with the same pin consumes no additional slot.
+A full history refuses new replacements. It still permits normal service,
+repair, finishing the current rebuild and storage expansion when eligible.
+There is no in-place history reset. Keep the catalog and original bootstrap.
+If no slots remain, additional recovery requires a separately qualified
+migration to a fresh cache.
+
 Find the owner at `PORT` in `groups[g].owners[s]` and take its
 `expected_member` as `OLD_PIN`. Here `g` and `s` are the zero-based
 group and member positions. Save the report and its exit status. Require

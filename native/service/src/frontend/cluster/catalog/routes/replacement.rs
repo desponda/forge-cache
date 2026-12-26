@@ -235,6 +235,10 @@ impl Routes {
         !self.lineage.changes.is_empty()
     }
 
+    pub(in crate::frontend::cluster::catalog) fn replacement_budget(&self) -> (u64, u64) {
+        (self.lineage.changes.len() as u64, MAX_CHANGES as u64)
+    }
+
     // Do not mistake a later pin change for the append that introduced
     // the last group when handling a retry of an earlier growth command.
     pub(in crate::frontend::cluster::catalog) fn last_commit_replaced_owner(&self) -> bool {

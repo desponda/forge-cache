@@ -136,7 +136,8 @@ async fn quorum_capacity_reports_live_limits_and_a_stopped_owner() {
     assert_eq!(
         group["owners"][1],
         json!({
-            "port": ports[1], "status": "transport_error", "capacity": null
+            "port": ports[1], "status": "transport_error", "capacity": null,
+            "expected_member": format!("{:x}", sha2::digest::Output::<Sha256>::from(b))
         })
     );
     for index in [0, 2] {

@@ -43,7 +43,12 @@ Keep only one observation in flight per catalog.
   enrolled for two acknowledgements. Compare action rows and bytes
   separately, since an action overwrite can use more bytes without a new row.
 - `groups` describes the active placement at `generation` and CONFIG
-  `revision`. During `copying`, `destination` is the prepared group and its
+  `revision`. A `rebuilding` placement has a newly selected physical owner
+  and a pending [rebuild](QUORUM_REPLACE.md). Each active owner entry
+  reports the catalog's `expected_member`, even on probe failure. The
+  top-level `replacement_history` counts used, limit and remaining changes
+  across all groups in a two-ack catalog. It is null in a three-ack catalog.
+  During `copying`, `destination` is the prepared group and its
   proposed weight and bucket count. It is `null` during `active`. Inspect
   both active and prepared groups for writes that must cross the bridge.
 - For each group, `quota_headroom` is the minimum remaining byte, object

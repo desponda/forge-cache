@@ -82,6 +82,7 @@ async fn observe(file: &str) -> Result<(bool, Value)> {
             group
         })
         .collect();
+    let (used, limit) = routes.replacement_budget();
     Ok((
         complete,
         json!({
@@ -93,6 +94,7 @@ async fn observe(file: &str) -> Result<(bool, Value)> {
             "complete": complete,
             "catalog": catalog_quotas(end.usage, base.two_copy.then_some(repairs))?,
             "repair_admission": base.two_copy && destination.is_none(),
+            "replacement_history": base.two_copy.then(|| quota(used, limit)).transpose()?,
             "groups": groups,
             "destination": destination,
         }),
