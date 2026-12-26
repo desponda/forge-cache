@@ -64,7 +64,7 @@ across boots.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo run --locked --offline \
-  --manifest-path native/service/Cargo.toml --example quorum-guests -- pooled-outage "$ROOT"
+  --manifest-path native/Cargo.toml --no-default-features --example quorum-guests -- pooled-outage "$ROOT"
 ```
 
 ## Observed paired run
@@ -124,5 +124,83 @@ are microseconds on the one probe clock.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo run --locked --offline \
-  --manifest-path native/service/Cargo.toml --example quorum-guests -- pooled-continuity "$ROOT"
+  --manifest-path native/Cargo.toml --no-default-features --example quorum-guests -- pooled-continuity "$ROOT"
 ```
+
+### Observed continuity run
+
+Run03 passed both phases on one Apple Silicon host at
+`e952369fcbee4dbbc8489e1f62886a76494876f8`. The Linux guests used the
+`aarch64-unknown-linux-musl` `guest-lab` binaries from that revision.
+The run used Cargo's unoptimized development profile with debug
+information and incremental compilation disabled, plus etcd 3.7.5.
+Build the same guest targets from the repository root.
+
+```sh
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=ar \
+  cargo build --locked --offline --target aarch64-unknown-linux-musl \
+  --manifest-path native/service/Cargo.toml --features guest-lab \
+  --bin forge-service --example quorum-growth-probe
+```
+
+| Staged Linux binary | SHA-256 |
+| --- | --- |
+| `forge-service` | `5bf2b2528ee23378af554ba7740d2fd59056ca2665b125ba396bc27e1eb3eaf0` |
+| `quorum-growth-probe` | `70fa75fa3c2d51f00407e13eff505728c6d127e3e99cf26683e34d1ce9df1322` |
+
+The host executed `quorum-guests pooled-continuity "$ROOT"` using the
+same verifier source in a host-native development build. Re-running the
+verifier on the retained phase directories produced a byte-identical
+`forge-quorum-pool-continuity-guests-v1` report.
+
+With owner 6 and voter 3 still down, the held read failed with a
+transport I/O error after a verified 16,384-byte wire prefix, including
+gRPC and protobuf framing. A new connection to port 19000 read all
+131,072 expected payload bytes and reached stream completion. The
+probe verified three duplicate CAS writes, one before the kill, one
+during the single-worker sample and one after observing replacement
+readiness. All three writes were accepted on their first attempt.
+
+| Observation | Run03 | Definition |
+| --- | ---: | --- |
+| Signal return to observed read failure | 21,957 µs | `read_retry_us[0] - kill_us` |
+| Observed read failure to verified whole read | 1,400 µs | `read_retry_us[2] - read_retry_us[0]` |
+| Retry start to verified whole read | 1,400 µs | `read_retry_us[2] - read_retry_us[1]` |
+| Signal return to verified whole read | 23,357 µs | `read_retry_us[2] - kill_us` |
+| Single-worker sample | 10,010 µs | `gap_end_us - gap_start_us` |
+| Retry and write sample overlap | 1,346 µs | `min(read_retry_us[2], writes_us[1][1]) - max(read_retry_us[1], writes_us[1][0])` |
+| Signal return to observed replacement readiness | 362,792 µs | `replacement_ready_us - kill_us` |
+
+Timestamps come from the probe's monotonic clock. `kill_us` is
+recorded after the signal syscall returns. The first retry timestamp
+marks when the client observes the failure after the first survivor
+roster check. The retry interval starts before connecting and ends
+after exact bytes and stream completion have been checked. The three `writes_us` tuples record each write
+sample's start before connecting, acknowledgment, and completion of its
+separate readback. Count the write only through acknowledgment. Both
+intervals include connection setup. This measures overlapping client
+operations and does not determine when the server handled each RPC.
+Child roster checks bracket the
+single-worker sample. The replacement timestamp marks observation of
+the readiness receipt and includes polling delay.
+
+The offline verifier checks the continuity counts, fixture digest and
+timestamp ordering and binds the continuity row to the worker and boot
+identities in the respawn receipt. Host slot and role receipts
+independently bind both boots to the ordered disk attachments and live
+outage witnesses. The verifier matched ten original disk files across twenty distinct boots and four
+host-observed owner and voter transitions. Repair debt stayed at six
+through worker replacement and reached zero after owner rejoin while
+voter 3 remained down. Cold reopen verified nine objects and actions
+over two client channels and 27 copies directly on the assigned
+owners. All twenty guest exits were clean and the six bridge receipts
+reported zero dropped frames.
+
+These timings describe one intentionally interrupted connection and
+one overlapping survivor sample. The write samples replay an existing
+object on the healthy triple. The after-replacement sample uses the
+shared endpoint, where either worker can accept the connection. The
+run measures neither sustained availability nor behavior after
+losing a physical host.

@@ -15,8 +15,8 @@ verify cache outcome counts and changed inputs. The [team service trial](VERIFIC
 also exercised that workflow on a persistent catalog. A worker restart,
 simultaneous voter and owner outage, four repairs, expansion to six owners
 and a cold restart passed on one Linux host. A separate
-[installed three-owner rehearsal](VERIFICATION.md#installed-service-and-cold-reboot)
-preserved six verified hits across a guest reboot. The
+[installed service rehearsal](VERIFICATION.md#installed-service-and-cold-reboot)
+preserved six verified hits across growth and a guest reboot. The
 [pooled ten-guest run](../test/guest/quorum-growth/vm/POOL.md) kept all
 six repair tickets through worker replacement, drained them with one
 voter still offline and reopened 27 copies on the same ten disks. Every

@@ -8,10 +8,10 @@ Use matching Forge binaries from the checkout, etcd and etcdctl 3.7.5,
 and installed standalone Bazel 7.6.1. The fixture has no external build
 dependencies.
 
-The three-job ARM64 guest run invoked the kit's role commands directly under
-a test harness. It exercised the shared pool, one owner outage, repair, live
-append and strict reopen. The steps below use installed systemd user units
-and exercise their wiring and supervision as part of a separate rehearsal.
+The [installed ARM64 trial](VERIFICATION.md#installed-service-and-cold-reboot)
+used the systemd user manager. It verified warm hits, worker replacement,
+repair, online expansion and a full guest reboot. Earlier trials used
+direct role commands. Keep results for each launch method separate.
 
 ## 1. Seed and verify the dedicated cache
 

@@ -49,6 +49,25 @@ Bazel output bases produced the same executable and bootstrap hashes and
 six verified cache hits. This run covered orderly shutdown and the initial
 three owners. The live growth trial below used a separate harness.
 
+The installed trial at `f4d0bc0d` ran the complete walkthrough using the
+systemd user manager and the source entrypoint. Each boot built the locked
+ARM64 service and Bazel verifier offline. The worker restart retained the
+same supervisor and surviving worker. With one owner and one voter down,
+one edit yielded four hits and two local executions. Its replay yielded
+six hits. All four pending repairs drained. The same pool invocation
+served the append from three to six owners and a repeated start. A fresh
+boot on the same ext4 home reopened generation 2 with six healthy owners
+and zero pending repairs. A new output base recovered six byte-exact hits.
+Stopping just the pool made `status` fail while still printing complete
+backend observations. The final stop left all twelve units inactive.
+
+The optional retirement check failed initially while locating a verifier
+build output. It had issued no mutation. After correcting the local test
+harness and rebooting the same image, retiring one action reduced the
+count from eight to seven and the charge by 317 bytes. All 22 receipts
+remained. Those counts describe this run. Use the actual inventory and
+charges when repeating the exercise.
+
 ### Shared endpoint and storage recovery
 
 In an ARM64 Linux guest with persistent ext4 storage, three etcd 3.7.5
@@ -111,7 +130,12 @@ the operator, process and guest results separate.
 The [pooled ten-guest drill](../test/guest/quorum-growth/vm/POOL.md) adds an
 automatic router-worker replacement during the owner and voter outage.
 The offline `pooled-outage` verifier checks the two boot phases, ten
-ordered disk attachments and original role witnesses.
+ordered disk attachments and original role witnesses. The
+[interrupted transfer](../test/guest/quorum-growth/vm/POOL.md#sample-continuity-during-worker-loss)
+adds a deliberate partial ByteStream read and a separate duplicate write.
+Verify that the read retry overlaps the write before its acknowledgement.
+The check includes connection setup. It cannot establish overlap inside
+the server.
 
 [Quorum capacity](QUORUM_CAPACITY.md#verification) checks exact headroom
 with three real loopback owners and three synthetic catalog voters. Stop
