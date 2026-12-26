@@ -27,6 +27,9 @@ use voters::Voters;
 #[allow(dead_code)]
 mod cut;
 
+#[path = "compact_pool.rs"]
+mod compact_pool;
+
 const LOST: usize = 2;
 const PROBE: &str = "FORGE_LOCAL_VERIFY";
 const COMPACT: &str = "FORGE_LARGE_REPAIR_VERIFY";

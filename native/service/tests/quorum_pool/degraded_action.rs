@@ -25,6 +25,8 @@ mod voters;
 
 #[path = "compact_repair.rs"]
 mod compact_repair;
+#[path = "compact_repair_capacity.rs"]
+mod compact_repair_capacity;
 #[path = "compact_repair_refusal.rs"]
 mod compact_repair_refusal;
 #[path = "degraded_pool.rs"]

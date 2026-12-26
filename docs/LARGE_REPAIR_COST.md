@@ -80,6 +80,26 @@ improvement, physical device savings, CPU cost or behavior under contention.
 The remote checks still read and verify every byte locally. Repeat with
 persistent volumes, concurrent foreground traffic and device counters.
 
+### Check takeover and a full returning volume
+
+With trusted local Linux etcd and etcdctl binaries in `FORGE_TEST_ETCD`
+and `FORGE_TEST_ETCDCTL`, run these controls serially from the repository
+root on disposable scratch with at least 768 MiB free.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- compact_pool compact_repair_capacity \
+  --ignored --test-threads=1
+```
+
+The pool test stops the publisher and hands one pending repair to two
+workers with separate scratch directories. The capacity test brings
+back the original owner at its byte limit. All three members can answer
+even while the ticket remains open. Check free space and the repair
+count together. Another group accepts a healthy write while the first
+group waits. Restoring space on the original volume lets repair finish.
+Both tests verify the contents after the owners reopen.
+
 ## Run and record separate windows
 
 1. Start the three fresh owners, then start the authority with
