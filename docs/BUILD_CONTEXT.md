@@ -14,9 +14,9 @@ cargo run --offline --locked --manifest-path native/Cargo.toml \
 
 The checker reads Git's NUL-delimited tracked paths. It requires the tracked
 manifests, lockfile, service entrypoints, UI files, and protocol roots.
-The cluster dashboard stylesheet is embedded at compile time and needed
-even when the listener is disabled. The allowlist includes that file by
-its exact path alongside the Rust sources.
+The cluster dashboard and offline economics report stylesheets are
+embedded at compile time. The allowlist includes both by exact path
+alongside the Rust sources.
 It also checks every tracked path under `native/src/segment/`,
 `native/service/src/`, `native/service/protocol/`, and `proto/`.
 

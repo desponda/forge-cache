@@ -2,7 +2,9 @@
 
 Run the `economics` command offline with `FORGE_*` settings unset. It
 reads the supplied measurement files without opening a store or starting
-a listener.
+a listener. If your owner directory is named `economics`, start the
+service with `./economics` or an absolute directory path to distinguish
+it from the command.
 
 The report keeps actual spend separate from estimated compute avoided.
 An operator supplies both. A cache hit alone cannot establish how much

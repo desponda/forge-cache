@@ -35,7 +35,7 @@ const REQUIRED_PREFIXES: [&str; 4] = [
     "native/service/protocol/",
     "proto/",
 ];
-const REQUIRED_FILES: [&str; 16] = [
+const REQUIRED_FILES: [&str; 17] = [
     "native/Cargo.toml",
     "native/src/lib.rs",
     "native/src/segment.rs",
@@ -49,6 +49,7 @@ const REQUIRED_FILES: [&str; 16] = [
     "native/service/ui/index.html",
     "native/service/ui/app.js",
     "native/service/ui/app.css",
+    "native/service/src/economics/report.css",
     "native/service/src/frontend/cluster/dashboard/dashboard.css",
     "proto/build/bazel/remote/execution/v2/remote_execution.proto",
     "proto/google/bytestream/bytestream.proto",
@@ -341,6 +342,7 @@ mod tests {
         "native/src/lib.rs\0",
         "native/service/build.rs\0",
         "native/service/ui/app.css\0",
+        "native/service/src/economics/report.css\0",
         "native/service/src/frontend/cluster/dashboard/dashboard.css\0",
         "native/service/ui/index.html\0",
         "native/service/Cargo.toml\0",
@@ -356,6 +358,7 @@ mod tests {
         let tracked = TRACKED.replace("native/service/ui/app.js\0", "");
         let result = check(
             "proto/google/rpc\nnative/service/src/embedded\n\
+             native/service/src/economics/report.css\n\
              native/src/segment/embedded\nnative/service/protocol/extra.notes\n\
              native/service/ui/optional.svg\nnative/examples\nnative/service/src-extra\n\
              native/service/protocols/",
@@ -368,6 +371,7 @@ mod tests {
                 missing: vec!["native/service/ui/app.js"],
                 excluded: vec![
                     "native/service/protocol/extra.notes",
+                    "native/service/src/economics/report.css",
                     "native/service/src/embedded/data.txt",
                     "native/src/segment/embedded/corpus.txt",
                     "proto/google/rpc/test dependency.proto",
@@ -384,6 +388,7 @@ missing required tracked build inputs:
   native/service/ui/app.js
 excluded required Docker build inputs:
   native/service/protocol/extra.notes
+  native/service/src/economics/report.css
   native/service/src/embedded/data.txt
   native/src/segment/embedded/corpus.txt
   proto/google/rpc/test dependency.proto
