@@ -4,7 +4,7 @@ use super::{
 };
 use std::{fs, path::Path, process::Command};
 
-const OPERATORS: [&str; 8] = [
+const OPERATORS: [&str; 10] = [
     "quorum-status",
     "quorum-health",
     "quorum-capacity",
@@ -13,6 +13,8 @@ const OPERATORS: [&str; 8] = [
     "quorum-grow",
     "quorum-abort",
     "quorum-resume",
+    "quorum-replace",
+    "quorum-rebuild",
 ];
 const GROWTH: [&str; 4] = [
     "quorum-prepare",
@@ -83,7 +85,7 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
     // Make that directory real and empty so a fallback is observable even
     // when the service fails before announcing readiness.
     let stores = OPERATORS.map(|verb| root.store(verb).unwrap());
-    let tails: [&[&str]; 8] = [
+    let tails: [&[&str]; 10] = [
         &["absent.conf"],
         &["absent.conf"],
         &["absent.conf"],
@@ -92,6 +94,14 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
         &["absent.conf", "1", "1", "19101,19102,19103"],
         &["absent.conf", "1", "1", "19101,19102,19103", "42"],
         &["absent.conf", "1", "1", "19101,19102,19103", "42"],
+        &[
+            "absent.conf",
+            "2",
+            "19101",
+            ACTION_HASH,
+            "0202020202020202020202020202020202020202020202020202020202020202",
+        ],
+        &["absent.conf", "3", "19101", ACTION_HASH, "42"],
     ];
     for (verb, complete) in OPERATORS.into_iter().zip(tails) {
         let refuse_clean = |args: &[&str], reason: &str| {

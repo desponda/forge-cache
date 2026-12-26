@@ -7,15 +7,15 @@ mod catalog;
 pub(crate) use capacity::capacity;
 pub(crate) use catalog::growth::{
     Operation as QuorumOperation, grow as quorum_grow, health as quorum_health,
-    status as quorum_status,
+    rebuild as quorum_rebuild, replace as quorum_replace, status as quorum_status,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use catalog::pool::{
     fail as quorum_pool_fail, run as quorum_pool, worker as quorum_pool_worker,
 };
 pub(crate) use catalog::{
-    init as quorum_init, quorum_capacity, quorum_inventory, retire_action as quorum_retire_action,
-    run as quorum_router,
+    init as quorum_init, quorum_capacity, quorum_inventory, quorum_summary,
+    retire_action as quorum_retire_action, run as quorum_router,
 };
 pub(super) mod dashboard;
 mod debt_wire;

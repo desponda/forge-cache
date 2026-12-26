@@ -1,9 +1,10 @@
-//! Online, append-only movement for the replicated catalog. The prepared
+//! Online growth and member recovery in the replicated catalog. The selected
 //! route is durable before the scan. A physical copy without a receipt is
 //! never a reason to publish an object.
 use super::{
-    super::{Ports, live, members::Members, prefill::Pacer},
+    super::{Cluster, Ports, live, members::Members, prefill::Pacer, repair},
     CONFIG, Catalog, Config, Role, base_router, bootstrap, layout,
+    operations::Snapshot,
     record::{self, Key},
     routes::Routes,
     routing::Epoch,
@@ -14,6 +15,8 @@ use std::{error::Error, path::Path, sync::Arc};
 use tokio::time::{Instant, sleep_until};
 use tonic::{Code, Status};
 
+mod recovery;
+pub(crate) use recovery::{rebuild, replace};
 mod worker;
 #[cfg(test)]
 pub(super) use worker::CopyWindow;
@@ -143,7 +146,7 @@ impl Catalog {
         self.advance_if_confirmed(before, after, worker)
             .await?
             .ok_or_else(|| {
-                "placement transition unconfirmed, inspect the current route and retry the same append"
+                "placement transition unconfirmed, inspect the current route before continuing"
                     .into()
             })
     }
@@ -200,7 +203,13 @@ impl Append {
     async fn prepare(&self, catalog: &Catalog) -> Result<Option<Arc<Epoch>>> {
         let epoch = catalog.snapshot(&[]).await?.epoch;
         let routes = &epoch.routes;
-        if routes.next.is_none() && self.matches(&routes.current) {
+        if routes.rebuilding().is_some() {
+            return Err("finish owner recovery before changing placement".into());
+        }
+        if routes.next.is_none()
+            && !routes.last_commit_replaced_owner()
+            && self.matches(&routes.current)
+        {
             confirm_pins(&catalog.base, &routes.current).await?;
             return Ok(None);
         }
@@ -259,21 +268,17 @@ pub(crate) async fn status(file: &str) -> Result<()> {
     let epoch = &snapshot.epoch;
     let worker = catalog.worker_revision(epoch).await?;
     let routes = &epoch.routes;
-    let state = if routes.next.is_some() {
-        "copying"
-    } else {
-        "active"
-    };
     let target = routes.next.as_ref().and_then(|m| m.added.last());
-    println!(
-        "{}",
-        serde_json::json!({
-            "state":state,"revision":epoch.revision,"generation":routes.current.generation,
-            "groups":routes.current.ports(&catalog.base.groups)?,"aborts":routes.aborts,
-            "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
-            "worker_revision":worker,"repairs":pending_repairs,"acks":if catalog.base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
-        })
-    );
+    let mut report = serde_json::json!({
+        "state":routes.state(),"revision":epoch.revision,"generation":routes.current.generation,
+        "groups":routes.current.ports(&catalog.base.groups)?,"aborts":routes.aborts,
+        "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
+        "worker_revision":worker,"repairs":pending_repairs,"acks":if catalog.base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
+    });
+    if let Some(slot) = routes.rebuilding() {
+        report["rebuilding_slot"] = serde_json::json!(slot);
+    }
+    println!("{report}");
     Ok(())
 }
 
@@ -295,7 +300,7 @@ async fn observe(file: &str) -> Result<(bool, serde_json::Value)> {
         full,
         serde_json::json!({
             "schema": "forge-quorum-health-v1",
-            "state": if routes.next.is_some() { "copying" } else { "active" },
+            "state": routes.state(),
             "revision": epoch.revision,
             "generation": routes.current.generation,
             "acks": if catalog.base.two_copy { 2 } else { 3 },
@@ -370,7 +375,7 @@ pub(crate) async fn grow(
         );
         return Ok(());
     }
-    let mut pace = Pacer::configured()?;
+    let pace = Pacer::configured()?;
     let (admitted, takeover) = if let Operation::Resume(worker) = operation {
         if worker <= 0 {
             return Err("expected a positive worker revision".into());
@@ -422,38 +427,15 @@ pub(crate) async fn grow(
     if revision != epoch.revision {
         return Err("placement changed before migration".into());
     }
-    let mut coverage = Coverage::new(
-        epoch.origin,
-        barrier.revision,
-        barrier.usage.blobs,
-        catalog.fingerprint,
-    );
-    let mut moving = 0u64;
-    let mut bytes = 0u64;
-    loop {
-        let mut window = worker::CopyWindow::new(Instant::now());
-        let (page, more) = catalog
-            .client
-            .receipt_page(revision, worker.guard(), coverage.last.as_deref())
-            .await?;
-        for row in page {
-            let Some((key, size)) = coverage.observe(&row)? else {
-                continue;
-            };
-            if current.shard(&key) == target.shard(&key) {
-                continue;
-            }
-            sleep_until(pace.schedule(Instant::now(), size)).await;
-            window.admit(&catalog, epoch, worker, size).await?;
-            live::stage_output(&current, target, key, size).await?;
-            moving += 1;
-            bytes += size;
-        }
-        if !more {
-            break;
-        }
-    }
-    coverage.finish()?;
+    let (coverage, moving, bytes) = scan(
+        &catalog,
+        &barrier,
+        worker,
+        pace,
+        &current,
+        CopyGoal::Append(target),
+    )
+    .await?;
     confirm_pins(base, pending).await?;
     catalog
         .advance(epoch, &epoch.routes.finish()?, Some(worker))
@@ -463,6 +445,77 @@ pub(crate) async fn grow(
         pending.generation, coverage.original, coverage.scanned
     );
     Ok(())
+}
+
+enum CopyGoal<'a> {
+    Append(&'a Cluster),
+    Rebuild(usize),
+}
+
+/// Count each receipt present at the cut exactly once. Later insertions
+/// already have proof under the installed route or a repair ticket. This
+/// worker never creates or retires catalog entries.
+async fn scan(
+    catalog: &Catalog,
+    barrier: &Snapshot,
+    worker: Worker,
+    mut pace: Pacer,
+    current: &Cluster,
+    goal: CopyGoal<'_>,
+) -> Result<(Coverage, u64, u64)> {
+    let epoch = &barrier.epoch;
+    let mut coverage = Coverage::new(
+        epoch.origin,
+        barrier.revision,
+        barrier.usage.blobs,
+        catalog.fingerprint,
+    );
+    let mut objects = 0;
+    let mut bytes = 0;
+    loop {
+        let mut window = worker::CopyWindow::new(Instant::now());
+        let (page, more) = catalog
+            .client
+            .receipt_page(epoch.revision, worker.guard(), coverage.last.as_deref())
+            .await?;
+        for row in page {
+            let Some((key, size)) = coverage.observe(&row)? else {
+                continue;
+            };
+            let group = current.shard(&key);
+            match goal {
+                CopyGoal::Append(target) if group == target.shard(&key) => continue,
+                CopyGoal::Rebuild(slot) if group != slot / 3 => continue,
+                _ => {}
+            }
+            sleep_until(pace.schedule(Instant::now(), size)).await;
+            window.admit(catalog, epoch, worker, size).await?;
+            match goal {
+                CopyGoal::Append(target) => live::stage_output(current, target, key, size).await?,
+                CopyGoal::Rebuild(slot) => {
+                    // Start with a survivor. Check every replica before
+                    // writing, then verify each restored copy.
+                    repair::copy_verified(
+                        &current.shards[group],
+                        key,
+                        size,
+                        current.stream_permit().await?,
+                        current.local_verify,
+                        (slot + 1) % 3,
+                    )
+                    .await
+                    .map_err(|failure| failure.status)?;
+                }
+            }
+            objects += 1;
+            bytes += size;
+        }
+        if !more {
+            break;
+        }
+    }
+    coverage.finish()?;
+    Ok((coverage, objects, bytes))
 }
 
 #[cfg(test)]

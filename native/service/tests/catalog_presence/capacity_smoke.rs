@@ -5,6 +5,9 @@ use std::io::{self, Read};
 use tokio::net::TcpSocket;
 use wire::build::bazel::remote::execution::v2 as api;
 
+#[path = "capacity_smoke/summary.rs"]
+mod summary;
+
 fn report(root: &TestRoot, config: &Path, status: i32) -> Value {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
     command.env_clear().arg("quorum-capacity").arg(config);
@@ -28,16 +31,33 @@ fn report(root: &TestRoot, config: &Path, status: i32) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quorum_capacity_reports_live_limits_and_a_stopped_owner() {
+    capacity_fixture(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quorum_summary_reports_known_and_unknown_capacity_and_strict_rejoin() {
+    capacity_fixture(true).await;
+}
+
+async fn capacity_fixture(check_summary: bool) {
     const LIMITS: [u64; 3] = [8192, 4096, 16_384];
+    const OBJECT_LIMITS: [u64; 3] = [17, 23, 31];
+    const PART_LIMITS: [u64; 3] = [37, 53, 29];
     const PAYLOAD: &[u8] = b"capacity-smoke";
     let root = TestRoot::new().unwrap();
-    let mut owners = LIMITS.map(|limit| {
-        let dir = root.store(&format!("capacity-owner-{limit}")).unwrap();
-        let mut command = root.owner(&dir, 0);
+    let paths = LIMITS.map(|limit| root.store(&format!("capacity-owner-{limit}")).unwrap());
+    let owner_command = |index: usize, port: u16| {
+        let mut command = root.owner(&paths[index], port);
         command
             .env("FORGE_PREFILL_SOURCE", "1")
-            .env("FORGE_MAX_BYTES", limit.to_string());
-        root.start(command, START).expect("standard capacity owner")
+            .env("FORGE_MAX_BYTES", LIMITS[index].to_string())
+            .env("FORGE_MAX_OBJECTS", OBJECT_LIMITS[index].to_string())
+            .env("FORGE_MAX_PARTS", PART_LIMITS[index].to_string());
+        command
+    };
+    let mut owners: [Service; 3] = std::array::from_fn(|index| {
+        root.start(owner_command(index, 0), START)
+            .expect("standard capacity owner")
     });
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let (a, b, c) = tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));
@@ -119,6 +139,16 @@ async fn quorum_capacity_reports_live_limits_and_a_stopped_owner() {
         group["owners"][1]["capacity"]["bytes"]["used"],
         PAYLOAD.len().to_string()
     );
+    // Each minimum belongs to a different member. Summing the quotas or
+    // taking all of them from the byte bottleneck produces different answers.
+    let quota_headroom = [
+        LIMITS[1] - PAYLOAD.len() as u64,
+        OBJECT_LIMITS[0],
+        PART_LIMITS[2],
+    ];
+    if check_summary {
+        summary::expect(&root, &lab.config, ports, None, quota_headroom);
+    }
 
     stop(&mut owners[1]);
     let port = TcpSocket::new_v4().unwrap();
@@ -136,7 +166,8 @@ async fn quorum_capacity_reports_live_limits_and_a_stopped_owner() {
     assert_eq!(
         group["owners"][1],
         json!({
-            "port": ports[1], "status": "transport_error", "capacity": null
+            "port": ports[1], "status": "transport_error", "capacity": null,
+            "expected_member": format!("{:x}", sha2::digest::Output::<Sha256>::from(b))
         })
     );
     for index in [0, 2] {
@@ -145,6 +176,19 @@ async fn quorum_capacity_reports_live_limits_and_a_stopped_owner() {
             group["owners"][index]["capacity"]["bytes"]["limit"],
             LIMITS[index].to_string()
         );
+    }
+    if check_summary {
+        summary::expect(&root, &lab.config, ports, Some(ports[1]), quota_headroom);
+        drop(port);
+        let mut command = owner_command(1, ports[1]);
+        command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
+        owners[1] = root
+            .start(command, START)
+            .expect("strict capacity owner rejoin");
+        assert_eq!(owners[1].ready.address.port(), ports[1]);
+        assert_eq!(pin(&owners[1]).await, b, "the original store must rejoin");
+        summary::expect(&root, &lab.config, ports, None, quota_headroom);
+        stop(&mut owners[1]);
     }
     assert_eq!(fs::read(&lab.config).unwrap(), original_config);
     stop(&mut owners[0]);

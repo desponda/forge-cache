@@ -1,8 +1,10 @@
 //! Two-copy admission uses one conditional transaction for immutable
 //! receipts, mutable repair tickets, quota and the queue length. Retirements
 //! delete only the same revision that was read before verification.
-use super::*;
+use super::{super::routing::Epoch, *};
+use crate::frontend::cluster::members::Members;
 use forge_service::store::OBJECT_LIMIT;
+use hyper::header::HeaderValue;
 
 const PAIRS: usize = (LIMIT - 4) / 2;
 
@@ -38,14 +40,37 @@ impl Catalog {
         Ok((snapshot, count))
     }
 
-    /// The router supplied two independent owner confirmations for each
-    /// item. Only an active placement with this exact group count can admit
-    /// them. Committed groups are append-only under the pinned bootstrap.
-    /// A racing prepare and a ticket insert both compare the other row.
-    pub(in crate::frontend::cluster) async fn enqueue_repairs(
+    #[cfg(test)]
+    pub(in crate::frontend::cluster::catalog) async fn enqueue_repairs(
         &self,
         groups: usize,
         items: &[Blob],
+    ) -> Result<(), Status> {
+        self.enqueue_repairs_matching(items, |current| current.ids.len() / 3 == groups)
+            .await
+    }
+
+    /// Use the ordered pins of the view that issued the two owner calls.
+    /// An append abort can keep that view valid. A same-port replacement
+    /// changes a pin even when the group count and routing buckets agree.
+    pub(in crate::frontend::cluster) async fn enqueue_repairs_from(
+        &self,
+        admitted: &[HeaderValue],
+        items: &[Blob],
+    ) -> Result<(), Status> {
+        self.enqueue_repairs_matching(items, |current| {
+            admitted
+                .iter()
+                .cloned()
+                .eq(current.ids.iter().map(crate::incoming::member_header))
+        })
+        .await
+    }
+
+    async fn enqueue_repairs_matching(
+        &self,
+        items: &[Blob],
+        matches: impl Fn(&Members) -> bool,
     ) -> Result<(), Status> {
         if !self.base.two_copy || items.len() > crate::ITEMS {
             return Err(Status::failed_precondition("degraded publication disabled"));
@@ -60,12 +85,12 @@ impl Catalog {
             }
             for attempt in 0..RETRIES {
                 let snapshot = self.snapshot(&keys).await?;
-                if snapshot.epoch.routes.next.is_some()
-                    || self.base.groups.len() + snapshot.epoch.routes.current.added.len() != groups
+                if snapshot.epoch.routes.next.is_some() || !matches(&snapshot.epoch.routes.current)
                 {
                     return Err(Status::aborted("degraded publication lost placement"));
                 }
                 let (_, count) = counter(&snapshot)?;
+                let carried = snapshot.epoch.routes.has_replacements();
                 let mut writes = Vec::with_capacity(keys.len());
                 let mut new_receipts = 0;
                 let mut new_tickets = 0;
@@ -74,11 +99,8 @@ impl Catalog {
                     let ticket = &snapshot.rows[i + 1];
                     match receipt {
                         Some(row) => {
-                            if row.version != 1
-                                || row.revision != row.created
-                                || record::open(&keys[i], &row.value)? != self.fingerprint
-                            {
-                                return Err(invalid());
+                            if !carried || ticket.is_none() {
+                                self.authenticate_receipt(row)?;
                             }
                         }
                         None => {
@@ -95,10 +117,9 @@ impl Catalog {
                     }
                     let k = &keys[i + 1];
                     if let Some(row) = ticket {
-                        if row.created <= snapshot.epoch.revision
-                            || record::open(k, &row.value)? != self.fingerprint
-                        {
-                            return Err(invalid());
+                        self.authenticate_ticket(&snapshot.epoch, row)?;
+                        if carried {
+                            self.carried_receipt(row, receipt.as_ref())?;
                         }
                     } else {
                         new_tickets += 1;
@@ -134,6 +155,44 @@ impl Catalog {
         Ok(())
     }
 
+    fn authenticate_ticket(&self, epoch: &Epoch, row: &Entry) -> Result<(), Status> {
+        // Before the first replacement, all route changes required zero
+        // debt. Replacement changes the CONFIG revision without emptying
+        // the queue. Such tickets remain bound to the same bootstrap origin.
+        let predecessor = if epoch.routes.has_replacements() {
+            epoch.origin
+        } else {
+            epoch.revision
+        };
+        if row.created <= predecessor || record::open(&row.key, &row.value)? != self.fingerprint {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn authenticate_receipt(&self, row: &Entry) -> Result<(), Status> {
+        if row.version != 1
+            || row.revision != row.created
+            || record::open(&row.key, &row.value)? != self.fingerprint
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn carried_receipt<'a>(
+        &self,
+        ticket: &Entry,
+        receipt: Option<&'a Entry>,
+    ) -> Result<&'a Entry, Status> {
+        let receipt = receipt.ok_or_else(|| Status::not_found("repair receipt is missing"))?;
+        self.authenticate_receipt(receipt)?;
+        if receipt.created > ticket.created {
+            return Err(invalid());
+        }
+        Ok(receipt)
+    }
+
     /// A fresh page may omit work concurrently inserted behind its cursor.
     /// Start a new sweep after the last page. No persistent cursor is needed.
     pub(in crate::frontend::cluster) async fn repair_work(
@@ -150,24 +209,40 @@ impl Catalog {
         if rows.is_empty() {
             return Ok(None);
         }
+        let carried = s.epoch.routes.has_replacements();
+        let mut keys = Vec::new();
         let mut tickets = std::collections::BTreeMap::new();
-        for row in rows {
+        for row in &rows {
             let raw = row
                 .key
                 .strip_prefix(record::DEBT_PREFIX)
                 .ok_or_else(invalid)?;
             let (k, n) = raw.split_first_chunk::<32>().ok_or_else(invalid)?;
             let size = u64::from_be_bytes(n.try_into().map_err(|_| invalid())?);
-            if row.created <= revision
-                || !(1..=OBJECT_LIMIT as u64).contains(&size)
-                || record::open(&row.key, &row.value)? != self.fingerprint
-            {
+            if !(1..=OBJECT_LIMIT as u64).contains(&size) {
                 return Err(invalid());
+            }
+            self.authenticate_ticket(&s.epoch, row)?;
+            if carried {
+                keys.push(record::object_key(*k, size));
             }
             tickets.insert((*k, size), row.revision);
         }
-        self.require(&tickets.keys().copied().collect::<Vec<_>>())
-            .await?;
+        if carried {
+            let receipts = self.snapshot(&keys).await?;
+            if receipts.epoch.revision != revision {
+                return Err(Status::aborted("repair placement changed"));
+            }
+            if rows.len() as u64 > receipts.usage.blobs {
+                return Err(invalid());
+            }
+            for (ticket, receipt) in rows.iter().zip(&receipts.rows) {
+                self.carried_receipt(ticket, receipt.as_ref())?;
+            }
+        } else {
+            self.require(&tickets.keys().copied().collect::<Vec<_>>())
+                .await?;
+        }
         Ok(Some(super::super::RepairPage {
             revision,
             tickets,
@@ -188,11 +263,26 @@ impl Catalog {
         if !self.base.two_copy || items.len() > LIMIT {
             return Err(invalid());
         }
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let epoch = match self.installed()? {
+            Some(epoch) if epoch.revision == revision => epoch,
+            _ => self.snapshot(&[]).await?.epoch,
+        };
+        if epoch.revision != revision || epoch.routes.next.is_some() {
+            return Err(Status::aborted("repair placement changed"));
+        }
+        let verify_receipts = epoch.routes.has_replacements();
+        let page_limit = if verify_receipts { PAIRS } else { LIMIT - 4 };
         let mut retired = Vec::with_capacity(items.len());
-        for page in items.chunks(LIMIT - 4) {
+        for page in items.chunks(page_limit) {
             let confirmed = retired.len();
             let mut keys = vec![record::DEBT_COUNT.to_vec()];
             keys.extend(page.iter().map(|&((k, n), _)| record::ticket(k, n)));
+            if verify_receipts {
+                keys.extend(page.iter().map(|&((k, n), _)| record::object_key(k, n)));
+            }
             for attempt in 0..RETRIES {
                 let s = self.snapshot(&keys).await?;
                 if s.epoch.revision != revision || s.epoch.routes.next.is_some() {
@@ -212,10 +302,11 @@ impl Catalog {
                     if entry.revision != expected {
                         continue;
                     }
-                    if entry.created <= revision
-                        || record::open(&entry.key, &entry.value)? != self.fingerprint
-                    {
-                        return Err(invalid());
+                    self.authenticate_ticket(&s.epoch, entry)?;
+                    if verify_receipts {
+                        let receipt =
+                            self.carried_receipt(entry, s.rows[1 + page.len() + i].as_ref())?;
+                        conditions.push(Compare::revision(&receipt.key, receipt.revision));
                     }
                     conditions.push(Compare::revision(&entry.key, expected));
                     ops.push(Op::delete(entry.key.clone()));

@@ -2,7 +2,7 @@
 //! quorum receipt is the publication point for a whole object, and the
 //! only mutable action state is in the same replicated catalog.
 mod capacity;
-pub(crate) use capacity::capacity as quorum_capacity;
+pub(crate) use capacity::{capacity as quorum_capacity, summary as quorum_summary};
 mod inventory;
 pub(crate) use inventory::inventory as quorum_inventory;
 mod client;

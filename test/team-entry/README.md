@@ -19,6 +19,9 @@ the cache endpoint. Repeated start and restart after stop must preserve
 the original enrollment and owner data. An independent status case keeps the
 catalog healthy and the old readiness log available after the pool exits.
 Status must report an inactive pool without changing the installation.
+Summary uses the installed service's human-readable capacity report and the
+same readiness guard. The fixtures cover partial capacity, a detached pool,
+and a pool exit or invocation change during the observation.
 The stop case lets the target become inactive while its owners and voters
 are still draining. Stop must wait for those services or stop them
 explicitly, and leave the persistent root and unrelated user units intact.

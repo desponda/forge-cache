@@ -1,0 +1,205 @@
+//! Replacement may carry debt, but it cannot carry an old owner wave.
+use super::*;
+use hyper::header::HeaderValue;
+
+const BASE: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
+const ADDED: [[u8; 32]; 3] = [[4; 32], [5; 32], [6; 32]];
+const NEW: [u8; 32] = [9; 32];
+
+fn roster(ids: &[[u8; 32]]) -> Vec<HeaderValue> {
+    ids.iter().map(crate::incoming::member_header).collect()
+}
+
+fn mutations(fixture: &Fixture) -> (usize, usize) {
+    let ledger = fixture.ledger();
+    (ledger.calls.writes.iter().sum(), ledger.calls.committed)
+}
+
+#[tokio::test]
+async fn roster_proof_survives_abort_but_rejects_a_reordered_view() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let c = &fixture.catalog;
+    let active = c.snapshot(&[]).await.unwrap().epoch;
+    let next = active.routes.begin(&c.base, [4, 5, 6], ADDED, 1).unwrap();
+    let pending = c.advance(&active, &next, None).await.unwrap();
+    assert_eq!(
+        c.enqueue_repairs_from(&roster(&BASE), &[FIRST])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Aborted
+    );
+    c.advance(&pending, &next.abort().unwrap(), None)
+        .await
+        .unwrap();
+    let mut reordered = roster(&BASE);
+    reordered.swap(0, 1);
+    let before = mutations(&fixture);
+    assert_eq!(
+        c.enqueue_repairs_from(&reordered, &[FIRST])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Aborted
+    );
+    assert_eq!(mutations(&fixture), before);
+    c.enqueue_repairs_from(&roster(&BASE), &[FIRST])
+        .await
+        .unwrap();
+    fixture.ledger().assert_accounting([1, 0, 0]);
+}
+
+#[tokio::test]
+async fn same_count_replacement_wins_the_publish_compare_for_an_appended_slot() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let c = &fixture.catalog;
+    let active = c.snapshot(&[]).await.unwrap().epoch;
+    let append = active.routes.begin(&c.base, [4, 5, 6], ADDED, 1).unwrap();
+    let pending = c.advance(&active, &append, None).await.unwrap();
+    let worker = c.claim(&pending, None).await.unwrap();
+    let appended = c
+        .advance(&pending, &append.finish().unwrap(), Some(worker))
+        .await
+        .unwrap();
+    let replacement = appended
+        .routes
+        .begin_replacement(&c.base, 4, ADDED[1], NEW)
+        .unwrap();
+    let old = roster(&[BASE, ADDED].concat());
+    let before = mutations(&fixture);
+    fixture.fault(Fault::Concurrent(vec![put(
+        CONFIG,
+        replacement.encode(&c.base).unwrap(),
+    )]));
+    assert_eq!(
+        c.enqueue_repairs_from(&old, &[FIRST])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Aborted
+    );
+    assert_eq!(mutations(&fixture), (before.0 + 1, before.1));
+    assert!(!fixture.ledger().rows.contains_key(&object(FIRST)));
+    let new = roster(&[BASE, [ADDED[0], NEW, ADDED[2]]].concat());
+    c.enqueue_repairs_from(&new, &[FIRST]).await.unwrap();
+    fixture.ledger().assert_accounting([1, 0, 0]);
+}
+
+#[tokio::test]
+async fn carried_debt_survives_rebuild_and_requires_current_proof_for_retirement() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let c = &fixture.catalog;
+    c.enqueue_repairs_from(&roster(&BASE), &[FIRST, SECOND])
+        .await
+        .unwrap();
+    let old = c.repair_work(None).await.unwrap().unwrap();
+    let active = c.snapshot(&[]).await.unwrap().epoch;
+    let replacement = active
+        .routes
+        .begin_replacement(&c.base, 1, BASE[1], NEW)
+        .unwrap();
+    fixture
+        .ledger()
+        .write([put(CONFIG, replacement.encode(&c.base).unwrap())]);
+    let rebuilding = c.repair_work(None).await.unwrap().unwrap();
+    assert!(old.revision < rebuilding.revision);
+    assert_eq!(old.tickets, rebuilding.tickets);
+    let before = mutations(&fixture);
+    let first = (FIRST, old.tickets[&FIRST]);
+    assert_eq!(
+        c.retire_repairs(old.revision, &[first])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Aborted
+    );
+    assert_eq!(mutations(&fixture), before);
+
+    // Debt survived replacement start. A renewal changes the exact ticket
+    // revision. Completion of the rebuild is not a repair acknowledgement.
+    c.enqueue_repairs_from(&roster(&[BASE[0], NEW, BASE[2]]), &[FIRST])
+        .await
+        .unwrap();
+    let finished = replacement.finish_replacement().unwrap();
+    fixture
+        .ledger()
+        .write([put(CONFIG, finished.encode(&c.base).unwrap())]);
+    let current = c.repair_work(None).await.unwrap().unwrap();
+    assert!(current.revision > rebuilding.revision);
+    assert!(current.tickets[&FIRST] > first.1);
+    assert_eq!(current.tickets[&SECOND], old.tickets[&SECOND]);
+    let before = mutations(&fixture);
+    assert!(
+        c.retire_repairs(current.revision, &[first])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(mutations(&fixture), before);
+    let carried = (SECOND, current.tickets[&SECOND]);
+    let receipt_key = object(SECOND);
+    let receipt = fixture.ledger().rows.remove(&receipt_key).unwrap();
+    assert!(
+        c.retire_repairs(current.revision, &[carried])
+            .await
+            .is_err(),
+        "current proof cannot delete a ticket without its authenticated receipt"
+    );
+    assert_eq!(mutations(&fixture), before);
+    fixture.ledger().rows.insert(receipt_key, receipt);
+    assert_eq!(
+        c.retire_repairs(current.revision, &[carried])
+            .await
+            .unwrap(),
+        [SECOND]
+    );
+    assert_eq!(c.repair_snapshot().await.unwrap().1, 1);
+    fixture.ledger().assert_accounting([2, 0, 0]);
+}
+
+#[tokio::test]
+async fn replacement_does_not_relax_ticket_origin_or_receipt_authenticity() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let c = &fixture.catalog;
+    c.enqueue_repairs_from(&roster(&BASE), &[FIRST])
+        .await
+        .unwrap();
+    let active = c.snapshot(&[]).await.unwrap().epoch;
+    let replacement = active
+        .routes
+        .begin_replacement(&c.base, 0, BASE[0], NEW)
+        .unwrap();
+    fixture
+        .ledger()
+        .write([put(CONFIG, replacement.encode(&c.base).unwrap())]);
+    let current = c.repair_work(None).await.unwrap().unwrap();
+    let key = record::ticket(FIRST.0, FIRST.1);
+    let expected = current.tickets[&FIRST];
+    let ticket = fixture.ledger().rows[&key].clone();
+    fixture.ledger().rows.get_mut(&key).unwrap().created = active.origin;
+    assert_eq!(
+        c.repair_work(None).await.err().unwrap().code(),
+        Code::DataLoss
+    );
+    fixture.ledger().rows.insert(key, ticket);
+
+    let key = object(FIRST);
+    let receipt = fixture.ledger().rows[&key].clone();
+    let wrong = c.fingerprint.map(|byte| !byte);
+    fixture.ledger().rows.get_mut(&key).unwrap().value = record::seal(&key, &wrong);
+    assert_eq!(
+        c.repair_work(None).await.err().unwrap().code(),
+        Code::DataLoss
+    );
+    let before = mutations(&fixture);
+    assert_eq!(
+        c.retire_repairs(current.revision, &[(FIRST, expected)])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+    assert_eq!(mutations(&fixture), before);
+    fixture.ledger().rows.insert(key, receipt);
+    fixture.ledger().assert_accounting([1, 0, 0]);
+}

@@ -22,9 +22,10 @@ hosts before making an availability claim. Prove the default three-copy
 policy separately.
 
 The [local authority](REPLACE_LIVE.md) is useful for trying the product.
-Its replacement procedure cannot change shared membership. In particular,
-a local replacement followed by a successful quorum restart in a different
-test does not prove the team can replace a lost drive.
+Its replacement procedure cannot change shared membership. For a lost team volume,
+[select a new identity and rebuild](QUORUM_REPLACE.md) using the original
+catalog. The [worker recovery tests](VERIFICATION.md#recover-a-lost-team-volume)
+stop reconstruction mid-copy and resume against the published placement.
 
 | Delivery | Acceptance check | Current obstacle |
 | --- | --- | --- |

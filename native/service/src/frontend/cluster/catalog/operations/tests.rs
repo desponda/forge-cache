@@ -3,6 +3,8 @@
 //! applying a transaction at one revision and tracks every attempted mutation.
 
 mod abort_race;
+mod rebuild_fence;
+mod replacement_debt;
 mod retire_action;
 
 use super::*;

@@ -129,6 +129,10 @@ async fn quorum_capacity_reports_one_fenced_catalog_cut_and_real_owner_headroom(
         assert_eq!(report["acks"], 2);
         assert_eq!(report["complete"], true);
         assert_eq!(report["repair_admission"], true);
+        assert_eq!(
+            report["replacement_history"],
+            json!({"used": "0", "limit": "32", "remaining": "32"})
+        );
         assert_eq!(report["destination"], serde_json::Value::Null);
         let action_bytes = action().encoded_len() as u64;
         assert_eq!(

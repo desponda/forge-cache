@@ -324,7 +324,7 @@ impl Catalog {
         }
         let key = record::action_key(digest, size);
         let snapshot = self.snapshot(std::slice::from_ref(&key)).await?;
-        if snapshot.epoch.routes.next.is_some() {
+        if snapshot.epoch.routes.next.is_some() || snapshot.epoch.routes.rebuilding().is_some() {
             return Err(Status::failed_precondition(
                 "action retirement requires active placement",
             ));

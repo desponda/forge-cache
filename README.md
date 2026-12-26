@@ -33,8 +33,11 @@ while serving and checks all 24 assigned copies after a cold restart.
 
 The disposable trial uses the local action store. Its
 [volume replacement procedure](docs/REPLACE_LIVE.md) only applies to externally managed standard
-owners behind that authority. The team kit uses a separate catalog and
-can reopen an original member. Keep its volumes and configuration separate.
+owners behind that authority. The team kit has a separate catalog.
+Run `./team-cache summary` to see capacity, repair debt and replacement
+limits. When a team disk is permanently lost, [replace that member and
+rebuild its copies](docs/QUORUM_REPLACE.md). The first replacement
+requires compatible route readers from then on.
 
 ## Understand a build
 

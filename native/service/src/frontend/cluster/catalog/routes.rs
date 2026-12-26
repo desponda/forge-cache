@@ -1,30 +1,56 @@
-//! Canonical CONFIG value for an active placement and a prepared append.
+//! Canonical CONFIG value for an active placement and its transition.
 //!
 //! Generation one without a prepare uses the unchanged base config bytes.
 //! Other records contain the magic, SHA-256 of the canonical base config,
 //! two little-endian u16 lengths, a little-endian u64 aborted append count,
-//! the current and optional prepared member
-//! records, and SHA-256 of that complete body. A zero next length means absent.
+//! the current and optional prepared member records, and SHA-256 of that
+//! complete body. A zero next length means absent. V2 inserts a one-byte
+//! replacement count and one-byte rebuild flag before the nested records,
+//! followed by that many (u64 LE generation, u8 slot, old pin, new pin) entries.
+
+mod replacement;
 
 use super::super::{Ports, members::Members, placement::MAX_GROUPS};
 use super::config::Config;
+use replacement::Lineage;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io};
 
 const MAGIC: &[u8] = b"forge-catalog-routes-v1\0";
+const REPLACED: &[u8] = b"forge-catalog-routes-v2\0";
 const DIGEST_BYTES: usize = 32;
 // Match the size limit of the nested membership codec.
 const MAX_MEMBERS_BYTES: usize = 1024;
 const HEADER_BYTES: usize = MAGIC.len() + DIGEST_BYTES + 4 + 8;
-const MAX_BYTES: usize = HEADER_BYTES + 2 * MAX_MEMBERS_BYTES + DIGEST_BYTES;
+const MAX_BYTES: usize = HEADER_BYTES + 2 * MAX_MEMBERS_BYTES + DIGEST_BYTES + Lineage::MAX_BYTES;
 
 pub(super) struct Routes {
     pub(super) aborts: u64,
     pub(super) current: Members,
     pub(super) next: Option<Members>,
+    lineage: Lineage,
 }
 
 impl Routes {
+    pub(super) fn state(&self) -> &'static str {
+        if self.rebuilding().is_some() {
+            "rebuilding"
+        } else if self.next.is_some() {
+            "copying"
+        } else {
+            "active"
+        }
+    }
+
+    fn initial(base: &Config) -> Self {
+        Self {
+            aborts: 0,
+            current: base.members.clone(),
+            next: None,
+            lineage: Lineage::default(),
+        }
+    }
+
     pub(super) fn decode(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(invalid("catalog route record exceeds its byte limit"));
@@ -32,11 +58,7 @@ impl Routes {
         base.validate(listener)?;
         let original = base.encode()?;
         if bytes == original.as_slice() {
-            return Ok(Self {
-                aborts: 0,
-                current: base.members.clone(),
-                next: None,
-            });
+            return Ok(Self::initial(base));
         }
 
         let body_len = bytes
@@ -45,9 +67,13 @@ impl Routes {
             .filter(|&len| len >= HEADER_BYTES)
             .ok_or_else(|| invalid("invalid catalog route record length"))?;
         let (body, checksum) = bytes.split_at(body_len);
-        let content = body
-            .strip_prefix(MAGIC)
-            .ok_or_else(|| invalid("unknown catalog route record format"))?;
+        let (replaced, content) = if let Some(v1) = body.strip_prefix(MAGIC) {
+            (false, v1)
+        } else if let Some(v2) = body.strip_prefix(REPLACED) {
+            (true, v2)
+        } else {
+            return Err(invalid("unknown catalog route record format"));
+        };
         if &Sha256::digest(body)[..] != checksum {
             return Err(invalid("invalid catalog route checksum"));
         }
@@ -58,7 +84,12 @@ impl Routes {
             ));
         }
         let (lengths, payloads) = payloads.split_at(4);
-        let (count, members) = payloads.split_at(8);
+        let (count, payloads) = payloads.split_at(8);
+        let (lineage, members) = if replaced {
+            Lineage::decode(payloads)?
+        } else {
+            (Lineage::default(), payloads)
+        };
         let aborts = u64::from_le_bytes(count.try_into().map_err(invalid)?);
         let current_len = usize::from(u16::from_le_bytes([lengths[0], lengths[1]]));
         let next_len = usize::from(u16::from_le_bytes([lengths[2], lengths[3]]));
@@ -79,6 +110,7 @@ impl Routes {
             current,
             next,
             aborts,
+            lineage,
         };
         routes.validate_members(base, listener)?;
         Ok(routes)
@@ -102,13 +134,20 @@ impl Routes {
         if current.len() > MAX_MEMBERS_BYTES || next.len() > MAX_MEMBERS_BYTES {
             return Err(invalid("catalog member record exceeds its byte limit"));
         }
-        let mut bytes =
-            Vec::with_capacity(HEADER_BYTES + current.len() + next.len() + DIGEST_BYTES);
-        bytes.extend_from_slice(MAGIC);
+        let magic = if self.has_replacements() {
+            REPLACED
+        } else {
+            MAGIC
+        };
+        let mut bytes = Vec::with_capacity(
+            HEADER_BYTES + self.lineage.encoded_len() + current.len() + next.len() + DIGEST_BYTES,
+        );
+        bytes.extend_from_slice(magic);
         bytes.extend(Sha256::digest(&original));
         bytes.extend((current.len() as u16).to_le_bytes());
         bytes.extend((next.len() as u16).to_le_bytes());
         bytes.extend(self.aborts.to_le_bytes());
+        self.lineage.encode(&mut bytes);
         bytes.extend(current);
         bytes.extend(next);
         let checksum = Sha256::digest(&bytes);
@@ -126,16 +165,20 @@ impl Routes {
         if self.next.is_some() {
             return Err(invalid("catalog append is already prepared"));
         }
+        if self.rebuilding().is_some() {
+            return Err(invalid("catalog slot is already rebuilding"));
+        }
         base.validate(0)?;
         self.validate_members(base, 0)?;
         let mut next = self.current.clone();
-        next.generation += 1;
+        next.generation = successor_generation(&self.current)?;
         next.added.push((ports, weight));
         next.ids.extend(ids);
         let routes = Self {
             aborts: self.aborts,
             current: self.current.clone(),
             next: Some(next),
+            lineage: self.lineage.clone(),
         };
         routes.validate_members(base, 0)?;
         Ok(routes)
@@ -153,6 +196,7 @@ impl Routes {
             aborts: self.aborts,
             current: next.clone(),
             next: None,
+            lineage: self.lineage.clone(),
         })
     }
 
@@ -172,17 +216,19 @@ impl Routes {
                 .ok_or_else(|| invalid("catalog abort counter exhausted"))?,
             current: self.current.clone(),
             next: None,
+            lineage: self.lineage.clone(),
         };
         aborted.version()?;
         Ok(aborted)
     }
 
     pub(super) fn version(&self) -> io::Result<i64> {
-        let commits = self.current.added.len() as u64;
+        let commits = (self.current.added.len() + self.lineage.changes.len()) as u64;
         self.aborts
             .checked_add(commits)
             .and_then(|v| v.checked_mul(2))
             .and_then(|v| v.checked_add(1 + u64::from(self.next.is_some())))
+            .and_then(|v| v.checked_sub(u64::from(self.rebuilding().is_some())))
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| invalid("catalog transition counter exhausted"))
     }
@@ -192,8 +238,7 @@ impl Routes {
         let validate = |members: &Members| -> io::Result<()> {
             let ports = members.ports(&base.groups).map_err(invalid)?;
             let mut pins = HashSet::with_capacity(ports.len() * 3);
-            if members.generation != 1 + members.added.len() as u64
-                || !members.ids.starts_with(&base.members.ids)
+            if members.large
                 || members.ids.len() != ports.len() * 3
                 || members
                     .ids
@@ -209,17 +254,29 @@ impl Routes {
             Ok(())
         };
         validate(&self.current)?;
+        if self.current.generation
+            != 1 + (self.current.added.len() + self.lineage.changes.len()) as u64
+        {
+            return Err(invalid("invalid committed catalog route generation"));
+        }
         if let Some(next) = &self.next {
             validate(next)?;
             require_successor(&self.current, next)?;
         }
-        Ok(())
+        self.lineage
+            .validate(base, &self.current, self.next.as_ref())
     }
 }
 
+fn successor_generation(current: &Members) -> io::Result<u64> {
+    current
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| invalid("catalog generation exhausted"))
+}
+
 fn require_successor(current: &Members, next: &Members) -> io::Result<()> {
-    if current.generation.checked_sub(1) != Some(current.added.len() as u64)
-        || next.generation.checked_sub(1) != Some(current.generation)
+    if next.generation != successor_generation(current)?
         || next.added.len() >= MAX_GROUPS
         || next.ids.len() > MAX_GROUPS * 3
         || !next

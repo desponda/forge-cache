@@ -205,7 +205,11 @@ before choosing whether to write again.
    says nothing about the bytes on any particular owner. If the command
    fails, preserve the error and restore access to a pinned voter majority
    before interpreting the count.
-2. Restore the same pinned owner on its original volume and port with
+2. If the original volume is lost, use the [replacement guide](QUORUM_REPLACE.md)
+   for an active two-copy catalog. Check the generation and remaining
+   slots with [the capacity report](QUORUM_CAPACITY.md). The new pin is
+   authoritative from the selection transaction on. For a temporarily
+   unavailable owner, restore the same pin on its original volume and port with
    `FORGE_REQUIRE_EXISTING_STORE=1`. Keep a matching two-copy router
    running or start one from the original bootstrap file. Each router
    can pick up outstanding work after restart in pages of up to 64
