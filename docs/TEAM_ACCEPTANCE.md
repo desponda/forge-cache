@@ -1,10 +1,12 @@
-# Rehearse the Forge team cache with Bazel
+# Rehearse the Kiln team cache with Bazel
+
+<a name="rehearse-the-forge-team-cache-with-bazel"></a>
 
 Use a disposable Linux host or VM and an unprivileged test user that owns
 only this cache. The kit uses fixed loopback ports and user-unit names.
 Never run the outage or restart steps against a shared cache. Reserve the
 [space and memory for six owners](TEAM_CACHE.md#budget-and-qualify).
-Use matching Forge binaries from the checkout, etcd and etcdctl 3.7.5,
+Use matching `forge-service` binaries from the checkout, etcd and etcdctl 3.7.5,
 and installed standalone Bazel 7.6.1. The fixture has no external build
 dependencies.
 
@@ -29,7 +31,7 @@ two acknowledgements, complete capacity samples and zero pending repairs.
 
 Set `BAZEL` and `BAZEL_EVIDENCE` to absolute executable paths. Use the
 `bazel-evidence` built from the same checkout as the service. The
-[first-build trial](FIRST_BUILD.md#try-forge-cache) builds that example.
+[first-build trial](FIRST_BUILD.md#try-kiln) builds that example.
 
 ```bash
 umask 077

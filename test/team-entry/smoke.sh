@@ -168,6 +168,16 @@ no_provision
 case_setup cargo-fails
 mode cargo-fails
 refuses 'cargo|build|Forge' start
+[ ! -s "$fixture/stdout" ] || fail 'Cargo failure produced endpoint output'
+grep -Fq 'Preparing the release service with Cargo.' "$fixture/stderr" || fail 'missing Cargo phase'
+if grep -Fq 'Waiting for the team endpoint' "$fixture/stderr"; then fail 'reported startup after Cargo failed'; fi
+no_provision
+
+case_setup rustc-fails
+mode rustc-fails
+refuses 'rustc could not start.*working native Rust toolchain' start
+[ ! -s "$fixture/stdout" ] && [ ! -e "${state%/*}" ] || fail 'rustc failure created state or endpoint output'
+if grep -q '^cargo:' "$fixture/events"; then fail 'Cargo ran after rustc failed'; fi
 no_provision
 
 case_setup verify-fails
@@ -236,12 +246,19 @@ while [ ! -f "$fixture/polling" ] && [ "$attempt" -lt 200 ]; do
 done
 [ -f "$fixture/polling" ] || fail 'no readiness observation'
 [ -f "$fixture/active-pool" ] || fail 'readiness gate did not observe the started pool'
-if grep -Fq 'grpc://127.0.0.1:19000' "$fixture/stdout"; then fail 'announced endpoint before readiness'; fi
+[ ! -s "$fixture/stdout" ] || fail 'wrote to stdout before endpoint readiness'
 : >"$fixture/release"
 wait "$pending" || fail 'gated startup failed after readiness became available'
 pending=
 no_unexpected
-grep -Fq 'grpc://127.0.0.1:19000' "$fixture/stdout" || fail 'start lacks the ready endpoint'
+printf '%s\n' 'grpc://127.0.0.1:19000' | cmp -s - "$fixture/stdout" || fail 'start stdout differs from the ready endpoint'
+printf '%s\n' \
+    'team-cache: Checking systemd and local prerequisites.' \
+    'team-cache: Preparing the release service with Cargo. A first build can take a while.' \
+    'team-cache: Preparing the initial team stores and pinned roster.' \
+    'team-cache: Waiting for the team endpoint and health checks.' >"$fixture/progress.expected"
+grep '^team-cache:' "$fixture/stderr" >"$fixture/progress.observed"
+cmp -s "$fixture/progress.expected" "$fixture/progress.observed" || fail 'first-start progress differs'
 before '^etcd:version$' '^kit:bootstrap$'
 before '^etcdctl:version$' '^kit:bootstrap$'
 before '^cargo:build .*--locked' '^kit:bootstrap$'
@@ -269,6 +286,8 @@ if grep -q 'mock team status' "$fixture/stdout"; then fail 'summary emitted the 
 succeeds status
 grep -Fxq 'mock team status, health and capacity' "$fixture/stdout" || fail 'summary changed later status output'
 succeeds start
+printf '%s\n' 'grpc://127.0.0.1:19000' | cmp -s - "$fixture/stdout" || fail 'repeat start stdout differs from the ready endpoint'
+if grep -Fq 'Preparing the initial team stores' "$fixture/stderr"; then fail 'repeat start announced fresh provisioning'; fi
 [ "$(grep -c '^kit:bootstrap$' "$fixture/events")" -eq 1 ] || fail 'repeat start bootstrapped again'
 [ "$(grep -c '^kit:enroll$' "$fixture/events")" -eq 1 ] || fail 'repeat start enrolled again'
 cmp -s "$fixture/config.original" "$state/quorum.conf" || fail 'repeat start replaced the bootstrap'

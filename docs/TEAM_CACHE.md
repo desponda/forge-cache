@@ -1,4 +1,6 @@
-# Run the Forge team cache on one Linux host
+# Run a Kiln team cache on one Linux host
+
+<a name="run-the-forge-team-cache-on-one-linux-host"></a>
 
 Use this kit on a trusted, isolated Linux host. It serves one cache at
 `grpc://127.0.0.1:19000`. Two worker processes share the listener of
@@ -31,7 +33,8 @@ service, and installs matching files in `~/.local/bin`, `~/.local/libexec`
 and `~/.config/systemd/user`. It refuses mismatched files, overridden
 units and occupied initial ports. Cargo can fetch its locked dependencies.
 Use `CARGO_NET_OFFLINE=true ./team-cache start` with a populated cache.
-Provide the Rust toolchain and etcd binaries before running it.
+Progress for prerequisite checks, the release build and endpoint checks
+goes to stderr. Provide the Rust toolchain and etcd binaries before starting.
 
 On first use, the kit prepares owner identities, bootstraps three voters,
 starts the backend, enrolls the original pins and starts the pool. The
@@ -181,7 +184,7 @@ processes and stranded copies before provisioning.
    team_cache check
    ```
 
-   Forge pins all six owners and checks for zero debt atomically at
+   Kiln pins all six owners and checks for zero debt atomically at
    prepare. Writes can be refused during the transition because the
    enrolled two-ack policy requires all copies during a prepared
    append. The listener and workers stay up. Keep ordinary builds

@@ -52,6 +52,10 @@ fn spawn(name: &str, input: &str, tag: u8, hit: bool) -> Value {
 }
 
 fn explain(before: &str, after: &str) -> Output {
+    invoke(before, after, &[])
+}
+
+fn invoke(before: &str, after: &str, options: &[&str]) -> Output {
     let dir = Dir::new();
     let before_path = dir.0.join("before.json");
     let after_path = dir.0.join("after.json");
@@ -61,6 +65,7 @@ fn explain(before: &str, after: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_forge-service"))
             .env_clear()
             .arg("explain")
+            .args(options)
             .arg(before_path)
             .arg(after_path),
         Duration::from_secs(5),
@@ -219,4 +224,38 @@ fn explain_requires_exactly_two_paths_and_prints_usage() {
             format!("Error: {usage:?}")
         );
     }
+}
+
+#[test]
+fn explain_output_accepts_exact_digest_and_redacts_local_names() {
+    let prior = spawn("private-output", CHANGED, 5, true).to_string();
+    let next = spawn("private-output", CHANGED, 7, false).to_string();
+    let hash = format!("{:064x}", 8);
+    let valid = invoke(&prior, &next, &["--output", &hash, "32"]);
+    assert!(valid.status.success(), "{valid:?}");
+    let report: Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(report["output"]["sha256"], hash);
+    assert_eq!(report["output"]["size"], "32");
+    assert_eq!(report["changed_inputs"], 1);
+    assert_eq!(
+        report["changes"][0]["before"]["sha256"],
+        format!("{:064x}", 5)
+    );
+    assert_eq!(
+        report["changes"][0]["after"]["sha256"],
+        format!("{:064x}", 7)
+    );
+    let stdout = String::from_utf8(valid.stdout).unwrap();
+    for name in [CHANGED, UNCHANGED, "private-output", "ForgeExplainFixture"] {
+        assert!(!stdout.contains(name));
+    }
+    assert_redacted(&stdout);
+    let missing = invoke(&prior, &next, &["--output", &hash, "33"]);
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("output digest not found"));
+    let invalid = invoke(&prior, &next, &["--output", "invalid", "32"]);
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("lowercase SHA-256"));
 }

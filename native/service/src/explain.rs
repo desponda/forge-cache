@@ -8,7 +8,7 @@ use std::{fmt::Write as _, path::Path};
 
 #[path = "explain/input.rs"]
 mod input;
-use input::{Action, Key, Log, Outcome};
+use input::{Action, Key, Log, Outcome, Selection};
 
 const REPORT_LIMIT: usize = 32 * 1024;
 const ROW_LIMIT: usize = 48;
@@ -16,8 +16,8 @@ const PATH_LIMIT: usize = 4;
 const OUTPUT_PREVIEW: usize = 3;
 
 pub(crate) fn compare(before: &Path, after: &Path) -> Result<String, String> {
-    let before = input::read(before).map_err(|e| format!("before log: {e}"))?;
-    let after = input::read(after).map_err(|e| format!("after log: {e}"))?;
+    let before = input::read(before, Selection::All).map_err(|e| format!("before log: {e}"))?;
+    let after = input::read(after, Selection::All).map_err(|e| format!("after log: {e}"))?;
     Ok(report(&before, &after))
 }
 
@@ -97,27 +97,27 @@ struct Inputs<'a> {
 }
 
 impl<'a> Inputs<'a> {
-    fn record(&mut self, path: &'a str, kind: &'static str) {
+    fn record(&mut self, path: &'a str, kind: &'static str, limit: usize) {
         self.count += 1;
-        if self.paths.len() < PATH_LIMIT {
+        if self.paths.len() < limit {
             self.paths.push((path, kind));
         }
     }
 }
 
-fn compare_inputs<'a>(before: &'a Action, after: &'a Action) -> Option<Inputs<'a>> {
+fn compare_inputs<'a>(before: &'a Action, after: &'a Action, limit: usize) -> Option<Inputs<'a>> {
     let (before, after) = (before.inputs.as_ref()?, after.inputs.as_ref()?);
     let mut diff = Inputs::default();
     for (path, prior) in before {
         match (prior, after.get(path)) {
-            (_, None) => diff.record(path, "removed"),
-            (Some(prior), Some(Some(next))) if prior != next => diff.record(path, "changed"),
+            (_, None) => diff.record(path, "removed", limit),
+            (Some(prior), Some(Some(next))) if prior != next => diff.record(path, "changed", limit),
             (Some(_), Some(Some(_))) => {}
             _ => diff.unknown += 1,
         }
     }
     for path in after.keys().filter(|path| !before.contains_key(*path)) {
-        diff.record(path, "added");
+        diff.record(path, "added", limit);
     }
     Some(diff)
 }
@@ -164,7 +164,7 @@ fn matched(findings: &mut Findings, key: &Key, before: &Action, after: &Action) 
         &mut changed,
         &mut unknown,
     );
-    let inputs = compare_inputs(before, after);
+    let inputs = compare_inputs(before, after, PATH_LIMIT);
     if inputs.as_ref().is_none_or(|diff| diff.unknown != 0) {
         unknown.push("input evidence");
     }
@@ -297,6 +297,9 @@ fn report(before: &Log, after: &Log) -> String {
         findings.omitted,
     )
 }
+
+#[path = "explain/output.rs"]
+pub(crate) mod output;
 
 #[cfg(test)]
 #[path = "explain/tests.rs"]
