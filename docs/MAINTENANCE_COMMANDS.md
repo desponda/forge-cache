@@ -6,6 +6,7 @@ These local commands use the Rust service binary from the same checkout. Keep th
 
 ```bash
 service=native/service/target/release/forge-service
+"$service" explain "$BEFORE_JSON" "$AFTER_JSON"
 "$service" cluster-health "$ACTION_DIR"
 "$service" cluster-capacity "$ACTION_DIR"
 "$service" inspect-cluster "$ACTION_DIR"
@@ -32,6 +33,9 @@ service=native/service/target/release/forge-service
 "$service" maintenance compact "$OWNER_DIR"
 "$service" check
 ```
+
+`explain` compares two completed Bazel execution logs locally. It can run
+while the cache serves builds. [Collect and compare logs](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
 
@@ -105,6 +109,7 @@ The checker discovers command names from the service usage text and uses this JS
   "usageSource": "native/service/src/main.rs",
   "forms": [
     { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/reconcile_contract.rs", "text": "self.root.owner(&dir, port)" }] },
+    { "id": "explain", "usage": "explain BEFORE.json AFTER.json", "prefix": ["explain"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_requires_exactly_two_paths_and_prints_usage()" }] },
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/ram_admission.rs", "text": "command.args([\"frontend\", &port.to_string(), \"0\"])" }] },
     { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },

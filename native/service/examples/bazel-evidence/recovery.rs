@@ -41,10 +41,7 @@ pub(crate) fn run(root: &Path, service: &Path, bazel: &Path, jobs: u8) -> Result
     let result = trial(root, service, bazel, jobs, &mut fleet);
     let cleanup = fleet.stop_all();
     match (result, cleanup) {
-        (Ok(()), Ok(())) => {
-            println!("Verified the build and all 24 assigned copies on one Linux host.");
-            Ok(())
-        }
+        (Ok(()), Ok(())) => Ok(()),
         (Err(err), Err(clean)) => Err(format!("{err}. Cleanup failed. {clean}")),
         (Err(err), _) | (_, Err(err)) => Err(err),
     }
