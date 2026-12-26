@@ -144,6 +144,15 @@ serving routers expose a bounded counter bank for the locally observed
 committed groups. Scraping never calls owners or voters. Consult
 `quorum-status` for authoritative outstanding debt.
 
+The candidate `FORGE_LARGE_REPAIR_VERIFY=1` path is limited to the ordinary
+durable repair worker for shared-large two-ack objects above 16 MiB, on a
+router or pool using `FORGE_LOCAL_VERIFY=1` with every enrolled owner already
+enabled. It keeps the complete verified source stream and destination upload;
+only the other-owner check and destination post-write proof use owner-local
+verification. The destination proof still rereads the object before ticket
+retirement. This changes logical RPC payload accounting, not append work or
+the need to verify owner data.
+
 [Preferred reads](QUORUM.md#prefer-reads-near-a-router) project an
 operator-supplied list of nearby identities onto each pinned catalog
 view. A three-bit mask per group breaks ties after transport health.

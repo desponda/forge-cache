@@ -1812,6 +1812,28 @@ with a fixed placement. These are bounded process drills on one physical
 host. Collect p99, refusals, scratch occupancy and device traffic in
 separate trials. [Large repair measurement protocol](LARGE_REPAIR_COST.md)
 
+### Candidate owner-local checks for large repair
+
+Before enabling `FORGE_LARGE_REPAIR_VERIFY=1`, add a focused Linux
+acceptance test and record its exact reproducible command. Compare default
+and opt-in repair of one object larger than 16 MiB with one exact missing
+destination and the same pinned placement. Require the source to arrive as
+a complete verified ByteStream in sealed scratch, the complete upload and
+durable append to the destination, and a destination-local full reread
+before ticket retirement. Inject malformed, mismatched and ambiguous
+owner-local proofs; each must refuse completion and preserve the durable
+ticket. Verify default-off behavior and that small objects, local authority,
+guest dispatch, publication, append, growth, replacement and rebuild are
+unchanged. Exercise mixed router/pool settings and restart with the same
+ticket and owner pins.
+
+Report `4S` to `2S` only as logical RPC payload accounting until matched
+measurements exist. Record source and upload payloads, owner-local read work,
+append bytes, device counters, CPU, RSS, repair completion and foreground
+tails separately. The [large repair cost protocol](LARGE_REPAIR_COST.md)
+defines the measurement boundaries; implementation evidence and results
+remain pending.
+
 ## Rust REAPI service
 
 For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)

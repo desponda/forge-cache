@@ -1,0 +1,202 @@
+//! Exercise the forwarded Verify call with synthetic HTTP/2 responses.
+use super::*;
+use crate::{
+    frontend::owner::Owner,
+    incoming::{LARGE_REPLICA, REPLICA, large_member_pin, member_header},
+    wire::forge::migration::v1::Entry,
+};
+use http_body_util::{BodyExt, Limited, StreamBody};
+use hyper::{
+    HeaderMap, Request as HttpRequest, Response as HttpResponse,
+    body::{Frame, Incoming},
+    header::HeaderValue,
+    server::conn::http2,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use prost::Message;
+use std::{convert::Infallible, net::Ipv4Addr};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+use tonic::{body::Body, transport::Endpoint};
+
+const KEY: [u8; 32] = [19; 32];
+const SIZE: u64 = (16 << 20) + 37;
+const WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug)]
+enum Wire {
+    Refusal(Code),
+    RefusalWithPin(Code, &'static str),
+    NonGrpcMiss,
+    Body {
+        receipt: bool,
+        status: &'static str,
+        duplicate_pin: bool,
+        trailer_pin: bool,
+    },
+}
+
+fn pin() -> HeaderValue {
+    large_member_pin(&member_header(&[7; 32]))
+}
+
+fn entry() -> Entry {
+    Entry {
+        digest: KEY.to_vec(),
+        size: SIZE,
+    }
+}
+
+fn response(wire: Wire) -> HttpResponse<Body> {
+    let reply = |code| {
+        Status::with_details(
+            code,
+            "fixture owner refusal",
+            Bytes::from_static(b"details"),
+        )
+        .into_http()
+    };
+    match wire {
+        Wire::Refusal(code) => reply(code),
+        Wire::RefusalWithPin(code, name) => {
+            let mut reply = reply(code);
+            reply.headers_mut().insert(name, pin());
+            reply
+        }
+        Wire::NonGrpcMiss => {
+            let mut reply = reply(Code::NotFound);
+            reply
+                .headers_mut()
+                .insert("content-type", HeaderValue::from_static("text/plain"));
+            reply
+        }
+        Wire::Body {
+            receipt,
+            status,
+            duplicate_pin,
+            trailer_pin,
+        } => {
+            let mut frames = Vec::new();
+            if receipt {
+                let payload = entry().encode_to_vec();
+                let mut view = vec![0];
+                view.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                view.extend(payload);
+                frames.push(Ok::<_, Infallible>(Frame::data(Bytes::from(view))));
+            }
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", HeaderValue::from_static(status));
+            if trailer_pin {
+                trailers.insert(REPLICA, pin());
+            }
+            frames.push(Ok(Frame::trailers(trailers)));
+
+            let mut reply = HttpResponse::builder()
+                .header("content-type", "application/grpc")
+                .header(REPLICA, pin());
+            if duplicate_pin {
+                reply = reply.header(REPLICA, pin());
+            }
+            reply
+                .body(Body::new(StreamBody::new(tokio_stream::iter(frames))))
+                .unwrap()
+        }
+    }
+}
+
+async fn check(wire: Wire) -> Result<(), Status> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut server = JoinSet::new();
+    server.spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        http2::Builder::new(TokioExecutor::new())
+            .serve_connection(
+                TokioIo::new(socket),
+                service_fn(move |request: HttpRequest<Incoming>| async move {
+                    assert_eq!(
+                        request.uri().path(),
+                        "/forge.migration.v1.ContentVerifier/Verify"
+                    );
+                    assert_eq!(request.headers().get(REPLICA), Some(&pin()));
+                    let raw = Limited::new(request.into_body(), 80)
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes();
+                    let encoded = entry().encode_to_vec();
+                    assert_eq!(raw[0], 0);
+                    assert_eq!(&raw[1..5], &(encoded.len() as u32).to_be_bytes());
+                    assert_eq!(&raw[5..], encoded.as_slice());
+                    Ok::<_, Infallible>(response(wire))
+                }),
+            )
+            .await
+    });
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let mut peer = Frontend::new(Owner::new(endpoint, address.port()), false);
+    peer.replica = Some(pin());
+    timeout(WAIT, check_peer(&peer, KEY, SIZE, true))
+        .await
+        .expect("Verify wire fixture deadline")
+}
+
+#[tokio::test]
+async fn verify_preserves_clean_terminal_refusals_and_valid_proof() {
+    check(Wire::Body {
+        receipt: true,
+        status: "0",
+        duplicate_pin: false,
+        trailer_pin: false,
+    })
+    .await
+    .unwrap();
+
+    for code in [
+        Code::NotFound,
+        Code::Unavailable,
+        Code::ResourceExhausted,
+        Code::FailedPrecondition,
+    ] {
+        let status = check(Wire::Refusal(code)).await.unwrap_err();
+        assert_eq!(status.code(), code);
+        assert_eq!(status.message(), "fixture owner refusal");
+        assert_eq!(status.details(), b"details");
+    }
+}
+
+#[tokio::test]
+async fn verify_rejects_a_late_miss_or_contradictory_pin() {
+    for wire in [
+        Wire::NonGrpcMiss,
+        Wire::RefusalWithPin(Code::NotFound, REPLICA),
+        Wire::RefusalWithPin(Code::Unavailable, LARGE_REPLICA),
+        Wire::Body {
+            receipt: false,
+            status: "5",
+            duplicate_pin: false,
+            trailer_pin: false,
+        },
+        Wire::Body {
+            receipt: true,
+            status: "5",
+            duplicate_pin: false,
+            trailer_pin: false,
+        },
+        Wire::Body {
+            receipt: true,
+            status: "0",
+            duplicate_pin: true,
+            trailer_pin: false,
+        },
+        Wire::Body {
+            receipt: false,
+            status: "14",
+            duplicate_pin: false,
+            trailer_pin: true,
+        },
+    ] {
+        let error = check(wire).await.unwrap_err();
+        assert_eq!(error.code(), Code::DataLoss, "{wire:?}: {error}");
+    }
+}

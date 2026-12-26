@@ -568,6 +568,8 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
     open_owner_store(dir, true, profile, None)
 }
 
+const LARGE_REPAIR_VERIFY: &str = "FORGE_LARGE_REPAIR_VERIFY";
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
@@ -580,6 +582,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if std::env::var_os("FORGE_LARGE_ACTION_ACKS").is_some() {
             return Err("FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool".into());
+        }
+        if std::env::var_os(LARGE_REPAIR_VERIFY).is_some() {
+            return Err("FORGE_LARGE_REPAIR_VERIFY requires a local quorum router or pool".into());
         }
     }
     if args.get(1).is_some_and(|command| command == "team-copy") {

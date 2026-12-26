@@ -13,7 +13,8 @@ healthy control be a 256 KiB singleton ByteStream write and the outage
 object be 16 MiB + 37 bytes. Save both exact lengths and digests before
 sending either request. Acknowledged copies refer to durable owner replies
 for that payload. The following model assumes a clean successful attempt
-in each window and exactly one missing copy at rejoin.
+in each window and exactly one missing copy at rejoin. The repair row is the
+default full-stream path, with `FORGE_LARGE_REPAIR_VERIFY` unset.
 
 | Window | Client → authority payload | Authority → owner payload | Owner → authority payload | Authority scratch payload |
 | --- | ---: | ---: | ---: | --- |
@@ -42,6 +43,26 @@ index before replying. CDC and deduplication determine new segment bytes.
 Full large reads authenticate the complete object at the owner before
 streaming verified rereads. Consequently even a clean RPC payload total
 does not count file reads or writes. See [large owner I/O](LARGE_OBJECTS.md#capacity-and-transfer-cost).
+
+## Candidate owner-local repair checks
+
+For one missing object of size `S` greater than 16 MiB, the default clean
+repair moves `3S` from owners to the authority (verified source, surviving
+copy check, and destination readback) and `S` from authority to destination:
+`4S` of logical RPC payload. With `FORGE_LARGE_REPAIR_VERIFY=1`, the source
+remains one complete verified stream (`S`), the other-owner proof is local,
+and destination post-write verification is local, so logical RPC payload is
+`S` each direction, or `2S` total. This is an accounting model, not a
+measured saving.
+
+The destination still receives and appends the complete `S` bytes, syncs,
+then rereads and verifies the stored object before the durable ticket can
+retire. Owner-local proofs still perform owner-side integrity checks; the
+model does not imply fewer physical owner reads, less append work, or a
+reduction in device writes. A malformed or ambiguous proof must leave the
+ticket outstanding. Compare matched default and opt-in attempts, recording
+RPC payload, owner reads and writes, device counters, process CPU and RSS
+separately before claiming any benefit.
 
 ## Run and record separate windows
 

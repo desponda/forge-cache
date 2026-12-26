@@ -23,6 +23,10 @@ mod protocol;
 #[path = "../quorum_large_loss/voters.rs"]
 mod voters;
 
+#[path = "compact_repair.rs"]
+mod compact_repair;
+#[path = "compact_repair_refusal.rs"]
+mod compact_repair_refusal;
 #[path = "degraded_pool.rs"]
 mod degraded_pool;
 
