@@ -1,5 +1,17 @@
 # Verification and benchmark protocol
 
+## Shared catalog at the action limit
+
+Run the [inventory checks](QUORUM_INVENTORY.md) and the
+[real voter drills](QUORUM_ACTION_RETIRE.md#verification) in a disposable
+Linux environment. With both routers running, publish 64 distinct 1 MiB
+results referencing one blob. Require `ResourceExhausted` on the next
+result, retire one observed version and retry through the second router.
+Verify exactly one receipt, 64 actions, 64 MiB charged and the same bytes
+through both routers and all three owners. This exercises the application
+quota with larger test voter backends. It gives no evidence of reclaiming
+etcd file space or payload bytes.
+
 ## Persistent team service
 
 The [Linux team service](TEAM_CACHE.md) uses three voters, two router workers,
@@ -44,9 +56,14 @@ upload or fallback warning as a failure even when the build succeeded.
 | Prepare another triple, then activate it | Six hits while prepared and six after activation. The two runs moved eight and nine objects respectively out of 22. |
 | Stop and reopen all services | Six hits at the original address. The catalog reported generation 2, 22 receipts, eight actions and no pending repairs. |
 
+A repeat with the optimized binaries from `556bcd6c` reproduced the
+simultaneous outage and all six-hit checks, moved ten of 22 objects and
+reopened with the same final counts. Its real three-voter worker test
+also verified recovery on the original listener.
+
 This covers worker loss between builds. It does not establish uninterrupted
 RPCs, an edit overlapping the copy loop, a supervisor or host failure, or
-device-level performance. The two guest runs invoked the role commands
+device-level performance. The three guest runs invoked the role commands
 directly. The separate systemd unit checks cover unit syntax and stop
 budgets. They do not exercise an installed user manager. Consult the
 [production gates](PRODUCTION.md#evidence-required-before-release) before rollout.

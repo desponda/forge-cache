@@ -26,10 +26,25 @@ bootstrap and recovery. The state root itself must be absent for bootstrap.
 The three owner directories and three voter directories are separate
 beneath it. Keep the bootstrap file `quorum.conf` in the root.
 
-From the checkout, copy the exact units and executable into the current
-user's directories.
+Install the matching service and etcd tools at the paths above before
+continuing. From the checkout, paste the block below in Bash. It runs
+provisioning in a subshell that stops on the first failure. Keep this
+shell open for the remaining operator commands.
 
-```sh
+```bash
+team_cache() {
+  "$HOME/.local/libexec/forge-team-cache" \
+    "$HOME/.local/state/forge-team-cache" "$HOME/.local/bin" "$@"
+}
+
+(
+set -euo pipefail
+for tool in forge-service etcd etcdctl; do
+  if ! test -x "$HOME/.local/bin/$tool"; then
+    printf 'Missing executable %s\n' "$HOME/.local/bin/$tool" >&2
+    exit 1
+  fi
+done
 mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/libexec" "$HOME/.local/state"
 install -m 0755 deploy/team/forge-team-cache "$HOME/.local/libexec/forge-team-cache"
 install -m 0644 deploy/team/forge-team-{backend.target,extra.target,voter@.service,owner@.service,pool.service} \
@@ -38,20 +53,15 @@ systemd-analyze --user verify \
   "$HOME/.config/systemd/user/forge-team-backend.target" \
   "$HOME/.config/systemd/user/forge-team-pool.service"
 systemctl --user daemon-reload
-
-team_cache() {
-  "$HOME/.local/libexec/forge-team-cache" \
-    "$HOME/.local/state/forge-team-cache" "$HOME/.local/bin" "$@"
-}
-
 team_cache bootstrap
 systemctl --user start forge-team-backend.target
 team_cache enroll
 systemctl --user start forge-team-pool.service
 team_cache check
+)
 ```
 
-Use Bash for this command block. `bootstrap` prepares each owner identity
+`bootstrap` prepares each owner identity
 offline, temporarily starts three new voters, checks their health and reaps
 them before marking the layout complete. If bootstrap fails, preserve the
 partial root and diagnose the process output. The kit refuses further

@@ -30,7 +30,7 @@ test does not prove the team can replace a lost drive.
 | --- | --- | --- |
 | Install and understand a build | Start from a clean checkout, run the trial, attach a project, and explain cold, warm and edited actions from real logs. | The launcher passed from a clean Linux checkout. The team trial used the kit's role commands. Repeat the [walkthrough](TEAM_ACCEPTANCE.md) under the installed service manager. |
 | Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | The [shared listener](VERIFICATION.md#shared-endpoint-and-storage-recovery) passed on one host with faults between builds. Interrupt traffic during the faults, measure interrupted RPCs and repeat across hosts. |
-| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | The shared catalog stops at 65,536 receipts or 16,384 actions and has no reclamation protocol. Free disk on an owner cannot raise those limits. |
+| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Retiring an action](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Shared catalogs still stop at 65,536 receipts or 16,384 actions. Blob and receipt reclamation under load remain open. |
 
 Each delivery has an implementation owner and a separate verifier. Bring
 the command, failure cases, documentation and reproducible evidence through

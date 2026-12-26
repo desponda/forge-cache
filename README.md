@@ -53,6 +53,9 @@ forge-service explain BEFORE.json AFTER.json
   The team kit reports [catalog and owner headroom](docs/QUORUM_CAPACITY.md).
   A missing owner leaves capacity unknown. The shared catalog currently
   stops at 65,536 blob receipts, 16,384 actions or 64 MiB of action data.
+  [List receipts and results](docs/QUORUM_INVENTORY.md) and
+  [retire a specific action](docs/QUORUM_ACTION_RETIRE.md) to regain
+  action quota. Referenced blobs still occupy their original disk space.
 - **Cache hot reads.** A [router RAM budget](docs/ROUTER_RAM.md) covers
   every shard, including new ones. The team kit sets 32 MiB per worker
   with second-hit admission. Verified bytes can outlive a storage outage
