@@ -66,7 +66,11 @@ case \$TMPDIR in /*) ;; *) exit 1 ;; esac
 [ "\$FORGE_MIRROR_ACKS" = 2 ]
 [ "\$FORGE_FRONTEND_RAM_BYTES" = 33554432 ]
 [ "\$FORGE_FRONTEND_RAM_ADMISSION" = second-hit ]
-case \$FORGE_REQUIRE_EXISTING_STORE in 0|1) ;; *) exit 1 ;; esac
+case \$FORGE_REQUIRE_EXISTING_STORE:\$FORGE_LOCAL_CREATE_NEW in
+    0:1) mkdir -m 700 -- "\$2" ;;
+    1:0) [ -d "\$2" ] ;;
+    *) exit 1 ;;
+esac
 [ -z "\${HOME+x}\${BAZEL+x}\${BAZELRC+x}\${FORGE_STORE+x}\${CARGO_NET_OFFLINE+x}\${RUSTUP_TOOLCHAIN+x}\${CARGO_TARGET_DIR+x}\${MOCK_SYSROOT+x}" ]
 printf '%s\\n' "\$@" >'$MOCK_CHECKOUT/service.args'
 printf '%s\\n' \
@@ -76,7 +80,8 @@ printf '%s\\n' \
     "FORGE_MIRROR_ACKS=\$FORGE_MIRROR_ACKS" \
     "FORGE_FRONTEND_RAM_BYTES=\$FORGE_FRONTEND_RAM_BYTES" \
     "FORGE_FRONTEND_RAM_ADMISSION=\$FORGE_FRONTEND_RAM_ADMISSION" \
-    "FORGE_REQUIRE_EXISTING_STORE=\$FORGE_REQUIRE_EXISTING_STORE" >'$MOCK_CHECKOUT/service.env'
+    "FORGE_REQUIRE_EXISTING_STORE=\$FORGE_REQUIRE_EXISTING_STORE" \
+    "FORGE_LOCAL_CREATE_NEW=\$FORGE_LOCAL_CREATE_NEW" >'$MOCK_CHECKOUT/service.env'
 if [ "\$FORGE_REQUIRE_EXISTING_STORE" = 1 ] && [ ! -f "\$2/.mock-store-ready" ]; then
     echo 'mock native strict startup refused empty store' >&2
     exit 37
@@ -220,7 +225,7 @@ check_cache_launch() {
     printf '%s\n' PATH=/usr/bin:/bin LC_ALL=C "TMPDIR=$root" \
         FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=0 FORGE_MIRROR_ACKS=2 \
         FORGE_FRONTEND_RAM_BYTES=33554432 FORGE_FRONTEND_RAM_ADMISSION=second-hit \
-        "FORGE_REQUIRE_EXISTING_STORE=$strict" >"$root/expected"
+        "FORGE_REQUIRE_EXISTING_STORE=$strict" "FORGE_LOCAL_CREATE_NEW=$((1 - strict))" >"$root/expected"
     cmp "$root/expected" "$checkout/service.env"
     printf '%s\n' '127.0.0.1:19092 inventory=127.0.0.1:19093' >"$root/expected"
     cmp "$root/expected" "$root/cache.stdout"

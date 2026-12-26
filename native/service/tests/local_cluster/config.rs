@@ -87,6 +87,56 @@ async fn read_attempts(address: SocketAddrV4) -> u64 {
 }
 
 #[tokio::test]
+async fn fresh_claim_survives_port_conflict_and_never_accepts_an_existing_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let _ports = PORT_FIXTURE.lock().await;
+    let root = TestRoot::new().unwrap();
+    let dir = root.path().join("private cache");
+    let (listeners, ports) = reserve();
+    let mut busy = Launch::new(&root, "fresh-busy");
+    let mut command = busy.command(&dir, ports, false);
+    command.env("FORGE_LOCAL_CREATE_NEW", "1");
+    let error = refused(root.start(command, START));
+    assert!(error.contains("bind"), "{error}");
+    busy.assert_reaped();
+    assert!(!dir.try_exists().unwrap());
+    drop(listeners);
+
+    let mut create = Launch::new(&root, "fresh-create");
+    let mut command = create.command(&dir, ports, false);
+    command.env("FORGE_LOCAL_CREATE_NEW", "1");
+    let service = root.start(command, START).expect("retry on the same root");
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let client = connect(ports[0]).await;
+    let digest = digest(PAYLOAD);
+    put(&client, &digest, PAYLOAD).await;
+    drop(client);
+    create.stop(service).await;
+
+    let empty = root.store("already empty").unwrap();
+    for (label, path) in [("exists", &dir), ("empty", &empty)] {
+        let mut launch = Launch::new(&root, label);
+        let mut command = launch.command(path, ports, false);
+        command.env("FORGE_LOCAL_CREATE_NEW", "1");
+        let error = refused(root.start(command, START));
+        assert!(error.contains("fresh local-cluster directory"), "{error}");
+        launch.assert_reaped();
+    }
+    assert!(fs::read_dir(empty).unwrap().next().is_none());
+    let mut resume = Launch::new(&root, "fresh-resume");
+    let service = root
+        .start(resume.command(&dir, ports, true), START)
+        .unwrap();
+    let client = connect(ports[0]).await;
+    exact(&client, &digest, PAYLOAD).await;
+    drop(client);
+    resume.stop(service).await;
+}
+
+#[tokio::test]
 async fn unsupported_role_settings_and_bad_inventory_refuse_before_store_creation() {
     let _ports = PORT_FIXTURE.lock().await;
     let root = TestRoot::new().unwrap();

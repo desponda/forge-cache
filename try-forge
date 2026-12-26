@@ -171,10 +171,8 @@ shell_word() {
 case $mode in
     new-cache|resume-cache)
         [ -f "$service" ] && [ -x "$service" ] || fail 'Cargo did not produce the release service executable'
-        if [ "$strict" = 0 ]; then
-            (umask 077; mkdir -m 700 -- "$cache_root") || fail "cannot create a fresh cache root: $cache_root"
-        fi
-        require_cache_root
+        # The supervisor claims a new root only after reserving its ports.
+        if [ "$strict" = 1 ]; then require_cache_root; fi
         {
             printf 'try-forge --%s ' "$mode"
             shell_word "$cache_root"
@@ -190,7 +188,7 @@ case $mode in
         exec env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$scratch" \
             FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=0 FORGE_MIRROR_ACKS=2 \
             FORGE_FRONTEND_RAM_BYTES=33554432 FORGE_FRONTEND_RAM_ADMISSION=second-hit \
-            FORGE_REQUIRE_EXISTING_STORE="$strict" \
+            FORGE_REQUIRE_EXISTING_STORE="$strict" FORGE_LOCAL_CREATE_NEW="$((1 - strict))" \
             "$service" local-cluster "$cache_root" 19092 19101 19102 19103
         ;;
 esac
