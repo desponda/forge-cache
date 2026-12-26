@@ -184,6 +184,14 @@ direct service, a [local large cluster](LARGE_CLUSTER.md), or a fresh
 [shared catalog](LARGE_TEAM.md). Single-owner proxies and
 standard clusters use the 16 MiB limit.
 
+[Exact repeats](LARGE_OBJECTS.md#exact-repeats) use the same two upload
+slots. A present digest and size let the owner build the canonical chunk
+manifest directly from the upload. Incoming bytes and the resident
+manifest, chunks and tail must all pass validation before acknowledgement.
+A stale hint fails the write. This avoids both a scratch replay and the
+risk of writing temporary payload pages under [I/O pressure](REPEAT_UPLOAD_COST.md).
+A new upload still stages because it may need to publish missing chunks.
+
 The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback, either directly or through a stateless frontend connected to one local storage owner. Both roles use the same binary. The frontend opens no store. [Separate upload limits](decisions/0006-frontend-storage.md#loopback-prototype) keep rejected HTTP/2 request bodies from retaining buffered blobs and read capacity. It sends presence checks to the owner and can [share overlapping singleton reads](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) before dispatch. The optional HTTP dashboard exposes metadata and aggregate counters, including [upload queue and storage timing](decisions/0004-rust-reapi.md#upload-queue-timing). With owner retention enabled, [replacement counters](decisions/0005-offline-eviction.md#measuring-replacement-under-load) report item outcomes and queue work without acquiring the storage lock. The retaining owner [limits upload grouping](decisions/0005-offline-eviction.md#concurrent-upload-pressure) from the first flush using segment length and committed action bytes. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates. The [role decision](decisions/0006-frontend-storage.md) describes how combined and split deployments will share one product.
 
 ```mermaid

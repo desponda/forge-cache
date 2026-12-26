@@ -1,5 +1,22 @@
 # Verification and benchmark protocol
 
+## Repeated large uploads
+
+From `native/service` on Linux with anonymous scratch support, run
+
+```sh
+cargo test --locked --offline --test large_boundaries --bin forge-service --example streamed-owner-cost -- repeat_ repeat:: writeback:: pause::
+```
+
+Hold two repeats open and check the owner has no scratch files for those
+requests. Check the third upload is refused, cancellation restores both
+slots, and both a wrong request and damaged resident bytes fail. Keep the
+strict restart checks. The writeback harness must exit its runtime even
+if the kernel still has the flush in progress. Follow the
+[ordinary and paused trials](REPEAT_UPLOAD_COST.md#reproduce-on-disposable-volumes)
+on fresh guest filesystems. Keep every pair, including unchanged write
+counts, and reject incomplete runs.
+
 ## Build through owner filesystem loss
 
 Run the [five-volume guest procedure](../test/guest/disposable-owner/README.md)
