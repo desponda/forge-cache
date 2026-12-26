@@ -16,6 +16,7 @@ use tonic::{Code, Status, client::Grpc, codegen::http::uri::PathAndQuery, transp
 use tonic_prost::ProstCodec;
 
 mod page;
+mod turnover;
 pub(super) use page::{Collection, Page};
 
 const TXN: &str = "/etcdserverpb.KV/Txn";
@@ -317,6 +318,25 @@ impl Client {
             ],
             ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), usage.encode())],
         };
+        Ok(self
+            .send(&request, TransactionMode::Write, |voter, reply| {
+                validate(self.cluster, voter, &request, reply)
+            })
+            .await?
+            .is_some())
+    }
+
+    /// Change CONFIG after checking the exact receipts and absence of repair
+    /// debt for the selected cohort. Retirement also deletes those receipts
+    /// and updates usage in the same transaction.
+    pub(super) async fn turnover(
+        &self,
+        config: (&[u8], i64),
+        next: Vec<u8>,
+        candidates: &[([u8; 32], u64, i64)],
+        retire: Option<(Usage, i64)>,
+    ) -> Result<bool, Status> {
+        let request = turnover::request(config, next, candidates, retire)?;
         Ok(self
             .send(&request, TransactionMode::Write, |voter, reply| {
                 validate(self.cluster, voter, &request, reply)

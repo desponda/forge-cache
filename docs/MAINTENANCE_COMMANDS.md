@@ -132,9 +132,43 @@ See [quorum growth](QUORUM_GROWTH.md) for the full workflow and
 [quorum configuration](NATIVE_CONFIG.md#quorum-lab) for limits and format
 compatibility. Keep the local action-directory tools on their own layout.
 
+## Quorum receipt turnover
+
+Follow [receipt turnover](QUORUM_TURNOVER.md) on an active two-ACK
+catalog. Use the current generation and CONFIG modification revision.
+Treat these as separate commands and refresh the revision before every
+step. `mark` takes one to 16 digest, size and receipt creation revision
+triples. At a durable mark, `retire` requires a check for action
+references and withdraws the marked receipts. `cancel` clears the mark
+while keeping its receipts. Choose either retirement or cancellation.
+After enable and before marking, `candidates` can suggest up to 16 rows
+from one read-only cut. Review them before using the report's
+`placement_revision` for `mark`.
+
+```bash
+service=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=2 "$service" quorum-turnover enable "$CONFIG" "$GENERATION" "$REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-turnover candidates "$CONFIG" 16
+FORGE_MIRROR_ACKS=2 "$service" quorum-turnover mark "$CONFIG" "$GENERATION" "$REVISION" "$HASH" "$SIZE" "$CREATED"
+FORGE_MIRROR_ACKS=2 "$service" quorum-turnover retire "$CONFIG" "$GENERATION" "$REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-turnover cancel "$CONFIG" "$GENERATION" "$REVISION"
+```
+
+After turnover is enabled and any mark has cleared, sweep one stopped,
+currently pinned owner at a time. Keep the other two owners in its
+group and the quorum catalog reachable. Supply the owner port, its
+directory and one to 16 digest and size pairs. Sweep checks that each
+receipt and repair ticket is absent before and after its CONFIG fence.
+After an error, inspect current status and the owner before retrying.
+
+```bash
+service=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=2 "$service" quorum-sweep "$CONFIG" "$GENERATION" "$REVISION" "$PORT" "$DIRECTORY" "$HASH" "$SIZE"
+```
+
 ## Machine-checkable CLI inventory
 
-The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the listed bare maintenance and quorum verbs, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`. A `null` maximum means the command accepts a variable-length tail.
+The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the listed bare maintenance and quorum verbs, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`. A `null` maximum means the command accepts a variable-length tail. For bounded repeated arguments, `minArgs` includes the first group and `argGroupSize` is the number of tokens per group.
 
 ```json maintenance-cli-inventory
 {
@@ -165,6 +199,12 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-replace", "usage": "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "prefix": ["quorum-replace"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-replace\"" }] },
     { "id": "quorum-rebuild", "usage": "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "prefix": ["quorum-rebuild"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-rebuild\"" }] },
     { "id": "quorum-reclaim", "usage": "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "prefix": ["quorum-reclaim"], "minArgs": 10, "maxArgs": 10, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-reclaim\"" }] },
+    { "id": "quorum-turnover-enable", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "enable"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut turnover(&config, \"enable\", 1, base));" }] },
+    { "id": "quorum-turnover-candidates", "usage": "quorum-turnover candidates CONFIG LIMIT", "prefix": ["quorum-turnover", "candidates"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/src/frontend/cluster/catalog/inventory/candidates.rs", "text": "fn full_table_excludes_decoded_tree_closure_and_returns_only_the_requested_rows()" }] },
+    { "id": "quorum-turnover-mark", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "mark"], "minArgs": 8, "maxArgs": 53, "argGroupSize": 3, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut mark(&config, 1, enabled, &target, original_created));" }] },
+    { "id": "quorum-turnover-cancel", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "cancel"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut turnover(&config, \"cancel\", 1, marked_again));" }] },
+    { "id": "quorum-turnover-retire", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "retire"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut turnover(&config, \"retire\", 1, marked));" }] },
+    { "id": "quorum-sweep", "usage": "quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/retired_disk.rs", "text": "success(&mut sweep(config, before_sweep, port, &dir, &[&retired]));" }] },
     { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },

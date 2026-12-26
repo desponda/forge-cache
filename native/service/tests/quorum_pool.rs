@@ -23,15 +23,25 @@ mod ram;
 mod reclaim;
 #[path = "quorum_pool/reclaim_refusal.rs"]
 mod reclaim_refusal;
+#[path = "quorum_pool/referenced.rs"]
+mod referenced;
 #[path = "quorum_pool/replace.rs"]
 mod replace;
 #[path = "quorum_pool/retire_action.rs"]
 mod retire_action;
+#[path = "quorum_pool/retired_disk.rs"]
+mod retired_disk;
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 #[allow(dead_code)]
 mod rpc;
 #[allow(dead_code)]
 mod support;
+#[path = "quorum_pool/turnover.rs"]
+mod turnover;
+#[path = "quorum_pool/turnover_actions.rs"]
+mod turnover_actions;
+#[path = "quorum_pool/turnover_capacity.rs"]
+mod turnover_capacity;
 
 #[allow(dead_code, clippy::doc_lazy_continuation)]
 mod wire {

@@ -9,6 +9,8 @@ mod client;
 mod config;
 pub(super) mod growth;
 mod operations;
+mod turnover;
+pub(crate) use turnover::run as quorum_turnover;
 mod reclaim;
 pub(crate) use reclaim::reclaim as quorum_reclaim;
 #[cfg(target_os = "linux")]
@@ -102,9 +104,16 @@ impl Catalog {
 }
 
 impl Cluster {
+    pub(super) fn receipt_serial(&self) -> u64 {
+        match &self.actions {
+            Authority::Quorum(_, serial) => *serial,
+            _ => 0,
+        }
+    }
+
     pub(super) fn catalog(&self) -> Option<&Catalog> {
         match &self.actions {
-            Authority::Quorum(catalog) => Some(catalog),
+            Authority::Quorum(catalog, _) => Some(catalog),
             _ => None,
         }
     }
@@ -283,6 +292,6 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         metrics: catalog.observer.as_ref().map(|(_, bank)| bank.clone()),
         placement: Arc::new(Placement::initial(peers.len())?),
         shards: Arc::new(peers),
-        actions: Authority::Quorum(catalog),
+        actions: Authority::Quorum(catalog, 0),
     })
 }

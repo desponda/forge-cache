@@ -782,10 +782,14 @@ impl ContentAddressableStorage for Cluster {
             (std::borrow::Cow::Borrowed(route), revision)
         };
         if let Some((catalog, pending)) = publication
-            && !pending.is_empty()
+            && (!pending.is_empty() || writer.receipt_serial() != 0)
         {
             let mut accepted = successful_items(&responses)?;
-            accepted.retain(|key| pending.contains(key));
+            // Only the original format has permanent receipts. In a catalog
+            // that supports retirement, recheck duplicate writes after I/O.
+            if writer.receipt_serial() == 0 {
+                accepted.retain(|key| pending.contains(key));
+            }
             if let Err(error) = self
                 .publish_routed(catalog, &writer, revision, &accepted)
                 .await
@@ -798,6 +802,9 @@ impl ContentAddressableStorage for Cluster {
                 // including any already-committed prefix. Never replay a
                 // mutation to resolve an ambiguous response.
                 let absent = catalog.missing(&accepted).await?;
+                if self.routed()?.0.receipt_serial() != writer.receipt_serial() {
+                    return Err(error);
+                }
                 for item in &mut responses {
                     if code(item.status.as_ref()) == Code::Ok
                         && absent.contains(&parse(item.digest.as_ref().ok_or_else(malformed)?)?)

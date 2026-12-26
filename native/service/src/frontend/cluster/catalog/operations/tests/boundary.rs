@@ -73,7 +73,7 @@ async fn router(dir: &std::path::Path, catalog: Catalog) -> (Cluster, JoinSet<()
         metrics: None,
         placement: Arc::new(Placement::initial(1).unwrap()),
         shards: Arc::new(connect(vec![ports]).unwrap()),
-        actions: Authority::Quorum(Arc::new(catalog)),
+        actions: Authority::Quorum(Arc::new(catalog), 0),
     };
     (cluster, owners)
 }

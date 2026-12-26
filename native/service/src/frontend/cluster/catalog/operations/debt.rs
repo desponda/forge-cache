@@ -8,6 +8,10 @@ use hyper::header::HeaderValue;
 
 const PAIRS: usize = (LIMIT - 4) / 2;
 
+fn carries_debt(epoch: &Epoch) -> bool {
+    epoch.routes.has_replacements() || epoch.routes.serial() != 0
+}
+
 fn counter(snapshot: &Snapshot) -> Result<(&Entry, u64), Status> {
     let row = snapshot
         .rows
@@ -46,19 +50,21 @@ impl Catalog {
         groups: usize,
         items: &[Blob],
     ) -> Result<(), Status> {
-        self.enqueue_repairs_matching(items, |current| current.ids.len() / 3 == groups)
+        self.enqueue_repairs_matching(0, items, |current| current.ids.len() / 3 == groups)
             .await
     }
 
     /// Use the ordered pins of the view that issued the two owner calls.
     /// An append abort can keep that view valid. A same-port replacement
     /// changes a pin even when the group count and routing buckets agree.
+    /// Turnover fences old acknowledgements even when all pins are unchanged.
     pub(in crate::frontend::cluster) async fn enqueue_repairs_from(
         &self,
         admitted: &[HeaderValue],
+        serial: u64,
         items: &[Blob],
     ) -> Result<(), Status> {
-        self.enqueue_repairs_matching(items, |current| {
+        self.enqueue_repairs_matching(serial, items, |current| {
             admitted
                 .iter()
                 .cloned()
@@ -69,6 +75,7 @@ impl Catalog {
 
     async fn enqueue_repairs_matching(
         &self,
+        serial: u64,
         items: &[Blob],
         matches: impl Fn(&Members) -> bool,
     ) -> Result<(), Status> {
@@ -85,12 +92,16 @@ impl Catalog {
             }
             for attempt in 0..RETRIES {
                 let snapshot = self.snapshot(&keys).await?;
-                if snapshot.epoch.routes.next.is_some() || !matches(&snapshot.epoch.routes.current)
-                {
+                let routes = &snapshot.epoch.routes;
+                snapshot.writable(page)?;
+                if routes.serial() != serial {
+                    return Err(Status::aborted("degraded publication lost turnover epoch"));
+                }
+                if routes.next.is_some() || !matches(&routes.current) {
                     return Err(Status::aborted("degraded publication lost placement"));
                 }
                 let (_, count) = counter(&snapshot)?;
-                let carried = snapshot.epoch.routes.has_replacements();
+                let carried = carries_debt(&snapshot.epoch);
                 let mut writes = Vec::with_capacity(keys.len());
                 let mut new_receipts = 0;
                 let mut new_tickets = 0;
@@ -156,10 +167,10 @@ impl Catalog {
     }
 
     fn authenticate_ticket(&self, epoch: &Epoch, row: &Entry) -> Result<(), Status> {
-        // Before the first replacement, all route changes required zero
-        // debt. Replacement changes the CONFIG revision without emptying
-        // the queue. Such tickets remain bound to the same bootstrap origin.
-        let predecessor = if epoch.routes.has_replacements() {
+        // Legacy append requires zero debt. Replacement and turnover can
+        // advance CONFIG while tickets survive. Authenticate those tickets
+        // against the bootstrap origin and check their receipt separately.
+        let predecessor = if carries_debt(epoch) {
             epoch.origin
         } else {
             epoch.revision
@@ -209,7 +220,7 @@ impl Catalog {
         if rows.is_empty() {
             return Ok(None);
         }
-        let carried = s.epoch.routes.has_replacements();
+        let carried = carries_debt(&s.epoch);
         let mut keys = Vec::new();
         let mut tickets = std::collections::BTreeMap::new();
         for row in &rows {
@@ -273,7 +284,7 @@ impl Catalog {
         if epoch.revision != revision || epoch.routes.next.is_some() {
             return Err(Status::aborted("repair placement changed"));
         }
-        let verify_receipts = epoch.routes.has_replacements();
+        let verify_receipts = carries_debt(&epoch);
         let page_limit = if verify_receipts { PAIRS } else { LIMIT - 4 };
         let mut retired = Vec::with_capacity(items.len());
         for page in items.chunks(page_limit) {

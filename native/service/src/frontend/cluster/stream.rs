@@ -568,12 +568,10 @@ impl Cluster {
         }
         let size = payload.len();
         let receipt = [(key, size)];
-        let publication = if let Some(catalog) = self.catalog()
-            && !catalog.preflight(&receipt).await?.is_empty()
-        {
-            Some(catalog)
+        let pending = if let Some(catalog) = self.catalog() {
+            !catalog.preflight(&receipt).await?.is_empty()
         } else {
-            None
+            false
         };
         // Select placement after verification. The live authority's outer
         // handler holds its route and writer guard through both waves.
@@ -647,7 +645,10 @@ impl Cluster {
         };
         // The degraded path already published the receipt atomically
         // with the ticket. Do not repeat that metadata operation.
-        if !recorded && let Some(catalog) = publication {
+        if !recorded
+            && (pending || writer.receipt_serial() != 0)
+            && let Some(catalog) = self.catalog()
+        {
             self.publish_routed(catalog, &writer, revision, &receipt)
                 .await?;
         }

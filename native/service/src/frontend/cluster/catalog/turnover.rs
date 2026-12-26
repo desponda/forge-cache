@@ -1,0 +1,199 @@
+//! Two-stage withdrawal. A durable mark closes admission of new references,
+//! allowing one pinned scan of all previously admitted actions. A later
+//! offline sweep must establish fresh absence under a stopped owner lock.
+use super::{
+    Catalog, Role, growth, inventory,
+    operations::Snapshot,
+    reclaim::Source,
+    record::{self, Key},
+    routes::Candidate,
+    routing::Epoch,
+};
+use request::Operation;
+use std::{
+    error::Error,
+    io::{self, Write},
+    time::Duration,
+};
+
+mod disk;
+mod request;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Read all receipt and ticket pairs under the same configuration compare.
+/// For a marked cohort, authenticate the exact immutable receipt revisions.
+/// For a sweep, both namespaces must be empty for every target.
+async fn check(
+    catalog: &Catalog,
+    epoch: &Epoch,
+    items: impl Iterator<Item = (Key, u64)>,
+    expected: Option<&[Candidate]>,
+) -> Result<Snapshot> {
+    let keys: Vec<_> = items
+        .flat_map(|(k, n)| [record::object_key(k, n), record::ticket(k, n)])
+        .collect();
+    let snapshot = catalog.snapshot(&keys).await?;
+    if snapshot.epoch.revision != epoch.revision || snapshot.epoch.bytes != epoch.bytes {
+        return Err("placement changed during receipt maintenance".into());
+    }
+    if let Some(candidates) = expected {
+        if snapshot.usage.blobs < candidates.len() as u64
+            || snapshot.rows.len() != 2 * candidates.len()
+        {
+            return Err("receipt accounting disagrees with the selected cohort".into());
+        }
+        for (pair, &(_, _, created)) in snapshot.rows.as_chunks::<2>().0.iter().zip(candidates) {
+            let row = pair[0]
+                .as_ref()
+                .ok_or("selected receipt no longer exists")?;
+            if row.created != created
+                || row.revision != created
+                || row.version != 1
+                || record::open(&row.key, &row.value)? != catalog.fingerprint
+            {
+                return Err("receipt differs from the selected revision".into());
+            }
+            if pair[1].is_some() {
+                return Err("a selected receipt still needs repair".into());
+            }
+        }
+    } else if snapshot.rows.iter().any(Option::is_some) {
+        return Err("sweep requires every receipt and repair ticket to be absent".into());
+    }
+    Ok(snapshot)
+}
+
+async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bool) -> Result<()> {
+    let after = if retire {
+        epoch.routes.clear_turnover()?
+    } else {
+        epoch.routes.mark_turnover(keys.to_vec())?
+    };
+    let bytes = after.encode(&catalog.base)?;
+    for _ in 0..8 {
+        let state = check(
+            catalog,
+            epoch,
+            keys.iter().map(|&(k, n, _)| (k, n)),
+            Some(keys),
+        )
+        .await?;
+        let debit = if retire {
+            let mut usage = state.usage;
+            usage.blobs = usage
+                .blobs
+                .checked_sub(keys.len() as u64)
+                .ok_or("missing receipt usage")?;
+            Some((usage, state.revision))
+        } else {
+            None
+        };
+        // Only a definite compare failure permits a fresh accounting read.
+        // A transport error can follow a committed withdrawal.
+        if catalog
+            .client
+            .turnover((&epoch.bytes, epoch.revision), bytes.clone(), keys, debit)
+            .await?
+        {
+            return Ok(());
+        }
+        if !retire {
+            break;
+        }
+    }
+    Err("receipt transaction lost its comparison, inspect quorum-status before retrying".into())
+}
+
+async fn sweep(
+    catalog: &Catalog,
+    epoch: &Epoch,
+    port: u16,
+    directory: &str,
+    items: &[(Key, u64)],
+) -> Result<(usize, u64)> {
+    let next = epoch.routes.barrier()?;
+    let source = Source::member(catalog, epoch, port)?;
+    let mut owner = crate::existing_store(directory)?;
+    if owner.member_id()? != Some(source.pin()) {
+        return Err("sweep requires the current pinned owner volume".into());
+    }
+    source.survivors().await?;
+    check(catalog, epoch, items.iter().copied(), None).await?;
+    let present = disk::inspect(&mut owner, items)?;
+    source.survivors().await?;
+    // No publication admitted after this fence can count an acknowledgement
+    // from the locked volume. If the other two owners accept a fresh upload
+    // after the absence read, their transaction must create a repair ticket.
+    let barrier = catalog.advance(epoch, &next, None).await?;
+    check(catalog, &barrier, items.iter().copied(), None).await?;
+    let trimmed = disk::apply(&mut owner, &present)
+        .map_err(|e| format!("sweep may have removed objects, recheck status and retry: {e}"))?;
+    Ok((present.len(), trimmed))
+}
+
+pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
+    if !sweeping
+        && let [verb, file, limit] = args
+        && verb == "candidates"
+    {
+        return inventory::candidates(file, limit).await;
+    }
+    let request = request::parse(sweeping, args)?;
+    let catalog = growth::open(request.file, Role::Operator).await?;
+    let (snapshot, _) = catalog.repair_snapshot().await?;
+    let epoch = &snapshot.epoch;
+    if !catalog.base.two_copy
+        || epoch.routes.next.is_some()
+        || epoch.routes.rebuilding().is_some()
+        || request.generation != epoch.routes.current.generation
+        || request.revision != epoch.revision
+    {
+        return Err("expected the current active two-ack generation and CONFIG revision".into());
+    }
+    let result = match request.op {
+        Operation::Enable => {
+            catalog
+                .advance(epoch, &epoch.routes.enable_turnover()?, None)
+                .await?;
+            "enabled".to_string()
+        }
+        Operation::Cancel => {
+            catalog
+                .advance(epoch, &epoch.routes.clear_turnover()?, None)
+                .await?;
+            "cancelled".to_string()
+        }
+        Operation::Mark(keys) => {
+            change(&catalog, epoch, &keys, false).await?;
+            format!("marked={}", keys.len())
+        }
+        Operation::Retire => {
+            let cohort = epoch.routes.marked();
+            if cohort.is_empty() {
+                return Err("retirement requires an active mark".into());
+            }
+            // The mark forbids newly admitted actions from introducing
+            // references. A scan failure, including compaction, leaves the
+            // entire cohort marked and all receipts readable.
+            tokio::time::timeout(
+                Duration::from_secs(300),
+                inventory::ensure_unreferenced(&catalog, &snapshot, cohort),
+            )
+            .await
+            .map_err(|_| "action scan timed out, mark remains active")??;
+            change(&catalog, epoch, cohort, true).await?;
+            format!("retired={}", cohort.len())
+        }
+        Operation::Sweep {
+            port,
+            directory,
+            items,
+        } => {
+            let (removed, trimmed) = sweep(&catalog, epoch, port, directory, &items).await?;
+            format!("removed={removed} trimmed_bytes={trimmed}")
+        }
+    };
+    writeln!(io::stdout().lock(), "{result}")?;
+    Ok(())
+}

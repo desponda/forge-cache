@@ -194,7 +194,9 @@ impl Cluster {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            return catalog.enqueue_repairs_from(&pins, &items).await;
+            return catalog
+                .enqueue_repairs_from(&pins, self.receipt_serial(), &items)
+                .await;
         }
         if let Some(endpoint) = &self.debt {
             endpoint
