@@ -1328,7 +1328,15 @@ async fn serve_owner_profile(
             if expected_id.is_some_and(|expected| expected != id) {
                 return Err("supervised owner identity changed on restart".into());
             }
-            Ok::<_, Box<dyn std::error::Error>>(incoming::member_header(&id))
+            let member = incoming::member_header(&id);
+            // The isolated guest cannot query its own peer-only listener.
+            // Expose the identity loaded by strict reopen before readiness
+            // so the lab can match it while the guest is still offline.
+            #[cfg(all(target_os = "linux", feature = "guest-lab"))]
+            if large_guest && require_existing {
+                println!("GUEST_LARGE_PIN port={port} pin={}", member.to_str()?);
+            }
+            Ok::<_, Box<dyn std::error::Error>>(member)
         })?)
     } else {
         None
