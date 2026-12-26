@@ -157,7 +157,8 @@ case $1 in
         [[ $# == 2 && -s $2 && $FORGE_MIRROR_ACKS == 2 && -z ${FORGE_LARGE_BLOBS+x} ]]
         if [[ $2 == */large-state/* ]]; then
             if [[ -f $trace ]]; then
-                cmp -s <(head -c 24 -- "$2") <(printf 'forge-catalog-config-2L\0')
+                IFS= read -r -d '' prefix <"$2"
+                [[ $prefix == forge-catalog-config-2L ]]
             fi
             cat "$fixtures/large-status"
         else
