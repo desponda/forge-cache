@@ -39,6 +39,8 @@ fn frames(size: usize) -> impl Iterator<Item = (usize, &'static [u8])> {
 struct Owner {
     present: AtomicBool,
     fail_terminal: AtomicBool,
+    refuse_write: std::sync::Mutex<Option<(&'static str, bool)>>,
+    repair_on_miss: AtomicBool,
     reads: AtomicUsize,
     writes: AtomicUsize,
     size: usize,
@@ -56,6 +58,9 @@ impl ByteStream for Arc<Owner> {
         assert_eq!((request.read_offset, request.read_limit), (0, 0));
         self.reads.fetch_add(1, Relaxed);
         if !self.present.load(Relaxed) {
+            if self.repair_on_miss.swap(false, Relaxed) {
+                self.present.store(true, Relaxed);
+            }
             return Err(Status::not_found("fixture has no object"));
         }
         let frames = frames(self.size).map(|(_, bytes)| {
@@ -94,6 +99,12 @@ impl ByteStream for Arc<Owner> {
             }
         }
         assert!(body.message().await?.is_none());
+        if let Some((reason, repaired)) = *self.refuse_write.lock().unwrap() {
+            // Let the first verification probe see a clean miss. A
+            // concurrent repair becomes visible only to the next probe.
+            self.repair_on_miss.store(repaired, Relaxed);
+            return Err(Status::resource_exhausted(reason));
+        }
         self.present.store(true, Relaxed);
         Ok(Response::new(WriteResponse {
             committed_size: self.size as i64,
@@ -125,6 +136,8 @@ impl Lab {
             Arc::new(Owner {
                 present: AtomicBool::new(present),
                 fail_terminal: AtomicBool::new(false),
+                refuse_write: std::sync::Mutex::new(None),
+                repair_on_miss: AtomicBool::new(false),
                 reads: AtomicUsize::new(0),
                 writes: AtomicUsize::new(0),
                 size,
@@ -201,6 +214,51 @@ impl Lab {
             .each_ref()
             .map(|owner| owner.writes.load(Relaxed))
     }
+}
+
+#[tokio::test]
+async fn busy_rebuild_accepts_only_a_complete_concurrent_repair_without_replaying() {
+    let lab = Lab::start(OBJECT_LIMIT + 37, [true, true, false]).await;
+    let candidate = &lab.owners[2];
+    *candidate.refuse_write.lock().unwrap() = Some(("upload staging busy", true));
+    let files = lab.lease.files_created();
+    assert_eq!(
+        lab.run(2).await.unwrap(),
+        0,
+        "the repair performed the copy"
+    );
+    assert_eq!(lab.writes(), [0, 0, 1]);
+    assert_eq!(lab.reads(), [1, 1, 3]);
+    assert_eq!(lab.lease.files_created(), files + 1);
+
+    // A failure after all DATA must still prevent progress.
+    candidate.present.store(false, Relaxed);
+    candidate.fail_terminal.store(true, Relaxed);
+    assert_eq!(lab.run(2).await.unwrap_err().code(), Code::DataLoss);
+    assert_eq!(lab.writes(), [0, 0, 2]);
+    assert_eq!(lab.reads(), [2, 2, 6]);
+}
+
+#[tokio::test]
+async fn occupied_staging_without_repair_returns_the_refusal_after_bounded_checks() {
+    let lab = Lab::start(OBJECT_LIMIT + 37, [true, true, false]).await;
+    *lab.owners[2].refuse_write.lock().unwrap() = Some(("upload staging busy", false));
+    let error = lab.run(2).await.unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(error.message(), "upload staging busy");
+    assert_eq!(lab.reads(), [1, 1, 7]);
+    assert_eq!(lab.writes(), [0, 0, 1]);
+}
+
+#[tokio::test]
+async fn unrelated_capacity_refusals_stop_rebuild_without_more_io() {
+    let lab = Lab::start(OBJECT_LIMIT + 37, [true, true, false]).await;
+    *lab.owners[2].refuse_write.lock().unwrap() = Some(("owner quota exhausted", true));
+    let error = lab.run(2).await.unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(error.message(), "owner quota exhausted");
+    assert_eq!(lab.reads(), [1; 3]);
+    assert_eq!(lab.writes(), [0, 0, 1]);
 }
 
 #[tokio::test]
