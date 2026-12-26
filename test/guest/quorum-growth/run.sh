@@ -186,21 +186,32 @@ launch() {
         case "$2" in quorum-*|guest-quorum-*) set -- env FORGE_MIRROR_ACKS=2 "$@" ;; esac
     fi
     [ ! -e "$jobs/$launch_name" ] || fail "duplicate job $launch_name"
-    mkfifo "$out/$launch_name.out.pipe" "$out/$launch_name.err.pipe"
     interrupted=0
     trap 'interrupted=1' HUP INT TERM
-    (
-        head -c "$((launch_cap + 1))" >"$out/$launch_name.out"
-        exec cat >/dev/null
-    ) <"$out/$launch_name.out.pipe" &
-    register "$launch_name.out-reader" "$!"
-    (
-        head -c 16385 >"$out/$launch_name.err"
-        exec cat >/dev/null
-    ) <"$out/$launch_name.err.pipe" &
-    register "$launch_name.err-reader" "$!"
-    env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@" \
-        >"$out/$launch_name.out.pipe" 2>"$out/$launch_name.err.pipe" &
+    if [ "$launch_name" = router-pool ]; then
+        # The supervisor writes best-effort, nonblocking diagnostics. A
+        # pipe can lose a worker-ready line before the capture reader
+        # drains it. This metadata-only pool opens no durable data file;
+        # a per-child file limit bounds its regular stdout/stderr sinks.
+        (
+            ulimit -f 16
+            exec env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@"
+        ) >"$out/$launch_name.out" 2>"$out/$launch_name.err" &
+    else
+        mkfifo "$out/$launch_name.out.pipe" "$out/$launch_name.err.pipe"
+        (
+            head -c "$((launch_cap + 1))" >"$out/$launch_name.out"
+            exec cat >/dev/null
+        ) <"$out/$launch_name.out.pipe" &
+        register "$launch_name.out-reader" "$!"
+        (
+            head -c 16385 >"$out/$launch_name.err"
+            exec cat >/dev/null
+        ) <"$out/$launch_name.err.pipe" &
+        register "$launch_name.err-reader" "$!"
+        env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@" \
+            >"$out/$launch_name.out.pipe" 2>"$out/$launch_name.err.pipe" &
+    fi
     register "$launch_name" "$!"
     trap 'fail "received a termination signal"' HUP INT TERM
     [ "$interrupted" -eq 0 ] || fail 'interrupted during child registration'
@@ -210,12 +221,14 @@ collect() {
     collect_name=$1
     await_exit "$collect_name" "$2" || fail "deadline waiting for $collect_name"
     collected=$waited
-    for stream in out err; do
-        await_exit "$collect_name.$stream-reader" 3 ||
-            fail "deadline draining $collect_name $stream"
-        [ "$waited" -eq 0 ] || fail "failed to drain $collect_name $stream"
-        rm "$out/$collect_name.$stream.pipe"
-    done
+    if [ "$collect_name" != router-pool ]; then
+        for stream in out err; do
+            await_exit "$collect_name.$stream-reader" 3 ||
+                fail "deadline draining $collect_name $stream"
+            [ "$waited" -eq 0 ] || fail "failed to drain $collect_name $stream"
+            rm "$out/$collect_name.$stream.pipe"
+        done
+    fi
     [ "$(wc -c <"$out/$collect_name.out")" -le "$3" ] &&
         [ "$(wc -c <"$out/$collect_name.err")" -le 16384 ] ||
         fail "capture limit exceeded for $collect_name"
