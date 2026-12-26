@@ -63,6 +63,7 @@ pub(crate) fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Stat
 }
 
 pub(crate) const FRAME: usize = 64 * 1024;
+pub(crate) const STAGING_BUSY: &str = "upload staging busy";
 
 pub(crate) struct ReadRange {
     pub(crate) key: [u8; 32],
