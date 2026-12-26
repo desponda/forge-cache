@@ -126,12 +126,16 @@ fn action_fixture() -> (Vec<api::Digest>, api::Digest) {
 }
 
 fn varied_result(index: usize) -> api::ActionResult {
-    let stdout_len = [0, 1, 19, 127, 509][index % 5];
-    let stderr_len = [3, 0, 31, 251][index % 4];
+    // Vary the charged metadata, never the receipt set. The empty file
+    // digest is implicit. Inline output bytes are not a legal publication.
+    let length = [1, 19, 125, 126, 127, 128, 201][index % 7];
     api::ActionResult {
-        stdout_raw: vec![index as u8; stdout_len],
-        stderr_raw: vec![(!index) as u8; stderr_len],
-        exit_code: (index % 3) as i32,
+        output_files: vec![api::OutputFile {
+            path: "x".repeat(length),
+            digest: Some(rpc::digest(b"")),
+            is_executable: index % 2 == 1,
+            ..Default::default()
+        }],
         ..Default::default()
     }
 }
@@ -209,7 +213,10 @@ async fn exercise() -> Result<()> {
     );
 
     let mut router = operator("quorum-router");
-    router.arg(&config).arg("0");
+    router
+        .env("FORGE_DIRECTORY_OUTPUTS", "1")
+        .arg(&config)
+        .arg("0");
     let mut router = root.start(router, START)?;
     let client = Client::connect(&router).await?;
     client.put(&[&protected, &orphan, &tree]).await?;
@@ -235,7 +242,8 @@ async fn exercise() -> Result<()> {
     );
     let enabled_revision = revision(&state(&config)?);
 
-    // Exercise all count-selected range plans with the same live catalog:
+    // Exercise the one- and sixteen-range plans on the same live catalog.
+    // The full-action trial exercises the 256-range plan. Here we use
     // one terminal row, a second-page boundary, then a 256-row hot bucket
     // separated from the protected final bucket by empty ranges.
     let owner_ports = std::array::from_fn(|index| catalog.owners[index].ready.address.port());
