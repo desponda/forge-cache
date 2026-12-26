@@ -32,6 +32,17 @@ impl Owners {
         self.0.is_empty()
     }
 
+    // A replacement outside the preferred set, or a hint for an owner
+    // that never joined, must not restart the base view's cooldowns.
+    pub(super) fn changed(&self, original: &[[u8; 32]], current: &[[u8; 32]]) -> bool {
+        debug_assert!(current.len() >= original.len());
+        !self.is_empty()
+            && original
+                .iter()
+                .zip(current)
+                .any(|(old, new)| old != new && self.0.contains(old) != self.0.contains(new))
+    }
+
     pub(super) fn rotation(&self, ids: &[[u8; 32]]) -> Arc<Rotation> {
         let (groups, tail) = ids.as_chunks::<3>();
         debug_assert!(tail.is_empty() && groups.len() <= MAX_GROUPS);
@@ -87,7 +98,12 @@ mod tests {
         let hints = Owners(vec![[2; 32], [5; 32]]);
         let mut ids = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
         let original = hints.rotation(&ids[..3]);
+        let base = ids;
+        assert!(!hints.changed(&base[..3], &ids));
+        ids[0] = [8; 32];
+        assert!(!hints.changed(&base[..3], &ids));
         ids[1] = [7; 32];
+        assert!(hints.changed(&base[..3], &ids));
         let replacement = hints.rotation(&ids);
         for turn in 0..6 {
             assert_eq!(original.order(0)[0], 1);
