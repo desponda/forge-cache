@@ -8,28 +8,36 @@ same stores are insufficient. For a new service, use the appropriate
 [local or team deployment](CHOOSE_A_CACHE.md).
 
 Use an installed standalone Bazel 7.6.1 and a trusted, quiescent
-workspace with a WORKSPACE file. Choose one cacheable target that
-already hits on the existing cache and builds with the default
-configuration, the system toolchain, and local dependencies. The runner
-ignores Bazel RC files, disables repository downloads and Bzlmod, and
-starts a separate batch invocation for each phase. Use an offline host
+workspace with a `WORKSPACE` or `WORKSPACE.bazel` file. Choose one
+cacheable target that already hits on the existing cache and builds with
+the default configuration, the system toolchain, and local dependencies.
+The runner ignores Bazel RC files, disables repository downloads and
+Bzlmod, and starts a separate batch invocation for each phase. Use an offline host
 for a self-contained rehearsal. Treat build and repository rules as
 trusted code.
 
 ## Qualify a canary and rehearse rollback
 
-Build the runner with the locked dependencies already cached.
+From the repository root on Linux, build the runner with Cargo, Rust 1.89
+or newer, a native C toolchain and the locked dependencies already cached.
+You can [rehearse with disposable stores](#run-the-plain-linux-guest-acceptance)
+before using a project cache.
 
 ```sh
-cargo build --offline --locked --jobs 1 \
-  --manifest-path native/service/Cargo.toml --example bazel-evidence
+host=$(rustc -vV | sed -n 's/^host: //p')
+test -n "$host" && cargo build --offline --locked --jobs 1 \
+  --manifest-path native/service/Cargo.toml --example bazel-evidence \
+  --target "$host" --target-dir "$PWD/native/service/target"
 ```
 
-Pass the standalone Bazel path, workspace root, previous URL, destination
-URL, target, and one or more paths relative to `bazel-bin`. For example:
+Pass the standalone Bazel binary, workspace root, two different
+`grpc://127.0.0.1:PORT` URLs with ports from 1 to 65535 and no leading
+zeros, an absolute target label, and paths relative to `bazel-bin`. Select
+distinct regular files and omit symlinks, `.` and `..`. Quote paths with
+spaces.
 
 ```sh
-native/service/target/debug/examples/bazel-evidence migrate \
+"native/service/target/$host/debug/examples/bazel-evidence" migrate \
   /absolute/path/to/bazel /absolute/path/to/workspace \
   grpc://127.0.0.1:19000 grpc://127.0.0.1:19092 \
   //app:bundle app/bundle.txt
@@ -48,21 +56,29 @@ Every phase must succeed with the same recorded action identities. The
 runner streams SHA-256 over each selected file, checks its exact size
 and recorded producer digest, and compares these receipts to the
 previous-cache build. The exit-zero JSON receipt contains outcome counts
-and the selected output digests in argument order. Logs and output bases
-are held in private temporary storage and removed after the run. Expect
-up to eight selected files, 128 MiB per file, 256 MiB of selected output
+and the selected output digests in argument order. Each invocation
+creates its own scratch directory in the system temporary directory.
+Set `TMPDIR` to an existing writable directory with room for Bazel's
+installation and four output trees.
+The runner removes its scratch tree before reporting success. Limits
+are eight selected files, 128 MiB per file, 256 MiB of selected output
 bytes per phase and at most 1,024 spawn records per execution log. The
 parser accepts up to 4 MiB per log. Bazel can write more between size
-checks. Budget temporary storage separately for logs, Bazel's installation
-and four output trees.
+checks. Budget temporary storage separately for logs and output trees.
+The version check, each build and each output-path lookup have deadlines
+of 10, 120 and 30 seconds respectively.
 
-A successful rehearsal lets you point only the canary's next builds at
-the new URL. Expand scope after each target or workload passes its own
-check. If the new endpoint fails or serves unexpected results, restore
-the prior URL for that canary. The runner sends no uploads to the
-previous endpoint and does not change client configuration. A failed
-seed can leave valid entries at the destination. Keep its state and
-rerun from fresh output bases after diagnosing the failure.
+The rollback phase verifies a fresh build against the previous URL.
+After a successful rehearsal, change only the canary's client settings
+to point at the new URL. If a later build fails or serves unexpected
+results, restore the prior URL for that canary. The runner leaves client
+settings alone and disables uploads to the previous endpoint. The
+previous service and its other clients may still change its stores.
+
+On a nonzero exit, read stderr and the last completed phase in the
+optional evidence file. The runner attempts scratch cleanup on failure.
+A failed seed can leave valid entries at the destination. Keep its state
+and rerun with a fresh evidence filename after diagnosing the failure.
 
 This exercises the selected target and files. It does not copy cache
 databases or metadata, populate untouched targets, copy new entries
@@ -95,24 +111,41 @@ not a power-loss guarantee for a newly created evidence file.
 
 ## Run the plain Linux guest acceptance
 
-Stage the matching normal Linux `forge-service` and `bazel-evidence`
-executables, a standalone Bazel 7.6.1, and the checked-in guest script.
-Use Bash, GNU command-line tools, util-linux `setsid`, procfs and a
-private writable evidence volume with at least 2 GiB free. The guest
-needs neither a compiler nor an external network connection.
+From a local clone on a trusted Linux host, use the build prerequisites
+above, standalone Linux Bazel 7.6.1, Bash, GNU command-line tools,
+util-linux `setsid`, procfs, and an existing writable scratch directory
+with at least 2 GiB free. Replace the two paths in the first line and run
+from the repository root.
 
 ```sh
+bash -e -s -- /absolute/path/to/bazel /absolute/path/to/writable/scratch <<'SH'
+target="$PWD/native/service/target"
+host=$(rustc -vV | sed -n 's/^host: //p')
+test -n "$host"
+scratch=$(realpath -e -- "$2")
+test -d "$scratch" && test -w "$scratch" || exit 1
+cargo build --offline --locked --jobs 1 \
+  --manifest-path native/service/Cargo.toml --bin forge-service \
+  --example bazel-evidence --target "$host" --target-dir "$target"
+umask 077
+evidence=$(mktemp -d -- "$scratch/forge-cache-canary.XXXXXXXX")
 bash native/service/examples/bazel-evidence/migration/run.sh \
-  /absolute/path/to/forge-service /absolute/path/to/bazel-evidence \
-  /absolute/path/to/bazel /absolute/path/to/private/evidence
+  "$target/$host/debug/forge-service" "$target/$host/debug/examples/bazel-evidence" \
+  "$1" "$evidence"
+SH
 ```
 
-Two independent owners bind different loopback ports. The fixture
-explicitly seeds the previous cache, then requires two recorded local
-actions at the destination seed and two remote hits in each read-only
-phase, including rollback. The output digests are checked against
-independently constructed bytes. An intentionally changed, undeclared
-input makes a separate seed produce different bytes. The script
+In a guest without a compiler, stage the matching normal Linux binaries
+and invoke the same script with their absolute paths, the absolute
+Bazel binary path, and an existing private evidence directory you own.
+
+The script creates a fresh workspace and two disposable stores under
+the evidence directory. It lets Linux select the loopback ports and
+uses the printed readiness addresses. It seeds the previous cache, then
+requires two recorded local actions at the destination seed and two
+remote hits in each read-only phase, including rollback. The script
+checks the output digests against independently constructed bytes. An intentionally
+changed, undeclared input makes a separate seed produce different bytes. The script
 requires a failed comparison after the successful build, no subsequent
 warm or rollback phase, and an independent read-only hit returning the
 changed bytes from the destination.
