@@ -159,7 +159,7 @@ Run this only after all acceptance phases above passed, on the disposable
 kit, with no build or publisher active. It removes one ActionCache row, so
 keep it last. The six-hit assertions above depend on their warm rows. It
 does not delete CAS receipts or owner payloads. The commands below use the
-same open Bash shell and `team_cache` function from [Provision once](TEAM_CACHE.md#provision-once).
+same open Bash shell and `team_cache` function from [Start from source](TEAM_CACHE.md#start-from-source).
 Read the JSON report directly to identify the action.
 
 ```bash

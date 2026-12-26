@@ -22,13 +22,32 @@ with the locked dependencies cached. The final drill requires absolute paths
 in `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to etcd and etcdctl 3.7.5.
 
 ```sh
+sh test/try-forge/smoke.sh
 bash deploy/team/test-kit.sh
+sh test/team-entry/smoke.sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool --test quorum_capacity --test quorum_burst
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --exact \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
+
+### Installed service and cold reboot
+
+The [entrypoint suite](../test/team-entry/README.md) exercises fresh
+enrollment, partial failure, repeated start, stale pool status and stop
+using local fixtures. Run it as a regular Linux user.
+
+In a separate ARM64 Linux guest, the [source installer](TEAM_CACHE.md#start-from-source)
+at `4a66bff0` built the locked service with native Rust and started the
+actual user units. The first three-owner phase of the [Bazel rehearsal](TEAM_ACCEPTANCE.md)
+produced six cold executions and six verified warm hits. Repeating
+`./team-cache start` kept the same pool invocation. After `./team-cache stop`
+the pool, both targets, three voters and all six owner units were inactive.
+A new kernel boot with the same ext4 home, a fresh build target and fresh
+Bazel output bases produced the same executable and bootstrap hashes and
+six verified cache hits. This run covered orderly shutdown and the initial
+three owners. The live growth trial below used a separate harness.
 
 ### Shared endpoint and storage recovery
 
@@ -64,8 +83,7 @@ also verified recovery on the original listener.
 This covers worker loss between builds. It does not establish uninterrupted
 RPCs, an edit overlapping the copy loop, a supervisor or host failure, or
 device-level performance. The three guest runs invoked the role commands
-directly. The separate systemd unit checks cover unit syntax and stop
-budgets. They do not exercise an installed user manager. Consult the
+directly. Keep those results separate from the installed service test. Consult the
 [production gates](PRODUCTION.md#evidence-required-before-release) before rollout.
 
 ## Shared metadata
