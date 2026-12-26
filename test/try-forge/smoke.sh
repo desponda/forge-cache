@@ -16,6 +16,7 @@ cd "$caller"
 
 export MOCK_CHECKOUT="$checkout" MOCK_DRIVER="$root/driver" TMPDIR="$root"
 export CARGO_NET_OFFLINE=true BAZELRC="$root/personal.bazelrc" FORGE_STORE="$root/personal-store"
+export MOCK_SYSROOT="$root/toolchain with spaces" RUSTUP_TOOLCHAIN=fixture
 export PATH="$tools:/usr/bin:/bin"
 unset BAZEL CARGO_TARGET_DIR
 cat >"$tools/uname" <<'MOCK'
@@ -25,9 +26,15 @@ MOCK
 cat >"$tools/rustc" <<'MOCK'
 #!/bin/sh
 set -eu
-[ "$#:$1" = '1:-vV' ]
 [ "$PWD" = "$MOCK_CHECKOUT" ]
-printf 'rustc 1.89.0\nhost: aarch64-unknown-linux-gnu\n'
+case "$#:${1-}:${2-}" in
+    1:-vV:) printf 'rustc 1.89.0\nhost: aarch64-unknown-linux-gnu\n' ;;
+    2:--print:sysroot)
+        [ "${MOCK_SYSROOT_EXIT:-0}" = 0 ] || exit "$MOCK_SYSROOT_EXIT"
+        printf '%s\n' "$MOCK_SYSROOT"
+        ;;
+    *) exit 1 ;;
+esac
 MOCK
 cat >"$tools/cargo" <<'MOCK'
 #!/bin/sh
@@ -47,8 +54,10 @@ MOCK
 cat >"$root/driver" <<'MOCK'
 #!/bin/sh
 set -eu
-[ -z "${HOME+x}${BAZELRC+x}${FORGE_STORE+x}${CARGO_NET_OFFLINE+x}" ]
+[ -z "${HOME+x}${BAZELRC+x}${FORGE_STORE+x}${CARGO_NET_OFFLINE+x}${RUSTUP_TOOLCHAIN+x}${MOCK_SYSROOT+x}" ]
+[ "$PATH" = /usr/bin:/bin ] && [ "$LC_ALL" = C ]
 [ -d "$TMPDIR" ]
+case $TMPDIR in /*) ;; *) exit 1 ;; esac
 printf '%s\n' "$@" >"$0.args"
 MOCK
 printf '\177ELF\000A-server.jar\000' >"$tools/bazel"
@@ -74,10 +83,14 @@ check_run() {
 
 MOCK_OS=Darwin "$launcher" --help >"$root/help"
 grep -Fq 'CARGO_NET_OFFLINE=true' "$root/help"
+grep -Fq -- '--rust-workspace' "$root/help"
 if "$launcher" extra >"$root/error" 2>&1; then exit 1; fi
+if "$launcher" --rust-workspace extra >"$root/error" 2>&1; then exit 1; fi
 [ ! -e "$checkout/cargo.args" ]
 
+export MOCK_SYSROOT_EXIT=11
 check_run "$checkout/native/service/target" "$tools/bazel"
+unset MOCK_SYSROOT_EXIT
 cp "$tools/bazel" "$caller/bazel with spaces"
 mkdir "$caller/relative scratch"
 export BAZEL='./bazel with spaces' CARGO_TARGET_DIR='relative output' TMPDIR='relative scratch'
@@ -105,4 +118,39 @@ grep -Fq 'TMPDIR must be an existing writable directory' "$root/error"
 if MOCK_OS=Darwin "$launcher" >"$root/error" 2>&1; then exit 1; fi
 grep -Fq 'requires Linux' "$root/error"
 [ ! -e "$checkout/cargo.args" ]
+
+workspace_runner=$checkout/test/team-workspace/run.sh
+workspace_refused() {
+    expected_error=$1
+    shift
+    if env "$@" "$launcher" --rust-workspace >"$root/error" 2>&1; then exit 1; fi
+    grep -Fq "$expected_error" "$root/error" || { cat "$root/error" >&2; exit 1; }
+    [ ! -e "$checkout/cargo.args" ]
+    [ ! -e "$release/examples/bazel-evidence.args" ]
+}
+workspace_refused 'test/team-workspace/run.sh must be executable'
+mkdir -p "${workspace_runner%/*}" "$MOCK_SYSROOT/bin"
+printf '#!/bin/sh\nexit 99\n' >"$workspace_runner"
+workspace_refused 'test/team-workspace/run.sh must be executable'
+chmod +x "$workspace_runner"
+workspace_refused 'cannot determine the Rust sysroot' MOCK_SYSROOT_EXIT=11
+workspace_refused 'Rust sysroot must be absolute' 'MOCK_SYSROOT=relative toolchain'
+workspace_refused 'Rust sysroot does not contain an executable bin/rustc'
+
+native_rustc="$root/native compiler with spaces"
+printf '#!/bin/sh\nexit 99\n' >"$native_rustc"
+ln -s "$native_rustc" "$MOCK_SYSROOT/bin/rustc"
+workspace_refused 'Rust sysroot does not contain an executable bin/rustc'
+chmod +x "$native_rustc"
+export BAZEL='./bazel with spaces' CARGO_TARGET_DIR='relative output' TMPDIR='relative scratch'
+release="$caller/relative output/aarch64-unknown-linux-gnu/release"
+rm "$release/examples/bazel-evidence.args"
+"$launcher" --rust-workspace
+printf '%s\n' workspace "$release/forge-service" "$caller/bazel with spaces" \
+    "$native_rustc" "$workspace_runner" >"$root/expected"
+cmp "$root/expected" "$release/examples/bazel-evidence.args"
+printf '%s\n' build --locked --release --bin forge-service --example bazel-evidence \
+    --jobs 1 --target aarch64-unknown-linux-gnu --manifest-path "$checkout/native/service/Cargo.toml" \
+    --target-dir "$caller/relative output" >"$root/expected"
+cmp "$root/expected" "$checkout/cargo.args"
 printf '%s\n' 'try-forge launcher checks passed'
