@@ -19,8 +19,8 @@ each phase. Look for six remote hits on the warm build and four remote hits
 with two local executions after the edit during an owner outage. It checks
 live replacement, expansion, strict reopen and verified RAM hits. A successful
 run ends with `Verified the build and all 24 assigned copies on one Linux host.`
-The Rust runner passed in an ARM64 Linux guest on ext4. It cleans up its
-scratch tree on ordinary exit. A forced stop can leave trial processes or
+The full command passed from a clean source archive in an ARM64 Linux guest
+on ext4. It cleans up its scratch tree on ordinary exit. A forced stop can leave trial processes or
 files behind. [Trial results](VERIFICATION.md#combined-bazel-recovery-trial) · [Production requirements](PRODUCTION.md)
 
 ## Cache a build from your project
