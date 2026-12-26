@@ -123,7 +123,7 @@ together. A policy mismatch calls for correcting the process configuration.
 ## Check owner and client availability
 
 Run [`quorum-health CONFIG`](QUORUM_HEALTH.md) with the enrolled policy
-to inspect owner identities in the active and prepared placements.
+to inspect pinned owner health in the active and prepared placements.
 `quorum-status` reports the catalog state and repair count. Use
 [quorum capacity](QUORUM_CAPACITY.md) to compare catalog quota headroom
 with each pinned standard owner's quotas and filesystem space. Preserve
@@ -141,6 +141,40 @@ opens a new TCP connection to the same address. An interrupted read must
 return a terminal error and restart from byte zero. The test relay runs
 only in the disposable fixture. The [pool recovery checks](VERIFICATION.md#shared-endpoint-and-storage-recovery)
 use the actual listener. Qualify host failover separately.
+
+## Prefer reads near a router
+
+A router can try a nearby healthy copy first. Supply owner identities
+from [the capacity report](QUORUM_CAPACITY.md), using the enrolled
+`expected_member` value in each selected `groups[].owners[]` entry.
+Use your own placement records to decide which owners are nearby.
+The service does not discover network distance or availability zones.
+
+Set `FORGE_NEAR_OWNER_IDS` to a comma-separated list of 1–24 distinct
+nonzero IDs. Each ID has 64 lowercase hex digits. For example, given
+a standard catalog and two selected identities in the current shell,
+start one router with the enrolled acknowledgement policy.
+
+```sh
+FORGE_MIRROR_ACKS="$ACKS" FORGE_NEAR_OWNER_IDS="$PIN1,$PIN2" \
+  "$FORGE" quorum-router "$CONFIG" "$PORT"
+```
+
+Give each router its own list. For a `quorum-pool`, the supervisor
+passes the list to both workers and to their replacements. The large
+profile keeps its [scratch directory](LARGE_TEAM.md#prefer-nearby-owner-reads).
+
+Healthy owners lead. Within a health tier, listed pins lead and equally
+preferred owners take turns. Other copies remain available for fallback.
+The hint affects read order only. Placement, identity checks, write
+acknowledgements and replication remain unchanged. Concentrating reads
+can saturate a single owner. Watch [per-peer attempts and selected
+items](#loopback-router-metrics) as you roll out the setting.
+
+A replacement at the same address has a new pin. Stale or unknown IDs
+have no effect. Update the list and restart that router to change the
+preference. Unset the variable and restart to restore ordinary rotation.
+Neither operation changes the bootstrap or the catalog.
 
 ## Publication and limits
 

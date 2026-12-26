@@ -9,6 +9,7 @@ mod client;
 mod config;
 pub(super) mod growth;
 mod large;
+mod nearby;
 mod operations;
 mod turnover;
 pub(crate) use turnover::run as quorum_turnover;
@@ -67,6 +68,7 @@ pub(super) struct Catalog {
     // Process-local verification policy. Never encoded in the catalog.
     local_verify: bool,
     allow_degraded_actions: bool,
+    nearby: nearby::Owners,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
 
@@ -108,6 +110,7 @@ impl Catalog {
             observer: None,
             local_verify: false,
             allow_degraded_actions: false,
+            nearby: Default::default(),
             installed: Default::default(),
         })
     }
@@ -187,6 +190,7 @@ struct Policy {
     two_copy: bool,
     serving: bool,
     local_verify: bool,
+    nearby: nearby::Owners,
 }
 
 fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
@@ -244,7 +248,9 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     {
         return Err("FORGE_LOCAL_VERIFY is unsupported for this quorum role".into());
     }
+    let nearby = nearby::Owners::parse(std::env::var_os("FORGE_NEAR_OWNER_IDS").as_deref())?;
     Ok(Policy {
+        nearby,
         two_copy,
         serving,
         local_verify,
@@ -339,6 +345,7 @@ async fn serve_config(
     // All epoch snapshots inherit this setting, including the successor
     // checked during a live change in placement.
     catalog.local_verify = policy.local_verify;
+    catalog.nearby = policy.nearby;
     let inventory = super::metrics_listener().await?;
     let ram = super::super::ram::Cache::from_env(inventory.is_some())?;
     if let Some(listener) = &inventory {
@@ -398,7 +405,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         ram: None,
         proofs: Arc::default(),
         waves: None,
-        rotation: Arc::new(rotation::Rotation::new(peers.len())),
+        rotation: catalog.nearby.rotation(&config.members.ids),
         metrics: catalog.observer.as_ref().map(|(_, bank)| bank.clone()),
         placement: Arc::new(Placement::initial(peers.len())?),
         shards: Arc::new(peers),

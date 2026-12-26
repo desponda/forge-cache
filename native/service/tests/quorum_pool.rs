@@ -18,6 +18,10 @@ mod deferred;
 mod degraded_roles;
 #[path = "quorum_pool/large_workers.rs"]
 mod large_workers;
+#[path = "quorum_pool/nearby.rs"]
+mod nearby;
+#[path = "quorum_pool/nearby_roles.rs"]
+mod nearby_roles;
 #[path = "quorum_pool/owner_verify.rs"]
 mod owner_verify;
 #[path = "quorum_pool/wire.rs"]

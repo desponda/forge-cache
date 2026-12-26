@@ -199,7 +199,23 @@ impl Views {
             }
         }
         let mut placement = base.placement.clone();
-        let mut rotation = base.rotation.clone();
+        // Hints belong to verified identities. A different volume at the
+        // same endpoint must not inherit the previous owner's preference.
+        let nearby = base.catalog().map(|catalog| &catalog.nearby);
+        let rotation_for = |groups: usize| match nearby {
+            Some(owners) => owners.rotation(&latest.ids[..3 * groups]),
+            None => Arc::new(rotation::Rotation::new(groups)),
+        };
+        let mut rotation = if routes.has_replacements()
+            && base.catalog().is_some_and(|catalog| {
+                catalog
+                    .nearby
+                    .changed(&catalog.base.members.ids, &latest.ids)
+            }) {
+            rotation_for(peers.len())
+        } else {
+            base.rotation.clone()
+        };
         let mut current = None;
         for index in 0..=latest.added.len() {
             if index == routes.current.added.len() {
@@ -223,7 +239,7 @@ impl Views {
                 });
             }
             peers.push(members.try_into().map_err(|_| invalid())?);
-            rotation = Arc::new(rotation::Rotation::new(peers.len()));
+            rotation = rotation_for(peers.len());
             placement = Arc::new(placement.append(weight).map_err(|_| invalid())?);
         }
         let next = routes.next.as_ref().map(|_| View {
@@ -435,14 +451,20 @@ mod tests {
                 .unwrap();
         };
         for previous in [None, Some(&active), Some(&replace)] {
-            let catalog = Arc::new(Catalog::new(&base).unwrap());
+            let mut catalog = Catalog::new(&base).unwrap();
+            // The replacement switches two non-preferred identities.
+            let id = "01".repeat(32);
+            catalog.nearby = super::super::nearby::Owners::parse(Some(id.as_ref())).unwrap();
+            let catalog = Arc::new(catalog);
             let router = base_router(catalog.clone()).unwrap();
+            router.rotation.cool_down(0, 2);
             if let Some(initial) = previous {
                 install(&catalog, initial);
             }
             install(&catalog, &replace);
             let (current, revision) = router.routed().unwrap();
             assert_eq!(revision, 2);
+            assert!(Arc::ptr_eq(&router.rotation, &current.rotation));
             assert!(current.tolerate_one);
             assert!(current.destination().is_none());
             assert_eq!(current.placement.buckets(), router.placement.buckets());

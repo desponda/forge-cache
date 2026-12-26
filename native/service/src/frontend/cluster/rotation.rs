@@ -12,6 +12,7 @@ pub(super) struct Rotation {
 
 #[derive(Default)]
 struct Group {
+    nearby: u8,
     turn: AtomicU64,
     unavailable_until: [AtomicU64; MEMBERS],
     cooldown_until: [AtomicU64; MEMBERS],
@@ -23,6 +24,14 @@ impl Rotation {
             started: Instant::now(),
             groups: (0..groups).map(|_| Group::default()).collect(),
         }
+    }
+
+    pub(super) fn with_nearby(masks: &[u8]) -> Self {
+        let mut rotation = Self::new(masks.len());
+        for (group, mask) in rotation.groups.iter_mut().zip(masks) {
+            group.nearby = *mask;
+        }
+        rotation
     }
 
     pub(super) fn order(&self, group: usize) -> [usize; MEMBERS] {
@@ -73,13 +82,30 @@ impl Group {
                 usize::from(self.unavailable_until[member].load(Relaxed) > now_ms)
             }
         });
+        let turn = self.turn.fetch_add(1, Relaxed);
+        if self.nearby != 0 && self.nearby != 0b111 {
+            // Only catalog reads can carry a locality hint. Rank health
+            // first. With three members, at most one tier can have a tie.
+            // Alternate that pair even when it consists of two fallbacks.
+            let rank = |member: usize| (priority[member], self.nearby & (1 << member) == 0);
+            let mut order = [0, 1, 2];
+            order.sort_unstable_by_key(|&member| (rank(member), member));
+            if turn % 2 != 0 {
+                for i in 0..2 {
+                    if rank(order[i]) == rank(order[i + 1]) {
+                        order.swap(i, i + 1);
+                        break;
+                    }
+                }
+            }
+            return order;
+        }
         let mut counts = [0; 3];
         for rank in priority {
             counts[rank] += 1;
         }
         let best = *priority.iter().min().unwrap();
         let preferred = counts[best];
-        let turn = self.turn.fetch_add(1, Relaxed);
         // With a single preferred member, still rotate the order of the fallbacks.
         let start = if preferred > 1 {
             (0..MEMBERS)
@@ -100,6 +126,9 @@ impl Group {
         order
     }
 }
+
+#[cfg(test)]
+mod nearby_tests;
 
 #[cfg(test)]
 mod tests {

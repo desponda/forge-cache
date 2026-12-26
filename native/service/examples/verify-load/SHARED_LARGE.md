@@ -124,3 +124,34 @@ low-resolution. Loopback totals include all guest-local traffic and are
 a secondary diagnostic. The
 serial, page-cache-warm workload provides no standalone production
 latency, pool, contention or disk performance result.
+
+## Measured on one Linux host
+
+At `7e561e97` four fresh ARM64 Linux guests ran the release driver
+sequentially on one host. Each used four vCPUs, about 4 GiB RAM,
+memory-backed scratch, etcd 3.7.5 and one 16,777,217-byte file. All
+four completed the same off/on/on/off order. Each arm passed the eight
+lookup and eight download checks. Each run verified three copies after
+strict reopen.
+
+| Run | Eight lookups plus eight downloads, off | On | On / off |
+| --- | ---: | ---: | ---: |
+| 1 | 841.89 ms | 676.29 ms | 0.803 |
+| 2 | 820.02 ms | 671.50 ms | 0.819 |
+| 3 | 826.75 ms | 674.02 ms | 0.815 |
+| 4 | 826.13 ms | 668.94 ms | 0.810 |
+
+Each column averages the two arms of the same kind in that run.
+The median of the four paired time ratios was 0.8125. In the lookup
+phase alone, per-arm medians averaged 38.3–38.8 ms off and 19.0–19.3 ms
+on. Eight lookups transferred about 134.34 MB from owners to the router
+with streaming and 608 bytes with local verification. The downloads
+transferred about 134.34 MB in both settings. These are relayed TCP
+payloads including RPC framing.
+
+Router plus owner CPU during eight lookups was 405–425 ms off and
+145–155 ms on at 100 ticks/s. Download elapsed time ratios ranged
+from 0.988 to 1.008. The download CPU ratio reached 1.044 in one run.
+The owner still checks the complete output on each lookup. No savings
+in physical disk traffic, production build time or fleet cost were
+measured here.

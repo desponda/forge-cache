@@ -1,4 +1,7 @@
 //! Shared-large ActionCache owner proofs with real voters and real payload reads.
+#[path = "nearby_large.rs"]
+mod nearby_large;
+
 use super::{
     CALL, CAPTURE, LivePool, Process, RPC, Result, SIZE, SPOOL, START, TestRoot, Value, api,
     blob_path, check_receipt, connect, fs, pool_command, process, read, reserve, service, timeout,
