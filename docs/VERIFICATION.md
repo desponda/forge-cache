@@ -633,6 +633,28 @@ The append run checks migration to newly assigned owners, listener
 continuity and six-owner cold restart. These are separate one-host tests.
 The large installation has no stopped-copy or restore workflow.
 
+On ARM64 Linux with a real systemd user manager and ext4, the repair
+and append drills passed in separate guests. After repair the matching
+action went from one local execution to one remote hit. The growth run
+moved all four receipts (134,218,522 logical bytes). After a full stop
+and restart, generation two reported four objects, one action and zero
+repairs. Each appended owner served the expected output in isolation.
+Build the auditor and service separately as above. Cargo can produce a
+different binary when building an example in the same invocation.
+Compare the installed executable with the final service target.
+
+For the [mount rehearsal](TEAM_CACHE.md#require-an-installed-data-mount),
+use a separate disposable volume and record the bootstrap checksum and
+the device and inode of all three payload and index pairs. After a clean
+stop, unmount the volume. Check that the launcher and direct owner and
+voter unit starts refuse service and leave the underlying directory
+empty. Remount the volume. Preserve the original marker while testing a
+different valid UUID, and require both units to refuse it. Restore the
+original marker before restarting. Check the original bootstrap,
+membership and all six file identities. This passed on a third guest.
+This check covers a missing or incorrect mount during startup. It does
+not simulate the machine losing power during a write.
+
 ### Successive worker failures at the readiness boundary
 
 In the same disposable environment with both voter binaries set, run

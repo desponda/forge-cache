@@ -96,7 +96,9 @@ case ${0##*/} in
 esac
 STUB
 chmod 755 "$fixture/bin/tool"
-for tool in rustc cargo systemd-analyze journalctl systemctl; do
+# The installer checks that cc and ar exist before building. The fake
+# cargo never invokes either, and the default tool case rejects any use.
+for tool in rustc cargo cc ar systemd-analyze journalctl systemctl; do
     ln -s tool "$fixture/bin/$tool"
 done
 cp "$fixture/bin/tool" "$bin/etcd"
