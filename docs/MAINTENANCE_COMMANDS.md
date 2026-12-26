@@ -17,6 +17,8 @@ service=native/service/target/release/forge-service
 "$service" quorum-router "$CONFIG" "$PORT"
 FORGE_MIRROR_ACKS=2 "$service" quorum-pool "$CONFIG" "$PORT"
 "$service" quorum-capacity "$CONFIG"
+FORGE_MIRROR_ACKS=2 "$service" quorum-replace "$CONFIG" "$GENERATION" "$PORT" "$OLD_PIN" "$NEW_PIN"
+FORGE_MIRROR_ACKS=2 "$service" quorum-rebuild "$CONFIG" "$REBUILD_GENERATION" "$PORT" "$NEW_PIN" "$WORKER_REVISION"
 "$service" quorum-inventory "$CONFIG" receipts 64 -
 "$service" quorum-inventory "$CONFIG" actions 16 -
 "$service" quorum-retire-action "$CONFIG" "$HASH" "$SIZE" "$ACTION_REVISION"
@@ -46,6 +48,12 @@ On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
 foreground with `FORGE_MIRROR_ACKS=2` and a nonzero port. A surviving router
 can accept new connections at that address while its sibling restarts.
+
+For [permanent loss of one shared-catalog owner volume](QUORUM_REPLACE.md),
+use `quorum-replace` with the active generation and a prepared new owner
+already serving the original port. Use `quorum-rebuild` to continue an
+interrupted rebuild at the installed generation. Run each command only
+at the corresponding stage of the procedure.
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
 
@@ -136,6 +144,9 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-pool", "usage": "quorum-pool CONFIG PORT", "prefix": ["quorum-pool"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/quorum_pool.rs", "text": "service(\"quorum-pool\")" }] },
     { "id": "quorum-status", "usage": "quorum-status CONFIG", "prefix": ["quorum-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-status \"$config\"" }] },
     { "id": "quorum-capacity", "usage": "quorum-capacity CONFIG", "prefix": ["quorum-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/catalog_presence/capacity_smoke.rs", "text": ".arg(\"quorum-capacity\")" }] },
+    { "id": "quorum-replace", "usage": "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "prefix": ["quorum-replace"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-replace\"" }] },
+    { "id": "quorum-rebuild", "usage": "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "prefix": ["quorum-rebuild"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-rebuild\"" }] },
+    { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },
     { "id": "quorum-prepare", "usage": "quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-prepare"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-prepare \"$config\" 1 1 \"$target_triple\"" }] },
@@ -171,8 +182,9 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 ```
 
 It checks active operator guides, including [live growth](LIVE_GROWTH.md),
-[local cluster startup and restart](LOCAL_CLUSTER.md), and
-[quorum pool startup](QUORUM_POOL.md). The inventory defines valid command
+[local cluster startup and restart](LOCAL_CLUSTER.md),
+[quorum pool startup](QUORUM_POOL.md), and
+[shared-catalog owner replacement](QUORUM_REPLACE.md). The inventory defines valid command
 forms, aliases, and modes. Historical verification transcripts and decision
 records are excluded. The checker includes offline fault cases for stale
 forms, missing or extra arguments, broken local paths, and accepted
