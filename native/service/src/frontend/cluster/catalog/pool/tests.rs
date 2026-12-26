@@ -22,7 +22,6 @@ fn only_supported_pool_settings_reach_workers() {
         ("FORGE_MIRROR_ACKS", "3"),
         ("FORGE_INVENTORY_PORT", "19001"),
         ("FORGE_FRONTEND_METRICS_PORT", "0"),
-        ("FORGE_LOCAL_VERIFY", "1"),
         ("FORGE_REQUIRE_EXISTING_STORE", "1"),
         ("FORGE_DIRECTORY_OUTPUTS", "1"),
     ] {
@@ -31,6 +30,26 @@ fn only_supported_pool_settings_reach_workers() {
     assert!(settings(&[]).is_err());
     for invalid in ["0", "65536", "-1", ""] {
         assert!(address(invalid).is_err());
+    }
+}
+
+#[test]
+fn pool_forwards_only_valid_local_verification_values() {
+    for value in ["0", "1"] {
+        let parsed =
+            settings(&[("FORGE_MIRROR_ACKS", "2"), ("FORGE_LOCAL_VERIFY", value)]).unwrap();
+        assert!(
+            parsed
+                .env
+                .iter()
+                .any(|(key, actual)| { key == "FORGE_LOCAL_VERIFY" && actual == value })
+        );
+    }
+    for value in ["2", "invalid", ""] {
+        assert!(
+            settings(&[("FORGE_MIRROR_ACKS", "2"), ("FORGE_LOCAL_VERIFY", value)]).is_err(),
+            "invalid local verification setting {value:?} reached workers"
+        );
     }
 }
 

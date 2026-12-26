@@ -52,6 +52,13 @@ Prepare and the insertion of the first outstanding ticket are mutually
 exclusive. The pending placement requires all three owners in each
 participating group until activation or abort.
 
+[Owner verification](QUORUM.md#verify-files-without-downloading-them) lets
+a shared router check a file dependency at its pinned owner. The owner
+verifies the file and returns its digest and size. The router still checks
+catalog visibility and placement. This changes where the bytes are read,
+leaving receipt, publication and repair obligations in place. The router
+still downloads Trees for traversal and source bytes for missing copies.
+
 A [lost team volume](decisions/0024-shared-owner-replacement.md) can be
 replaced in its original slot in an active two-copy catalog. The CONFIG
 transaction installs the new pin and increments the generation before

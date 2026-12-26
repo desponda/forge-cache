@@ -409,6 +409,12 @@ directly. Keep those results separate from the installed service test. Consult t
 
 ## Shared metadata
 
+For the opt-in owner check, [run the five paired trials](VERIFY_LOAD.md#shared-catalog)
+and inspect both summaries. Exercise the real voter tests there as well.
+They keep an owner offline during action checks and replace a pool worker.
+The serial trial measures loopback traffic. It leaves the impact of
+concurrent reads, repair and CPU saturation open.
+
 Run the [owner identity and placement checks](QUORUM_HEALTH.md) and the
 [two endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md).
 Check both the process result and the evidence for the interrupted and

@@ -172,8 +172,13 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         }
     }
     let local_verify = crate::local_verification()?;
-    if local_verify && role != Role::CopyWorker {
-        return Err("quorum routers do not support local verification".into());
+    // Only standard serving routers use the loopback owner check.
+    // Guest copy workers opt in separately for the growth experiment.
+    let serving = role == Role::Router;
+    #[cfg(feature = "guest-lab")]
+    let serving = serving && !crate::guest::router_active();
+    if local_verify && !serving && role != Role::CopyWorker {
+        return Err("FORGE_LOCAL_VERIFY is unsupported for this quorum role".into());
     }
     Ok(Policy {
         two_copy,
@@ -225,17 +230,19 @@ pub(crate) async fn init(
 }
 
 pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
-    let config = bootstrap(Path::new(file), &policy(Role::Router)?)?;
+    let policy = policy(Role::Router)?;
+    let config = bootstrap(Path::new(file), &policy)?;
     config.validate(port)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
     let shutdown = crate::shutdown::Shutdown::install()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    serve_config(config, shutdown, listener).await
+    serve_config(config, policy, shutdown, listener).await
 }
 
 async fn serve_config(
     config: Config,
+    policy: Policy,
     shutdown: crate::shutdown::Shutdown,
     listener: TcpListener,
 ) -> Result<(), Box<dyn Error>> {
@@ -243,6 +250,9 @@ async fn serve_config(
     config.validate(addr.port())?;
     let mut catalog = Catalog::new(&config)?;
     catalog.listener = addr.port();
+    // All epoch snapshots inherit this setting, including the successor
+    // checked during a live change in placement.
+    catalog.local_verify = policy.local_verify;
     let inventory = super::metrics_listener().await?;
     let ram = super::super::ram::Cache::from_env(inventory.is_some())?;
     if let Some(listener) = &inventory {

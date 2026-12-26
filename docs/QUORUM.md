@@ -245,6 +245,38 @@ replies excluded. A successful copy check restores the usual slot order.
 Every successful pass checks all three pinned members. The retry hints
 are bounded by the group limit and reset on router restart.
 
+### Verify files without downloading them
+
+By default the router reads and verifies output bytes when checking
+an action. For a trusted loopback deployment, a pinned owner can instead
+read and verify its own file and return the digest and size. A missing
+file, an invalid reply or a failed integrity check cannot establish a
+valid dependency. A normal CAS download still transfers verified data.
+The router still fetches a Tree to expand its dependencies. Copying a
+missing replica during repair still needs the source bytes.
+
+1. Plan for owner read and CPU load. Start every standard owner with
+   `FORGE_LOCAL_VERIFY=1`, including pending and replacement owners.
+   Preserve the original directory, port and member identity on restart.
+   Use `FORGE_REQUIRE_EXISTING_STORE=1` when reopening. Check readiness
+   and drain repair work between owner restarts.
+2. Restart each `quorum-router` or `quorum-pool` with the same flag and
+   the original acknowledgement policy. A pool passes it to both
+   workers and to their replacements. Account for the interruption
+   when restarting the supervisor. Keep growth workers configured
+   [separately](#verify-on-the-destination-owners).
+3. Publish and retrieve an action, then download and verify its actual
+   output. Check the [paired workload](VERIFY_LOAD.md#shared-catalog)
+   against your baseline. Measure the busiest owner and tail latency.
+4. To return to streamed checks, unset the flag on routers, supervisors
+   and any copy workers first. Confirm all consumers have switched back
+   before unsetting it on owners. A peer without verifier support can
+   cause action checks to fail. There is no fallback to unchecked hits.
+
+The catalog format, admission rules, repair obligations and RAM budget
+are unchanged. This option is off by default. Guest routers and the
+installed team helper do not enable it.
+
 ### Loopback router metrics
 
 Set `FORGE_INVENTORY_PORT=0` on a serving `quorum-router` to enable

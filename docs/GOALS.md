@@ -40,6 +40,9 @@ distinguishes an executable rollback on the original placement from
 recovery after an identity change. A [stopped copy](TEAM_RESTORE.md)
 preserves all voter and owner trees at one cut. The [hot read test](ROUTER_RAM.md#shared-listener-pool-acceptance)
 observed zero extra payload RPCs on the owners during two warm samples.
+[Checking files at the owners](VERIFY_LOAD.md#shared-catalog) reduced
+router traffic in a serial shared-cache trial. Check tail latency under
+concurrent load before considering a default change.
 Next combine pressure, live storage loss and a cold restore on separate
 disks. Sustained metadata growth remains a separate qualification gate.
 

@@ -12,6 +12,8 @@ mod catalog;
 mod child;
 #[path = "quorum_pool/deferred.rs"]
 mod deferred;
+#[path = "quorum_pool/owner_verify.rs"]
+mod owner_verify;
 #[path = "quorum_pool/wire.rs"]
 mod pool_wire;
 #[path = "../examples/forge-verify/process.rs"]

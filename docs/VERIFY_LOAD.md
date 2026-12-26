@@ -1,5 +1,7 @@
 # Owner-local action validation load
 
+For `quorum-router` and `quorum-pool`, see the [shared catalog](#shared-catalog) trial below.
+
 `verify-load-v1` compares streamed action dependency checks with `FORGE_LOCAL_VERIFY=1` using the same release service executable. Each trial creates three fresh standard owners and a fresh cluster authority on IPv4 loopback. Both modes use strict three-ack publication. The opt-in is applied to the owners and authority. The baseline leaves it unset. Use a service revision that implements the opt-in on both roles. The report records the binary SHA-256 and requested mode.
 
 ## Reproduce
@@ -46,3 +48,66 @@ On ARM64 Linux 7.3.9, four vCPUs, tmpfs, Rust 1.101.0, run the default command w
 | Lookup local | 24651 (24507–24755) | 53.46 (53.34–53.73) | 57.19 (55.17–60.75) | 0 (0–1) | 86 (84–88) |
 
 The traffic reduction did not remove payload reads. Owner CPU increased by about 56% in each phase. Zero ticks reflects sampling resolution. Worst observed publication latency rose from 176.42 to 206.12 ms. Keep the mode opt-in and test saturated owners with unrelated reads before changing defaults.
+
+## Shared catalog
+
+Use `verify-load-shared-v1` to decide whether to enable
+[verification at the owners](QUORUM.md#verify-files-without-downloading-them).
+Run on a dedicated Linux guest with only loopback, procfs and `getconf`.
+Set `TMPDIR` on disposable scratch with at least 768 MiB available.
+Use absolute paths to etcd and etcdctl 3.7.5 in `ETCD` and `ETCDCTL`.
+
+```sh
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example verify-load
+release=native/service/target/release
+"$release/examples/verify-load" "$release/forge-service" \
+  --shared "$ETCD" "$ETCDCTL" --isolated-loopback > verify-team.jsonl
+```
+
+Use `--quick` for a four-call smoke test. The full command alternates
+the order across five pairs. Each arm uses fresh owners, three voters,
+one router, strict three-copy publication and one serial client. A
+warm-up precedes 32 publications and 32 lookups of distinct actions that
+reuse the same two 8 MiB dependencies. Require each `shared_trial_verified`
+record, including six verified copies and refusal of a missing dependency.
+Inspect **both** `shared_summary` records. Process success alone does
+not require the screening thresholds to pass. For each phase the maximum
+paired loopback RX ratio must be at most 0.10 and the median paired p95
+ratio at most 1.10. Ratios divide owner verification by streamed checking.
+
+### ARM64 Linux results
+
+Five release pairs on one ARM64 Linux 7.3.9 guest. The measured service had SHA-256
+`d802e7a2c4e2cd28f4365d97a85c5983096209a591b66ae6bb24d12f3bee3190`
+before the revised rejection diagnostic and turnover integration. The
+values are medians across five arms per mode, except the worst p99.
+Latency is in milliseconds. With only 32 calls, p99 is the slowest call
+in each phase. RX counts all loopback bytes including voter traffic. CPU
+columns report ticks per phase at 100 Hz, summed by role before taking
+the median. Peak owner is the busiest single owner in each arm.
+
+| Phase | Check | RX bytes | p95 | p99 | Worst p99 | Router | Owners | Peak owner | Voters |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Publish | Streamed | 1,619,406,837 | 47.80 | 79.93 | 83.21 | 103 | 126 | 43 | 4 |
+| Publish | Owner | 334,849 | 35.64 | 69.27 | 71.49 | 2 | 103 | 35 | 3 |
+| Lookup | Streamed | 539,847,649 | 15.07 | 15.29 | 16.21 | 33 | 41 | 14 | 2 |
+| Lookup | Owner | 152,706 | 10.97 | 11.17 | 19.40 | 1 | 32 | 11 | 2 |
+
+Both phase screens passed. The paired median p95 ratio was 0.746 for
+publication and 0.729 for lookup. In the worst lookup pair it rose to
+1.228. Reducing loopback traffic can still coincide with a slower tail.
+Each owner still reads and verifies data. The trial does not measure
+sustained concurrent load, storage contention, an overloaded pool or
+networked machines. Keep the option disabled by default.
+
+The separate two-ack process tests exercise a standalone router, both
+pool workers and a replacement worker during owner loss. They check
+verified reads, refusal when a dependency is invalid, and actual copying
+during repair. Set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to the
+same absolute binary paths, then run
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --test-threads=1 owner_verify::
+```

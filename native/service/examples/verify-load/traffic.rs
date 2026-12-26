@@ -158,14 +158,34 @@ pub struct Phase {
 }
 
 pub async fn measure(client: &mut Client, actions: &[Action], op: Op) -> Phase {
+    measure_actions(client, actions, op, false).await
+}
+
+pub async fn measure_until_error(client: &mut Client, actions: &[Action], op: Op) -> Phase {
+    measure_actions(client, actions, op, true).await
+}
+
+async fn measure_actions(
+    client: &mut Client,
+    actions: &[Action],
+    op: Op,
+    stop_on_error: bool,
+) -> Phase {
     let start = Instant::now();
     let mut latencies = Vec::with_capacity(actions.len());
     let mut errors = BTreeMap::new();
+    let mut attempts = 0;
     for action in actions {
+        attempts += 1;
         let begin = Instant::now();
         match op.check(client, action).await {
             Ok(()) => latencies.push(begin.elapsed().as_nanos() as u64),
-            Err(error) => *errors.entry(format!("{:?}", error.code())).or_insert(0) += 1,
+            Err(error) => {
+                *errors.entry(format!("{:?}", error.code())).or_insert(0) += 1;
+                if stop_on_error {
+                    break;
+                }
+            }
         }
     }
     let elapsed = start.elapsed();
@@ -177,11 +197,72 @@ pub async fn measure(client: &mut Client, actions: &[Action], op: Op) -> Phase {
             .copied()
     };
     let report = json!({
-        "attempts": actions.len(), "verified": latencies.len(), "errors_by_code": errors,
+        "attempts": attempts, "verified": latencies.len(), "errors_by_code": errors,
         "elapsed_ns": elapsed.as_nanos() as u64, "verified_per_second": latencies.len() as f64 / elapsed.as_secs_f64(),
         "p50_ns": rank(50), "p95_ns": rank(95), "p99_ns": rank(99),
     });
     Phase { report, complete }
+}
+
+/// Shared catalogs require real CAS publication through the router before
+/// action dependency checks. Never seed only the owner disks in that mode.
+pub async fn publish_dependencies(address: SocketAddrV4, blobs: &[Blob; 2]) -> Result<()> {
+    use crate::wire::google::bytestream::{
+        ReadRequest, WriteRequest, byte_stream_client::ByteStreamClient,
+    };
+    const FRAME: usize = 64 << 10;
+    const SEED_TIMEOUT: Duration = Duration::from_secs(8);
+
+    let endpoint = Endpoint::from_shared(format!("http://{address}"))?.connect_timeout(TIMEOUT);
+    let channel = timeout(TIMEOUT, endpoint.connect()).await??;
+    let mut client = ByteStreamClient::new(channel).max_decoding_message_size((1 << 20) + 16);
+    for (slot, blob) in blobs.iter().enumerate() {
+        timeout(SEED_TIMEOUT, async {
+            let resource = format!("blobs/{}/{}", blob.digest.hash, blob.digest.size_bytes);
+            let mut upload = format!("uploads/00000000-0000-4000-8000-{slot:012x}/{resource}");
+            let bytes = blob.bytes.clone();
+            let frames = (0..bytes.len()).step_by(FRAME).map(move |offset| {
+                let end = (offset + FRAME).min(bytes.len());
+                WriteRequest {
+                    resource_name: std::mem::take(&mut upload),
+                    write_offset: offset as i64,
+                    finish_write: end == bytes.len(),
+                    data: bytes[offset..end].to_vec(),
+                }
+            });
+            let committed = client
+                .write(request(tokio_stream::iter(frames)))
+                .await?
+                .into_inner()
+                .committed_size;
+            if committed != blob.digest.size_bytes {
+                return Err("dependency acknowledged the wrong length".into());
+            }
+            let mut reply = client
+                .read(request(ReadRequest {
+                    resource_name: resource,
+                    read_offset: 0,
+                    read_limit: 0,
+                }))
+                .await?
+                .into_inner();
+            let mut offset = 0;
+            while let Some(frame) = reply.message().await? {
+                let end = offset + frame.data.len();
+                if frame.data.is_empty() || blob.bytes.get(offset..end) != Some(frame.data.as_ref())
+                {
+                    return Err("routed dependency readback differs from fixture".into());
+                }
+                offset = end;
+            }
+            if offset != blob.bytes.len() {
+                return Err("truncated dependency readback".into());
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .await??;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
