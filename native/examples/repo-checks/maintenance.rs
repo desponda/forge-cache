@@ -14,6 +14,7 @@ const GUIDES: &[&str] = &[
     "docs/CAPACITY.md",
     "docs/QUORUM_CAPACITY.md",
     "docs/QUORUM_POOL.md",
+    "docs/QUORUM_REPLACE.md",
     "docs/QUORUM_INVENTORY.md",
     "docs/QUORUM_ACTION_RETIRE.md",
     "docs/OPERATIONS.md",
@@ -50,6 +51,8 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-pool",
     "quorum-status",
     "quorum-capacity",
+    "quorum-replace",
+    "quorum-rebuild",
     "quorum-inventory",
     "quorum-retire-action",
     "quorum-prepare",
@@ -621,6 +624,60 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
     }
 
     #[test]
+    fn quorum_replacement_checks_both_operator_forms() {
+        let (data, _) = inventory(
+            include_str!("../../../docs/MAINTENANCE_COMMANDS.md"),
+            "maintenance-cli-inventory",
+            "missing machine-readable CLI inventory",
+        )
+        .unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .canonicalize()
+            .unwrap();
+        let guide = "docs/QUORUM_REPLACE.md";
+        assert!(GUIDES.contains(&guide));
+        let mut scan = Scan {
+            root: &root,
+            forms,
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(include_str!("../../../docs/QUORUM_REPLACE.md"), guide);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(
+            scan.documented,
+            [
+                "prepare-member",
+                "quorum-capacity",
+                "quorum-rebuild",
+                "quorum-replace",
+                "quorum-status",
+            ]
+            .into(),
+        );
+
+        scan.shell(
+            "forge-service quorum-replace CONFIG 1 PORT NEW_PIN\n\
+             quorum-replace CONFIG 1 PORT OLD_PIN NEW_PIN EXTRA\n\
+             quorum-rebuild CONFIG 2 PORT NEW_PIN\n\
+             forge-service quorum-rebuild CONFIG 2 PORT OLD_PIN NEW_PIN 0",
+            guide,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "docs/QUORUM_REPLACE.md: missing arguments for quorum-replace: got 5, need 6",
+                "docs/QUORUM_REPLACE.md: extra arguments for quorum-replace: got 7, max 6",
+                "docs/QUORUM_REPLACE.md: missing arguments for quorum-rebuild: got 5, need 6",
+                "docs/QUORUM_REPLACE.md: extra arguments for quorum-rebuild: got 7, max 6",
+            ],
+        );
+    }
+
+    #[test]
     fn distinguishes_build_targets_and_replay_inputs_from_commands() {
         let mut scan = Scan {
             root: Path::new(env!("CARGO_MANIFEST_DIR")),
@@ -731,7 +788,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             errors: Vec::new(),
         };
         scan.guide(
-            "Read with `scrub ACTION_DIR 1 0 128 start`. Mention `scrub` and `maintenance preview`.\n\n```sh\nscrub ACTION_DIR 1 0 128 start\nquorum-resume CONFIG 1 2 19104,19105,19106 42\nquorum-pool CONFIG PORT\n```",
+            "Read with `scrub ACTION_DIR 1 0 128 start`. Mention `scrub` and `maintenance preview`.\n\n```sh\nscrub ACTION_DIR 1 0 128 start\nquorum-resume CONFIG 1 2 19104,19105,19106 42\nquorum-pool CONFIG PORT\nquorum-replace CONFIG 1 PORT OLD_PIN NEW_PIN\nquorum-rebuild CONFIG 2 PORT NEW_PIN 0\n```",
             "guide.md",
         );
         assert_eq!(
@@ -740,6 +797,8 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "guide.md: unknown forge-service command scrub",
                 "guide.md: unknown forge-service command quorum-resume",
                 "guide.md: unknown forge-service command quorum-pool",
+                "guide.md: unknown forge-service command quorum-replace",
+                "guide.md: unknown forge-service command quorum-rebuild",
                 "guide.md: unknown forge-service command scrub",
             ]
         );
