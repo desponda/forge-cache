@@ -112,7 +112,11 @@ pub(super) fn run_large(path: &str) -> Result<()> {
     finish(path, &metadata, store, id)
 }
 
-fn publish_large_pair(directory: &File, stage: &File, before_index: impl FnOnce()) -> io::Result<()> {
+fn publish_large_pair(
+    directory: &File,
+    stage: &File,
+    before_index: impl FnOnce(),
+) -> io::Result<()> {
     // Publish the shared segment first. Either store opener refuses a
     // partial pair, and neither rename can overwrite a competing writer.
     renameat_with(stage, PAYLOAD, directory, PAYLOAD, RenameFlags::NOREPLACE)?;
@@ -263,7 +267,9 @@ mod tests {
         let store = Store::open_large(&recovered.0, 1 << 20, 16, 64, true).unwrap();
         assert_eq!(store.member_id().unwrap(), Some(member));
         assert_eq!(
-            fs::read(retained.0.join(LARGE_INDEX_FILE)).unwrap().as_slice(),
+            fs::read(retained.0.join(LARGE_INDEX_FILE))
+                .unwrap()
+                .as_slice(),
             competitor_bytes
         );
     }

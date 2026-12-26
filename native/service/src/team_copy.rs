@@ -1134,8 +1134,11 @@ mod tests {
             let owners = if expanded { 6 } else { 3 };
             for slot in 1..=owners {
                 let owner = root.join(format!("owner-{slot}"));
-                fs::rename(owner.join("index.v1.redb"), owner.join("index.large.v1.redb"))
-                    .unwrap();
+                fs::rename(
+                    owner.join("index.v1.redb"),
+                    owner.join("index.large.v1.redb"),
+                )
+                .unwrap();
             }
             let owner = root.join(format!("owner-{owners}"));
             let payload = owner.join("payload.v1.seg");
@@ -1153,7 +1156,7 @@ mod tests {
                     verify(&root, [0; 32]),
                     restore(&root, [0; 32], &restored),
                 ] {
-                    let error = result.err().expect("large layout must be refused");
+                    let error = result.expect_err("large layout must be refused");
                     assert!(error.to_string().contains(diagnostic), "{error}");
                 }
                 assert!(!archive.try_exists().unwrap());
