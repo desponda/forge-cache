@@ -7,7 +7,7 @@ export PATH=/usr/bin:/bin
 
 die() { printf 'forge-team-cache: %s\n' "$*" >&2; exit 1; }
 
-[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|prepare-replacement SLOT|volume-check|check|summary|pool|voter SLOT|owner SLOT'
+[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|prepare-replacement SLOT|volume-check [SLOT]|check|summary|pool|voter SLOT|owner SLOT'
 root=$1 bin=$2 action=$3
 shift 3
 [[ $root == /* && $root != / && $bin == /* ]] || die 'ROOT and BIN_DIR must be absolute paths'
@@ -22,7 +22,12 @@ case $action in
         [[ $# == 1 && $1 == [1-6] ]] || die "$action requires SLOT 1 through 6"
         slot=$1
         ;;
-    bootstrap|enroll|prepare-extra|volume-check|check|summary|pool)
+    volume-check)
+        [[ $# == 0 || ( $# == 1 && $1 == [1-6] ) ]] ||
+            die 'volume-check accepts an optional owner SLOT 1 through 6'
+        slot=${1-}
+        ;;
+    bootstrap|enroll|prepare-extra|check|summary|pool)
         [[ $# == 0 ]] || die "$action takes no extra arguments"
         ;;
     *) die "unknown command $action" ;;
@@ -41,19 +46,23 @@ marker() {
 }
 
 volume_refusal() {
+    local -a recheck=("$0" "$root" "$bin" volume-check)
     printf 'forge-team-cache: %s\n' "$1" >&2
-    case $action in
-        owner|prepare-replacement)
+    case $action:$slot in
+        owner:*|prepare-replacement:*|volume-check:[1-6])
             printf 'Owner %s (%s) expects %q.\n' "$slot" "forge-team-owner@$slot.service" "$root/owner-$slot" >&2 ;;
-        voter)
+        voter:*)
             printf 'Voter %s (%s) expects %q.\n' "$slot" "forge-team-voter@$slot.service" "$root/voter-$slot" >&2 ;;
-        pool)
+        pool:*)
             printf 'Router pool (forge-team-pool.service) expects %q.\n' "$root/quorum.conf" >&2 ;;
         *)
             printf 'Team state for %s is %q.\n' "$action" "$root" >&2 ;;
     esac
     printf 'Inspect the expected mount with findmnt --mountpoint %q --submounts -o TARGET,SOURCE,FSTYPE,OPTIONS\n' "${root%/*}" >&2
-    printf 'Restore the original volume and matching markers. Recheck with %q %q %q volume-check\n' "$0" "$root" "$bin" >&2
+    if [[ $action == volume-check && -n $slot ]]; then recheck+=("$slot"); fi
+    printf 'Restore the original volume and matching markers. Recheck with' >&2
+    printf ' %q' "${recheck[@]}" >&2
+    printf '\n' >&2
     exit 1
 }
 
@@ -97,16 +106,22 @@ volume_guard() {
     marker /proc/self/fd/7/.forge-team-data-volume "$id" &&
         [[ $(stat -c %a -- /proc/self/fd/7/.forge-team-data-volume) == 600 ]] ||
         volume_refusal 'required data-volume marker is missing or different'
-    case $action in
-        # Pool scratch already pins its directory by inode and needs a
-        # canonical path without procfs symlinks.
-        pool|volume-check) ;;
-        *) root=/proc/self/fd/7/$leaf ;;
-    esac
+    if [[ $action == volume-check && -n $slot ]]; then
+        # Bash command substitution can discard NULs. Compare the exact
+        # marker bytes before attesting to the installed owner layout.
+        printf '%s\n' "$id" | cmp -s -- "$policy" - &&
+            cmp -s -- "$policy" /proc/self/fd/7/.forge-team-data-volume ||
+            volume_refusal 'required data-volume markers must match exactly'
+    fi
+    # Pool scratch already pins its directory by inode and needs a canonical
+    # path. The installer uses the slotless check before the state root exists.
+    if [[ $action != pool && ( $action != volume-check || -n $slot ) ]]; then
+        root=/proc/self/fd/7/$leaf
+    fi
 }
 
 volume_guard
-if [[ $action == volume-check ]]; then exit 0; fi
+if [[ $action == volume-check && -z $slot ]]; then exit 0; fi
 
 forge=$bin/forge-service
 etcd=$bin/etcd
@@ -191,6 +206,57 @@ check_extra_owner() {
     private_dir "$extra_claim"
     marker "$extra_ready" "$extra_mark" ||
         die 'additional owner triple is incomplete; preserve its original volumes'
+}
+
+check_owner_slot() {
+    if ((slot > 3)); then check_extra_owner; fi
+    dir=$root/owner-$slot
+    private_dir "$dir"
+    local reuse_gaps=$root/owner-$slot.reuse-gaps
+    owner_reuse_gaps=0
+    if [[ $profile == large ]]; then
+        [[ ! -e $reuse_gaps && ! -L $reuse_gaps ]] || die 'gap reuse is unsupported on large team owners'
+        private_file "$dir/payload.v1.seg" &&
+            private_file "$dir/index.large.v1.redb" && [[ -s $dir/index.large.v1.redb ]] &&
+            [[ ! -e $dir/index.v1.redb && ! -L $dir/index.v1.redb ]] ||
+            die "missing or mixed dedicated large owner pair in $dir; preserve the volume"
+    elif [[ -e $reuse_gaps || -L $reuse_gaps ]]; then
+        private_file "$reuse_gaps" && [[ $(stat -c %a -- "$reuse_gaps") == 600 ]] &&
+            printf '%s\n' forge-team-reuse-gaps-v1 | cmp -s -- "$reuse_gaps" - ||
+            die "invalid gap reuse marker $reuse_gaps"
+        owner_reuse_gaps=1
+    fi
+}
+
+check_owner_volume() {
+    # Local layout only. The catalog and the native store validate pins
+    # and data when the services reopen.
+    local dir owner_reuse_gaps size
+    local index=index.v1.redb magic=forge-catalog-config-2a complete=$standard_mark
+    check_config
+    check_owner_slot
+    if [[ $profile == large ]]; then
+        index=index.large.v1.redb
+        magic=forge-catalog-config-2L
+        complete=$large_mark
+    else
+        private_file "$dir/payload.v1.seg" && private_file "$dir/$index" && [[ -s $dir/$index ]] &&
+            [[ ! -e $dir/index.large.v1.redb && ! -L $dir/index.large.v1.redb ]] ||
+            die "missing or mixed standard owner pair in $dir; preserve the volume"
+    fi
+    printf '%s\n' "$complete" | cmp -s -- /proc/self/fd/8 - ||
+        die 'bootstrap completion marker differs from the installed profile'
+    if ((slot > 3)); then
+        printf '%s\n' "$extra_mark" | cmp -s -- "$extra_ready" - ||
+            die 'additional owner triple completion marker is invalid'
+    fi
+    size=$(stat -c %s -- "$config") || die 'could not size quorum.conf'
+    # The smallest bootstrap holds three voters and one owner triple.
+    [[ $size =~ ^[0-9]{3,4}$ && $size -ge 205 && $size -le 4096 ]] &&
+        printf '%s\0' "$magic" | cmp -s -n 24 -- - "$config" ||
+        die 'quorum.conf header differs from the installed two-ack profile'
+    [[ -r $dir/payload.v1.seg && -r $dir/$index ]] || die "cannot read the owner store files in $dir"
+    printf 'Local owner volume checks passed for slot %s (port %s, %s profile).\n' "$slot" "$((19100 + slot))" "$profile"
 }
 
 check_voter() {
@@ -329,6 +395,7 @@ if [[ $action != bootstrap ]]; then lock_ready; fi
 
 case $action in
     bootstrap) bootstrap ;;
+    volume-check) check_owner_volume ;;
     voter)
         executable "$etcd"
         check_voter "$slot"
@@ -336,25 +403,14 @@ case $action in
         ;;
     owner)
         executable "$forge"
-        if ((slot > 3)); then check_extra_owner; fi
-        dir=$root/owner-$slot
-        private_dir "$dir"
-        reuse_gaps=$root/owner-$slot.reuse-gaps
+        check_owner_slot
         if [[ $profile == large ]]; then
-            [[ ! -e $reuse_gaps && ! -L $reuse_gaps ]] || die 'gap reuse is unsupported on large team owners'
-            private_file "$dir/payload.v1.seg" &&
-                private_file "$dir/index.large.v1.redb" && [[ -s $dir/index.large.v1.redb ]] &&
-                [[ ! -e $dir/index.v1.redb && ! -L $dir/index.v1.redb ]] ||
-                die "missing or mixed dedicated large owner pair in $dir; preserve the volume"
             exec "${clean[@]}" TOKIO_WORKER_THREADS=2 FORGE_REQUIRE_EXISTING_STORE=1 \
                 FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 \
                 FORGE_MAX_BYTES=1073741824 FORGE_MAX_OBJECTS=65536 FORGE_MAX_PARTS=262144 \
                 "$forge" "$dir" "$((19100 + slot))"
         fi
-        if [[ -e $reuse_gaps || -L $reuse_gaps ]]; then
-            private_file "$reuse_gaps" && [[ $(stat -c %a -- "$reuse_gaps") == 600 ]] &&
-                printf '%s\n' forge-team-reuse-gaps-v1 | cmp -s -- "$reuse_gaps" - ||
-                die "invalid gap reuse marker $reuse_gaps"
+        if ((owner_reuse_gaps)); then
             clean+=(FORGE_REUSE_GAPS=1)
         fi
         exec "${clean[@]}" FORGE_REQUIRE_EXISTING_STORE=1 \

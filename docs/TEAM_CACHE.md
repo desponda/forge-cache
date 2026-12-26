@@ -133,6 +133,8 @@ Use a **persistent** data volume here. Removing that volume would also
 remove the metadata needed to rebuild. For a replaceable payload disk,
 use independently hosted voters and owners as described in the
 [volume qualification plan](decisions/0030-replaceable-data-volumes.md).
+The kit does not support a separate ephemeral owner mount. For separately
+managed owners, see the [ephemeral owner-storage guide](EPHEMERAL_STORAGE.md).
 The mount check below guards the kit's state directory. It cannot protect
 an entire cache from losing the machine.
 
