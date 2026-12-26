@@ -24,6 +24,7 @@ pub(super) struct Snapshot {
     pub(super) usage: Usage,
     pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
     pub(super) revision: i64,
+    pub(super) cut: i64,
     rows: Vec<Option<Entry>>,
 }
 
@@ -49,7 +50,7 @@ impl Catalog {
         // router or a placement change transfers the full route record.
         let mut cached = self.installed()?;
         let mut reload = false;
-        let (epoch, row, rows) = loop {
+        let (epoch, row, rows, cut) = loop {
             let mut ops = Vec::with_capacity(keys.len() + 2);
             ops.extend(keys.iter().map(|key| Op::get(key)));
             let guard = if let Some(epoch) = &cached {
@@ -65,9 +66,9 @@ impl Catalog {
                 }
             };
             ops.push(Op::get(USAGE_KEY));
-            let reply = self
+            let (cut, reply) = self
                 .client
-                .transact(Txn {
+                .transact_with_revision(Txn {
                     conditions: vec![guard],
                     ops,
                 })
@@ -87,7 +88,7 @@ impl Catalog {
                 Some(epoch) => epoch,
                 None => self.install(rows.pop().flatten().ok_or_else(invalid)?, usage.created)?,
             };
-            break (epoch, usage, rows);
+            break (epoch, usage, rows, cut);
         };
         let usage = Usage::decode(&row.value)?;
         if epoch.origin != row.created
@@ -108,6 +109,7 @@ impl Catalog {
             usage,
             epoch,
             revision: row.revision,
+            cut,
             rows,
         })
     }

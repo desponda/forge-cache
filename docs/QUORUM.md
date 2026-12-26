@@ -102,6 +102,11 @@ with each pinned standard owner's quotas and filesystem space. Preserve
 its JSON on a degraded exit. These probes leave client and payload
 verification to the recovery drills.
 
+Use [quorum inventory](QUORUM_INVENTORY.md) to page published receipts
+and action closure summaries at a fenced historical revision. Restart a
+scan after compaction or a placement change. Reclamation still requires
+an independent replica and dependency audit.
+
 The [endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md)
 test one stable client address across a router replacement. The client
 opens a new TCP connection to the same address. An interrupted read must

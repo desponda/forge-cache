@@ -21,6 +21,11 @@ during that outage. Next qualify the installed service under load, reclaim
 space with active clients, and test upgrades and rollback. Shared filesystem
 limits and sustained etcd growth remain separate qualification work.
 
+[Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for
+receipt and action audits. Use it to reconcile metadata before designing
+reclamation. Independent owner verification and a safe deletion policy
+remain open.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory
