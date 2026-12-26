@@ -84,11 +84,22 @@ Copy the row strings verbatim. For mark, take `GENERATION` from
 
 The limit caps output, while the scan checks all receipts, repair
 tickets and action dependencies at one cut. It retains a table of up to
-65,536 receipts and reads actions one row at a time, with a five-minute
-selection deadline. The report is advisory. Later writes can change
+65,536 receipts. It reads actions in pages of at most eight rows with
+one page in flight. Selection has a five-minute deadline. The report
+is advisory. Later writes can change
 eligibility even at the same CONFIG revision. Mark checks current
 receipts and tickets, and retire proves absence of action references
 under the durable mark.
+
+Selection and retirement make separate passes. Both visit the full key
+range at a pinned revision, even for a catalog reported as empty. The
+sealed action count only chooses the number of disjoint ranges. Below
+256 actions there is one range, through 4,096 there are 16, and above
+that there are 256. Each pass still reads every action value and
+reconciles the row and byte totals. An operator page may use up to
+8 MiB plus 32 KiB of wire data. Budget extra memory for decoded rows,
+the current action and the receipt table. The public inventory cursor
+and ordinary request limits are unchanged.
 
 ## Mark, then retire or cancel
 
@@ -129,7 +140,7 @@ To withdraw the marked batch, run `retire`.
 ```
 
 Retirement scans sealed action dependency closures at one catalog cut,
-one action row at a time, with a five-minute scan timeout. It checks
+with a five-minute scan timeout. It checks
 the action count and charged bytes, and any reference to a marked
 digest and size refuses the whole batch. The enduring mark fences
 new references during the scan. The final transaction compares CONFIG,

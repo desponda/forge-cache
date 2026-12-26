@@ -43,17 +43,18 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
 }
 
 fn turnover(config: &Path, operation: &str, revision: i64) -> Command {
-    operator("quorum-turnover")
+    let mut command = operator("quorum-turnover");
+    command
         .arg(operation)
         .arg(config)
-        .args(["1", &revision.to_string()])
+        .args(["1", &revision.to_string()]);
+    command
 }
 
 fn state(config: &Path) -> Result<Value> {
-    Ok(serde_json::from_slice(&run(&mut operator(
-        "quorum-status",
-    )
-    .arg(config))?)?)
+    Ok(serde_json::from_slice(&run(
+        operator("quorum-status").arg(config)
+    )?)?)
 }
 
 fn revision(state: &Value) -> i64 {
@@ -64,7 +65,7 @@ fn revision(state: &Value) -> i64 {
 }
 
 fn receipt_created(config: &Path, blob: &Blob) -> Result<i64> {
-    let data = run(&mut operator("quorum-inventory")
+    let data = run(operator("quorum-inventory")
         .arg(config)
         .args(["receipts", "8", "-"]))?;
     let page: Value = serde_json::from_slice(&data)?;
@@ -87,8 +88,7 @@ fn action_fixture() -> (Vec<api::Digest>, api::Digest) {
         let digest = rpc::digest(&seed.to_be_bytes());
         if digest.hash.starts_with("42") && bucket.len() < HOT_BUCKET_FIXTURE {
             bucket.push(digest);
-        }
-        if late.is_none() && digest.hash.starts_with("ff") {
+        } else if late.is_none() && digest.hash.starts_with("ff") {
             late = Some(digest);
         }
         if bucket.len() == HOT_BUCKET_FIXTURE && late.is_some() {
@@ -156,7 +156,7 @@ fn candidates(
     orphan: &Blob,
     ports: [u16; 3],
 ) -> Result<i64> {
-    let data = run(&mut operator("quorum-turnover")
+    let data = run(operator("quorum-turnover")
         .arg("candidates")
         .arg(config)
         .arg("16"))?;
@@ -254,7 +254,7 @@ async fn exercise() -> Result<()> {
     // A committed mark with no retirement is an abandoned operator step.
     // It must remain fenced until explicit cancellation.
     let current = revision(&state(&config)?);
-    let marked = run(&mut turnover(&config, "mark", current).args([
+    let marked = run(turnover(&config, "mark", current).args([
         &orphan.digest.hash,
         &orphan.digest.size_bytes.to_string(),
         &orphan_created.to_string(),
@@ -262,7 +262,7 @@ async fn exercise() -> Result<()> {
     assert_eq!(marked, b"marked=1\n");
     let marked_revision = revision(&state(&config)?);
     let blocked = refusal(
-        &mut operator("quorum-turnover")
+        operator("quorum-turnover")
             .arg("candidates")
             .arg(&config)
             .arg("16"),
@@ -287,7 +287,7 @@ async fn exercise() -> Result<()> {
 
     // The last bucket contains the only reference to `protected`. Retirement
     // must read it after all empty ranges and refuse without clearing the mark.
-    let marked = run(&mut turnover(&config, "mark", cancelled_revision).args([
+    let marked = run(turnover(&config, "mark", cancelled_revision).args([
         &protected.digest.hash,
         &protected.digest.size_bytes.to_string(),
         &protected_created.to_string(),

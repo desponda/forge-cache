@@ -107,11 +107,16 @@ The first command checks that retirement blocks stale reads on the same
 warm router, including through batch and range requests. It also checks
 that marking and preparing growth exclude one another, then exercises a
 live append and writes to the new cohort. Both passed on Linux with real
-voters. The last two commands fill the catalogs separately.
+voters. The second command checks a sparse catalog with
+a final protected action and a dense prefix spanning several pages.
+The last two commands fill the catalogs separately.
 
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --test-threads=1 turnover_growth:: turnover_ram::
+FORGE_TEST_TURNOVER_WINDOWS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_windows::sparse_skewed_action_pages_preserve_the_late_dependency
 FORGE_TEST_TURNOVER_CAPACITY=1 cargo test --locked --offline \
   --manifest-path native/service/Cargo.toml --test quorum_pool -- \
   --ignored --exact turnover_capacity::receipt_turnover_releases_capacity_to_second_router --nocapture
@@ -120,7 +125,8 @@ FORGE_TEST_TURNOVER_ACTIONS=1 cargo test --locked --offline \
   --ignored --exact turnover_actions::full_action_catalog_retires_one_orphan --nocapture
 ```
 
-Two separate ARM64 Linux guest runs used a debug service, three real
+The original one-row walker at `422f444e` ran in two separate ARM64
+Linux guests. Each run used a debug service, three real
 voters, three owner processes, two independent routers and memory-backed
 scratch on one host.
 
