@@ -21,6 +21,11 @@ affected objects on the returned volume after every repair. The
 runs slowed down. Repeat against independent disks with a growing
 catalog and real build traffic before sizing a deployment.
 
+[Nearby reads](VERIFICATION.md#nearby-owner-reads) exercised standard
+and large shared catalogs with a preferred pin, its loss and fallback.
+Test independent zones under skew and count transferred bytes alongside
+tail latency before recommending an operator policy.
+
 The [small dependency trial](VERIFICATION.md#small-action-dependency-verification)
 verified 22 distinct files with three owner calls per action hit. The
 control used 22 calls. On one Linux guest the medians fell from

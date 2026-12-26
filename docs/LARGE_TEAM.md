@@ -132,6 +132,22 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-health "$
 env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-capacity "$CONFIG"
 ```
 
+## Prefer nearby owner reads
+
+Use the [shared read preference](QUORUM.md#prefer-reads-near-a-router)
+with the current owner's `expected_member` from `quorum-capacity`. Keep
+the normal two-acknowledgement policy and a dedicated scratch directory
+for each router.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_NEAR_OWNER_IDS="$NEAR_IDS" FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" \
+  "$FORGE" quorum-router "$CONFIG" 19000
+```
+
+A large download still verifies one complete copy. If an attempt fails,
+the router cannot splice in bytes from another replica.
+
 ## Verify action dependencies without changing data transfers
 
 `FORGE_LOCAL_VERIFY` is an optional, per-process setting for this shared

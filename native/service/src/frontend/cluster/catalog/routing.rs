@@ -199,7 +199,18 @@ impl Views {
             }
         }
         let mut placement = base.placement.clone();
-        let mut rotation = base.rotation.clone();
+        // Hints belong to verified identities. A different volume at the
+        // same endpoint must not inherit the previous owner's preference.
+        let nearby = base.catalog().map(|catalog| &catalog.nearby);
+        let rotation_for = |groups: usize| match nearby {
+            Some(owners) => owners.rotation(&latest.ids[..3 * groups]),
+            None => Arc::new(rotation::Rotation::new(groups)),
+        };
+        let mut rotation = if routes.has_replacements() && nearby.is_some_and(|n| !n.is_empty()) {
+            rotation_for(peers.len())
+        } else {
+            base.rotation.clone()
+        };
         let mut current = None;
         for index in 0..=latest.added.len() {
             if index == routes.current.added.len() {
@@ -223,7 +234,7 @@ impl Views {
                 });
             }
             peers.push(members.try_into().map_err(|_| invalid())?);
-            rotation = Arc::new(rotation::Rotation::new(peers.len()));
+            rotation = rotation_for(peers.len());
             placement = Arc::new(placement.append(weight).map_err(|_| invalid())?);
         }
         let next = routes.next.as_ref().map(|_| View {
