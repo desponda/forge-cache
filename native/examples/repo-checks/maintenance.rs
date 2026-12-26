@@ -15,6 +15,7 @@ const GUIDES: &[&str] = &[
     "docs/QUORUM_CAPACITY.md",
     "docs/QUORUM_POOL.md",
     "docs/QUORUM_REPLACE.md",
+    "docs/QUORUM_RECLAIM.md",
     "docs/QUORUM_INVENTORY.md",
     "docs/QUORUM_ACTION_RETIRE.md",
     "docs/OPERATIONS.md",
@@ -54,6 +55,7 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-summary",
     "quorum-replace",
     "quorum-rebuild",
+    "quorum-reclaim",
     "quorum-inventory",
     "quorum-retire-action",
     "quorum-prepare",
@@ -719,6 +721,41 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "docs/QUORUM_REPLACE.md: missing arguments for quorum-rebuild: got 5, need 6",
                 "docs/QUORUM_REPLACE.md: extra arguments for quorum-rebuild: got 7, max 6",
             ],
+        );
+    }
+
+    #[test]
+    fn quorum_reclaim_examples_require_a_source_pin_cursor_and_directory() {
+        let (data, _) = inventory(
+            include_str!("../../../docs/MAINTENANCE_COMMANDS.md"),
+            "maintenance-cli-inventory",
+            "missing machine-readable CLI inventory",
+        )
+        .unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let guide = "docs/QUORUM_RECLAIM.md";
+        assert!(GUIDES.contains(&guide));
+        let mut scan = Scan {
+            root,
+            forms: list(&data, "forms").unwrap(),
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(include_str!("../../../docs/QUORUM_RECLAIM.md"), guide);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(scan.documented.contains("quorum-reclaim"));
+        scan.shell(
+            "forge-service quorum-reclaim preview CONFIG 2 PORT PIN 8 2 -\n\
+             quorum-reclaim apply CONFIG 2 PORT PIN 8 2 - OWNER_DIR EXTRA",
+            guide,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "docs/QUORUM_RECLAIM.md: missing arguments for quorum-reclaim: got 9, need 10",
+                "docs/QUORUM_RECLAIM.md: extra arguments for quorum-reclaim: got 11, max 10",
+            ]
         );
     }
 

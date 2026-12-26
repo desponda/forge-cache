@@ -60,6 +60,7 @@ const ITEMS: usize = 4096;
 struct Cache {
     staging: Option<bytestream::Budget>,
     standard_store: bool,
+    cas_only: bool,
     chunk_mapping: bool,
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
@@ -81,6 +82,7 @@ impl Cache {
             staging: None,
             chunk_mapping: false,
             standard_store: matches!(&store, Backend::Standard(_)),
+            cas_only: false,
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
@@ -345,6 +347,14 @@ impl Capabilities for Cache {
     ) -> Result<Response<api::ServerCapabilities>, Status> {
         scope(&request.get_ref().instance_name, 0, 0)?;
         let mut reply = capabilities();
+        if self.cas_only
+            && let Some(updates) = reply
+                .cache_capabilities
+                .as_mut()
+                .and_then(|cas| cas.action_cache_update_capabilities.as_mut())
+        {
+            updates.update_enabled = false;
+        }
         if self.chunk_mapping {
             reply.high_api_version = Some(SemVer {
                 major: 2,
@@ -847,6 +857,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await;
         }
+        [_, cmd, tail @ ..] if cmd == "quorum-reclaim" => {
+            return frontend::cluster::quorum_reclaim(tail).await;
+        }
         [_, cmd, file, generation, port, old, new] if cmd == "quorum-replace" => {
             return frontend::cluster::quorum_replace(
                 file,
@@ -1033,7 +1046,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        return Err(format!("usage: forge-service DIR PORT | explain BEFORE.json AFTER.json | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-pool CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN | quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION | quorum-status CONFIG | quorum-health CONFIG | quorum-capacity CONFIG | quorum-summary CONFIG | quorum-inventory CONFIG KIND LIMIT CURSOR | quorum-retire-action CONFIG HASH SIZE REVISION | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prepare-member DIR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
+        return Err(format!("usage: forge-service DIR PORT | explain BEFORE.json AFTER.json | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-pool CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN | quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION | quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR | quorum-status CONFIG | quorum-health CONFIG | quorum-capacity CONFIG | quorum-summary CONFIG | quorum-inventory CONFIG KIND LIMIT CURSOR | quorum-retire-action CONFIG HASH SIZE REVISION | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prepare-member DIR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
     };
     serve_owner(dir, port, false, None).await
 }
@@ -1068,6 +1081,14 @@ async fn serve_owner(
         0 => false,
         1 if policy.is_none() => true,
         _ => return Err("prefill requires a standard owner and a value of 0 or 1".into()),
+    };
+    let reuse_gaps = match std::env::var_os("FORGE_REUSE_GAPS").as_deref() {
+        None => false,
+        Some(value) if value == "0" => false,
+        Some(value) if value == "1" && require_existing && prefill && !guest_owner && replacement.is_none()
+            && !track && !actions::directory_outputs_enabled() => true,
+        Some(value) if value == "1" => return Err("FORGE_REUSE_GAPS requires a dedicated existing standard owner with FORGE_PREFILL_SOURCE=1".into()),
+        _ => return Err("FORGE_REUSE_GAPS must be 0 or 1".into()),
     };
     let bind = std::net::Ipv4Addr::LOCALHOST;
     #[cfg(feature = "guest-lab")]
@@ -1163,7 +1184,9 @@ async fn serve_owner(
             Backend::retaining(store, policy, fenced.clone())?
         }
     } else {
-        if track {
+        if reuse_gaps {
+            startup.measure(Phase::OwnershipAudit, || store.enable_gap_reuse())?;
+        } else if track {
             startup.measure(Phase::OwnershipAudit, || {
                 store.enable_ownership_with_actions(actions::stored_dependencies)
             })?;
@@ -1187,6 +1210,7 @@ async fn serve_owner(
     // advertising it to any standard or large replica placement.
     let replica = replica.filter(|_| !chunk_mapping);
     cache.chunk_mapping = chunk_mapping;
+    cache.cas_only = reuse_gaps;
     let admission = incoming::AdmissionLayer::new(replica.clone());
     let admission = if staging.is_some() {
         admission.for_large_owner()

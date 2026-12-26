@@ -9,6 +9,8 @@ mod client;
 mod config;
 pub(super) mod growth;
 mod operations;
+mod reclaim;
+pub(crate) use reclaim::reclaim as quorum_reclaim;
 #[cfg(target_os = "linux")]
 pub(super) mod pool;
 mod record;
@@ -146,6 +148,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
         "FORGE_PREFILL_SOURCE",
+        "FORGE_REUSE_GAPS",
         "FORGE_MIN_FREE_BYTES",
         "FORGE_EDGE_REPAIR",
         "FORGE_REQUIRE_EXISTING_STORE",

@@ -1,6 +1,6 @@
 # Native maintenance command contract
 
-These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. Stop the router and every owner for offline maintenance, offline growth, replacement or reclaim. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen an independently managed authority. On Linux, see the [foreground launcher guide](LOCAL_CLUSTER.md) for strict startup, restarting the same cluster and live growth with external owners. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
+These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. For local offline maintenance, growth, replacement or reclaim, stop the router and every owner. For shared `quorum-reclaim`, stop only the source and keep the routers, voters and all other owners online. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen an independently managed authority. On Linux, see the [foreground launcher guide](LOCAL_CLUSTER.md) for strict startup, restarting the same cluster and live growth with external owners. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
 
 ## Command examples
 
@@ -20,6 +20,7 @@ FORGE_MIRROR_ACKS=2 "$service" quorum-pool "$CONFIG" "$PORT"
 "$service" quorum-summary "$CONFIG"
 FORGE_MIRROR_ACKS=2 "$service" quorum-replace "$CONFIG" "$GENERATION" "$PORT" "$OLD_PIN" "$NEW_PIN"
 FORGE_MIRROR_ACKS=2 "$service" quorum-rebuild "$CONFIG" "$REBUILD_GENERATION" "$PORT" "$NEW_PIN" "$WORKER_REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-reclaim preview "$CONFIG" "$GENERATION" "$SOURCE_PORT" "$SOURCE_PIN" 8 2 - "$OWNER_DIR"
 "$service" quorum-inventory "$CONFIG" receipts 64 -
 "$service" quorum-inventory "$CONFIG" actions 16 -
 "$service" quorum-retire-action "$CONFIG" "$HASH" "$SIZE" "$ACTION_REVISION"
@@ -55,6 +56,10 @@ use `quorum-replace` with the active generation and a prepared new owner
 already serving the original port. Use `quorum-rebuild` to continue an
 interrupted rebuild at the installed generation. Run each command only
 at the corresponding stage of the procedure.
+
+For [historical copies in an expanded team cache](QUORUM_RECLAIM.md),
+use `quorum-reclaim` on one stopped owner. Preview the batch before
+applying it and check health and repair debt after rejoining.
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
 
@@ -148,6 +153,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-summary", "usage": "quorum-summary CONFIG", "prefix": ["quorum-summary"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-summary\"" }] },
     { "id": "quorum-replace", "usage": "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "prefix": ["quorum-replace"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-replace\"" }] },
     { "id": "quorum-rebuild", "usage": "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "prefix": ["quorum-rebuild"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-rebuild\"" }] },
+    { "id": "quorum-reclaim", "usage": "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "prefix": ["quorum-reclaim"], "minArgs": 10, "maxArgs": 10, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-reclaim\"" }] },
     { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },

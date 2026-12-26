@@ -222,7 +222,11 @@ fn group_report(
     })
 }
 
-async fn probe(endpoint: Endpoint, identity: [u8; 32], deadline: Instant) -> &'static str {
+pub(super) async fn probe(
+    endpoint: Endpoint,
+    identity: [u8; 32],
+    deadline: Instant,
+) -> &'static str {
     let channel = match timeout_at(deadline, endpoint.connect()).await {
         Ok(Ok(channel)) => channel,
         Ok(Err(_)) => return "transport_error",

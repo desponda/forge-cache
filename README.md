@@ -58,7 +58,8 @@ forge-service explain BEFORE.json AFTER.json
   stops at 65,536 blob receipts, 16,384 actions or 64 MiB of action data.
   [List receipts and results](docs/QUORUM_INVENTORY.md) and
   [retire a specific action](docs/QUORUM_ACTION_RETIRE.md) to regain
-  action quota. Referenced blobs still occupy their original disk space.
+  action quota. After growth, [reclaim old copies](docs/QUORUM_RECLAIM.md)
+  one owner at a time. A full receipt table still prevents new blobs.
 - **Cache hot reads.** A [router RAM budget](docs/ROUTER_RAM.md) covers
   every shard, including new ones. The team kit sets 32 MiB per worker
   with second-hit admission. Verified bytes can outlive a storage outage

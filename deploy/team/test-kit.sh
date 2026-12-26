@@ -171,4 +171,5 @@ mv "$tmp/kept-payload" "$root/owner-5/payload.v1.seg"
 mv "$root/bootstrap.complete" "$tmp/kept-marker"
 ln -s "$tmp/kept-marker" "$root/bootstrap.complete"
 refuses 'missing valid bootstrap completion marker' owner 2
+bash "$(dirname -- "$kit")/test-owner-reuse-gaps.sh"
 printf 'team kit offline checks passed\n'

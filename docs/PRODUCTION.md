@@ -230,6 +230,15 @@ to separate wall time, remote reuse and disk writes by phase.
 
 A preflight sample cannot reserve physical blocks. Verify [explicit owner refusal](CLUSTER_PRESSURE.md), index growth and the [repair queue](REPAIR_STATUS.md) on the intended volumes. Keep the router action directory provisioned independently. A sampled growth estimate omits later inserts and cannot authorize removal.
 
+For [team space recovery](QUORUM_RECLAIM.md), record the maximum time a
+source stays offline, the cost of verifying all assigned copies and the
+source audit, foreground failures, repair lag and the time until the
+next write fits. Test shared chunks and interior holes as well as a free
+suffix. Require a strict reopen, exact bytes and unchanged receipts.
+Measure segment length, reusable extents and allocated filesystem blocks
+separately. Verify that fragmented space or a full catalog leads to
+bounded refusal and never silent eviction.
+
 ## Maintenance acceptance
 
 Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original reclamation cursor after a report failure. Measure lock occupancy, [index allocation through close and reopen](ALLOCATION_LOAD.md) and [volume headroom](SIZING.md) on representative storage. Short tmpfs runs cannot establish persistent volume cost or durability. Schedule independent scrub passes to detect payload damage that a membership probe cannot see.

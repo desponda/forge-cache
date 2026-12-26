@@ -1,5 +1,56 @@
 # Verification and benchmark protocol
 
+## Recover space after team growth
+
+Use disposable Linux volumes. Run the [owner procedure](QUORUM_RECLAIM.md).
+For the voter test set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL`
+to absolute paths to the 3.7.5 binaries.
+
+```sh
+bash deploy/team/test-owner-reuse-gaps.sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test owner_gap_reuse
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --test-threads=1 reclaim
+```
+
+The shell check runs the kit against a fake owner. It exercises all six
+slots, malformed markers, environment isolation and the default limits.
+The Rust owner suite starts real services. Check a full segment with and
+without reuse, mixed grouped admissions, exact bytes after a process
+kill, incompatible modes, damaged payloads, unpublished tails and
+refused local action publication. The voter tests require that reclaim
+preserve routed reads and the catalog, reject a stale source or missing
+current evidence and release the exclusive owner before a blocked report
+finishes. Exercise a retry from the input cursor after interruption.
+
+For an installed rehearsal, write two distinct action closures before
+the append, one staying and one moving. Reclaim the moved objects
+from two original owners separately. With each source still stopped
+publish another action with three new blobs on its original group.
+Require two direct copies per blob, three repair tickets, all tickets
+drained after rejoin and exact readback after cold boot.
+
+On one ARM64 Linux guest with systemd and ext4, `58b7fec9` finished
+with 12 receipts and four actions. Each source removed 139,543 logical
+bytes. The first segment shrank by 139,543 bytes and the second by
+zero. Foreground writes followed apply while each source was down.
+This does not measure simultaneous writes inside apply.
+
+To distinguish reusable space from trimming, cap the second owner at
+its observed segment length. Insert a routed object that shares a
+live prefix and needs a new 8 KiB chunk. First require repair debt
+with ordinary append. Restart the same pinned owner with reuse enabled.
+Verify debt drains, every previously live byte remains intact, the
+expected interior extent changes and the segment length stays fixed.
+Repeat the exact checks after a cold boot.
+
+On a clone of that guest, an owner at `a2021441` used a test-only service
+override for the cap and opt-in. The 62,605-byte object shared 54,413
+bytes. Only the interval from 176,128 through 184,319 changed in the
+607,968-byte segment. The test used one physical host and one specific
+gap. A fragmented workload can still refuse writes.
+
 ## Recover a lost team volume
 
 Follow the [two-copy procedure](QUORUM_REPLACE.md) in a disposable

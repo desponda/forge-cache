@@ -200,6 +200,13 @@ case $action in
         fi
         dir=$root/owner-$slot
         private_dir "$dir"
+        reuse_gaps=$root/owner-$slot.reuse-gaps
+        if [[ -e $reuse_gaps || -L $reuse_gaps ]]; then
+            private_file "$reuse_gaps" && [[ $(stat -c %a -- "$reuse_gaps") == 600 ]] &&
+                printf '%s\n' forge-team-reuse-gaps-v1 | cmp -s -- "$reuse_gaps" - ||
+                die "invalid gap reuse marker $reuse_gaps"
+            clean+=(FORGE_REUSE_GAPS=1)
+        fi
         exec "${clean[@]}" FORGE_REQUIRE_EXISTING_STORE=1 \
             FORGE_PREFILL_SOURCE=1 FORGE_MAX_BYTES=1073741824 \
             FORGE_MAX_OBJECTS=65536 FORGE_MAX_PARTS=262144 \

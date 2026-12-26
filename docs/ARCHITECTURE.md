@@ -45,6 +45,14 @@ a receipt cut. Completing the scan preserves outstanding tickets. The
 route retains up to 32 changes across the catalog. The first change
 requires all route readers to support v2, even after recovery.
 
+[Historical copies](decisions/0025-team-space-recovery.md) on an older
+group have no publication authority after growth. Reclaim requires an
+exclusive source, active placement, exact catalog evidence and direct
+verification of every current copy. Deleting a local manifest releases
+only its last references. Trimming removes a free suffix. A dedicated
+owner can also reuse an audited interior gap at its append limit. Both
+operations preserve the standard format and the shared receipt table.
+
 A [moving upload](decisions/0022-catalog-foreground-abort.md) in a
 two-copy catalog may abandon a prepare on a
 confirmed socket refusal or reset at the pending destination. The
