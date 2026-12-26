@@ -44,7 +44,12 @@ const ACTIONS: [&str; ITEMS] = [
 
 type Timings = [[u64; STAMPS.len()]; ITEMS];
 
-pub(crate) fn check(rows: &[&str]) -> Result<u64> {
+#[cfg(test)]
+fn check(rows: &[&str]) -> Result<u64> {
+    check_ports(rows, [19000, 19001])
+}
+
+pub(crate) fn check_ports(rows: &[&str], ports: [u16; 2]) -> Result<u64> {
     require(rows.len() == 33, "expected exactly 33 outage receipt rows")?;
     require(
         rows.iter().all(|row| row.len() <= 1024)
@@ -56,7 +61,7 @@ pub(crate) fn check(rows: &[&str]) -> Result<u64> {
     let mut last = 0;
     for (at, line) in rows[..32].iter().enumerate() {
         last = parse(line)
-            .and_then(|row| event(&row, &mut progress, &mut times))
+            .and_then(|row| event(&row, &mut progress, &mut times, ports))
             .and_then(|stamp| {
                 require(stamp >= last, "event timestamp goes backwards")?;
                 Ok(stamp)
@@ -64,7 +69,7 @@ pub(crate) fn check(rows: &[&str]) -> Result<u64> {
             .map_err(|err| format!("outage receipt row {}: {err}", at + 1))?;
     }
     require(progress == [16, 16], "incomplete outage lanes")?;
-    summary(&parse(rows[32])?, &times, last)
+    summary(&parse(rows[32])?, &times, last, ports)
 }
 
 fn parse(line: &str) -> Result<Value> {
@@ -86,7 +91,7 @@ fn number(row: &Value, key: &str) -> Result<u64> {
         .ok_or_else(|| format!("invalid integer {key}"))
 }
 
-fn item(index: usize, step: usize) -> Value {
+fn item(index: usize, step: usize, ports: [u16; 2]) -> Value {
     let lane = index % 2;
     json!({
         "schema": SCHEMA,
@@ -94,15 +99,20 @@ fn item(index: usize, step: usize) -> Value {
         "event": EVENTS[step],
         "id": FIRST + index as u64,
         "expected_group": usize::from(index < 6),
-        "write_port": 19000 + lane,
-        "read_port": 19001 - lane,
+        "write_port": ports[lane],
+        "read_port": ports[1 - lane],
         "size_bytes": 131072,
         "sha256": BLOBS[index],
         "action_sha256": ACTIONS[index],
     })
 }
 
-fn event(row: &Value, progress: &mut [usize; 2], times: &mut Timings) -> Result<u64> {
+fn event(
+    row: &Value,
+    progress: &mut [usize; 2],
+    times: &mut Timings,
+    ports: [u16; 2],
+) -> Result<u64> {
     let index = number(row, "id")?
         .checked_sub(FIRST)
         .filter(|&index| index < ITEMS as u64)
@@ -113,7 +123,7 @@ fn event(row: &Value, progress: &mut [usize; 2], times: &mut Timings) -> Result<
         index == 2 * (progress[lane] / EVENTS.len()) + lane,
         "ID out of order in its outage lane",
     )?;
-    let mut expected = item(index, step);
+    let mut expected = item(index, step, ports);
     let previous = if step == 0 { 0 } else { WIDTHS[step - 1] };
     let width = WIDTHS[step];
     for (at, key) in STAMPS[..width].iter().enumerate() {
@@ -134,7 +144,7 @@ fn event(row: &Value, progress: &mut [usize; 2], times: &mut Timings) -> Result<
     Ok(times[index][width - 1])
 }
 
-fn summary(row: &Value, times: &Timings, last: u64) -> Result<u64> {
+fn summary(row: &Value, times: &Timings, last: u64, ports: [u16; 2]) -> Result<u64> {
     let elapsed = number(row, "elapsed_us")?;
     require(
         elapsed >= last,
@@ -150,7 +160,7 @@ fn summary(row: &Value, times: &Timings, last: u64) -> Result<u64> {
         "passed": true,
         "first": FIRST,
         "count": ITEMS,
-        "ports": [19000, 19001],
+        "ports": ports,
         "weights": [1, 1],
         "group_counts": [2, 6],
         "cas_acknowledged": ITEMS,
@@ -215,7 +225,7 @@ mod tests {
             .into_iter()
             .chain(rest)
             .map(|(index, step)| {
-                let mut row = item(index, step);
+                let mut row = item(index, step, [19000, 19001]);
                 for (key, stamp) in STAMPS[..WIDTHS[step]].iter().zip(times[index]) {
                     row[*key] = json!(stamp);
                 }
@@ -239,6 +249,25 @@ mod tests {
         let mut row = parse(&rows[at]).unwrap();
         row[field] = value;
         rows[at] = row.to_string();
+    }
+
+    #[test]
+    fn pooled_lanes_require_the_same_port_on_every_receipt() {
+        let legacy = fixture();
+        let pooled = legacy
+            .iter()
+            .map(|row| row.replace("19001", "19000"))
+            .collect::<Vec<_>>();
+        let read = |rows: &[String], ports| {
+            check_ports(&rows.iter().map(String::as_str).collect::<Vec<_>>(), ports)
+        };
+        assert!(read(&legacy, [19000, 19001]).is_ok());
+        assert!(read(&pooled, [19000; 2]).is_ok());
+        assert!(read(&legacy, [19000; 2]).is_err());
+        assert!(read(&pooled, [19000, 19001]).is_err());
+        let mut mixed = pooled.clone();
+        mixed[0] = legacy[0].clone();
+        assert!(read(&mixed, [19000; 2]).is_err());
     }
 
     #[test]

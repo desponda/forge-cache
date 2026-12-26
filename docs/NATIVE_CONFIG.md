@@ -162,6 +162,10 @@ an external deadline for blocked filesystems or stalled report consumers.
 the pinned standard owners' independent capacity on the same placement.
 Use the enrolled acknowledgement policy and enable
 `FORGE_PREFILL_SOURCE=1` on the owner processes.
+[`quorum-summary CONFIG`](QUORUM_CAPACITY.md#read-the-summary) displays the
+same observation as human-readable text. An incomplete sample prints the
+available observations and exits 1. A complete sample can report zero
+headroom and exits 0. Use `quorum-capacity` for JSON.
 For a permanently lost volume, use the affected owner's `expected_member`
 from the capacity report, including a report with a failed probe for that
 owner.
@@ -490,7 +494,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-inventory", "quorum-retire-action", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-inventory", "quorum-retire-action", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

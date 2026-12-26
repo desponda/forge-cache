@@ -14,7 +14,13 @@ The [diagnosis tests](VERIFICATION.md#offline-bazel-execution-log-diagnosis)
 verify cache outcome counts and changed inputs. The [team service trial](VERIFICATION.md#shared-endpoint-and-storage-recovery)
 also exercised that workflow on a persistent catalog. A worker restart,
 simultaneous voter and owner outage, four repairs, expansion to six owners
-and a cold restart passed on one Linux host.
+and a cold restart passed on one Linux host. A separate
+[installed service rehearsal](VERIFICATION.md#installed-service-and-cold-reboot)
+preserved six verified hits across growth and a guest reboot. The
+[pooled ten-guest run](../test/guest/quorum-growth/vm/POOL.md) kept all
+six repair tickets through worker replacement, drained them with one
+voter still offline and reopened 27 copies on the same ten disks. Every
+guest ran on one physical host.
 
 [Quorum capacity](QUORUM_CAPACITY.md) reported the incomplete owner sample
 during that outage. Next qualify the installed service under load, reclaim

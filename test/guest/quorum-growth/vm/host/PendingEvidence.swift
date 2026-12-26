@@ -40,10 +40,15 @@ struct PendingEvidence {
     private static let confirmations = ["offline-confirmed", "owner-confirmed", "voter-confirmed"]
     private static let requestMarkers = ["offline", "rejoin-owner", "rejoin-voter"]
 
+    private static func header(phase: String, order: String) -> String {
+        if order == "pooled" { return "HOST_POOL phase=\(phase)" }
+        return "HOST_PENDING phase=\(phase) order=\(order)"
+    }
+
     static func matchFreshDisks(_ text: String, order: String, disks: [String]) throws {
         let rows = text.split(whereSeparator: \.isNewline)
         guard text.hasSuffix("\n"), rows.count == 18,
-              rows[0] == "HOST_PENDING phase=fresh order=\(order)" else {
+              rows[0] == header(phase: "fresh", order: order) else {
             throw Fault.invalid("missing completed fresh launcher receipt")
         }
         for (index, disk) in disks.enumerated() {
@@ -142,7 +147,7 @@ struct PendingEvidence {
             guard Set(ready).count == 10 else { throw Fault.invalid("duplicate guest boot ID") }
             boots = ready
             let slots = boots.indices.map { "HOST_SLOT slot=\($0 + 1) boot=\(boots[$0]) disk=\(disks[$0])" }
-            try publish("go", ["HOST_PENDING phase=\(phase) order=\(order)"] + slots)
+            try publish("go", [Self.header(phase: phase, order: order)] + slots)
             markers.append("go")
         }
 

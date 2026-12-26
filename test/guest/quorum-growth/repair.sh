@@ -29,18 +29,34 @@ repair_trial() {
     probe available verify 255 1
     # Disjoint lanes. Both clients require fresh digests, and each peer
     # verifies the other's published bytes and actions before acknowledging.
-    launch outage 131072 /host/quorum-growth-probe outage "$router_a" "$router_b"
-    complete outage 120 131072
-    sh /host/outage-evidence.sh "$out/outage.out" || fail 'outage lane evidence'
+    if [ "$pooled" = 1 ]; then
+        launch outage 131072 /host/quorum-growth-probe guest-pool outage
+        complete outage 120 131072
+        sh /host/outage-evidence.sh "$out/outage.out" pooled || fail 'pooled outage lane evidence'
+    else
+        launch outage 131072 /host/quorum-growth-probe outage "$router_a" "$router_b"
+        complete outage 120 131072
+        sh /host/outage-evidence.sh "$out/outage.out" || fail 'outage lane evidence'
+    fi
     repair_status check-down
     [ "$pending" = 6 ] || fail 'expected exactly six outstanding repairs'
     mark 'outage_verified writes=8 actions=8 owed=6'
     check_debt outage-live 6
-    stop_server router-a-initial KILL 137
-    stop_server router-b-initial KILL 137
-    check_debt outage-stopped 6
-    start_router router-a-reopen "$router_a"
-    start_router router-b-reopen "$router_b"
+    if [ "$pooled" = 1 ]; then
+        running router-pool || fail 'pool supervisor exited before worker fault'
+        launch pool-respawn 4096 /host/quorum-growth-probe guest-pool "$pool_fault" "$running_pid" "$out/router-pool.err"
+        complete pool-respawn 65 4096
+        mark "pool_worker_respawned endpoint=127.0.0.1:$router_a"
+        if [ "$pool_fault" = continuity ]; then
+            mark "pool_continuity_verified endpoint=127.0.0.1:$router_a"
+        fi
+    else
+        stop_server router-a-initial KILL 137
+        stop_server router-b-initial KILL 137
+        check_debt outage-stopped 6
+        start_router router-a-reopen "$router_a"
+        start_router router-b-reopen "$router_b"
+    fi
     probe verify-degraded verify 255 9
     repair_status still-down
     [ "$pending" = 6 ] || fail 'a recovery attempt retired outstanding work'
@@ -74,8 +90,12 @@ repair_trial() {
         cmp -s "$out/route-restored.revision" "$out/route-committed.revision" ||
         fail 'CONFIG changed during owner and voter recovery'
     probe verify-final verify 255 9
-    stop_server router-a-reopen TERM 0
-    stop_server router-b-reopen TERM 0
+    if [ "$pooled" = 1 ]; then
+        stop_server router-pool TERM 0 36
+    else
+        stop_server router-a-reopen TERM 0
+        stop_server router-b-reopen TERM 0
+    fi
     if [ "$remote" = 0 ]; then
         for label in owner-1 owner-2 owner-3 owner-4 owner-5 owner-6-rejoined; do
             stop_server "$label" TERM 0

@@ -8,15 +8,15 @@ Use matching Forge binaries from the checkout, etcd and etcdctl 3.7.5,
 and installed standalone Bazel 7.6.1. The fixture has no external build
 dependencies.
 
-The three-job ARM64 guest run invoked the kit's role commands directly under
-a test harness. It exercised the shared pool, one owner outage, repair, live
-append and strict reopen. The steps below use installed systemd user units
-and exercise their wiring and supervision as part of a separate rehearsal.
+The [installed ARM64 trial](VERIFICATION.md#installed-service-and-cold-reboot)
+used the systemd user manager. It verified warm hits, worker replacement,
+repair, online expansion and a full guest reboot. Earlier trials used
+direct role commands. Keep results for each launch method separate.
 
 ## 1. Seed and verify the dedicated cache
 
-Follow [Provision once](TEAM_CACHE.md#provision-once) from a fresh test state.
-Use the same Bash shell, with its `team_cache` function. Wait for the current
+Follow [Start from source](TEAM_CACHE.md#start-from-source) from a fresh test
+state. Define the `team_cache` function in the same Bash shell. Wait for the current
 pool readiness line and require active generation 1, three healthy owners,
 two acknowledgements, complete capacity samples and zero pending repairs.
 
@@ -142,12 +142,7 @@ owners and three voters to stop, then use the original root, bootstrap file
 and enabled extra target. The kit's role wrappers enforce strict reopen.
 
 ```bash
-systemctl --user stop forge-team-backend.target
-# Confirm all test roles are inactive before the following start.
-systemctl --user start forge-team-backend.target
-# Wait for the voters and owners to reopen, then require the full check.
-team_cache check &&
-systemctl --user start forge-team-pool.service
+./team-cache stop && ./team-cache start
 ```
 
 After fresh pool readiness, run `team_cache check` and
@@ -164,7 +159,7 @@ Run this only after all acceptance phases above passed, on the disposable
 kit, with no build or publisher active. It removes one ActionCache row, so
 keep it last. The six-hit assertions above depend on their warm rows. It
 does not delete CAS receipts or owner payloads. The commands below use the
-same open Bash shell and `team_cache` function from [Provision once](TEAM_CACHE.md#provision-once).
+same open Bash shell and `team_cache` function from [Start from source](TEAM_CACHE.md#start-from-source).
 Read the JSON report directly to identify the action.
 
 ```bash
