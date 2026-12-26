@@ -19,8 +19,6 @@ use tonic::{Code, Request, Status, transport::Channel};
 
 #[path = "degraded_action.rs"]
 mod degraded_action;
-#[path = "degraded_pool.rs"]
-mod degraded_pool;
 
 const VERIFY: &str = "FORGE_LOCAL_VERIFY";
 const LOST: usize = 0;
