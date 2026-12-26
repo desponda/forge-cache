@@ -1,0 +1,172 @@
+use super::{CAPTURE, START, child::Managed, process, service, triple};
+use crate::support;
+use std::{
+    env,
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use support::{Service, TestRoot};
+
+pub(super) struct Catalog {
+    pub(super) config: PathBuf,
+    pub(super) owners: Vec<Service>,
+    voters: Vec<Managed>,
+}
+
+fn binary(setting: &str) -> PathBuf {
+    let path = PathBuf::from(env::var_os(setting).unwrap_or_else(|| panic!("set {setting}")));
+    assert!(
+        path.is_absolute() && path.is_file(),
+        "expected local binary: {path:?}"
+    );
+    path
+}
+
+fn reserve() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+}
+
+fn endpoint(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+impl Catalog {
+    pub(super) async fn start(root: &TestRoot) -> Self {
+        let etcd = binary("FORGE_TEST_ETCD");
+        let etcdctl = binary("FORGE_TEST_ETCDCTL");
+        let reserved: [[TcpListener; 2]; 3] = std::array::from_fn(|_| [reserve(), reserve()]);
+        let ports = reserved
+            .each_ref()
+            .map(|pair| pair.each_ref().map(|s| s.local_addr().unwrap().port()));
+        let names = ["v1", "v2", "v3"];
+        let topology = names
+            .into_iter()
+            .zip(ports)
+            .map(|(name, [_, peer])| format!("{name}={}", endpoint(peer)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let token = root.path().file_name().unwrap().to_str().unwrap();
+        let mut voters = Vec::new();
+        for (i, reservation) in reserved.into_iter().enumerate() {
+            let [client, peer] = ports[i].map(endpoint);
+            let dir = root.store(names[i]).unwrap();
+            let mut command = Command::new(&etcd);
+            command
+                .env_clear()
+                .env("GOMAXPROCS", "2")
+                .args([
+                    "--name",
+                    names[i],
+                    "--listen-client-urls",
+                    &client,
+                    "--advertise-client-urls",
+                    &client,
+                    "--listen-peer-urls",
+                    &peer,
+                    "--initial-advertise-peer-urls",
+                    &peer,
+                    "--initial-cluster",
+                    &topology,
+                    "--initial-cluster-state",
+                    "new",
+                    "--initial-cluster-token",
+                    token,
+                    "--log-level",
+                    "warn",
+                    "--quota-backend-bytes",
+                    "16777216",
+                    "--max-wals",
+                    "2",
+                    "--max-snapshots",
+                    "2",
+                    "--data-dir",
+                ])
+                .arg(dir);
+            drop(reservation);
+            voters.push(Managed::start(root.path(), names[i], &mut command));
+        }
+
+        let endpoints = ports.map(|pair| pair[0]);
+        let urls = endpoints.map(endpoint).join(",");
+        super::child::until(START, "all three linearizable voters", || {
+            for voter in &voters {
+                voter.alive();
+            }
+            let output = process::output(
+                Command::new(&etcdctl).env_clear().args([
+                    &format!("--endpoints={urls}"),
+                    "--dial-timeout=500ms",
+                    "--command-timeout=1s",
+                    "endpoint",
+                    "health",
+                ]),
+                Duration::from_secs(2),
+                CAPTURE,
+            )
+            .ok()?;
+            output.status.success().then_some(())
+        })
+        .await;
+
+        let owners: Vec<_> = (0..3)
+            .map(|index| {
+                let path = root.store(&format!("owner-{index}")).unwrap();
+                root.start(root.owner(&path, 0), START)
+                    .expect("owner readiness")
+            })
+            .collect();
+        let owner_ports = std::array::from_fn(|i| owners[i].ready.address.port());
+        let config = root.path().join("quorum.conf");
+        let report = process::output(
+            service("quorum-init")
+                .env("FORGE_MIRROR_ACKS", "2")
+                .arg(&config)
+                .args([triple(endpoints), triple(owner_ports)]),
+            START,
+            CAPTURE,
+        )
+        .expect("bounded quorum init");
+        assert!(report.status.success(), "quorum init: {report:?}");
+        assert!(report.stdout.is_empty());
+        Self {
+            config,
+            owners,
+            voters,
+        }
+    }
+
+    pub(super) async fn stop(self) {
+        for mut owner in self.owners {
+            assert!(owner.terminate(START).unwrap().status.success());
+        }
+        for voter in &self.voters {
+            voter.stop().await;
+        }
+    }
+}
+
+pub(super) fn perturb(config: &Path) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let original = std::fs::read(config).unwrap();
+    // Swap two owner port+pin pairs in this one-triple fixture, then re-seal.
+    // The file is syntactically valid but its roster order is different.
+    let mut changed = original.clone();
+    assert!(changed.starts_with(b"forge-catalog-config-2a\0"));
+    let end = changed.len() - 32;
+    assert_eq!(changed[end - 3 * 34 - 1], 1);
+    let start = end - 3 * 34;
+    let (first, second) = changed[start..start + 2 * 34].split_at_mut(34);
+    first.swap_with_slice(second);
+    let checksum = Sha256::digest(&changed[..end]);
+    changed[end..].copy_from_slice(&checksum);
+    replace(config, &changed);
+    original
+}
+
+pub(super) fn replace(config: &Path, bytes: &[u8]) {
+    let temporary = config.with_extension("swap");
+    std::fs::write(&temporary, bytes).unwrap();
+    std::fs::rename(temporary, config).unwrap();
+}
