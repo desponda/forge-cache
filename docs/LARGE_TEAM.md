@@ -228,7 +228,7 @@ owner, growth-worker, replacement or local-authority behavior.
 
 First install a binary that understands the setting on every router and
 pool, with the setting unset. Then restart each process with both settings
-and its existing spool path. For example:
+and its existing spool path.
 
 ```sh
 env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
@@ -236,8 +236,7 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
   "$FORGE" quorum-router "$CONFIG" 19000
 ```
 
-To start a supervised listener instead, use the same variables on
-`quorum-pool`:
+For a supervised listener, use the same variables on `quorum-pool`.
 
 ```sh
 env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
@@ -245,8 +244,7 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
   "$FORGE" quorum-pool "$CONFIG" 19000
 ```
 
-A mixed rollout remains conservative but can give different update results:
-an endpoint without `FORGE_LARGE_ACTION_ACKS=2` keeps the strict rule.
+During a mixed rollout, an endpoint without `FORGE_LARGE_ACTION_ACKS=2` keeps the strict rule.
 After all endpoints have restarted, check normal healthy action publication
 and readback before using the option during an owner outage.
 
@@ -254,21 +252,23 @@ The exception applies only while catalog state is `active`, with no
 prepared append or rebuild, and only to an ActionResult with no directory
 or Tree edges. Every referenced file must already have a catalog receipt.
 Across the entire action dependency closure, the only tolerated omission
-is a current transport connection failure from one specific owner. For
+is a fresh connection refusal or reset before response headers from one
+specific owner. For
 every affected dependency, the other two pinned owners must each return a
 full stream that passes the existing digest and size verification. The
 router must durably create or refresh a repair ticket for every omission
 under the same CONFIG revision before it publishes the ActionResult. The
-setting changes only this action-update rule; it does not alter CAS
-acknowledgements or the checks on other RPCs.
+setting changes only this action-update rule. CAS acknowledgements and the
+checks on other RPCs stay the same.
 
 This does not tolerate a missing receipt, `NOT_FOUND`, busy or
 `RESOURCE_EXHAUSTED`, application `UNAVAILABLE`, timeout or silence, a
 partial prefix, a cooldown hint, a bad pin, an integrity failure, or
-omissions from two different owners. Those paths remain strict. Any failed
-condition refuses the update and retains the previous ActionResult. If a
-ticket was refreshed before a later action transaction failed, keep that
-obligation and inspect catalog status; do not clear or replay it manually.
+omissions from two different owners. Those paths remain strict. A failed
+proof leaves the previous ActionResult in place. If the action commit reply
+is lost, the outcome is unknown. Check the stored result before retrying.
+An earlier confirmed ticket renewal can remain even if publication fails.
+Keep the obligation and inspect catalog status. Never clear it manually.
 
 During an accepted degraded update, the admission path has already fully
 verified both surviving copies for each affected dependency. There is no

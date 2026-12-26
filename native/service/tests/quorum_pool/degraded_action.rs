@@ -5,12 +5,8 @@ use protocol::{Blob, client, connect, owner_pin, read, status, write};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::BTreeMap,
-    io::ErrorKind,
-    os::unix::process::ExitStatusExt as _,
-    path::Path,
-    process::Command,
-    time::Duration,
+    collections::BTreeMap, io::ErrorKind, os::unix::process::ExitStatusExt as _, path::Path,
+    process::Command, time::Duration,
 };
 use tokio::{
     net::TcpStream,
@@ -19,13 +15,13 @@ use tokio::{
 use tonic::Code;
 use voters::Voters;
 
-#[path = "../quorum_large_loss/voters.rs"]
-mod voters;
-#[path = "../large_two_ack/protocol.rs"]
-mod protocol;
 #[allow(dead_code)]
 #[path = "../../examples/quorum-audit/format.rs"]
 mod format;
+#[path = "../large_two_ack/protocol.rs"]
+mod protocol;
+#[path = "../quorum_large_loss/voters.rs"]
+mod voters;
 
 const MAX_CONFIG: usize = 4096;
 const CAPTURE: usize = 16 << 10;
@@ -49,7 +45,13 @@ fn owner(root: &TestRoot, dir: &Path, port: u16, reopen: bool) -> Result<Service
     Ok(root.start(command, START)?)
 }
 
-fn router(root: &TestRoot, config: &Path, spool: &Path, port: u16, opt_in: bool) -> Result<Service> {
+fn router(
+    root: &TestRoot,
+    config: &Path,
+    spool: &Path,
+    port: u16,
+    opt_in: bool,
+) -> Result<Service> {
     let mut command = catalog("quorum-router", config);
     command
         .arg(port.to_string())
@@ -106,8 +108,12 @@ fn rows(voters: &Voters) -> Result<Rows> {
     for entry in entries {
         let key = format::base64(entry["key"].as_str().expect("row key"), 64)?;
         let row = Row {
-            created: entry["create_revision"].as_i64().expect("creation revision"),
-            modified: entry["mod_revision"].as_i64().expect("modification revision"),
+            created: entry["create_revision"]
+                .as_i64()
+                .expect("creation revision"),
+            modified: entry["mod_revision"]
+                .as_i64()
+                .expect("modification revision"),
             version: entry["version"].as_i64().expect("row version"),
             bytes: format::base64(entry["value"].as_str().expect("row value"), MAX_CONFIG)?,
         };

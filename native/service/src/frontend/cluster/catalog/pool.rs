@@ -70,6 +70,9 @@ impl Settings {
                 Some("FORGE_NEAR_OWNER_IDS") => {
                     super::nearby::Owners::parse(Some(&value))?;
                 }
+                Some("FORGE_LARGE_ACTION_ACKS") => {
+                    super::action_acks(&value)?;
+                }
                 Some("FORGE_LOCAL_VERIFY") if value == "0" || value == "1" => {}
                 Some("FORGE_LOCAL_VERIFY") => {
                     return Err("FORGE_LOCAL_VERIFY must be 0 or 1".into());

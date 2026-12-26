@@ -55,6 +55,7 @@ cleanup() {
     printf 'Installed degraded action evidence retained in %s\n' "$run"
     exit "$rc"
 }
+trap 'printf "installed degraded action failed at line %s\n" "$LINENO" >&2' ERR
 trap cleanup EXIT
 trap 'exit 143' HUP TERM
 trap 'exit 130' INT
@@ -223,7 +224,7 @@ artifact_revision=$(field "$artifact_row" mod_revision)
 # Bazel can also publish its exact Action and a small Command. Keep that
 # control explicit rather than assuming an upload produces only one row.
 : >"$run/ticket.expected"
-auxiliaries=0 action_blob=0 tickets=1
+auxiliaries=0 action_blob=0 tickets=0
 while IFS= read -r row; do
     hash=$(field "$row" sha256)
     size=$(field "$row" size)
@@ -256,7 +257,7 @@ sed -e "s/\"actions\":$before_actions,/\"actions\":$((before_actions + 1)),/" \
 printf -v pair '%s%016x' "$artifact" "$artifact_size"
 key=$(debt_bytes "2f666f7267652f76312f642f$pair" | base64 -w0)
 awk -v key="$key" -v receipt="$artifact_revision" -v action="$action_revision" '
-    $1 == key && $3 == receipt && $4 > receipt && $4 <= action {found++}
+    $1 == key && $3 == receipt && $4 > receipt && $4 < action {found++}
     END {exit !(found == 1)}
 ' "$run/published.debt.rows" || die 'artifact ticket was not refreshed by publication'
 

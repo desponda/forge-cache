@@ -91,11 +91,13 @@ fn checks_the_catalog_profile_before_voter_io() {
 
         for verb in SERVING {
             if name == "standard.conf" {
-                reject(
-                    &root,
-                    serving(verb, &config, port).env(SETTING, "2"),
-                    PROFILE,
-                );
+                for value in ["2", "3"] {
+                    reject(
+                        &root,
+                        serving(verb, &config, port).env(SETTING, value),
+                        PROFILE,
+                    );
+                }
             } else {
                 // Deliberately omit scratch so these valid settings get only
                 // as far as the next local startup check, without any voters.
@@ -104,7 +106,7 @@ fn checks_the_catalog_profile_before_voter_io() {
                     if let Some(value) = value {
                         command.env(SETTING, value);
                     }
-                    reject(&root, &mut command, "requires FORGE_CLUSTER_SPOOL_DIR");
+                    reject(&root, &mut command, "FORGE_CLUSTER_SPOOL_DIR");
                 }
             }
             assert_eq!(fs::read(&config).unwrap(), bytes);

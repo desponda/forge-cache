@@ -62,6 +62,7 @@ enum OwnerBehavior {
     ApplicationUnavailable,
     Missing,
     Truncated,
+    NotFoundAfterData,
     WrongTail,
 }
 
@@ -116,6 +117,7 @@ impl ByteStream for Storage {
                 }
                 OwnerBehavior::Missing => return Err(Status::not_found("fixture payload missing")),
                 OwnerBehavior::Truncated => output.blob.1 as usize - 1,
+                OwnerBehavior::NotFoundAfterData => FRAME,
             }
         } else {
             output.blob.1 as usize
@@ -135,7 +137,11 @@ impl ByteStream for Storage {
             *visits.lock().unwrap()[index][slot].as_mut().unwrap() += data.len();
             Ok(ReadResponse { data })
         });
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        let trailers = (index == 1 && matches!(self.behavior, OwnerBehavior::NotFoundAfterData))
+            .then(|| Err(Status::not_found("fixture late missing payload")));
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            frames.chain(trailers),
+        ))))
     }
 }
 
@@ -277,13 +283,21 @@ impl Lab {
     }
 
     async fn publish(&self, enabled: bool) -> Result<api::ActionResult, Status> {
+        self.publish_result(enabled, self.result()).await
+    }
+
+    async fn publish_result(
+        &self,
+        enabled: bool,
+        result: api::ActionResult,
+    ) -> Result<api::ActionResult, Status> {
         self.router(enabled)
             .update_action_result(Request::new(api::UpdateActionResultRequest {
                 action_digest: Some(api::Digest {
                     hash: "03".repeat(32),
                     size_bytes: 1,
                 }),
-                action_result: Some(self.result()),
+                action_result: Some(result),
                 digest_function: 1,
                 ..Default::default()
             }))
@@ -395,6 +409,33 @@ async fn responding_owner_refusals_are_not_eligible_disconnects() {
 }
 
 #[tokio::test]
+async fn degraded_action_cannot_omit_an_owner_that_reports_missing_after_data() {
+    timeout(WAIT, async {
+        use OwnerBehavior::{Healthy, NotFoundAfterData};
+        let lab = Lab::start(&[Healthy, NotFoundAfterData, Healthy], 2).await;
+        // Keep a real ticket to catch both spurious new debt and a refresh
+        // of an existing obligation for the failing dependency.
+        lab.fixture
+            .catalog
+            .enqueue_repairs(1, &[lab.outputs[1].blob])
+            .await
+            .unwrap();
+        let before = lab.cut();
+
+        let error = lab.publish(true).await.unwrap_err();
+        assert_eq!(error.code(), Code::DataLoss);
+        // A bare NotFound or clean short stream cannot produce this error.
+        // This confirms the router consumed DATA before the error trailer.
+        assert_eq!(error.message(), "replica disappeared mid-read");
+        assert_eq!(lab.take_visits()[1][1], Some(FRAME));
+        assert_eq!(lab.cut(), before);
+        lab.assert_prior().await;
+    })
+    .await
+    .expect("late trailer refusal deadline");
+}
+
+#[tokio::test]
 async fn disconnected_owner_does_not_excuse_same_length_corruption_on_a_survivor() {
     timeout(WAIT, async {
         use OwnerBehavior::{Disconnected, Healthy, WrongTail};
@@ -416,7 +457,14 @@ async fn degraded_action_refuses_two_owner_identities_across_the_closure() {
         // Both gaps are slot zero, but the pins (and endpoints) differ.
         // Each dependency still has two exact copies in its own group.
         let lab = Lab::start(
-            &[Disconnected, Healthy, Healthy, Disconnected, Healthy, Healthy],
+            &[
+                Disconnected,
+                Healthy,
+                Healthy,
+                Disconnected,
+                Healthy,
+                Healthy,
+            ],
             2,
         )
         .await;
@@ -447,4 +495,133 @@ async fn degraded_action_cannot_mint_a_receipt_for_an_unpublished_dependency() {
     })
     .await
     .expect("receipt gate deadline");
+}
+
+#[tokio::test]
+async fn one_missing_owner_allows_cross_group_action_and_tickets_only_its_output() {
+    timeout(WAIT, async {
+        use OwnerBehavior::{Disconnected, Healthy};
+        let lab = Lab::start(
+            &[Healthy, Healthy, Disconnected, Healthy, Healthy, Healthy],
+            2,
+        )
+        .await;
+        let edges = lab.outputs.each_ref().map(|output| output.blob);
+        let (before, receipts, config) = {
+            let ledger = lab.fixture.ledger();
+            assert!(!ledger.rows.keys().any(|key| queue_key(key)));
+            (
+                ledger.revision,
+                edges.map(|edge| ledger.rows[&object(edge)].encode_to_vec()),
+                ledger.rows[CONFIG].encode_to_vec(),
+            )
+        };
+
+        let result = lab.result();
+        assert_eq!(lab.publish(true).await.unwrap(), result);
+        assert_eq!(
+            lab.take_visits(),
+            [
+                [Some(SMALL), Some(SMALL), None, None, None, None],
+                [None, None, None, Some(LARGE), Some(LARGE), Some(LARGE)],
+            ]
+        );
+        let ledger = lab.fixture.ledger();
+        let action_key = record::action_key(ACTION, 1);
+        let action = &ledger.rows[&action_key];
+        assert_eq!(action.version, 2);
+        assert_eq!(
+            record::open_action(&action_key, &action.value).unwrap(),
+            result.encode_to_vec()
+        );
+        let ticket_key = record::ticket(edges[0].0, edges[0].1);
+        assert_eq!(
+            ledger
+                .rows
+                .keys()
+                .filter(|key| queue_key(key))
+                .collect::<Vec<_>>(),
+            [&ticket_key]
+        );
+        let ticket = &ledger.rows[&ticket_key];
+        assert!(before < ticket.revision && ticket.revision < action.revision);
+        assert_eq!(
+            edges.map(|edge| ledger.rows[&object(edge)].encode_to_vec()),
+            receipts
+        );
+        assert_eq!(ledger.rows[CONFIG].encode_to_vec(), config);
+        ledger.assert_accounting([2, 1, result.encoded_len() as u64]);
+    })
+    .await
+    .expect("cross-group publication deadline");
+}
+
+#[tokio::test]
+async fn pending_append_and_rebuild_keep_action_proof_strict_in_the_other_group() {
+    timeout(WAIT, async {
+        use OwnerBehavior::{Disconnected, Healthy};
+        for rebuilding in [false, true] {
+            let lab = Lab::start(
+                &[Healthy, Healthy, Disconnected, Healthy, Healthy, Healthy],
+                2,
+            )
+            .await;
+            let catalog = &lab.fixture.catalog;
+            let active = catalog.snapshot(&[]).await.unwrap().epoch;
+            // Reserve the pending ports to keep other fixtures out. Confirm
+            // the dependency stays in group zero so no target failure can
+            // account for the rejection.
+            let mut pending_sockets = Vec::new();
+            let transition = if rebuilding {
+                // Replace an owner in group one. The action below needs
+                // only group zero, so no RPC can hit the changed pin.
+                active
+                    .routes
+                    .begin_replacement(&catalog.base, 5, [6; 32], [9; 32])
+                    .unwrap()
+            } else {
+                let target = crate::frontend::cluster::placement::Placement::initial(2)
+                    .unwrap()
+                    .append(1)
+                    .unwrap();
+                assert_eq!(target.route(&lab.outputs[0].blob.0), 0);
+                let ports = std::array::from_fn(|_| {
+                    let socket = TcpSocket::new_v4().unwrap();
+                    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+                    let port = socket.local_addr().unwrap().port();
+                    pending_sockets.push(socket);
+                    port
+                });
+                active
+                    .routes
+                    .begin(&catalog.base, ports, [[7; 32], [8; 32], [9; 32]], 1)
+                    .unwrap()
+            };
+            let installed = catalog.advance(&active, &transition, None).await.unwrap();
+            assert!(installed.revision > active.revision);
+            assert_eq!(installed.routes.rebuilding(), rebuilding.then_some(5));
+            assert_eq!(installed.routes.next.is_some(), !rebuilding);
+            let before = lab.cut();
+            let mut result = lab.result();
+            result.output_files.truncate(1);
+            for enabled in [false, true] {
+                let error = lab
+                    .publish_result(enabled, result.clone())
+                    .await
+                    .expect_err("a transition still requires strict owner proofs");
+                assert_eq!(error.code(), Code::Unavailable);
+                assert_eq!(
+                    lab.take_visits(),
+                    [
+                        [Some(SMALL), Some(SMALL), None, None, None, None],
+                        [None; 6],
+                    ]
+                );
+                assert_eq!(lab.cut(), before);
+                lab.assert_prior().await;
+            }
+        }
+    })
+    .await
+    .expect("strict transition publication deadline");
 }

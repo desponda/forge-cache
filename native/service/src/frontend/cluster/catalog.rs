@@ -89,6 +89,10 @@ impl Catalog {
         self.large() && self.local_verify
     }
 
+    pub(super) fn degraded_actions(&self) -> bool {
+        self.allow_degraded_actions && self.base.two_copy && self.large()
+    }
+
     // An unmarked two-ack catalog can activate protected retirement while
     // a lookup is still reading its owners. Fence that lookup too.
     pub(super) fn fence_action_hits(&self) -> bool {
@@ -188,9 +192,20 @@ enum Role {
 
 struct Policy {
     two_copy: bool,
+    // None distinguishes an ordinary strict router from an explicit
+    // request on a profile that does not support this option.
+    degraded_actions: Option<bool>,
     serving: bool,
     local_verify: bool,
     nearby: nearby::Owners,
+}
+
+fn action_acks(value: &std::ffi::OsStr) -> Result<bool, &'static str> {
+    match value.to_str() {
+        Some("2") => Ok(true),
+        Some("3") => Ok(false),
+        _ => Err("FORGE_LARGE_ACTION_ACKS must be 2 or 3"),
+    }
 }
 
 fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
@@ -248,8 +263,16 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     {
         return Err("FORGE_LOCAL_VERIFY is unsupported for this quorum role".into());
     }
+    let degraded_actions = std::env::var_os("FORGE_LARGE_ACTION_ACKS")
+        .as_deref()
+        .map(action_acks)
+        .transpose()?;
+    if degraded_actions.is_some() && !serving {
+        return Err("FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool".into());
+    }
     let nearby = nearby::Owners::parse(std::env::var_os("FORGE_NEAR_OWNER_IDS").as_deref())?;
     Ok(Policy {
+        degraded_actions,
         nearby,
         two_copy,
         serving,
@@ -259,6 +282,9 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
 
 fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     let config = Config::load(path)?;
+    if policy.degraded_actions.is_some() && (!config.members.large || !config.two_copy) {
+        return Err("FORGE_LARGE_ACTION_ACKS requires a shared large catalog".into());
+    }
     if config.two_copy != policy.two_copy {
         return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
     }
@@ -346,6 +372,7 @@ async fn serve_config(
     // checked during a live change in placement.
     catalog.local_verify = policy.local_verify;
     catalog.nearby = policy.nearby;
+    catalog.allow_degraded_actions = policy.degraded_actions.unwrap_or(false);
     let inventory = super::metrics_listener().await?;
     let ram = super::super::ram::Cache::from_env(inventory.is_some())?;
     if let Some(listener) = &inventory {
