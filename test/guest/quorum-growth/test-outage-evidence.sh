@@ -2,6 +2,10 @@
 # Deterministic probe receipts, with no live routers or guest services.
 set -eu
 export LC_ALL=C
+case "$#:${1:-}" in
+    0:|1:--emit-pooled) ;;
+    *) printf 'usage: %s [--emit-pooled]\n' "$0" >&2; exit 2 ;;
+esac
 case "$0" in
     */*) here=${0%/*} ;;
     *) here=. ;;
@@ -83,6 +87,10 @@ reject() {
 
 sed 's/19001/19000/g' "$tmp/good" >"$tmp/pooled"
 [ "$(sh "$check" "$tmp/pooled" pooled)" = "$good" ]
+if [ "$#" -eq 1 ]; then
+    cat "$tmp/pooled"
+    exit 0
+fi
 cp "$tmp/pooled" "$tmp/bad"
 reject 'pooled receipt without explicit mode' 'wrong read_port'
 if sh "$check" "$tmp/good" pooled >"$tmp/result" 2>"$tmp/error"; then

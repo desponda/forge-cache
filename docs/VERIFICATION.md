@@ -445,6 +445,17 @@ Verify that the read retry overlaps the write before its acknowledgement.
 The check includes connection setup. It cannot establish overlap inside
 the server.
 
+The [dual-router drill](../test/guest/quorum-growth/vm/dual/README.md)
+forces one of two router guests off after a prefix of a read. Require
+the same client address, one failed call and one successful full retry
+through the surviving router. A new write must reach both triples while
+placement is still pending. On the next outage, stop one owner and one
+voter, check all six repair entries, then require zero after repair.
+Reopen the twelve disks and audit all 30 copies directly. The verifier
+binds each role to its own boot transcript and executable digests.
+Run its offline fixtures as well as the two guest phases. A clean
+transcript replay alone cannot qualify a new service binary.
+
 [Quorum capacity](QUORUM_CAPACITY.md#verification) checks exact headroom
 with three real loopback owners and three synthetic catalog voters. Stop
 one owner and require exit 1 with the unchanged catalog accounting,

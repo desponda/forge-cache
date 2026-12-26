@@ -204,3 +204,6 @@ object on the healthy triple. The after-replacement sample uses the
 shared endpoint, where either worker can accept the connection. The
 run measures neither sustained availability nor behavior after
 losing a physical host.
+
+For a separate router guest failure while the surviving pool has one
+worker and placement is pending, use the [dual-router rehearsal](dual/README.md).

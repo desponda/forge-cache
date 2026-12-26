@@ -2,94 +2,14 @@
 # Run only in a disposable Linux BusyBox guest with an empty mounted /data.
 # The host launcher must enforce its own deadline (at most 900 seconds) and
 # reap the guest. Preserve /data and the console on both success and failure.
-set -efu
-umask 077
-export LC_ALL=C TMPDIR=/data PATH=/bin:/sbin:/usr/bin:/usr/sbin
-
-fail() {
-    printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2
-    if [ "${pooled:-0}" = 1 ] && [ -n "${out:-}" ]; then
-        for log in pool-respawn.err router-pool.err; do
-            if [ -s "$out/$log" ]; then
-                printf 'QUORUM_POOL_DIAGNOSTIC %s\n' "$log" >&2
-                tail -c 4096 "$out/$log" >&2 || :
-                printf '\n' >&2
-            fi
-        done
-    fi
-    exit 1
-}
-
-# In guest mode a separate launcher supervises owner and voter lifetimes.
-# Its control VM can only reach the fixed lab links.
-repair=0 pooled=0 negative=0 loss_order= pool_fault=respawn
-magic=666f7267652d636174616c6f672d636f6e6669672d763100
-case "$#:${1:-}" in
-    0:|1:verify-negative)
-        remote=0 prefix= first_voter=127.0.0.1 abort_count=0200000000000000
-        if [ "$#" = 1 ]; then negative=1; fi
-        ;;
-    1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
-    1:repair|1:guest-repair|1:guest-pool-repair|1:guest-pool-continuity|1:batch-first|1:stream-first|1:guest-batch-first|1:guest-stream-first)
-        case "$1" in
-            guest-repair|guest-pool-repair|guest-pool-continuity)
-                remote=1 prefix=guest- first_voter=198.51.100.2
-                if [ "$1" != guest-repair ]; then pooled=1; fi
-                if [ "$1" = guest-pool-continuity ]; then pool_fault=continuity; fi
-                ;;
-            guest-*-first) remote=1 prefix=guest- first_voter=198.51.100.2 loss_order=$1 ;;
-            repair) remote=0 prefix= first_voter=127.0.0.1 ;;
-            *) remote=0 prefix= first_voter=127.0.0.1 loss_order=$1 ;;
-        esac
-        repair=1 abort_count=0000000000000000
-        magic=666f7267652d636174616c6f672d636f6e6669672d326100
-        ;;
-    *) fail 'usage: sh run.sh [guest|repair|guest-repair|guest-pool-repair|guest-pool-continuity|verify-negative|batch-first|stream-first|guest-batch-first|guest-stream-first]' ;;
-esac
-[ -r /proc/uptime ] || fail 'expected Linux procfs'
-awk '$2 == "/data" {
-         seen++
-         if ($4 ~ /(^|,)rw(,|$)/) writable++
-     }
-     END { exit !(seen == 1 && writable == 1) }' /proc/mounts ||
-    fail 'expected a dedicated writable /data mount'
-(
-    set +f
-    for path in /data/* /data/.[!.]* /data/..?*; do
-        if [ "$path" = /data/lost+found ]; then
-            [ -d "$path" ] && [ ! -L "$path" ] || exit 1
-            for entry in "$path"/* "$path"/.[!.]* "$path"/..?*; do
-                [ ! -e "$entry" ] && [ ! -L "$entry" ] || exit 1
-            done
-            continue
-        fi
-        [ ! -e "$path" ] && [ ! -L "$path" ] || exit 1
-    done
-) || fail 'expected an empty disposable /data'
-for binary in forge-service etcd etcdctl quorum-growth-probe; do
-    [ -f "/host/$binary" ] && [ -x "/host/$binary" ] || fail "missing /host/$binary"
-done
-
-out=/data/evidence
-jobs=$out/jobs
-mkdir "$out" "$jobs"
-config=/data/catalog.conf
-router_a=19000 router_b=19001
-if [ "$pooled" = 1 ]; then router_b=$router_a; fi
-voters=19201,19202,19203
-source_triple=19101,19102,19103
-target_triple=19104,19105,19106
-other_triple=19105,19104,19106
-endpoints=http://127.0.0.1:19201,http://127.0.0.1:19202,http://127.0.0.1:19203
-if [ "$remote" = 1 ]; then
-    endpoints=http://198.51.100.2:19201,http://198.51.100.3:19202,http://198.51.100.4:19203
-fi
-peer_roster=voter1=http://127.0.0.1:19301,voter2=http://127.0.0.1:19302,voter3=http://127.0.0.1:19303
-
 uptime() { IFS=' ' read -r up _ </proc/uptime && printf '%s\n' "$up"; }
 seconds() { up=$(uptime) && printf '%s\n' "${up%%.*}"; }
-started=$(seconds) || fail 'cannot read guest clock'
-deadline=$((started + 780))
+growth_start() {
+    started=$(seconds) || fail 'cannot read guest clock'
+    deadline=$((started + $1))
+    trap cleanup EXIT
+    trap 'fail "received a termination signal"' HUP INT TERM
+}
 
 mark() {
     stamp=$(uptime) || fail 'cannot read guest clock'
@@ -173,29 +93,44 @@ cleanup() {
     exit "$result"
 }
 
-trap cleanup EXIT
-trap 'fail "received a termination signal"' HUP INT TERM
+# The old pool and the dual-relay use bounded regular files for live
+# readiness observations. Other captures drain pipes before inspection.
+live_log() {
+    [ "$1" = router-pool ] || { [ "$1" = relay ] && [ "${growth_live_relay:-0}" = 1 ]; }
+}
+
+growth_failed_job() { fail "$1 exited $2"; }
 
 # Cap captured logs by draining through a pipe. RLIMIT_FSIZE would also cap
 # etcd WAL and owner segment files and would change the workload.
 launch() {
     launch_name=$1 launch_cap=$2
     shift 2
-    # Only catalog participants use the opt-in policy. Keep it out of
-    # owner, client, and etcd environments.
-    if [ "$repair" = 1 ] && [ "$1" = /host/forge-service ]; then
+    # Translate the pinned first argument only; owner and router scripts
+    # without a private executable directory keep the stock command path.
+    if [ -n "${growth_tools:-}" ]; then
+        case "$1" in
+            /host/forge-service|/host/quorum-growth-probe|/host/etcdctl|/host/client|/host/relay)
+                executable=$growth_tools/${1##*/}
+                shift
+                set -- "$executable" "$@"
+                ;;
+        esac
+    fi
+    # Only catalog participants use opt-in two-ack policy.
+    if [ "$repair" = 1 ] && { [ "$1" = /host/forge-service ] || [ "$1" = "${growth_tools:-/host}/forge-service" ]; }; then
         case "$2" in quorum-*|guest-quorum-*) set -- env FORGE_MIRROR_ACKS=2 "$@" ;; esac
     fi
     [ ! -e "$jobs/$launch_name" ] || fail "duplicate job $launch_name"
     interrupted=0
     trap 'interrupted=1' HUP INT TERM
-    if [ "$launch_name" = router-pool ]; then
+    if live_log "$launch_name"; then
         # The supervisor writes best-effort, nonblocking diagnostics. A
         # pipe can lose a worker-ready line before the capture reader
-        # drains it. This metadata-only pool opens no durable data file;
-        # a per-child file limit bounds its regular stdout/stderr sinks.
+        # drains it. Relay route witnesses must also be visible while it
+        # runs. Neither child writes durable data. Bound both log sinks.
         (
-            ulimit -f 16
+            if [ "$launch_name" = relay ]; then ulimit -f 128; else ulimit -f 16; fi
             exec env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@"
         ) >"$out/$launch_name.out" 2>"$out/$launch_name.err" &
     else
@@ -222,7 +157,7 @@ collect() {
     collect_name=$1
     await_exit "$collect_name" "$2" || fail "deadline waiting for $collect_name"
     collected=$waited
-    if [ "$collect_name" != router-pool ]; then
+    if ! live_log "$collect_name"; then
         for stream in out err; do
             await_exit "$collect_name.$stream-reader" 3 ||
                 fail "deadline draining $collect_name $stream"
@@ -237,7 +172,7 @@ collect() {
 
 complete() {
     collect "$1" "$2" "$3"
-    [ "$collected" -eq 0 ] || fail "$1 exited $collected"
+    [ "$collected" -eq 0 ] || growth_failed_job "$1" "$collected"
 }
 
 refusal() {
@@ -264,7 +199,7 @@ listener() {
 stop_server() {
     running "$1" || fail "$1 exited before the requested stop"
     kill "-$2" "$running_pid" || fail "cannot send $2 to $1"
-    collect "$1" "${4:-18}" 16384
+    collect "$1" "${4:-18}" "${5:-16384}"
     [ "$collected" -eq "$3" ] || fail "$1 exit $collected after $2"
     mark "stopped role=$1 signal=$2 status=$collected"
 }
@@ -556,6 +491,95 @@ witness_after() {
         }
         END { exit !found }' "$1"
 }
+
+# Loading only the common helpers leaves the caller's role and mounts intact.
+if [ "${growth_helpers_only:-0}" = 1 ]; then return 0; fi
+
+set -efu
+umask 077
+export LC_ALL=C TMPDIR=/data PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+fail() {
+    printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2
+    if [ "${pooled:-0}" = 1 ] && [ -n "${out:-}" ]; then
+        for log in pool-respawn.err router-pool.err; do
+            if [ -s "$out/$log" ]; then
+                printf 'QUORUM_POOL_DIAGNOSTIC %s\n' "$log" >&2
+                tail -c 4096 "$out/$log" >&2 || :
+                printf '\n' >&2
+            fi
+        done
+    fi
+    exit 1
+}
+
+# In guest mode a separate launcher supervises owner and voter lifetimes.
+# Its control VM can only reach the fixed lab links.
+repair=0 pooled=0 negative=0 loss_order= pool_fault=respawn
+magic=666f7267652d636174616c6f672d636f6e6669672d763100
+case "$#:${1:-}" in
+    0:|1:verify-negative)
+        remote=0 prefix= first_voter=127.0.0.1 abort_count=0200000000000000
+        if [ "$#" = 1 ]; then negative=1; fi
+        ;;
+    1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
+    1:repair|1:guest-repair|1:guest-pool-repair|1:guest-pool-continuity|1:batch-first|1:stream-first|1:guest-batch-first|1:guest-stream-first)
+        case "$1" in
+            guest-repair|guest-pool-repair|guest-pool-continuity)
+                remote=1 prefix=guest- first_voter=198.51.100.2
+                if [ "$1" != guest-repair ]; then pooled=1; fi
+                if [ "$1" = guest-pool-continuity ]; then pool_fault=continuity; fi
+                ;;
+            guest-*-first) remote=1 prefix=guest- first_voter=198.51.100.2 loss_order=$1 ;;
+            repair) remote=0 prefix= first_voter=127.0.0.1 ;;
+            *) remote=0 prefix= first_voter=127.0.0.1 loss_order=$1 ;;
+        esac
+        repair=1 abort_count=0000000000000000
+        magic=666f7267652d636174616c6f672d636f6e6669672d326100
+        ;;
+    *) fail 'usage: sh run.sh [guest|repair|guest-repair|guest-pool-repair|guest-pool-continuity|verify-negative|batch-first|stream-first|guest-batch-first|guest-stream-first]' ;;
+esac
+[ -r /proc/uptime ] || fail 'expected Linux procfs'
+awk '$2 == "/data" {
+         seen++
+         if ($4 ~ /(^|,)rw(,|$)/) writable++
+     }
+     END { exit !(seen == 1 && writable == 1) }' /proc/mounts ||
+    fail 'expected a dedicated writable /data mount'
+(
+    set +f
+    for path in /data/* /data/.[!.]* /data/..?*; do
+        if [ "$path" = /data/lost+found ]; then
+            [ -d "$path" ] && [ ! -L "$path" ] || exit 1
+            for entry in "$path"/* "$path"/.[!.]* "$path"/..?*; do
+                [ ! -e "$entry" ] && [ ! -L "$entry" ] || exit 1
+            done
+            continue
+        fi
+        [ ! -e "$path" ] && [ ! -L "$path" ] || exit 1
+    done
+) || fail 'expected an empty disposable /data'
+for binary in forge-service etcd etcdctl quorum-growth-probe; do
+    [ -f "/host/$binary" ] && [ -x "/host/$binary" ] || fail "missing /host/$binary"
+done
+
+out=/data/evidence
+jobs=$out/jobs
+mkdir "$out" "$jobs"
+config=/data/catalog.conf
+router_a=19000 router_b=19001
+if [ "$pooled" = 1 ]; then router_b=$router_a; fi
+voters=19201,19202,19203
+source_triple=19101,19102,19103
+target_triple=19104,19105,19106
+other_triple=19105,19104,19106
+endpoints=http://127.0.0.1:19201,http://127.0.0.1:19202,http://127.0.0.1:19203
+if [ "$remote" = 1 ]; then
+    endpoints=http://198.51.100.2:19201,http://198.51.100.3:19202,http://198.51.100.4:19203
+fi
+peer_roster=voter1=http://127.0.0.1:19301,voter2=http://127.0.0.1:19302,voter3=http://127.0.0.1:19303
+
+growth_start 780
 
 if [ "$remote" = 1 ]; then
     launch init 4096 /host/forge-service guest-quorum-init "$config"

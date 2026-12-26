@@ -27,7 +27,12 @@ preserved six verified hits across growth and a guest reboot. The
 [pooled ten-guest run](../test/guest/quorum-growth/vm/POOL.md) kept all
 six repair tickets through worker replacement, drained them with one
 voter still offline and reopened 27 copies on the same ten disks. Every
-guest ran on one physical host. [Successive worker failures](VERIFICATION.md#successive-worker-failures-at-the-readiness-boundary)
+guest ran on one physical host. A separate
+[twelve-guest rehearsal](../test/guest/quorum-growth/vm/dual/README.md)
+forced one router guest off during a download. The client retried the
+read once through the other router. Ten objects, ten actions and 30
+assigned copies survived a cold reopen on the same host.
+[Successive worker failures](VERIFICATION.md#successive-worker-failures-at-the-readiness-boundary)
 also exercised a replacement already serving before the supervisor read
 its readiness announcement.
 
