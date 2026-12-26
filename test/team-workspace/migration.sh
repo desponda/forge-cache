@@ -25,31 +25,37 @@ parent=$(realpath -e -- "$5")
 free=$(df -Pk -- "$parent" | awk 'END {print $4}')
 [[ $free =~ ^[0-9]+$ && $free -ge 2097152 ]] || fail 'need 2 GiB of free scratch'
 fixture=$(cd -- "$(dirname -- "$0")" && pwd -P)
+source "$fixture/migration-checks.sh"
 run=$(mktemp -d -- "$parent/forge-workspace-migration.XXXXXXXX")
 mkdir -- "$run/"{home,tmp,existing,destination}
 clean=(env -i HOME="$run/home" TMPDIR="$run/tmp" PATH=/usr/bin:/bin LC_ALL=C)
-declare -A owners
+declare -A owners=()
+stage_pid=
 phase=setup
 
 signal_group() { kill "-$1" -- "-$2" 2>/dev/null || kill "-$1" -- "$2" 2>/dev/null || :; }
-owner_live() { kill -0 -- "$1" 2>/dev/null || kill -0 -- "-$1" 2>/dev/null; }
 
 cleanup() {
-    local code=$? pid deadline deadline_after_kill
+    local code=$? pid deadline
+    set +u
+    local groups=("${owners[@]}")
+    [[ -z $stage_pid ]] || groups+=("$stage_pid")
     trap - EXIT
     trap '' INT TERM HUP
-    for pid in "${owners[@]}"; do signal_group TERM "$pid"; done
+    for pid in "${groups[@]}"; do signal_group TERM "$pid"; done
     deadline=$((SECONDS + 10))
-    for pid in "${owners[@]}"; do
-        while owner_live "$pid" && ((SECONDS < deadline)); do sleep .05; done
-        if owner_live "$pid"; then
+    for pid in "${groups[@]}"; do
+        while group_live "$pid" && ((SECONDS < deadline)); do sleep .05; done
+        if group_live "$pid"; then
             code=1
             signal_group KILL "$pid"
         fi
-        deadline_after_kill=$((SECONDS + 3))
-        while owner_live "$pid" && ((SECONDS < deadline_after_kill)); do sleep .05; done
-        if owner_live "$pid"; then
-            printf 'Owner group %s did not exit after SIGKILL.\n' "$pid" >&2
+    done
+    deadline=$((SECONDS + 3))
+    for pid in "${groups[@]}"; do
+        while group_live "$pid" && ((SECONDS < deadline)); do sleep .05; done
+        if group_live "$pid"; then
+            printf 'Process group %s did not exit after SIGKILL.\n' "$pid" >&2
         else
             wait "$pid" || :
         fi
@@ -70,8 +76,9 @@ start_owner() {
             FORGE_MAX_OBJECTS=256 FORGE_MAX_PARTS=4096 "$forge" "$run/$slot" 0
     ) >"$run/$slot.stdout" 2>"$run/$slot.stderr" &
     owners[$slot]=$!
-    until IFS= read -r ready <"$run/$slot.stdout"; do
-        owner_live "${owners[$slot]}" && ((SECONDS < deadline)) || fail "$slot did not become ready"
+    # The background subshell may not have opened its output yet.
+    until [[ -s $run/$slot.stdout ]] && IFS= read -r ready <"$run/$slot.stdout"; do
+        group_live "${owners[$slot]}" && ((SECONDS < deadline)) || fail "$slot did not become ready"
         sleep .05
     done
     [[ $ready =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ && ${BASH_REMATCH[1]} -le 65535 ]] ||
@@ -81,9 +88,9 @@ start_owner() {
 
 stop_owner() {
     local slot=$1 pid=${owners[$1]} deadline=$((SECONDS + 15))
-    owner_live "$pid" || fail "$slot exited before the test stopped it"
+    group_live "$pid" || fail "$slot exited before the test stopped it"
     signal_group TERM "$pid"
-    while owner_live "$pid"; do
+    while group_live "$pid"; do
         ((SECONDS < deadline)) || fail "$slot did not stop cleanly"
         sleep .05
     done
@@ -98,9 +105,10 @@ store_fingerprint() (
     timeout -k 2s 20s sha256sum -- payload.v1.seg index.v1.redb
 )
 
-bounded() {
-    [[ -f $1 && ! -L $1 && $(stat -c %s -- "$1") -le $2 ]] ||
-        fail "missing, linked, or oversized ${1##*/}"
+reference_stage() {
+    ulimit -f 262144 || exit 125
+    exec "${clean[@]}" FORGE_WORKSPACE_MANAGED=1 timeout --foreground -k 8s 340s /bin/bash \
+        "$fixture/run.sh" --disposable-cache "$previous" "$bazel" "$rustc" "$forge" "$run"
 }
 
 # Reuse the original fixture's staging, exact artifact oracle and verification.
@@ -109,20 +117,19 @@ phase=reference
 start_owner existing
 previous=$url
 reference_started=$SECONDS
-(
-    ulimit -f 262144
-    exec "${clean[@]}" FORGE_WORKSPACE_MANAGED=1 timeout -k 8s 340s /bin/bash \
-        "$fixture/run.sh" --disposable-cache "$previous" "$bazel" "$rustc" "$forge" "$run"
-) >"$run/reference.log" 2>&1 || fail 'reference workspace rehearsal failed'
-printf '%s\n' "$((SECONDS - reference_started))" >"$run/reference.seconds"
+run_stage capture_build reference_stage >"$run/reference.log" 2>&1
 bounded "$run/reference.log" $((1024 * 1024))
+((stage_exit == 0)) || fail "reference workspace rehearsal exited $stage_exit"
+printf '%s\n' "$((SECONDS - reference_started))" >"$run/reference.seconds"
 shopt -s nullglob
 prior_runs=("$run"/forge-team-workspace.*)
 [[ ${#prior_runs[@]} == 1 ]] || fail 'expected one reference workspace'
 work=${prior_runs[0]}
 evidence=$work/evidence
-[[ -d $evidence && ! -L $evidence && -d $work/workspace && ! -L $work/workspace ]] ||
-    fail 'reference workspace is incomplete'
+for staged in "$work" "$evidence" "$work/workspace" "$work/home" "$work/tmp" "$work/bazel"; do
+    [[ -d $staged && ! -L $staged ]] || fail "reference workspace is missing or linked: ${staged##*/}"
+done
+bounded "$work/workspace/fixtures/after.stat" 256
 bounded "$evidence/cold.json" $((1024 * 1024))
 bounded "$evidence/warm.json" $((1024 * 1024))
 bounded "$evidence/warm.hashes" 4096
@@ -141,27 +148,26 @@ all_outputs=(
 )
 seed_outputs=(capacity.bin capacity.tests.bin capacity.tests.ok capacity.report)
 
-build() {
+build_stage() {
     local name=$1 endpoint=$2 target=$3 accept=$4 upload=$5 fallback=$6 budget=$7
-    local started=$SECONDS statuses
+    cd -- "$work/workspace" || exit 125
+    ulimit -f 262144 || exit 125
+    exec timeout --foreground -k 5s "$budget" "${build_env[@]}" "$bazel" --batch --ignore_all_rc_files \
+        --host_jvm_args=-Xmx512m --output_user_root="$work/bazel" --output_base="$work/base-$name" \
+        build "$target" --noenable_bzlmod --repository_disable_download --jobs=2 --local_resources=cpu=2 \
+        --color=no --curses=no --remote_cache="$endpoint" --remote_instance_name= \
+        --remote_executor= --disk_cache= "$accept" "$upload" "$fallback" \
+        --noexperimental_remote_cache_async --noremote_cache_compression --remote_download_outputs=all \
+        --action_env="RUSTC=$rustc" --action_env=PATH=/usr/bin:/bin --action_env=LC_ALL=C \
+        --execution_log_json_file="$run/$name.json"
+}
+
+build() {
+    local name=$1 started=$SECONDS
     phase=$name
-    build_exit=0
-    (
-        cd -- "$work/workspace" || exit 125
-        ulimit -f 262144 || exit 125
-        timeout -k 5s "$budget" "${build_env[@]}" "$bazel" --batch --ignore_all_rc_files \
-            --host_jvm_args=-Xmx512m --output_user_root="$work/bazel" --output_base="$work/base-$name" \
-            build "$target" --noenable_bzlmod --repository_disable_download --jobs=2 --local_resources=cpu=2 \
-            --color=no --curses=no --remote_cache="$endpoint" --remote_instance_name= \
-            --remote_executor= --disk_cache= "$accept" "$upload" "$fallback" \
-            --noexperimental_remote_cache_async --noremote_cache_compression --remote_download_outputs=all \
-            --action_env="RUSTC=$rustc" --action_env=PATH=/usr/bin:/bin --action_env=LC_ALL=C \
-            --execution_log_json_file="$run/$name.json" 2>&1 |
-            head -c $((1024 * 1024 + 1))
-        statuses=("${PIPESTATUS[@]}")
-        ((statuses[1] == 0)) || exit 125
-        exit "${statuses[0]}"
-    ) >"$run/$name.log" || build_exit=$?
+    [[ ! -e $work/base-$name && ! -L $work/base-$name ]] || fail "$name: output base already exists"
+    run_stage capture_build build_stage "$@" >"$run/$name.log" 2>&1
+    build_exit=$stage_exit
     bounded "$run/$name.log" $((1024 * 1024))
     if [[ -e $run/$name.json || -L $run/$name.json ]]; then
         bounded "$run/$name.json" $((1024 * 1024))
@@ -170,34 +176,17 @@ build() {
     printf '%s\n' "$((SECONDS - started))" >"$run/$name.seconds"
 }
 
-outputs() (
-    local name=$1 bin path hash
-    shift
-    cd -- "$work/workspace"
-    bin=$(realpath -e -- bazel-bin) || fail "$name: no materialized output directory"
-    [[ ${bin#"$work/base-$name/"} != "$bin" ]] || fail "$name: stale output base"
-    path=${bin#"$work/base-$name/"}
-    [[ $path =~ ^execroot/[a-zA-Z0-9_+-]+/bazel-out/[a-zA-Z0-9_+-]+-fastbuild/bin$ ]] ||
-        fail "$name: unexpected output directory"
-    cd -- "$bin"
-    for path in "$@"; do
-        bounded "$path" $((8 * 1024 * 1024))
-        hash=$(sha256sum -- "./$path")
-        grep -Fxq -- "$hash" "$evidence/warm.hashes" || fail "$name: wrong bytes for $path"
-        printf '%s\n' "$hash"
-    done
-)
-
 explain() {
     local name=$1
     shift
-    timeout -k 2s 10s "${clean[@]}" "$forge" explain "$@" >"$run/$name.report" ||
-        fail "$name: Forge explanation failed"
+    timeout -k 2s 10s "${clean[@]}" "$forge" explain "$@" |
+        head -c $((64 * 1024 + 1)) >"$run/$name.report" ||
+        fail "$name: Forge explanation failed or exceeded its capture"
     bounded "$run/$name.report" $((64 * 1024))
 }
 
 check_build() {
-    local name=$1 hits=$2 local_builds=$3 records=$(( $2 + $3 ))
+    local name=$1 hits=$2 local_builds=$3
     shift 3
     ((build_exit == 0)) || fail "$name: Bazel exited $build_exit"
     if grep -Eiq 'warning:.*(cache|rpc|upload|remote)|fallback.*local|local.*fallback|falling back to local|error:|fatal:' "$run/$name.log"; then
@@ -206,23 +195,7 @@ check_build() {
     bounded "$run/$name.json" $((1024 * 1024))
     outputs "$name" "$@" >"$run/$name.hashes"
     explain "$name" "$evidence/cold.json" "$run/$name.json"
-    grep -Fxq "After outcomes | remote hits: $hits | disk hits: 0 | local executions: $local_builds | remote executions: 0 | unknown outcomes: 0" "$run/$name.report" ||
-        fail "$name: incorrect remote/local outcomes"
-    grep -Fxq "Records before/after: 13/$records | unkeyed: 0/0 | explicitly noncacheable: 0/0" "$run/$name.report" ||
-        fail "$name: unexpected log coverage"
-    grep -Fxq "Keys matched: $records | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: $((13 - records)) | after only: 0" "$run/$name.report" ||
-        fail "$name: action inputs differ from reference"
-}
-
-check_canary_hit_roster() {
-    local value hits expected
-    # Comparing to local cold spawns emits all 13 detail rows. Extract the
-    # after-side remote hits for the four exact outputs, even if a spawn
-    # lacks a positive duration and earns no weighted credit.
-    grep -Fxq 'Detail rows omitted: 0' "$run/canary.report" || fail 'canary details truncated'
-    hits=$(sed -nE 's/^"\/\/:[^"]+" "[^"]+" outputs "[^"]*\/([^"/]+)": .* → \[runner=remote cache hit, cacheable=yes, logged cacheHit=true\]$/\1/p'         "$run/canary.report" | sort)
-    expected=$(printf '%s\n' "${seed_outputs[@]}" | sort)
-    [[ $hits == "$expected" ]] || fail 'canary hits differ from the four seeded outputs'
+    check_build_report "$run/$name.report" "$hits" "$local_builds"
 }
 
 phase=destination-start
@@ -237,7 +210,7 @@ build canary "$destination" //:reports --remote_accept_cached --noremote_upload_
 check_build canary 4 9 "${all_outputs[@]}"
 store_fingerprint destination >"$run/destination.after"
 cmp -s "$run/destination.before" "$run/destination.after" || fail 'read-only canary changed the destination'
-check_canary_hit_roster
+check_canary_hit_roster "$run/canary.report"
 # Retain weighted reuse separately from the exact per-action acceptance
 # above. The weighted tool credits only eligible timed local reference rows.
 explain paired-full --weighted-compare "$evidence/cold.json" "$evidence/warm.json" "$run/canary.json"
@@ -286,6 +259,7 @@ else
 fi
 printf '{"outcome":"%s","bazel_exit":%s,"observed_local_actions":%s}\n' \
     "$fallback" "$build_exit" "$local_actions" >"$run/outage-verdict.json"
+cat "$run/outage-verdict.json"
 
 build rollback "$previous" //:reports --remote_accept_cached --noremote_upload_local_results --noremote_local_fallback 75s
 check_build rollback 13 0 "${all_outputs[@]}"
