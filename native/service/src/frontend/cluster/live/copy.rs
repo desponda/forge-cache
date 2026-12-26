@@ -149,7 +149,7 @@ pub(super) async fn migrate(
                         size,
                         permit,
                         lease,
-                        Some(copy_budget),
+                        LargeCopy::Walk(copy_budget),
                     )
                     .await?
                 } else {
@@ -371,6 +371,45 @@ pub(in crate::frontend::cluster) async fn stage_output(
     key: Key,
     size: u64,
 ) -> std::result::Result<(), Status> {
+    stage(source, target, key, size, LargeCopy::Stage).await
+}
+
+pub(in crate::frontend::cluster) async fn restage_output(
+    source: &Cluster,
+    target: &Cluster,
+    key: Key,
+    size: u64,
+) -> std::result::Result<(), Status> {
+    if source.spool.is_none() || source.shard(&key) == target.shard(&key) {
+        return stage_output(source, target, key, size).await;
+    }
+    let mode = if target.tolerate_one && target.destination().is_none() {
+        LargeCopy::AfterActivation
+    } else {
+        LargeCopy::Stage
+    };
+    // Even after activation, all destination copies must be verified.
+    // This path cannot create a new repair obligation.
+    let mut strict_source = source.clone();
+    let mut strict_target = target.clone();
+    strict_source.tolerate_one = false;
+    strict_target.tolerate_one = false;
+    stage(&strict_source, &strict_target, key, size, mode).await
+}
+
+enum LargeCopy<'a> {
+    Walk(&'a CopyBudget),
+    Stage,
+    AfterActivation,
+}
+
+async fn stage(
+    source: &Cluster,
+    target: &Cluster,
+    key: Key,
+    size: u64,
+    mode: LargeCopy<'_>,
+) -> std::result::Result<(), Status> {
     let origin = source.shard(&key);
     let dest = target.shard(&key);
     if origin == dest {
@@ -387,7 +426,7 @@ pub(in crate::frontend::cluster) async fn stage_output(
             size,
             source.stream_permit().await?,
             lease,
-            None,
+            mode,
         )
         .await
         .map(|_| ());
@@ -425,7 +464,7 @@ async fn copy_large(
     size: u64,
     permit: OwnedSemaphorePermit,
     lease: &SpoolLease,
-    copy_budget: Option<&CopyBudget>,
+    mode: LargeCopy<'_>,
 ) -> std::result::Result<u64, Status> {
     // Large owners compare this typed pin before dispatch, including on a
     // miss. A standard pin cannot authorize any part of a large-object copy.
@@ -438,36 +477,32 @@ async fn copy_large(
     }
 
     let transfer = Arc::new(permit);
-    let mut sealed = None;
-    for peer in sources {
-        match stream::replay_fetch::fetch(
-            peer,
-            key,
-            size,
-            lease,
-            transfer.clone(),
-            Instant::now() + stream::payload_peer_timeout(size),
-            stream::replay_fetch::Purpose::Growth,
-        )
-        .await
-        {
-            Ok(file) => {
-                sealed = Some(file);
-                break;
-            }
-            Err(error) if error.code() == Code::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let spool =
-        sealed.ok_or_else(|| Status::data_loss("large migration object missing at source"))?;
+    use stream::replay_fetch::{Purpose, fetch_from};
+    let purpose = match mode {
+        LargeCopy::AfterActivation => Purpose::AfterActivation,
+        LargeCopy::Walk(_) | LargeCopy::Stage => Purpose::Growth,
+    };
+    let spool = fetch_from(
+        sources,
+        key,
+        size,
+        lease,
+        transfer.clone(),
+        Instant::now() + stream::payload_peer_timeout(size),
+        purpose,
+    )
+    .await
+    .map_err(|error| match error.code() {
+        Code::NotFound => Status::data_loss("large migration object missing at source"),
+        _ => error,
+    })?;
     let name = format!("uploads/growth/{}", stream::blob_name(key, size));
     let mut writes = 0;
     for (peer, absent) in destinations.iter().zip(missing) {
         if !absent {
             continue;
         }
-        let channel = if let Some(budget) = copy_budget {
+        let channel = if let LargeCopy::Walk(budget) = mode {
             budget.upload_channel(peer, None, false).await?
         } else {
             peer.dispatch(peer.upload_slot()?)?

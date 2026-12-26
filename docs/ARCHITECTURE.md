@@ -96,7 +96,18 @@ The [repair worker](decisions/0021-repair-retry-order.md) remembers one
 transiently unavailable member per group and checks it first on retry.
 A hint changes the order of reads. Each successful pass still verifies
 all three pinned members and compares the exact ticket revision at
-retirement. [Loopback metrics](QUORUM.md#loopback-router-metrics) on
+retirement. An owner with a different identity can reject a pinned
+request before returning its capabilities. On that precise refusal, a
+shared large router may send one empty discovery request with a three-second
+deadline and a 4 KiB response limit. It never adopts the returned pin.
+Only a complete large-profile capability reply with a valid different pin
+can pause repair admission for the affected group for five seconds.
+Every data request still uses the enrolled identity.
+The router skips that group's tickets before
+pacing and continues with other groups. This local delay expires or
+clears when CONFIG changes. The reply provides no evidence to retire
+debt or omit a replica from a foreground write.
+[Loopback metrics](QUORUM.md#loopback-router-metrics) on
 serving routers expose a bounded counter bank for the locally observed
 committed groups. Scraping never calls owners or voters. Consult
 `quorum-status` for authoritative outstanding debt.
@@ -316,13 +327,29 @@ conditional switch. During a prepare, writes that move must finish on
 the destination before the current group. With the prepare still active,
 both groups require three copies. The copy worker holds one exclusive
 scratch file of at most 128 MiB and verifies moved content before
-activation. The local large authority uses a different membership format.
+activation. If the route changes after three acknowledgements, a publisher
+may need a copy from the previous placement. Once the new two-acknowledgement
+route is active, a sealed transfer may skip one former source on a local
+connection loss before response headers. Source selection shares a deadline
+and a transfer slot. A partial response, bad digest, identity error or
+application refusal cannot authorize this fallback. The destination still
+requires all three verified copies. The local large authority uses a
+different membership format.
 
 A Debian ARM64/ext4 Bazel trial verified four
 remote hits for a 128 MiB file and 31-byte companion across two routers,
 one stopped owner, and strict owner-store reopen with the original voters
-still running. The trial used one VM on one physical host. Owner
-replacement and volume changes are not supported in this profile.
+still running. The trial used one VM on one physical host.
+
+A [large owner rebuild](QUORUM_REPLACE.md#replace-a-large-owner) preserves
+placement weights and the port of the lost volume. The coordinator checks
+the two surviving identities and the empty replacement, then changes
+the enrolled identity in a version 2 catalog record. All routers must
+understand that format before selection. A resumed worker takes a fresh
+cut and checks copies already on the replacement. A completion report
+covers the selected receipts. New repair obligations can still be pending.
+See the [volume lifetime decision](decisions/0030-replaceable-data-volumes.md)
+for placement, replacement history and the remaining host-loss gate.
 
 With [two acknowledgements](LARGE_REPAIR.md) the local authority can
 accept a write after a locally observed owner disconnect. It durably records

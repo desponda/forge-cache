@@ -511,6 +511,7 @@ impl Cluster {
         vec![Vec::new(); self.shards.len()]
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn update_groups(
         &self,
         request: &api::BatchUpdateBlobsRequest,
@@ -519,6 +520,7 @@ impl Cluster {
         kind: WaveKind,
         until: Option<Instant>,
         replacement: Option<Arc<ReplacementWrite>>,
+        revision: i64,
     ) -> Result<(), Status> {
         // Keep one bounded sub-batch at a time, including on the staging
         // placement. A failed RPC can leave earlier replicas committed.
@@ -573,7 +575,7 @@ impl Cluster {
             Some(catalog) if !debt.is_empty() => Some(catalog.batch_repair_turn().await?),
             _ => None,
         };
-        self.record_mutation(debt, replacement).await?;
+        self.record_mutation_at(debt, replacement, revision).await?;
         for (group, count) in degraded.into_iter().enumerate() {
             if count != 0
                 && let Some(metrics) = self.mirror_metrics(group)
@@ -729,6 +731,7 @@ impl ContentAddressableStorage for Cluster {
                         kind,
                         Some(until),
                         Some(replacement),
+                        revision,
                     )
                     .await
             })
@@ -742,7 +745,15 @@ impl ContentAddressableStorage for Cluster {
                 let staged = route
                     .stage_write(
                         until,
-                        target.update_groups(&r, moving, &mut responses, kind, Some(until), None),
+                        target.update_groups(
+                            &r,
+                            moving,
+                            &mut responses,
+                            kind,
+                            Some(until),
+                            None,
+                            revision,
+                        ),
                     )
                     .await;
                 // An earlier replica may already have refused some valid
@@ -788,14 +799,22 @@ impl ContentAddressableStorage for Cluster {
                     });
                 }
                 writer
-                    .update_groups(&r, groups, &mut responses, kind, Some(until), None)
+                    .update_groups(
+                        &r,
+                        groups,
+                        &mut responses,
+                        kind,
+                        Some(until),
+                        None,
+                        revision,
+                    )
                     .await?;
                 Ok((writer, revision))
             })
             .await?
         } else {
             route
-                .update_groups(&r, groups, &mut responses, kind, None, None)
+                .update_groups(&r, groups, &mut responses, kind, None, None, revision)
                 .await?;
             (std::borrow::Cow::Borrowed(route), revision)
         };

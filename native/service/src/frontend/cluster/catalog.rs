@@ -164,6 +164,7 @@ enum Role {
     CopyWorker,
     Append,
     AppendWorker,
+    RecoveryWorker,
     Inspect,
     Operator,
 }
@@ -219,7 +220,13 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     let serving = role == Role::Router;
     #[cfg(feature = "guest-lab")]
     let serving = serving && !crate::guest::router_active();
-    if local_verify && !serving && !matches!(role, Role::CopyWorker | Role::AppendWorker) {
+    if local_verify
+        && !serving
+        && !matches!(
+            role,
+            Role::CopyWorker | Role::AppendWorker | Role::RecoveryWorker
+        )
+    {
         return Err("FORGE_LOCAL_VERIFY is unsupported for this quorum role".into());
     }
     Ok(Policy {
@@ -332,11 +339,18 @@ async fn serve_config(
     let mut router = base_router(Arc::new(catalog))?;
     router.spool = spool;
     router.ram = ram.clone();
-    let (view, _) = router.routed()?;
+    let (view, revision) = router.routed()?;
     if config.members.large {
-        // A restart must validate the installed pins, including groups
-        // appended after this immutable bootstrap was created.
+        // Prove the installed pins, including appended and replaced owners.
         large::check_owners(view.destination().unwrap_or(&view)).await?;
+        let (head, _) = router
+            .catalog()
+            .expect("quorum router")
+            .repair_snapshot()
+            .await?;
+        if head.epoch.revision != revision {
+            return Err("large catalog placement changed during startup; retry startup".into());
+        }
     }
     drop(view);
     if let Some(inventory) = inventory {

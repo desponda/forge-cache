@@ -567,7 +567,13 @@ the original owner volumes and any partial destination data.
 
 The worker verifies moved receipts from its cut. Later publications rely
 on proofs fenced to the prepared placement. Stationary writes need only
-the current triple. An in-flight request can fail at cutover even after
+the current triple. If activation overtakes a sealed upload after three
+old-owner acknowledgements, the router can use another old copy when one
+source disconnects before sending a response. It shares the original copy
+read deadline and verifies all three destination copies. This exception
+does not apply while the prepare remains active.
+
+An in-flight request can fail at cutover even after
 owner bytes were stored. For an uncertain ByteStream result, query write
 status on the current router. That read cannot publish a missing receipt.
 If status reports the upload missing, retry the exact immutable object

@@ -3,7 +3,7 @@
 use super::{CopyFailure, Frontend, blob_name, check_peer};
 use crate::frontend::{
     cluster::{
-        members::check_large_pin,
+        members::check_large_repair_pin,
         stream::{payload_peer_timeout, replay_fetch, replay_upload},
     },
     spool_lease::SpoolLease,
@@ -12,6 +12,33 @@ use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use std::sync::Arc;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tonic::{Code, Status};
+
+// Both buffered and streamed tickets in a large catalog depend on the
+// same typed owner identities. Confirm a refusal after releasing the
+// transfer and scratch, without retrying any read or mutation.
+pub(in crate::frontend::cluster) async fn copy_catalog(
+    peers: &[Frontend; 3],
+    key: [u8; 32],
+    size: u64,
+    permit: OwnedSemaphorePermit,
+    lease: &SpoolLease,
+    first: usize,
+) -> Result<usize, CopyFailure> {
+    let mut result = if size > OBJECT_LIMIT as u64 {
+        copy_verified(peers, key, size, permit, lease, first).await
+    } else {
+        // Spool-backed authorities always verify the returned bytes.
+        super::copy_verified(peers, key, size, permit, false, first).await
+    };
+    if let Err(failure) = &mut result {
+        crate::frontend::cluster::members::confirm_repair_refusal(
+            &peers[failure.member],
+            &mut failure.status,
+        )
+        .await;
+    }
+    result
+}
 
 pub(in crate::frontend::cluster) async fn copy_verified(
     peers: &[Frontend; 3],
@@ -34,7 +61,7 @@ pub(in crate::frontend::cluster) async fn copy_verified(
     // The probes establish identity and profile. The reads below establish
     // presence, absence and verified bytes for this exact object.
     for member in order {
-        check_large_pin(&peers[member])
+        check_large_repair_pin(&peers[member])
             .await
             .map_err(|status| CopyFailure { member, status })?;
     }

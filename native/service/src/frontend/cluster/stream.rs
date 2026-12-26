@@ -660,6 +660,7 @@ impl Cluster {
         payload: VerifiedUpload,
         until: Option<Instant>,
         replacement: Option<Arc<ReplacementWrite>>,
+        revision: i64,
     ) -> Result<bool, Status> {
         check_live_write_time(until)?;
         let group = self.shard(&key);
@@ -713,7 +714,7 @@ impl Cluster {
         let omitted = acknowledgements.iter().any(Option::is_none);
         if let Some(end) = large_deadline {
             finish_large_upload(omitted, (key, size), end, async |item| {
-                self.record(vec![item]).await
+                self.record_mutation_at(vec![item], None, revision).await
             })
             .await?;
         } else {
@@ -731,7 +732,8 @@ impl Cluster {
                 }
             }
             if omitted {
-                self.record_mutation(vec![(key, size)], replacement).await?;
+                self.record_mutation_at(vec![(key, size)], replacement, revision)
+                    .await?;
             }
         }
         if omitted {
@@ -826,7 +828,7 @@ impl Cluster {
                 let channel = peer.dispatch(peer.upload_slot()?)?;
                 write_channel(channel, name.to_owned(), buffered, until).await?;
                 route
-                    .write_upload(key, name, payload, Some(until), Some(replacement))
+                    .write_upload(key, name, payload, Some(until), Some(replacement), revision)
                     .await
             })
             .await?;
@@ -841,19 +843,19 @@ impl Cluster {
                 let end = route.destination_deadline(until);
                 let staged = route.resolve_destination(
                     target
-                        .write_upload(key, name, payload.clone(), Some(end), None)
+                        .write_upload(key, name, payload.clone(), Some(end), None, revision)
                         .await,
                 );
                 let (writer, revision) = self.after_destination(route, revision, staged).await?;
                 let recorded = writer
-                    .write_upload(key, name, payload, Some(until), None)
+                    .write_upload(key, name, payload, Some(until), None, revision)
                     .await?;
                 Ok((recorded, writer, revision))
             })
             .await?
         } else {
             let recorded = route
-                .write_upload(key, name, payload, replay_deadline, None)
+                .write_upload(key, name, payload, replay_deadline, None, revision)
                 .await?;
             (recorded, std::borrow::Cow::Borrowed(route), revision)
         };

@@ -350,7 +350,7 @@ impl Fixture {
             LARGE_SIZE as u64,
             reserve_audit(&self.source[0].transfers).await?,
             lease,
-            Some(&self.budget),
+            LargeCopy::Walk(&self.budget),
         )
         .await
     }

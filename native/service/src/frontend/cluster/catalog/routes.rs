@@ -8,7 +8,7 @@
 //! replacement count and one-byte rebuild flag before the nested records,
 //! followed by that many (u64 LE generation, u8 slot, old pin, new pin) entries.
 //! V3 wraps the unchanged canonical placement record with the turnover state.
-//! Large catalogs use V1 for append and abort with large-profile member seals.
+//! Large catalogs use V1 and V2 with large-profile member seals.
 
 mod replacement;
 mod turnover;
@@ -88,9 +88,6 @@ impl Routes {
         let (replaced, content) = if let Some(v1) = body.strip_prefix(MAGIC) {
             (false, v1)
         } else if let Some(v2) = body.strip_prefix(REPLACED) {
-            if base.members.large {
-                return Err(unsupported_large_route());
-            }
             (true, v2)
         } else {
             return Err(invalid("unknown catalog route record format"));
@@ -122,11 +119,12 @@ impl Routes {
         }
         let (current, next) = members.split_at(current_len);
         let decode = |bytes| {
-            if base.members.large {
-                Members::decode_profile(bytes, &base.groups, true)
-            } else {
-                Members::decode(bytes, &base.groups)
-            }
+            Members::decode_with_replacements(
+                bytes,
+                &base.groups,
+                base.members.large,
+                lineage.changes.len(),
+            )
             .map_err(invalid)
         };
         let current = decode(current)?;
@@ -161,7 +159,11 @@ impl Routes {
             return Ok(original);
         }
 
-        let encode = |members: &Members| members.encode(&base.groups).map_err(invalid);
+        let encode = |members: &Members| {
+            members
+                .encode_with_replacements(&base.groups, self.lineage.changes.len())
+                .map_err(invalid)
+        };
         let current = encode(&self.current)?;
         let next = self
             .next
@@ -262,7 +264,7 @@ impl Routes {
     }
 
     pub(super) fn version(&self) -> io::Result<i64> {
-        if self.current.large && (!self.two_copy || self.has_replacements() || self.serial() != 0) {
+        if self.current.large && (!self.two_copy || self.serial() != 0) {
             return Err(unsupported_large_route());
         }
         self.placement_version()?
@@ -350,7 +352,7 @@ fn require_successor(current: &Members, next: &Members) -> io::Result<()> {
 }
 
 fn unsupported_large_route() -> io::Error {
-    invalid("large catalog routes support two-copy append and abort only")
+    invalid("large catalog routes require two-copy policy and forbid turnover")
 }
 
 fn invalid(message: impl std::fmt::Display) -> io::Error {

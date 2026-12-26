@@ -99,6 +99,79 @@ async fn rebuild_takeover_at_completion_compare_preserves_new_worker() {
 }
 
 #[tokio::test]
+async fn large_rebuild_cutover_confirmation_binds_exact_worker() {
+    let f = Fixture::start_profile([0; 3], true, true).await;
+    let c = &f.catalog;
+    c.publish(&[FIRST]).await.unwrap();
+    let active = c.snapshot(&[]).await.unwrap().epoch;
+    let requested = replace(c, &active);
+    let rebuilding = c.advance(&active, &requested, None).await.unwrap();
+    assert_eq!(rebuilding.routes.rebuilding(), Some(SLOT));
+    let old = c.claim(&rebuilding, None).await.unwrap();
+
+    let successor = Catalog::new(&c.base).unwrap();
+    let current = successor.claim(&rebuilding, Some(old.0)).await.unwrap();
+    let finished = rebuilding.routes.finish_replacement().unwrap();
+    let bytes = finished.encode(&c.base).unwrap();
+    let before = attempts(&f);
+
+    // The winning coordinator commits recovery, but loses the mutation
+    // reply. Confirming the installed cut must not send another mutation.
+    f.fault(Fault::LoseReply);
+    let completed = successor
+        .advance(&rebuilding, &finished, Some(current))
+        .await
+        .unwrap();
+    assert_eq!(attempts(&f), (before.0 + 1, before.1 + 1));
+    assert!(completed.routes.current.large);
+    assert_eq!(completed.routes.current.generation, 2);
+    assert_eq!(completed.routes.rebuilding(), None);
+    assert_eq!(completed.routes.current.ids, [[1; 32], NEW, [3; 32]]);
+    assert_eq!(
+        completed.routes.current.ports(&c.base.groups).unwrap(),
+        c.base.groups,
+        "replacement moved a slot to another port"
+    );
+    assert_winner(&f, &bytes, completed.revision);
+
+    // Both coordinators derive the same active CONFIG for the same port
+    // and pin. Only the worker whose claim is still installed can confirm.
+    assert!(c.advance(&rebuilding, &finished, Some(old)).await.is_err());
+    assert_eq!(attempts(&f), (before.0 + 2, before.1 + 1));
+    assert_winner(&f, &bytes, completed.revision);
+    let confirmed = successor
+        .advance(&rebuilding, &finished, Some(current))
+        .await
+        .unwrap();
+    assert_eq!(confirmed.revision, completed.revision);
+    assert_eq!(attempts(&f), (before.0 + 3, before.1 + 1));
+    assert_winner(&f, &bytes, completed.revision);
+
+    // The read-only confirmation must also compare the observed CONFIG
+    // revision. Keep its bytes and the correct worker unchanged, but
+    // replace the CONFIG revision after the confirmation snapshot.
+    f.fault(Fault::RewriteBeforeWorkerConfirmation);
+    assert!(
+        successor
+            .advance(&rebuilding, &finished, Some(current))
+            .await
+            .is_err(),
+        "worker confirmation accepted an overtaken CONFIG snapshot"
+    );
+    assert_eq!(attempts(&f), (before.0 + 4, before.1 + 1));
+    assert_winner(&f, &bytes, completed.revision + 1);
+
+    let ledger = f.ledger();
+    let worker = &ledger.rows[FIXTURE_WORKER_KEY];
+    assert_eq!(worker.revision, current.0);
+    assert_eq!(
+        worker_revisions(&worker.value, &ledger.fingerprint),
+        (rebuilding.revision, old.0)
+    );
+    ledger.assert_accounting([1, 0, 0]);
+}
+
+#[tokio::test]
 async fn full_wave_receipt_compare_loses_to_replacement() {
     let f = Fixture::start_two_copy([0; 3]).await;
     let c = &f.catalog;

@@ -139,7 +139,8 @@ async fn expired_batch_wait_is_not_renewed_by_other_members_or_groups() {
             &mut replies,
             kind,
             None,
-            None
+            None,
+            0
         ));
         let Poll::Ready(Err(error)) = poll(write.as_mut()) else {
             panic!("later write group renewed its batch wait");

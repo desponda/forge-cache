@@ -1,12 +1,38 @@
 # Replace a permanently lost team owner volume
 
-This procedure covers the [Linux loopback team cache](TEAM_CACHE.md)
-with an enrolled two-acknowledgement catalog and dedicated standard owners.
-It replaces one lost volume at the original owner port. Group order, weights,
-digest-to-group assignments, the client endpoint and the original bootstrap
-file stay fixed. Use ordinary strict reopen for an available original
+This procedure replaces one lost volume at its original owner port in
+an enrolled two-acknowledgement catalog. Use the steps below for the
+[installed standard team cache](TEAM_CACHE.md). For dedicated large
+owners, follow [replace a large owner](#replace-a-large-owner). Group order,
+weights, digest-to-group assignments, the client endpoint and the original
+bootstrap file stay fixed. Use ordinary strict reopen for an available original
 volume. This procedure covers one lost slot and does not qualify recovery
 from a second loss or a host failure.
+
+## When a local disk disappears
+
+Treat instance storage as replaceable cache space. Keep the bootstrap,
+catalog voter data and recovery records on independent persistent storage.
+Losing a router's scratch files can interrupt its current requests. Losing
+an owner's files requires a new identity and a rebuild. A second disk in
+the same machine shares its failure domain.
+
+| What the service sees | Operator action |
+| --- | --- |
+| Original volume, expected identity and intact store | Strictly reopen that volume. Drain outstanding repairs and check all assigned copies. |
+| Absent mount or unexpected filesystem | Keep the owner stopped. Verify the device and mount independently. A directory on the root filesystem can have the same name. |
+| Confirmed permanent loss, empty replacement | Fence the previous process, verify the two survivors and select a fresh identity with the procedure below. Keep the old disk offline if it returns. |
+| Another missing owner in the same group or no catalog majority | Stop the replacement. The single-loss procedure cannot establish recovery in this state. |
+
+Keep strict reopen enabled on ordinary restarts. Never provision a volume
+automatically just because the expected path looks empty. Reserve capacity
+for replacement before accepting traffic. The cluster-wide replacement
+history below limits how often a catalog can tolerate permanent turnover.
+
+A local Linux filesystem can host an owner on an NVMe device. The service
+does not select devices, verify physical separation or provision hosts.
+The [qualification plan](decisions/0030-replaceable-data-volumes.md)
+separates the loopback evidence from the independent-machine trial.
 
 ## Establish the current placement
 
@@ -227,3 +253,144 @@ Use the independent readback for replica bytes and health probes for owner
 identity and reachability. Keep the status, worker output, pins and
 readback with the recovery record. These checks cover the team loopback
 deployment.
+
+## Replace a large owner
+
+Use this procedure with the [direct shared large profile](LARGE_TEAM.md),
+an active two-acknowledgement placement, and a binary with shared large
+rebuild support. It covers an original or previously appended owner at
+its existing port. Keep the original bootstrap, voter state, group order
+and weights. Use replacement-aware readers for all routers, pool workers
+and operator commands before changing placement. The first large
+replacement installs a `forge-catalog-routes-v2` CONFIG record with
+large-profile member seals. Older large readers that only understand v1
+cannot read that placement, even after the rebuild finishes. The
+`forge-catalog-config-2L` bootstrap file is unchanged. Turnover is a
+separate standard-profile feature.
+
+Use your absolute `FORGE` and `CONFIG` paths. Read the current placement
+and the enrolled pins directly. A missing owner can make the capacity
+command return a partial report and a nonzero exit code. Confirm which
+owner is missing before proceeding.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-status "$CONFIG"
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-capacity "$CONFIG"
+```
+
+Record the current generation as `GENERATION`, the lost owner's
+`PORT` and `OLD_PIN` from the pinned capacity report, and the zero-based
+flattened slot. Require spare replacement history, both surviving owners
+in that group and an original voter majority. Resolve a pending append or
+an existing rebuild before starting another. Keep the existing routers
+running and use the direct owner commands below.
+
+Stop the retired owner and confirm its listener is gone. Keep its volume
+out of service. On the intended new volume, set `OWNER_DIR` to an empty
+private directory owned by the service user. Use the deployment's normal
+large owner quotas and start only the new owner at `PORT` in its own
+terminal. With default quotas the command is:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_LARGE_BLOBS=1 \
+  FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  "$FORGE" "$OWNER_DIR" "$PORT"
+```
+
+Allow only the recovery workflow to use the candidate until selection.
+Obtain `NEW_PIN` from the candidate's direct REAPI
+`Capabilities/GetCapabilities` response, using the default instance.
+For example, with an already installed `grpcurl` and the checkout's
+protobuf sources, run from the checkout:
+
+```sh
+grpcurl -plaintext -v -max-time 5 -import-path proto \
+  -proto build/bazel/remote/execution/v2/remote_execution.proto \
+  -d '{}' "127.0.0.1:$PORT" \
+  build.bazel.remote.execution.v2.Capabilities/GetCapabilities
+```
+
+Record exactly one `x-forge-large-replica-v1` response header with a
+nonzero 64-digit lowercase value, no standard replica header, and a
+`maxCasBlobSizeBytes` of 134217728. Pass the **raw** old and new identities
+to the CLI. Direct pinned owner requests use
+`x-forge-static-replica-v1: large-v1.<pin>` and pinned large inventory
+requests also use `x-forge-large-inventory-v1: 1`. Before publishing the
+new pin, the coordinator verifies all three affected endpoints and
+requires the candidate's payload, reservations, action bytes and
+inventory usage to be empty. An inventory request that reports a busy
+store or capacity pressure can retry four times on the same pinned channel
+within the original two-second sampling window. Identity and response
+errors stop the check. A standalone capacity report still surfaces a busy
+owner immediately. On failure, check status before resuming.
+
+Set `REBUILD_SPOOL` to a dedicated, existing, empty canonical absolute
+directory with mode 0700. Keep it separate from owner stores, the
+bootstrap, both router scratch directories and any append coordinator.
+For a supervised pool, leave both `worker-0` and `worker-1` dedicated to
+that pool. The coordinator leases its own directory exclusively and can
+reserve one anonymous file up to 128 MiB. Leave separate space for owner
+staging, durable copies, indexes and filesystem headroom.
+Keep `FORGE_LOCAL_VERIFY` unset. The scratch
+filesystem must support `O_TMPFILE` and read-only reopen through
+`/proc/self/fd`.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="$REBUILD_SPOOL" "$FORGE" \
+  quorum-replace "$CONFIG" "$GENERATION" "$PORT" "$OLD_PIN" "$NEW_PIN"
+```
+
+Selection advances the generation and installs the new pin immediately.
+The worker verifies the affected group's receipts and uses verified
+surviving bytes to fill missing copies. Record the completion line
+`state=active generation=... covered=... scanned=... verified=... logical_bytes=...`.
+The replacement does not change the two-acknowledgement policy or the
+three-copy action publication requirement.
+
+After an interruption, stop and reap the previous coordinator and
+[reread status](#resume-an-interrupted-rebuild). If the candidate went
+down, restart the **same volume** at the same port with both large flags
+still enabled and `FORGE_REQUIRE_EXISTING_STORE=1`. Confirm the catalog's
+slot and new pin before resuming. If selection has already published,
+invoke `quorum-rebuild` with the **post-selection** generation and exact
+current `worker_revision`. Pass `0` only if status shows `null` and no
+claim exists. Keep the original quota settings. A resume takes a new cut
+and can reuse copies it verifies on the partly populated candidate.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="$REBUILD_SPOOL" "$FORGE" \
+  quorum-rebuild "$CONFIG" "$REBUILD_GENERATION" "$PORT" "$NEW_PIN" "$WORKER_REVISION"
+```
+
+Use the [completion checks](#verify-completion) with the large profile's
+direct `quorum-status`, `quorum-health` and `quorum-capacity` commands.
+Check that the new pin survives a strict reopen. Verify known outputs
+through the client endpoint and verify representative large bytes directly
+against the assigned owner pins. Check durable repair debt independently
+of rebuild completion.
+
+### Exercise original and appended slots
+
+The opt-in Linux fixture starts three real local voters and disposable
+owner volumes. The original-slot case kills an owner after a metadata-only
+hit, takes the volume offline and downloads both outputs. A second router
+checks the action and the fixture compares the catalog before and after
+the reads. Strict startup must refuse both a missing directory and an empty
+directory at the original path. It then exercises interrupted rebuild,
+takeover, the retired pin fence and strict reopen. Its appended-slot case first
+activates an append, then replaces an owner in that group at the original
+port and checks unchanged receipts and exact output bytes. Use matching
+trusted absolute paths to `etcd` and `etcdctl` and at least 1 GiB free on
+private scratch that supports anonymous files.
+
+```sh
+FORGE_TEST_QUORUM_LARGE_REBUILD=1 FORGE_TEST_ETCD="$ETCD" \
+  FORGE_TEST_ETCDCTL="$ETCDCTL" cargo test --locked --offline -j1 \
+  --manifest-path native/service/Cargo.toml --test quorum_large_rebuild \
+  -- --ignored --test-threads=1
+```
+
+These fixtures exercise process and volume replacement on loopback.
+Independent-host recovery requires separate evidence.

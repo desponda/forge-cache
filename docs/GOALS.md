@@ -42,8 +42,14 @@ after strict reopen. The voters stayed up.
 [Online expansion](QUORUM_GROWTH.md#large-quorum-append) now adds a
 three-node group to this profile. The [focused trials](VERIFICATION.md#live-shared-large-growth-and-refusal-gates)
 cover writes during transfer, explicit abort and retry, and unchanged
-metadata after a refusal. Next qualify permanent volume replacement and
-growth under sustained load on independent hosts.
+metadata after a refusal. [Large owner recovery](QUORUM_REPLACE.md#exercise-original-and-appended-slots)
+also covers replacement of an original or appended slot. The Linux
+loopback tests interrupted a rebuild, resumed it under a new claim and
+rejected the original disk after replacing its identity. One process died
+after an action hit. Both delayed downloads completed with that volume
+offline and the catalog stayed unchanged through those reads. Next run the
+[replaceable disk trial](decisions/0030-replaceable-data-volumes.md)
+under sustained traffic on independent hosts.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.

@@ -607,7 +607,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             [_, cmd, _, _] if matches!(cmd.as_str(), "quorum-router" | "quorum-pool") => true,
             [_, cmd, _, _, _, _] if cmd == "quorum-grow" => true,
             [_, cmd, _, _, _, _, _]
-                if matches!(cmd.as_str(), "quorum-pool-worker" | "quorum-resume") =>
+                if matches!(
+                    cmd.as_str(),
+                    "quorum-pool-worker" | "quorum-resume" | "quorum-replace" | "quorum-rebuild"
+                ) =>
             {
                 true
             }

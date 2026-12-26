@@ -16,6 +16,7 @@ use std::{error::Error, path::Path, sync::Arc};
 use tokio::time::{Instant, sleep_until};
 use tonic::{Code, Status};
 
+mod rebuild_large;
 mod recovery;
 pub(crate) use recovery::{rebuild, replace};
 mod worker;
@@ -254,8 +255,13 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
 pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
     let policy = super::policy(role)?;
     let base = bootstrap(Path::new(file), &policy)?;
-    if base.members.large && !matches!(role, Role::Inspect | Role::Append | Role::AppendWorker) {
-        return Err("large catalogs support append and inspection only".into());
+    if base.members.large
+        && !matches!(
+            role,
+            Role::Inspect | Role::Append | Role::AppendWorker | Role::RecoveryWorker
+        )
+    {
+        return Err("large catalogs support append, owner recovery and inspection only".into());
     }
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(base.endpoints, &base.groups)?;

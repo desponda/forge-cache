@@ -87,11 +87,16 @@ async fn observe(file: &str, command: Command) -> Result<Observation> {
     let routes = &start.epoch.routes;
     let plan = health::plan(&routes.current, &base.groups, routes.next.as_ref())
         .map_err(|error| command.diagnostic(error, "invalid catalog owner placement"))?;
-    let mut readings = owner_capacity::probe_groups(&plan.ports, plan.ids, plan.profile)
-        .await
-        .map_err(|error| {
-            command.diagnostic(error, "could not collect pinned owner capacity samples")
-        })?;
+    let mut readings = owner_capacity::probe_groups(
+        &plan.ports,
+        plan.ids,
+        plan.profile,
+        owner_capacity::Probe::Observation,
+    )
+    .await
+    .map_err(|error| {
+        command.diagnostic(error, "could not collect pinned owner capacity samples")
+    })?;
     let authoritative = &routes.current.ids;
 
     // Usage and (in two-copy mode) the repair count arrive in the same

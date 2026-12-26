@@ -12,6 +12,8 @@ mod rebuild_fence;
 mod replacement_debt;
 mod retire_action;
 #[cfg(target_os = "linux")]
+mod sealed_activation;
+#[cfg(target_os = "linux")]
 mod shared_large_read;
 mod turnover_race;
 
@@ -170,6 +172,11 @@ enum Fault {
     #[default]
     None,
     Concurrent(Vec<Put>),
+    #[cfg(target_os = "linux")]
+    ActivateAppend {
+        prepared: Put,
+        active: Put,
+    },
     OtherCluster,
     RewriteConfig {
         lease: i64,
@@ -179,6 +186,7 @@ enum Fault {
     BumpUsageWithFailure(BadFailureReply),
     LoseReads,
     LoseReply,
+    RewriteBeforeWorkerConfirmation,
 }
 
 enum BadFailureReply {
@@ -195,6 +203,13 @@ struct Calls {
     committed: usize,
 }
 
+#[cfg(target_os = "linux")]
+struct RepairWatch {
+    page_starts: Vec<Vec<u8>>,
+    ticket: Vec<u8>,
+    retired: Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>,
+}
+
 struct Ledger {
     rows: BTreeMap<Vec<u8>, Entry>,
     revision: i64,
@@ -203,6 +218,8 @@ struct Ledger {
     fingerprint: Key,
     fault: Fault,
     calls: Calls,
+    #[cfg(target_os = "linux")]
+    repair_watch: Option<RepairWatch>,
     failure_branches: Vec<Vec<Vec<u8>>>,
 }
 
@@ -236,6 +253,8 @@ impl Ledger {
             fingerprint: Sha256::digest(config).into(),
             fault: Fault::None,
             calls: Calls::default(),
+            #[cfg(target_os = "linux")]
+            repair_watch: None,
             failure_branches: Vec::new(),
         };
         let debt = two_copy.then(|| {
@@ -280,9 +299,9 @@ impl Ledger {
             };
             assert!(keys.insert(key), "duplicate mutation in a single txn");
         }
-        // The strict fixture admits up to 65 payload receipts. Two-copy
-        // fixtures can also have one debt row per receipt and the counter.
-        let limit = if self.two_copy { 133 } else { 67 };
+        // A two-copy fixture can hold 64 tickets on the first page and
+        // two on the next, plus their receipts and the three control rows.
+        let limit = if self.two_copy { 135 } else { 67 };
         assert!(
             self.rows.len() - removed + added <= limit,
             "fixture ledger exceeded its row bound"
@@ -474,11 +493,25 @@ impl Ledger {
             if matches!(self.fault, Fault::LoseReads) {
                 return Err(Status::unavailable("fixture read quorum unavailable"));
             }
+            // A worker-confirmation read comes after the successor snapshot.
+            // Move only CONFIG's revision immediately before its compares.
+            if matches!(self.fault, Fault::RewriteBeforeWorkerConfirmation)
+                && matches!(&ops[..], [RequestOp::Get(get)] if get.key == FIXTURE_WORKER_KEY)
+            {
+                self.rewrite_config(0);
+                self.fault = Fault::None;
+            }
         }
         let fault = if write {
             match std::mem::take(&mut self.fault) {
                 Fault::Concurrent(replacement) => {
                     self.write(replacement);
+                    Fault::None
+                }
+                #[cfg(target_os = "linux")]
+                Fault::ActivateAppend { prepared, active } => {
+                    self.write([prepared]);
+                    self.write([active]);
                     Fault::None
                 }
                 Fault::OtherCluster => {
@@ -489,6 +522,10 @@ impl Ledger {
                 }
                 Fault::RewriteConfig { lease } => {
                     self.rewrite_config(lease);
+                    Fault::None
+                }
+                Fault::RewriteBeforeWorkerConfirmation => {
+                    self.fault = Fault::RewriteBeforeWorkerConfirmation;
                     Fault::None
                 }
                 Fault::BumpThenReplace(replacement) => {
@@ -557,6 +594,13 @@ impl Ledger {
             }
             let responses = self.apply_mutations(ops);
             self.calls.committed += 1;
+            #[cfg(target_os = "linux")]
+            if let Some(watch) = &mut self.repair_watch
+                && !self.rows.contains_key(&watch.ticket)
+                && let Some(notify) = watch.retired.take()
+            {
+                let _ = notify.send(tokio::time::Instant::now());
+            }
             if matches!(fault, Fault::LoseReply) {
                 return Err(Status::unavailable("fixture lost reply after committing"));
             }
@@ -575,6 +619,10 @@ impl Ledger {
                         assert!(self.two_copy && get.key.starts_with(FIXTURE_DEBT_PREFIX));
                         assert_eq!(get.end, b"/forge/v1/d0");
                         assert_eq!((get.limit, get.order), (64, 1));
+                        #[cfg(target_os = "linux")]
+                        if let Some(watch) = &mut self.repair_watch {
+                            watch.page_starts.push(get.key.clone());
+                        }
                         let suffix = self.rows.range(get.key..get.end);
                         let count = suffix.clone().count() as i64;
                         let rows = suffix.take(64).map(|(_, entry)| entry.clone()).collect();
@@ -737,6 +785,23 @@ impl Fixture {
     }
 
     async fn start_on(baseline: [u64; 3], two_copy: bool, large: bool, source: [u16; 3]) -> Self {
+        Self::start_roster(
+            baseline,
+            two_copy,
+            large,
+            vec![source],
+            vec![[1; 32], [2; 32], [3; 32]],
+        )
+        .await
+    }
+
+    async fn start_roster(
+        baseline: [u64; 3],
+        two_copy: bool,
+        large: bool,
+        groups: Vec<[u16; 3]>,
+        ids: Vec<Key>,
+    ) -> Self {
         let mut listeners = Vec::new();
         for _ in 0..3 {
             listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
@@ -746,11 +811,11 @@ impl Fixture {
             cluster_id: CLUSTER,
             member_ids: VOTERS,
             endpoints,
-            groups: vec![source],
+            groups,
             two_copy,
             members: Members {
                 large,
-                ids: vec![[1; 32], [2; 32], [3; 32]],
+                ids,
                 generation: 1,
                 added: Vec::new(),
             },
@@ -1392,6 +1457,8 @@ mod failure_reads;
 mod growth;
 mod repair;
 mod repair_pages;
+#[cfg(target_os = "linux")]
+mod repair_pin_fairness;
 mod scan;
 mod status;
 mod worker;

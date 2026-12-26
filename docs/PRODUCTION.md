@@ -102,7 +102,11 @@ hosts, and account for retries, refusals and pressure on the voter stores.
 For [online expansion](QUORUM_GROWTH.md#large-quorum-append), budget a
 separate 128 MiB of scratch for the copy worker. Test cold restart, a
 failed destination, retry and capacity refusal under foreground load.
-Permanent owner replacement remains unavailable.
+[Replacing a permanently lost volume](QUORUM_REPLACE.md#replace-a-large-owner)
+requires two healthy survivors in that group, the original catalog and
+a fresh empty owner. Rehearse interruption after selection, stale disk
+rejection and recovery of a previously added group on the intended storage
+class before relying on the procedure.
 
 [Guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
 

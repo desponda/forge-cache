@@ -4,7 +4,7 @@ use super::{after_evidence, blob_name};
 use crate::{
     bytestream::FRAME,
     frontend::{
-        Frontend, forward_until,
+        Frontend, disconnected, forward_until,
         spool_lease::{Reservation, SpoolFile, SpoolLease},
     },
     wire::google::bytestream::{ReadRequest, ReadResponse, byte_stream_client::ByteStreamClient},
@@ -117,9 +117,11 @@ fn seal_error(error: io::Error) -> Status {
     scratch_error(error)
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::frontend::cluster) enum Purpose {
     Foreground,
     Growth,
+    AfterActivation,
 }
 
 pub(in crate::frontend::cluster) async fn fetch(
@@ -131,17 +133,73 @@ pub(in crate::frontend::cluster) async fn fetch(
     until: Instant,
     purpose: Purpose,
 ) -> Result<Arc<SpoolFile>, Status> {
-    check_source(peer, size)?;
-    // A background copy may wait for scratch, but never hold an owner
-    // channel or extend the transfer deadline to do so.
-    let reservation = match purpose {
-        Purpose::Foreground => lease.reserve(size),
-        Purpose::Growth => tokio::time::timeout_at(until, lease.reserve_background(size))
-            .await
-            .map_err(|_| scratch_timeout())?,
+    fetch_from(
+        std::slice::from_ref(peer),
+        key,
+        size,
+        lease,
+        transfer,
+        until,
+        purpose,
+    )
+    .await
+}
+
+// A lagging publisher may lose an acknowledged owner just as the new
+// placement takes over. Only a local disconnect while opening a source
+// qualifies. Share the transfer slot and deadline across all candidates.
+pub(in crate::frontend::cluster) async fn fetch_from(
+    peers: &[Frontend],
+    key: [u8; 32],
+    size: u64,
+    lease: &SpoolLease,
+    transfer: Arc<OwnedSemaphorePermit>,
+    until: Instant,
+    purpose: Purpose,
+) -> Result<Arc<SpoolFile>, Status> {
+    let mut lost = None;
+    let mut missing = None;
+    for peer in peers {
+        check_source(peer, size)?;
+        // Reserve before dispatch. Waiting for scratch holds no owner channel.
+        let reservation = match purpose {
+            Purpose::Foreground => lease.reserve(size),
+            Purpose::Growth | Purpose::AfterActivation => {
+                tokio::time::timeout_at(until, lease.reserve_background(size))
+                    .await
+                    .map_err(|_| scratch_timeout())?
+            }
+        }
+        .map_err(scratch_error)?;
+        let result = match ReplicaInput::open(peer, key, size, until).await {
+            Ok(input) => seal(input, reservation, key, transfer.clone(), until).await,
+            Err(error)
+                if matches!(purpose, Purpose::AfterActivation)
+                    && lost.is_none()
+                    && disconnected(&error) =>
+            {
+                lost = Some(error);
+                continue;
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(error) if error.code() == tonic::Code::NotFound => missing = Some(error),
+            other => return other,
+        }
     }
-    .map_err(scratch_error)?;
-    let mut input = ReplicaInput::open(peer, key, size, until).await?;
+    Err(lost
+        .or(missing)
+        .unwrap_or_else(|| Status::internal("no replica candidates")))
+}
+
+async fn seal(
+    mut input: ReplicaInput,
+    reservation: Reservation,
+    key: [u8; 32],
+    transfer: Arc<OwnedSemaphorePermit>,
+    until: Instant,
+) -> Result<Arc<SpoolFile>, Status> {
     let mut writer = blocking(&transfer, until, move || {
         reservation.create().map_err(scratch_error)
     })
