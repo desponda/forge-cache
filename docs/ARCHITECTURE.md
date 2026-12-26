@@ -114,8 +114,8 @@ from the router, the upload task must have observed no response, and the
 router must be able to stop replay between successful scratch reads. The
 other two pinned owners must acknowledge the exact upload, and the
 catalog must atomically record the receipt and repair obligation under
-the admitted placement. Pending placements and action publication keep
-their existing policy. See the [shared-large operator guide](LARGE_TEAM.md#sealed-uploads-with-a-delayed-owner)
+the admitted placement. Pending placements and action publication
+cannot use this upload timeout exception. See the [shared-large operator guide](LARGE_TEAM.md#sealed-uploads-with-a-delayed-owner)
 for the response cutoff and recovery procedure.
 
 The [repair worker](decisions/0021-repair-retry-order.md) remembers one
@@ -221,6 +221,13 @@ mark, waits 60 seconds and checks it again before scanning actions.
 Streaming action lookups recheck CONFIG after the last owner proof,
 including before activation. This costs a read on the standard two-copy
 path. No hit updates persistent metadata.
+
+During [receipt turnover](decisions/0027-receipt-retirement.md), a sealed
+action payload total of at most 4 MiB allows up to 64 rows per historical
+page. Above it the operator requests eight rows. Both plans validate
+the entire action set at one revision, including empty ranges and
+directory references. Both reconcile count and bytes before clearing
+a withdrawal. Public inventory pagination stays the same.
 
 [Pressure planning](QUORUM_TURNOVER.md#plan-a-batch) uses the same
 read-only cut as candidate selection. The operator pages through all
@@ -366,8 +373,13 @@ two dedicated owner triples and two acknowledgements. Each router has its
 own two-file scratch allowance of 256 MiB. A pool leases separate
 directories for its two workers. A degraded CAS acknowledgement commits
 its receipt and repair ticket together. Repair retires the ticket only
-after verifying all three pinned copies. Action publication still checks
-all three copies of every dependency, and lookup streams verification.
+after verifying all three pinned copies. By default action publication
+checks all three copies of every dependency. A local shared large router
+may [accept a file-only update during one disconnect](decisions/0032-degraded-file-actions.md).
+Both surviving copies must pass full reads for every affected file. The
+repair transaction compares the existing receipt and renews its ticket
+under the same placement before the action transaction can commit.
+Prepared placements, rebuilds and directory closures stay strict.
 The `quorum-init-large` bootstrap records the initial placement. Each
 [online expansion](QUORUM_GROWTH.md#large-quorum-append) can add one
 weighted triple up to eight groups. The catalog stores the current and

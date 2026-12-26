@@ -304,6 +304,50 @@ scratch on one host.
 | 65,536 receipts | A full scan selected 16 candidates in 1.05 s. Retiring two let the second router admit precisely two more. The next distinct write was refused. After reopening one router and all owners, the protected action and new blobs remained readable and the withdrawn keys missed. Direct owner reads still found the old bytes. |
 | 16,384 actions | At 1,146,880 charged bytes, selection found one orphan in 5.12 s. The action count blocked a further admission. The operator could not retire a referenced blob. The successful retirement scanned for 5.08 s. All 21 reads and 21 writes succeeded, 20 of each during retirement. The final cut accounted for all 21 new receipts and the original protected output was present on every owner. |
 
+### Bounded action scan
+
+Check the complete historical walk with three local etcd 3.7.5 voters
+on Linux. Set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to absolute
+paths. Allow 1 GiB of private scratch space in `TMPDIR`. Run this test
+alone with no other requests to these voters.
+
+```sh
+FORGE_TEST_TURNOVER_TRACE=adaptive cargo test --locked --offline -j 1 \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_actions::turnover_trace::full_cheap_action_scan --nocapture
+FORGE_TEST_TURNOVER_WINDOWS=1 FORGE_TEST_TURNOVER_ACTIONS=1 \
+  cargo test --locked --offline -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --nocapture --test-threads=1 \
+  turnover_windows:: turnover_actions::full_action_catalog
+```
+
+The [trial source](../native/service/tests/quorum_pool/turnover_trace.rs)
+explains how to run the identical fixture against `c5a905e1`. The v3
+catalog holds 16,384 actions with 32,836 charged bytes, distributed
+evenly by first digest byte. The last action contains the protected
+dependency. The operator selects an orphan and retires it under a mark.
+Each operation checks the voter transaction count independently. The
+table excludes the five other transactions per operation from page
+counts. Times include process startup and catalog calls.
+
+| Internal row limit | Page calls per scan | Median selection | Median retirement |
+| --- | ---: | ---: | ---: |
+| 8 | 2,048 | 599.5 ms | 625.0 ms |
+| 64 | 256 | 126.7 ms | 116.3 ms |
+
+These are four runs per limit on fresh local ARM64 Linux guests, debug
+builds, without foreground requests. The 64-row series followed the
+eight-row series. Treat times as illustrative. Repeating the final
+fixture confirmed 256 pages for each operation. The v4 withdrawal wait
+is separate. Neither catalog limits nor full scan complexity change.
+
+The skew tests protected a nested child at 4,194,304 charged bytes
+and at 4,194,305, across the switch to eight-row pages. In a separate
+full-catalog traffic run with 1,146,880 charged bytes, 19 reads and 16
+writes succeeded, including 16 reads and 13 writes during retirement.
+This fixture uses a short initial burst to overlap the faster scan. Its
+counts cannot be compared directly to the slower cadence below.
+
 ### Eight-row operator pages
 
 With the same guest profile, the eight-row walker at `92cf9e8e` found the
@@ -886,6 +930,56 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
 
+### Publish a build result during an owner outage
+
+Run the two Linux checks with the locked Cargo inputs and trusted etcd
+and etcdctl 3.7.5 binaries. For the ignored test, allow 768 MiB of private
+scratch in `TMPDIR` and set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL`
+to absolute paths.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --features guest-lab --bin forge-service --test quorum_pool -- \
+  degraded_action degraded_roles catalog::operations::debt
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --features guest-lab --test quorum_pool -- --ignored --test-threads=1 \
+  large_action_proof::
+```
+
+Check strict refusal, one-owner admission and refusal on a second loss.
+The real voter test verifies the immutable receipt and renewed ticket,
+then reads the repaired owner directly. Other cases cover late stream
+failure, different missing owners across groups, growth and rebuild
+fences, changed quota and a lost transaction reply.
+
+The three-voter pool test requires refusal from a strict pool, then
+reopens the same address with the option enabled. With one owner still
+down it verifies an update through the surviving worker, then another
+through a replacement worker, each isolated from its peer. Check the
+original immutable receipt, the new action revisions and a renewed
+ticket under the unchanged placement.
+
+For a full build, follow the [installed large team prerequisites](#installed-large-team)
+including the pinned state mount, using a fresh account. Also leave port
+19007 unused. The script installs the seed, stops owner 2 and starts a
+separate [opted-in router](LARGE_TEAM.md#opt-in-to-action-publication-with-one-owner-unavailable).
+The installed pool stays strict.
+
+```sh
+test/team-cache/large-degraded-action.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
+```
+
+On ARM64 Linux with separate ext4 system and state volumes, Bazel 7.6.1
+published one new action with a 16,777,222-byte artifact and a 22-byte log.
+The artifact ticket was renewed after the CAS receipt and before the
+action. Three fresh output bases produced upload-disabled remote hits
+with matching bytes and no local execution. The first used the original
+pool during the outage. The second ran after repair with only the
+recovered owner serving. The last followed a full service restart with
+unchanged receipt and action inventories and zero debt. This tests one
+host with an orderly owner stop. It does not measure physical device loss
+or the cost of a prolonged outage.
+
 ### Installed large team
 
 Run these on disposable, unprivileged Linux accounts with a working
@@ -910,10 +1004,10 @@ leave at least 3 GiB free for the basic and repair runs or 4 GiB for the
 append run on each filesystem containing the login home or the evidence
 directory. Use matching append-capable sources for the append run.
 
-The replacement drill also requires 4 GiB free on each filesystem holding
+The replacement and degraded-action drills each require 4 GiB free on each filesystem holding
 the home, state and evidence. First [pin a dedicated data mount](TEAM_CACHE.md#require-an-installed-data-mount)
-on the new account. Leave it mounted throughout the trial. The script
-moves a stopped store aside on the same filesystem and keeps the original
+on the new account. Leave it mounted throughout the trial. The replacement
+script moves a stopped store aside on the same filesystem and keeps the original
 for comparison. Do not run it on an existing installation.
 
 ```sh

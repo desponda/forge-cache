@@ -8,6 +8,13 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
+published a new 16 MiB output and action with the large file opt-in.
+The installed strict pool served the hit, the recovered owner served it
+alone and a cold restart preserved it. Keep the default strict. Measure
+failed publications and repair pressure across independent hosts before
+recommending this option for shared builds.
+
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
 was forcibly stopped. The HTTP/2 connection stayed open and both routers
@@ -163,8 +170,10 @@ at 16,384 actions. These caps remain. [Plan a batch](QUORUM_TURNOVER.md#plan-a-b
 to distinguish protected rows from repair obligations before retiring
 anything. The [repeat and refill checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
 cover three small cycles and an owner at a fixed segment length.
-Next measure sustained foreground latency and repair backlog as the
-working set changes. Full scans and manually stopping each owner for a
+The [small-action trial](VERIFICATION.md#bounded-action-scan) reduced
+historical page requests from 2,048 to 256 for a balanced 16,384-action
+catalog. Next measure sustained foreground latency and repair backlog as
+the working set changes, including catalogs above 4 MiB. Full scans and manually stopping each owner for a
 physical sweep still limit routine reclamation.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
