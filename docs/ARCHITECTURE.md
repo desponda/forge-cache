@@ -373,6 +373,15 @@ The guest commands explicitly select the large profile. A profile mismatch
 stops the command. This lab wiring does not change the ordinary service
 or enable independent-host deployment.
 
+In the [same-disk repair trial](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
+the host waits for two partial client responses before stopping one
+storage VM. It closes both routes, verifies the repair record from an
+upload to the two survivors and restarts only the stopped guest. The
+Linux guest build exposes the identity loaded on strict reopen. Both
+routes stay closed until that identity matches the original pin and
+the guest reports a fresh boot on the same disk. Rejoin requires no
+placement change. A blank replacement volume follows a different path.
+
 A [large owner rebuild](QUORUM_REPLACE.md#replace-a-large-owner) preserves
 placement weights and the port of the lost volume. The coordinator checks
 the two surviving identities and the empty replacement, then changes
