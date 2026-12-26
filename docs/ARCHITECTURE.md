@@ -107,6 +107,17 @@ Only the restored active route may then admit two acknowledgements
 with durable repair debt. [Failure boundaries](QUORUM_GROWTH.md#foreground-writes-during-owner-loss)
 describe the cases that still require a retry.
 
+For immutable CAS uploads replayed from sealed scratch on the active
+shared-large two-ack route, the router may omit one owner at the local
+peer deadline. The local HTTP/2 transport must have received request DATA
+from the router, the upload task must have observed no response, and the
+router must be able to stop replay between successful scratch reads. The
+other two pinned owners must acknowledge the exact upload, and the
+catalog must atomically record the receipt and repair obligation under
+the admitted placement. Pending placements and action publication keep
+their existing policy. See the [shared-large operator guide](LARGE_TEAM.md#sealed-uploads-with-a-delayed-owner)
+for the response cutoff and recovery procedure.
+
 The [repair worker](decisions/0021-repair-retry-order.md) remembers one
 transiently unavailable member per group and checks it first on retry.
 A hint changes the order of reads. Each successful pass still verifies

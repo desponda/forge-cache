@@ -5,6 +5,22 @@ use tokio::sync::oneshot;
 
 const RECEIPT: UploadReceipt = ([0x2d; 32], LARGE_OBJECT_LIMIT as u64);
 
+#[test]
+fn sealed_deadlines_count_only_members_that_timed_out() {
+    let replies = [
+        Some(Ok(replay_upload::PeerAck::Silent)),
+        owner_ack(),
+        Some(Err(Status::deadline_exceeded("owner timed out"))),
+    ];
+    assert!(sealed_deadlines(&replies).eq([0, 2]));
+    let replies = [
+        refused_connection(),
+        Some(Err(Status::data_loss("bad ack"))),
+        None,
+    ];
+    assert_eq!(sealed_deadlines(&replies).count(), 0);
+}
+
 fn owner_ack() -> Option<Result<replay_upload::PeerAck, Status>> {
     Some(Ok(replay_upload::PeerAck::Committed))
 }
@@ -59,6 +75,64 @@ async fn shared_sealed_reply_waits_for_its_single_catalog_publication() {
         assert!(result.as_mut().poll(&mut cx).is_pending());
         allow.send(Ok(())).unwrap();
         result.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shared_sealed_silence_requires_two_commits_and_the_active_route() {
+    let silent = || Some(Ok(replay_upload::PeerAck::Silent));
+    let never = async |_, _| -> Result<(), Status> { panic!("unexpected metadata mutation") };
+    publish_active(
+        [owner_ack(), silent(), owner_ack()],
+        async |receipt, debt| {
+            assert_eq!(receipt, RECEIPT);
+            assert!(debt);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        publish_active([owner_ack(), silent(), silent()], never)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::DeadlineExceeded
+    );
+    assert_eq!(
+        publish_active(
+            [
+                owner_ack(),
+                silent(),
+                Some(Err(Status::data_loss("bad owner receipt")))
+            ],
+            never,
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        Code::DataLoss
+    );
+
+    for route in [
+        SharedSealedRoute::PendingStationary,
+        SharedSealedRoute::PendingMoving,
+    ] {
+        let calls = Cell::new(0);
+        let failure = publish_shared_sealed_waves(
+            RECEIPT,
+            route,
+            |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(Ok([owner_ack(), silent(), owner_ack()]))
+            },
+            never,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code(), Code::DeadlineExceeded);
+        assert_eq!(calls.get(), 1, "no current wave after destination refusal");
     }
 }
 

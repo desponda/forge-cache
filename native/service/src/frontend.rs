@@ -290,7 +290,13 @@ async fn forward_until<T>(
 ) -> Result<Response<T>, Status> {
     match tokio::time::timeout_at(deadline, call).await {
         Err(_) => Err(Status::deadline_exceeded("owner timed out")),
-        Ok(Err(e))
+        Ok(reply) => owner_response(reply),
+    }
+}
+
+fn owner_response<T>(reply: Result<Response<T>, Status>) -> Result<Response<T>, Status> {
+    match reply {
+        Err(e)
             if e.source().is_some()
                 && matches!(
                     e.code(),
@@ -299,8 +305,8 @@ async fn forward_until<T>(
         {
             Err(owner_unavailable(&e))
         }
-        Ok(Err(e)) => Err(e),
-        Ok(Ok(response)) => Ok(Response::new(response.into_inner())),
+        Err(e) => Err(e),
+        Ok(response) => Ok(Response::new(response.into_inner())),
     }
 }
 

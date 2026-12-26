@@ -1,4 +1,4 @@
-//! Real-voter two-ack large CAS and three-proof ActionCache recovery.
+//! Real-voter two-ack large CAS, dual-loss refusal, and ActionCache recovery.
 //! Set FORGE_TEST_QUORUM_LARGE_LOSS=1 and trusted absolute FORGE_TEST_ETCD
 //! and FORGE_TEST_ETCDCTL paths. Use disposable Linux scratch with >= 1 GiB free.
 #![cfg(target_os = "linux")]
@@ -17,6 +17,8 @@ mod format;
 mod process;
 #[path = "large_two_ack/protocol.rs"]
 mod protocol;
+#[path = "quorum_large_loss/silent_owner.rs"]
+mod silent_owner;
 #[allow(dead_code)]
 mod support;
 #[path = "quorum_large_loss/voters.rs"]
@@ -200,13 +202,18 @@ async fn exercise() -> Result<()> {
         root.store("owner-1")?,
         root.store("owner-2")?,
     ];
-    let mut owners = Vec::new();
-    for dir in &dirs {
-        owners.push(owner(&root, dir, 0, false)?);
-    }
-    let ports = std::array::from_fn(|i| owners[i].ready.address.port());
+    let mut owners: [Option<Service>; 3] =
+        std::array::from_fn(|i| Some(owner(&root, &dirs[i], 0, false).expect("start large owner")));
+    let ports = std::array::from_fn(|i| {
+        owners[i]
+            .as_ref()
+            .expect("owner is present")
+            .ready
+            .address
+            .port()
+    });
     let mut pins = Vec::new();
-    for service in &owners {
+    for service in owners.iter().flatten() {
         let pin = owner_pin(connect(service.ready.address).await, None).await;
         assert!(!pins.contains(&pin), "duplicate owner identity");
         pins.push(pin);
@@ -244,9 +251,47 @@ async fn exercise() -> Result<()> {
     healthy.check(&[&old], None, &[&old_key], &bootstrap)?;
     assert_eq!(healthy.config(), empty.config());
 
+    // A single surviving copy cannot authorize a receipt or repair ticket.
+    // The survivor may have accepted the bytes, so the same digest is retried
+    // after one original owner reopens below.
+    for index in [LOST, 1] {
+        crash(
+            owners[index]
+                .take()
+                .expect("owner available for dual outage"),
+        )?;
+    }
+    let refused = protocol::write_result(&mut client(a.clone()), &new)
+        .await
+        .expect_err("one physical copy must not satisfy the two-ack policy");
+    assert!(
+        matches!(refused.code(), Code::Unavailable | Code::DeadlineExceeded),
+        "dual owner omission was not refused: {refused:?}"
+    );
+    status(&mut client(a.clone()), None, &new, false).await;
+    assert_eq!(
+        Cut::read(&voters)?,
+        healthy,
+        "failed write changed the catalog"
+    );
+    assert_eq!(report(&config, ports, 1, 1)?["repairs"], 0);
+    assert_eq!(
+        lookup(&a, &new_key).await.unwrap_err().code(),
+        Code::NotFound
+    );
+
+    // Restore one member with its original volume and pin. The second remains
+    // offline so the following publication proves exactly-one omission.
+    owners[1] = Some(owner(&root, &dirs[1], ports[1], true)?);
+    owner_pin(
+        connect(owners[1].as_ref().unwrap().ready.address).await,
+        Some(&pins[1]),
+    )
+    .await;
+
     // A warm router already used the triple. B starts against the exact
     // existing bootstrap after the third owner is reaped. No RAM cache.
-    crash(owners.pop().expect("third owner"))?;
+    assert!(owners[LOST].is_none(), "third owner remains stopped");
     assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, ports[LOST])).is_ok());
     {
         let stopped = Store::open_large(&dirs[LOST], BYTES, OBJECTS, PARTS, true)?;
@@ -271,7 +316,11 @@ async fn exercise() -> Result<()> {
 
     read(&mut client(a.clone()), None, &new).await;
     status(&mut client(a.clone()), None, &new, true).await;
-    for (i, survivor) in owners.iter().enumerate() {
+    for (i, survivor) in owners
+        .iter()
+        .enumerate()
+        .filter_map(|(i, owner)| owner.as_ref().map(|owner| (i, owner)))
+    {
         let mut direct = client(connect(survivor.ready.address).await);
         read(&mut direct, Some(&pins[i]), &new).await;
     }
@@ -303,8 +352,8 @@ async fn exercise() -> Result<()> {
     status(&mut client(b.clone()), None, &new, true).await;
     read(&mut client(b.clone()), None, &new).await;
 
-    owners.push(owner(&root, &dirs[LOST], ports[LOST], true)?);
-    let rejoined = connect(owners[LOST].ready.address).await;
+    owners[LOST] = Some(owner(&root, &dirs[LOST], ports[LOST], true)?);
+    let rejoined = connect(owners[LOST].as_ref().unwrap().ready.address).await;
     owner_pin(rejoined, Some(&pins[LOST])).await;
     let deadline = Instant::now() + REPAIR;
     loop {
@@ -323,7 +372,11 @@ async fn exercise() -> Result<()> {
     assert_eq!(repaired.receipt(&new), degraded.receipt(&new));
     assert_eq!(repaired.action(&old_key), healthy.action(&old_key));
 
-    for (i, service) in owners.iter().enumerate() {
+    for (i, service) in owners
+        .iter()
+        .enumerate()
+        .filter_map(|(i, owner)| owner.as_ref().map(|owner| (i, owner)))
+    {
         let mut direct = client(connect(service.ready.address).await);
         read(&mut direct, Some(&pins[i]), &old).await;
         read(&mut direct, Some(&pins[i]), &new).await;
@@ -349,7 +402,7 @@ async fn exercise() -> Result<()> {
     drop((a, b));
     stop(second)?;
     stop(first)?;
-    for service in owners {
+    for service in owners.into_iter().flatten() {
         stop(service)?;
     }
     voters.stop().await;

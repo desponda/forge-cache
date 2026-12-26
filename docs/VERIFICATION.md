@@ -509,6 +509,77 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --bin forge-service wrong_pin_skips_next_page_before_pacing_and_healthy_group_retires
 ```
 
+### Check a silent owner during sealed upload
+
+Run these focused tests from the repository root. The HTTP/2 fixture
+checks silence after handoff of request DATA to local transport. It also
+checks refusal on explicit wire deadlines, data-loss replies and missing
+terminal status after response headers. The publication test requires two
+exact acknowledgements and a repair obligation and refuses silence during
+a prepared placement.
+
+```sh
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service sealed_replay_omits_only_local_silence_before_response
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service shared_sealed_silence_requires_two_commits_and_the_active_route
+```
+
+On a checkout that includes the gated HTTP/2 regression, run the extra
+check below. The same explicit refusal blocks publication when delivered
+to the upload task in time and permits the one-owner omission when held
+below the decoder until the deadline. The two exact sibling
+acknowledgements are fixture inputs.
+
+```sh
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service observed_sealed_refusal_wins_and_undelivered_refusal_is_silent
+```
+
+Separately, run the real-voter recovery fixture on Linux. Set
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to trusted absolute binary
+paths. Use disposable scratch via `TMPDIR` with support for unnamed
+temporary files and at least 1 GiB free. This fixture stops two owners and
+requires refusal without a catalog change. It restores one owner, checks
+the degraded receipt through router restart, then strictly reopens the
+original missing owner and verifies three exact copies, repair ticket
+retirement and action publication.
+
+```sh
+FORGE_TEST_QUORUM_LARGE_LOSS=1 \
+  cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_large_loss -- --ignored --exact large_receipt_survives_router_restart_and_repairs_original_owner
+```
+
+Run the connected-owner case with the same environment. Two routers
+share the same three real voters and pinned owners. The fixture drains
+the original request at a proxy and withholds its reply. Both routers
+can schedule repair. Hold **all** repair attempts until the two surviving
+copies, one exact ticket and the opposite-router read are verified.
+Holding only the first repair allowed the second router to finish before
+the negative status check in an earlier trial. Release the gate, then
+require exact bytes at the original pin and a successful action hit.
+The fixture exercises loss of the reply after the complete body. It
+does not qualify a network partition in the middle of an upload.
+
+```sh
+FORGE_TEST_QUORUM_LARGE_LOSS=1 \
+  cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_large_loss -- --ignored --exact silent_owner::connected_silent_large_owner_gets_ticket_then_repairs_same_pin
+```
+
+Also check the download boundary in the shared large router. After all
+16 MiB + 37 payload bytes have reached scratch, cut the owner connection
+before the terminal status. The public call must remain pending through
+the cut and until fallback verification. An intact fallback returns the
+exact file and final status. Without one, the caller must see no bytes,
+and known corruption must win over a later outage.
+
+```sh
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service shared_large_read::disconnect::
+```
+
 ### Stop a storage owner between lookup and download
 
 Repeat the [shared large-file test in deferred mode](../test/try-forge/large-team/README.md#deferred-download-after-an-action-hit).

@@ -1,7 +1,7 @@
 //! Replay a sealed upload without buffering it in the router.
 use crate::{
     bytestream::FRAME,
-    frontend::{RequestChannel, completion, disconnected, forward_until, spool_lease::SpoolFile},
+    frontend::{RequestChannel, completion, disconnected, owner_response, spool_lease::SpoolFile},
     wire::google::bytestream::WriteRequest,
 };
 use std::{
@@ -89,6 +89,17 @@ impl Replay {
             }
         }
         result.map(|()| PeerAck::Committed)
+    }
+
+    fn omit_silent_peer(&self) -> bool {
+        // Idle means the last local read succeeded. A pending or failed
+        // read keeps its Submitted state until teardown, which must win.
+        let mut read = self.source.read.lock().unwrap();
+        if !matches!(*read, ReadJob::Idle) {
+            return false;
+        }
+        *read = ReadJob::Closed;
+        true
     }
 }
 
@@ -188,9 +199,11 @@ impl Stream for Frames {
                     read.map_err(|error| Status::data_loss(format!("read sealed upload: {error}")))
                 });
             self.read = None;
-            replay.finish_read();
             match result {
-                Ok(data) => data,
+                Ok(data) => {
+                    replay.finish_read();
+                    data
+                }
                 Err(status) => {
                     self.done = true;
                     *replay.progress.lock().unwrap() = Progress::Failed(status);
@@ -219,7 +232,8 @@ async fn replay_reply(
     spool: Arc<SpoolFile>,
     transfer: Arc<OwnedSemaphorePermit>,
     until: Instant,
-) -> Result<(Replay, Result<i64, Status>), Status> {
+    allow_silence: bool,
+) -> Result<ReplayReply, Status> {
     if Instant::now() >= until {
         return Err(Status::deadline_exceeded("owner timed out"));
     }
@@ -228,14 +242,33 @@ async fn replay_reply(
     }
     let replay = Replay::new(spool, transfer);
     let request = Frames::new(&replay, name);
+    let progress = Arc::new(if allow_silence {
+        completion::WriteProgress::watch_silence()
+    } else {
+        completion::WriteProgress::default()
+    });
+    let write = completion::write_observed(channel, request, Arc::clone(&progress));
     let result = tokio::select! {
         biased;
         () = replay.source.failed.notified() => Err(Status::internal("upload replay failed")),
-        reply = forward_until(completion::write(channel, request), until) => {
-            reply.map(|reply| reply.into_inner().committed_size)
-        }
+        reply = tokio::time::timeout_at(until, write) => match reply {
+            Ok(reply) => owner_response(reply).map(|reply| reply.into_inner().committed_size),
+            Err(_)
+                if allow_silence
+                    && progress.waiting_for_response()
+                    && replay.omit_silent_peer() =>
+            {
+                return Ok(ReplayReply::Silent);
+            }
+            Err(_) => Err(Status::deadline_exceeded("owner timed out")),
+        },
     };
-    Ok((replay, result))
+    Ok(ReplayReply::Received(replay, result))
+}
+
+enum ReplayReply {
+    Received(Replay, Result<i64, Status>),
+    Silent,
 }
 
 pub(in crate::frontend::cluster) async fn send(
@@ -245,14 +278,17 @@ pub(in crate::frontend::cluster) async fn send(
     transfer: Arc<OwnedSemaphorePermit>,
     until: Instant,
 ) -> Result<(), Status> {
-    let (replay, reply) = replay_reply(channel, name, spool, transfer, until).await?;
-    replay.verify_reply(reply)
+    match replay_reply(channel, name, spool, transfer, until, false).await? {
+        ReplayReply::Received(replay, reply) => replay.verify_reply(reply),
+        ReplayReply::Silent => Err(Status::internal("unexpected silent replay omission")),
+    }
 }
 
 #[derive(Debug)]
 pub(super) enum PeerAck {
     Committed,
     Disconnected(Status),
+    Silent,
 }
 
 pub(super) async fn send_degraded(
@@ -261,10 +297,16 @@ pub(super) async fn send_degraded(
     spool: Arc<SpoolFile>,
     transfer: Arc<OwnedSemaphorePermit>,
     until: Instant,
+    allow_silence: bool,
 ) -> Result<PeerAck, Status> {
-    let (replay, reply) = replay_reply(channel, name, spool, transfer, until).await?;
-    replay.verify_degraded_reply(reply)
+    match replay_reply(channel, name, spool, transfer, until, allow_silence).await? {
+        ReplayReply::Received(replay, reply) => replay.verify_degraded_reply(reply),
+        ReplayReply::Silent => Ok(PeerAck::Silent),
+    }
 }
+
+#[cfg(test)]
+mod response_boundary_tests;
 
 #[cfg(test)]
 mod tests {
@@ -279,7 +321,7 @@ mod tests {
     const NAME: &str = "uploads/replay/blobs/test/size";
     const WAIT: Duration = Duration::from_secs(2);
 
-    fn replay(bytes: &[u8]) -> Replay {
+    pub(super) fn replay(bytes: &[u8]) -> Replay {
         let dir = Dir::new();
         let lease = SpoolLease::open(&dir.0, 1, bytes.len().max(1) as u64).unwrap();
         replay_with(&lease, &Arc::new(Semaphore::new(1)), bytes)
@@ -330,6 +372,7 @@ mod tests {
             source.source.spool.clone(),
             source.source.transfer.clone(),
             Instant::now() + WAIT,
+            false,
         )
         .await
         .unwrap();
@@ -341,6 +384,7 @@ mod tests {
     async fn reset_during_local_replay_is_hard_and_an_untouched_omission_closes_the_read_gate() {
         let untouched = replay(b"untouched");
         let reset = socket_error(io::ErrorKind::ConnectionReset);
+        assert!(!untouched.omit_silent_peer(), "no replay has been sent");
         let reply = untouched.verify_degraded_reply(Err(reset.clone())).unwrap();
         assert!(matches!(reply, PeerAck::Disconnected(_)));
         let late = untouched
@@ -360,6 +404,7 @@ mod tests {
             })
             .unwrap();
         timeout(WAIT, entered).await.unwrap().unwrap();
+        assert!(!source.omit_silent_peer(), "local read is still running");
         assert!(source.verify_degraded_reply(Err(reset)).is_err());
         release.send(()).unwrap();
         assert_eq!(
@@ -371,6 +416,217 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[tokio::test]
+    async fn sealed_replay_omits_only_local_silence_before_response() {
+        use crate::wire::google::bytestream::WriteResponse;
+        use http_body_util::{Limited, StreamBody};
+        use hyper::{server::conn::http2, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use prost::Message as _;
+        use std::{convert::Infallible, future::ready};
+        use tokio::{io::duplex, sync::oneshot, task::JoinSet};
+        use tonic::codec::Codec;
+        use tonic::{body::Body, transport::Endpoint};
+
+        #[derive(Clone, Copy)]
+        enum Reply {
+            Silent,
+            PartialAck,
+            Status(Code),
+        }
+
+        async fn attempt(
+            reply: Reply,
+            allow_silence: bool,
+            name: &str,
+            payload: &[u8],
+            deadline: Duration,
+        ) -> Result<PeerAck, Status> {
+            let expected_size = payload.len();
+            let expected_hash = Sha256::digest(payload);
+            let resource = name.to_owned();
+            let (client, server) = duplex(16 << 10);
+            let stream = Mutex::new(Some(client));
+            let endpoint = Endpoint::from_static("http://sealed-replay.test");
+            let channel = endpoint
+                .clone()
+                .connect_with_connector_lazy(tower::service_fn(move |_| {
+                    ready(
+                        stream
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .map(TokioIo::new)
+                            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected)),
+                    )
+                }));
+            let (sent, seen) = oneshot::channel();
+            let sent = Mutex::new(Some(sent));
+            let mut servers = JoinSet::new();
+            servers.spawn(http2::Builder::new(TokioExecutor::new()).serve_connection(
+                TokioIo::new(server),
+                service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                    let sent = sent.lock().unwrap().take().unwrap();
+                    let resource = resource.clone();
+                    async move {
+                        // A final one-byte WriteRequest has its own gRPC and
+                        // protobuf headers. Verify the decoded stream instead
+                        // of treating its wire suffix as raw object bytes.
+                        let body = Limited::new(request.into_body(), expected_size + 16 * 1024);
+                        let decoder =
+                            tonic_prost::ProstCodec::<WriteResponse, WriteRequest>::default()
+                                .decoder();
+                        let mut frames =
+                            tonic::Streaming::new_request(decoder, body, None, Some(FRAME + 1024));
+                        let mut offset = 0;
+                        let mut hash = Sha256::new();
+                        while let Some(write) = frames.message().await.unwrap() {
+                            assert_eq!(write.write_offset, offset as i64);
+                            assert_eq!(
+                                write.resource_name,
+                                if offset == 0 { &resource } else { "" }
+                            );
+                            assert!(!write.data.is_empty());
+                            offset += write.data.len();
+                            assert!(offset <= expected_size);
+                            assert_eq!(write.finish_write, offset == expected_size);
+                            hash.update(&write.data);
+                        }
+                        assert_eq!(offset, expected_size);
+                        assert_eq!(hash.finalize(), expected_hash);
+                        sent.send(()).unwrap();
+                        let response = match reply {
+                            Reply::Silent => std::future::pending().await,
+                            Reply::PartialAck => {
+                                use hyper::body::{Bytes, Frame};
+
+                                let message = WriteResponse { committed_size: 12 };
+                                let mut frame = vec![0];
+                                frame.extend((message.encoded_len() as u32).to_be_bytes());
+                                message.encode(&mut frame).unwrap();
+                                let body = tokio_stream::once(Ok::<_, Infallible>(Frame::data(
+                                    Bytes::from(frame),
+                                )))
+                                .chain(tokio_stream::pending());
+                                hyper::Response::builder()
+                                    .header("content-type", "application/grpc")
+                                    .body(Body::new(StreamBody::new(body)))
+                                    .unwrap()
+                            }
+                            Reply::Status(code) => {
+                                Status::new(code, "fixture owner refusal").into_http()
+                            }
+                        };
+                        Ok::<_, Infallible>(response)
+                    }
+                }),
+            ));
+            let channel = RequestChannel {
+                channel,
+                replica: None,
+                owner: crate::frontend::owner::Owner::new(endpoint, 0),
+                permit: Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
+            };
+            let source = replay(payload);
+            let attempt = send_degraded(
+                channel,
+                name,
+                source.source.spool.clone(),
+                source.source.transfer.clone(),
+                Instant::now() + deadline,
+                allow_silence,
+            );
+            tokio::pin!(attempt);
+            tokio::select! {
+                biased;
+                receipt = seen => receipt.expect("owner saw request DATA"),
+                result = &mut attempt => panic!("attempt completed before the owner saw the body: {result:?}"),
+            }
+            attempt.await
+        }
+
+        let (silent, strict, partial_ack, wire_deadline, corrupt) = tokio::join!(
+            attempt(Reply::Silent, true, NAME, b"test payload", WAIT),
+            attempt(Reply::Silent, false, NAME, b"test payload", WAIT),
+            attempt(Reply::PartialAck, true, NAME, b"test payload", WAIT),
+            attempt(
+                Reply::Status(Code::DeadlineExceeded),
+                true,
+                NAME,
+                b"test payload",
+                WAIT
+            ),
+            attempt(
+                Reply::Status(Code::DataLoss),
+                true,
+                NAME,
+                b"test payload",
+                WAIT
+            ),
+        );
+        assert!(matches!(silent.unwrap(), PeerAck::Silent));
+        for refusal in [strict, partial_ack, wire_deadline] {
+            assert_eq!(refusal.unwrap_err().code(), Code::DeadlineExceeded);
+        }
+        assert_eq!(corrupt.unwrap_err().code(), Code::DataLoss);
+
+        // Exercise the same connected-but-silent owner with a real sealed
+        // object over the standard large threshold. The deadline is the
+        // production large peer timeout; no policy window is extended.
+        let large = vec![0x5b; forge_service::store::OBJECT_LIMIT + 1];
+        let digest = Sha256::digest(&large);
+        let key: [u8; 32] = digest.into();
+        let name = format!("uploads/replay/blobs/{digest:x}/{}", large.len());
+        let timeout = super::super::payload_peer_timeout(large.len() as u64);
+        let silent = attempt(Reply::Silent, true, &name, &large, timeout)
+            .await
+            .expect("complete large replay to a connected silent owner");
+        assert!(matches!(silent, PeerAck::Silent));
+
+        let ticket = (key, large.len() as u64);
+        let mut publications = 0;
+        super::super::publish_shared_sealed_waves(
+            ticket,
+            super::super::SharedSealedRoute::Active,
+            |_| {
+                std::future::ready(Ok([
+                    Some(Ok(PeerAck::Committed)),
+                    Some(Ok(PeerAck::Silent)),
+                    Some(Ok(PeerAck::Committed)),
+                ]))
+            },
+            async |actual, repair| {
+                assert_eq!(actual, ticket);
+                assert!(repair, "one silent owner must create one repair receipt");
+                publications += 1;
+                Ok(())
+            },
+        )
+        .await
+        .expect("two committed copies plus one silent peer are publishable");
+        assert_eq!(publications, 1);
+
+        // One additional omission makes the same active two-ack publication
+        // fail closed and must not issue a second receipt or repair ticket.
+        let refused = super::super::publish_shared_sealed_waves(
+            ticket,
+            super::super::SharedSealedRoute::Active,
+            |_| {
+                std::future::ready(Ok([
+                    Some(Ok(PeerAck::Committed)),
+                    Some(Ok(PeerAck::Silent)),
+                    Some(Ok(PeerAck::Silent)),
+                ]))
+            },
+            async |_, _| -> Result<(), Status> {
+                panic!("dual omission attempted publication or repair")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code(), Code::DeadlineExceeded);
     }
 
     #[test]

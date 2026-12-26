@@ -141,7 +141,14 @@ pub(super) async fn write(
     channel: RequestChannel,
     frames: impl tokio_stream::Stream<Item = WriteRequest> + Send + 'static,
 ) -> Result<Response<WriteResponse>, Status> {
-    let progress = Arc::new(WriteProgress::default());
+    write_observed(channel, frames, Arc::new(WriteProgress::default())).await
+}
+
+pub(super) async fn write_observed(
+    channel: RequestChannel,
+    frames: impl tokio_stream::Stream<Item = WriteRequest> + Send + 'static,
+    progress: Arc<WriteProgress>,
+) -> Result<Response<WriteResponse>, Status> {
     let frame_progress = progress.clone();
     let frames = frames.map(move |frame| {
         if frame.finish_write {
@@ -155,6 +162,7 @@ pub(super) async fn write(
             Body::new(WriteBody {
                 body,
                 progress: body_progress.clone(),
+                watch_first_data: body_progress.watch_silence,
             })
         })
     });
@@ -170,6 +178,9 @@ pub(super) async fn write(
             tonic_prost::ProstCodec::default(),
         )
         .await?;
+    if progress.watch_silence {
+        progress.response_started.store(true, Ordering::Relaxed);
+    }
     let mut input = body(reply)?;
     let response = input.message().await?.ok_or_else(malformed)?;
     // Sample at the first acknowledgement. Later upload progress cannot
@@ -187,14 +198,31 @@ pub(super) async fn write(
 }
 
 #[derive(Default)]
-struct WriteProgress {
+pub(super) struct WriteProgress {
     finish_frame: AtomicBool,
     request_end: AtomicBool,
+    watch_silence: bool,
+    first_data: AtomicBool,
+    response_started: AtomicBool,
+}
+
+impl WriteProgress {
+    pub(super) fn watch_silence() -> Self {
+        Self {
+            watch_silence: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn waiting_for_response(&self) -> bool {
+        self.first_data.load(Ordering::Acquire) && !self.response_started.load(Ordering::Relaxed)
+    }
 }
 
 struct WriteBody {
     body: Body,
     progress: Arc<WriteProgress>,
+    watch_first_data: bool,
 }
 
 impl hyper::body::Body for WriteBody {
@@ -207,6 +235,12 @@ impl hyper::body::Body for WriteBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         let frame = Pin::new(&mut this.body).poll_frame(cx);
+        if this.watch_first_data
+            && matches!(&frame, Poll::Ready(Some(Ok(frame))) if frame.is_data())
+        {
+            this.watch_first_data = false;
+            this.progress.first_data.store(true, Ordering::Release);
+        }
         let ended = match &frame {
             Poll::Ready(None) => true,
             Poll::Ready(Some(Ok(_))) => this.body.is_end_stream(),

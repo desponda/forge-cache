@@ -167,6 +167,7 @@ fn write_body_poll_progress_is_local_to_an_attempt() {
     let mut body = WriteBody {
         body: Body::empty(),
         progress: complete.clone(),
+        watch_first_data: false,
     };
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(!complete.request_end.load(Ordering::Acquire));

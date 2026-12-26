@@ -25,6 +25,8 @@ use tokio::time::timeout;
 use tokio_stream::StreamExt;
 use tonic::codegen::BoxStream;
 
+mod disconnect;
+
 const SIZE: usize = STANDARD_MAX + 37;
 const START: usize = FRAME - 3;
 const END: usize = 3 * FRAME + 2;
