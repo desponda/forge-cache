@@ -102,6 +102,12 @@ and device I/O as separate observations. [Large repair measurement protocol](LAR
 Independent host and disk loss, power-loss recovery, sustained mixed load
 and authority-loss qualification remain open.
 
+Keep `FORGE_LARGE_REPAIR_VERIFY` off by default. The [single-miss
+trials](LARGE_REPAIR_COST.md#measured-transfer) measured router–owner bytes.
+Require sustained repair with independent persistent devices and a mixed
+router rollout. Track device traffic, CPU, RSS, backlog age and foreground
+tail latency. Preserve every ticket on failed owner verification.
+
 The [large team profile](LARGE_TEAM.md) adds a shared voter
 quorum and two routers. Budget 256 MiB of scratch per worker, 512 MiB for a
 pair, plus owner staging and durable storage. Single-host tests exercise
