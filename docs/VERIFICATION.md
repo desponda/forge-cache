@@ -1601,6 +1601,26 @@ counts filesystem blocks allocated to the payload and index files. The
 trial exercises process loss on one host. Independent host loss and power-loss
 recovery remain open.
 
+### Cache migration and rollback
+
+On Linux run the [two-store rehearsal](CACHE_MIGRATION.md#run-the-plain-linux-guest-acceptance)
+and keep all three journals. With Bazel 7.6.1 on ARM64, two actions hit
+the previous cache, executed locally for the destination seed, then hit
+the new and previous endpoints in fresh output bases. The changed-output
+control failed at the seed comparison. The original store's file hashes
+and change metadata stayed unchanged during that fixture.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence migration::
+```
+
+The Linux signal tests exercise interruption during the version check,
+build and output lookup. Require a failed journal entry, removal of
+scratch data and exit of a cooperative detached action even when the
+console capture fills. A forced process-group stop alone left a detached
+action running in a manual trial. Interrupting the build leader first
+allowed Bazel to reap it. Run trusted targets in disposable environments.
+
 ### Offline Bazel execution log diagnosis
 
 Run the [first-build comparisons](FIRST_BUILD.md#cache-a-build-from-your-project)

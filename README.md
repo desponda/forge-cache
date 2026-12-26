@@ -72,6 +72,9 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
   share unchanged regions across outputs, even when their offsets move.
   Ordinary reads leave stored bytes in place.
   [Storage write accounting](docs/MEASURING_WRITES.md)
+- **Try a migration on one target.** [Rehearse a rollback](docs/CACHE_MIGRATION.md)
+  between two local cache endpoints. Verify the same Bazel actions and
+  output bytes with fresh clients before switching a team.
 - **Compare cost per successful build.** Turn two measurement windows
   into a [standalone report](docs/CACHE_COST.md) with measured writes,
   failed attempts and separate estimates for avoided compute.

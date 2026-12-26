@@ -388,6 +388,11 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 
 ### Client compatibility
 
+The [migration rehearsal](CACHE_MIGRATION.md) verified two Bazel actions
+against two independent local stores, including a read from the previous
+cache after warming the destination. A changed output failed the comparison.
+Repeat with representative projects and qualify a separate cache server.
+
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
 | ByteStream | Buffered up to 16 MiB by default. The [dedicated owner](LARGE_OBJECTS.md) stages up to 128 MiB with two scratch slots and retry from zero. | Bound replicated staging and verified reads across owner restart. Measure memory, filesystem traffic and tail latency under concurrent transfers. |
