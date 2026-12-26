@@ -3,7 +3,6 @@
 set -euo pipefail
 export LC_ALL=C
 umask 077
-shopt -s nullglob
 
 [[ $# == 2 && $1 == /* && -d $1 && ! -L $1 && $2 == /* && -f $2 && -x $2 && ! -L $2 ]] || {
     echo "usage: $0 EVIDENCE_DIRECTORY ABSOLUTE_FORGE_SERVICE" >&2
@@ -41,28 +40,18 @@ outputs=(
 phases=(cold warm edit repeat)
 
 phase_bin_dir() {
-    local phase=$1 base="$run_dir/base-$1" base_real workspace bin
-    local workspaces bins
-    base="$run_dir/base-$phase"
-    [[ -d $base && ! -L $base ]] || fail "$phase: missing or linked output base"
-    base_real=$(realpath "$base") || fail "$phase: cannot resolve output base"
-    [[ $base_real == "$base" ]] || fail "$phase: output base path is not canonical"
-    workspaces=("$base_real"/execroot/*)
-    [[ ${#workspaces[@]} == 1 && -d ${workspaces[0]} && ! -L ${workspaces[0]} ]] ||
-        fail "$phase: expected one workspace under output base"
-    workspace=${workspaces[0]}
-    bins=("$workspace"/bazel-out/*-fastbuild/bin)
-    [[ ${#bins[@]} == 1 && -d ${bins[0]} ]] ||
-        fail "$phase: expected one fastbuild configuration bin directory"
-    bin=$(realpath "${bins[0]}") || fail "$phase: cannot resolve configuration bin directory"
-    [[ -d $bin && $bin == "$base_real/"* ]] || fail "$phase: configuration bin directory escapes output base"
-    printf '%s\n' "$bin"
+    local phase=$1 receipt="$evidence/$1.bin-path" relative path
+    [[ -f $receipt && ! -L $receipt && $(stat -c %s -- "$receipt") -le 256 ]] ||
+        fail "$phase: missing or invalid output directory receipt"
+    IFS= read -r relative < "$receipt" || fail "$phase: missing output directory"
+    printf '%s\n' "$relative" | cmp -s - "$receipt" || fail "$phase: extra output directory data"
+    [[ $relative =~ ^execroot/[a-zA-Z0-9_+-]+/bazel-out/[a-zA-Z0-9_+-]+-fastbuild/bin$ ]] ||
+        fail "$phase: unexpected output path $relative"
+    path="$run_dir/base-$phase/$relative"
+    [[ -d $path && $(realpath -e -- "$path") == "$path" ]] ||
+        fail "$phase: missing or redirected output directory"
+    printf '%s\n' "$path"
 }
-
-# Each phase must retain exactly one original output base and one config bin.
-for phase in "${phases[@]}"; do
-    phase_bin_dir "$phase" >/dev/null
-done
 
 expected_capacity() {
     echo 'Model only | unique PB, copies, TB/node, target fill % 1 3 32 75'

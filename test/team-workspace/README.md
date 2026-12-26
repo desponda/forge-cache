@@ -61,7 +61,10 @@ test/team-workspace/verify.sh \
 ```
 
 The verifier accepts only the runner's `evidence` directory, its exact
-sibling phase output bases, and a canonical absolute executable path. It
+sibling phase output bases, and a canonical absolute executable path.
+Each phase records the relative output directory in a 256-byte maximum
+receipt. The verifier accepts only the expected fastbuild directory
+shape beneath the original output base and rejects redirected paths. It
 checks only the known artifact names, bounds receipts and Forge output to
 1 MiB, bounds each build output to 8 MiB, and gives each explanation a
 10-second deadline. A managed runner sets `FORGE_WORKSPACE_MANAGED=1` to use

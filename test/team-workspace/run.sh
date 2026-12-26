@@ -79,6 +79,9 @@ for phase in cold warm edit repeat; do
         fail "$phase Bazel build; inspect $evidence/$phase.log"
     (
         cd -- bazel-bin
+        # Record the resolved configuration while the workspace links still
+        # point at this phase. An execroot can contain unrelated entries.
+        realpath --relative-to="$run/base-$phase" . > "$evidence/$phase.bin-path"
         for out in ./*.bin ./*.ok ./*.report; do
             [[ -f $out && ! -L $out && $(stat -c %s -- "$out") -le $((8 * 1024 * 1024)) ]] ||
                 fail "$phase: missing, linked, or oversized output $out"
