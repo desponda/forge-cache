@@ -12,6 +12,7 @@ use tonic::{Code, Status, client::Grpc, codegen::http::uri::PathAndQuery, transp
 use tonic_prost::ProstCodec;
 
 mod page;
+pub(super) use page::{Collection, Page};
 
 const TXN: &str = "/etcdserverpb.KV/Txn";
 const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
@@ -49,7 +50,12 @@ fn channel(port: u16) -> Channel {
         .connect_lazy()
 }
 
-async fn call<I, O>(endpoint: &Channel, path: &'static str, input: I) -> Result<O, Status>
+async fn call<I, O>(
+    endpoint: &Channel,
+    path: &'static str,
+    input: I,
+    historical: bool,
+) -> Result<O, Status>
 where
     I: Message + Send + Sync + 'static,
     O: Message + Default + Send + Sync + 'static,
@@ -94,6 +100,12 @@ where
         }
         .await
         .map_err(|e| match e.code() {
+            Code::OutOfRange
+                if historical
+                    && e.message() == "etcdserver: mvcc: required revision has been compacted" =>
+            {
+                Status::out_of_range("inventory revision compacted; restart with -")
+            }
             Code::ResourceExhausted => Status::resource_exhausted("metadata capacity exhausted"),
             Code::DataLoss | Code::InvalidArgument | Code::OutOfRange | Code::Unimplemented => {
                 invalid()
@@ -139,7 +151,13 @@ impl Client {
         let mut cluster = None;
         let mut voters = [0; 3];
         for (i, port) in ports.into_iter().enumerate() {
-            let reply = call(&channel(port), MEMBERS, MemberList { linearizable: true }).await?;
+            let reply = call(
+                &channel(port),
+                MEMBERS,
+                MemberList { linearizable: true },
+                false,
+            )
+            .await?;
             let (id, member, ids) = membership(reply)?;
             if cluster
                 .replace((id, ids))
@@ -161,6 +179,7 @@ impl Client {
                 &self.channels[index],
                 MEMBERS,
                 MemberList { linearizable: true },
+                false,
             )
             .await;
             if result
@@ -182,12 +201,21 @@ impl Client {
     }
 
     pub async fn transact(&self, request: Txn) -> Result<Option<Vec<Option<Entry>>>, Status> {
+        self.transact_with_revision(request)
+            .await
+            .map(|(_, rows)| rows)
+    }
+
+    pub(super) async fn transact_with_revision(
+        &self,
+        request: Txn,
+    ) -> Result<(i64, Option<Vec<Option<Entry>>>), Status> {
         if request.ops.is_empty()
             || request.ops.len() > LIMIT + 2
             || request.conditions.len() > LIMIT + 3
             || request.ops.iter().any(|op| match &op.op {
                 Some(RequestOp::Get(get)) => {
-                    !get.end.is_empty() || get.limit != 0 || get.order != 0
+                    !get.end.is_empty() || get.limit != 0 || get.order != 0 || get.revision != 0
                 }
                 Some(RequestOp::Delete(delete)) => {
                     !valid_debt_key(&delete.key)
@@ -206,7 +234,8 @@ impl Client {
             .iter()
             .all(|op| matches!(op.op, Some(RequestOp::Get(_))));
         self.send(&request, read, |voter, reply| {
-            validate(self.cluster, voter, &request, reply)
+            let revision = reply.header.as_ref().map_or(0, |header| header.revision);
+            validate(self.cluster, voter, &request, reply).map(|rows| (revision, rows))
         })
         .await
     }
@@ -246,6 +275,14 @@ impl Client {
         .await
     }
 
+    pub(super) async fn inventory_page(&self, page: Page<'_>) -> Result<(Vec<Entry>, u64), Status> {
+        let request = page.request()?;
+        self.send(&request, true, |voter, reply| {
+            page.validate(self.cluster, voter, reply)
+        })
+        .await
+    }
+
     async fn send<T>(
         &self,
         request: &Txn,
@@ -259,7 +296,12 @@ impl Client {
         let start = self.active.load(Ordering::Relaxed);
         for offset in 0..if read { 3 } else { 1 } {
             let i = (start + offset) % 3;
-            let result = call::<_, TxnReply>(&self.channels[i], TXN, request.clone()).await;
+            let historical = request
+                .ops
+                .iter()
+                .any(|op| matches!(&op.op, Some(RequestOp::Get(range)) if range.revision > 0));
+            let result =
+                call::<_, TxnReply>(&self.channels[i], TXN, request.clone(), historical).await;
             if read
                 && result
                     .as_ref()

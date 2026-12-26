@@ -28,6 +28,11 @@ one owner and require exit 1 with the unchanged catalog accounting,
 unknown group headroom, and usable samples for both survivors. The real
 voter deployment remains a separate acceptance run.
 
+The [quorum inventory checks](QUORUM_INVENTORY.md#verification) exercise
+historical receipt paging, sealed action summaries and cursor refusal
+after compaction or a changed placement. Qualification of reclamation
+also requires independent physical replica checks.
+
 For [online catalog expansion](QUORUM_GROWTH.md), follow the
 [loopback and ten-guest procedures](../test/guest/quorum-growth/README.md).
 Verify a destination miss after a complete foreground acknowledgement,

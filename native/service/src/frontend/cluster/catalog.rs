@@ -3,6 +3,8 @@
 //! only mutable action state is in the same replicated catalog.
 mod capacity;
 pub(crate) use capacity::capacity as quorum_capacity;
+mod inventory;
+pub(crate) use inventory::inventory as quorum_inventory;
 mod client;
 mod config;
 pub(super) mod growth;
