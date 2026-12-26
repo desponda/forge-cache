@@ -6,7 +6,10 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{self, Read},
-    os::{fd::OwnedFd, unix::process::CommandExt},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -146,6 +149,23 @@ impl Process {
 
     pub(super) fn send(&self, signal: Signal) {
         pidfd_send_signal(&self.fd, signal).unwrap();
+    }
+
+    pub(super) fn holds_listener(&self, parent: u32, socket: &Path) -> io::Result<bool> {
+        if !matches!(stat(self.pid), Ok((state, ppid)) if !matches!(state, b'Z' | b'X') && ppid == parent)
+            || !holds_socket(self.pid, socket)
+        {
+            return Ok(false);
+        }
+        // Check the original pidfd after the numeric /proc reads. A reaped
+        // process reports Pid:-1 even if its number has already been reused.
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", self.fd.as_raw_fd()))?;
+        let pid = info
+            .lines()
+            .find_map(|line| line.strip_prefix("Pid:"))
+            .and_then(|pid| pid.trim().parse::<i64>().ok())
+            .ok_or_else(|| io::Error::other("missing pidfd process identity"))?;
+        Ok(pid == i64::from(self.pid))
     }
 }
 
