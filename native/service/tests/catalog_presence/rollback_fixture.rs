@@ -126,8 +126,19 @@ impl Ledger {
         }
     }
 
+    fn read(&self, key: &[u8]) -> ReadReply {
+        let rows: Vec<_> = self.rows.get(key).cloned().into_iter().collect();
+        ReadReply {
+            range: Some(RangeReply {
+                count: rows.len() as i64,
+                rows,
+            }),
+            written: None,
+        }
+    }
+
     fn transact(&mut self, voter: u64, request: Transaction) -> Result<TransactionReply, Status> {
-        if !request.failure.is_empty() || request.success.is_empty() {
+        if request.success.is_empty() || request.failure.len() > 64 + 2 {
             return Err(unsupported());
         }
         let mut applied = true;
@@ -165,14 +176,7 @@ impl Ledger {
                         && get.limit == 0
                         && get.order == 0 =>
                 {
-                    let rows: Vec<_> = self.rows.get(&get.key).cloned().into_iter().collect();
-                    responses.push(ReadReply {
-                        range: Some(RangeReply {
-                            count: rows.len() as i64,
-                            rows,
-                        }),
-                        written: None,
-                    });
+                    responses.push(self.read(&get.key));
                 }
                 (None, Some(put)) if known_key(&put.key) && !put.value.is_empty() => {
                     if puts.insert(put.key, put.value).is_some() {
@@ -193,9 +197,34 @@ impl Ledger {
         {
             return Err(unsupported());
         }
+        // A contended receipt put may request its next snapshot on compare
+        // failure. Validate both branches, even when this voter wins the race.
+        if !request.failure.is_empty()
+            && (puts.is_empty()
+                || request.failure.len() < 3
+                || !request.failure.ends_with(&[get(CONFIG), get(USAGE)]))
+        {
+            return Err(unsupported());
+        }
         if !applied {
             responses.clear();
-        } else if !puts.is_empty() {
+        }
+        for encoded in request.failure {
+            let key = Operation::decode(encoded.as_slice())
+                .map_err(|_| unsupported())?
+                .get
+                .ok_or_else(unsupported)?
+                .key;
+            if !known_key(&key) || encoded != get(&key) {
+                return Err(unsupported());
+            }
+            if !applied {
+                responses.push(self.read(&key));
+            }
+        }
+        // Failed comparisons read the current locked revision without
+        // applying staged puts or advancing the ledger.
+        if applied && !puts.is_empty() {
             self.revision += 1;
             for (key, value) in puts {
                 let row = self.rows.entry(key.clone()).or_insert_with(|| Row {
@@ -221,6 +250,50 @@ impl Ledger {
             responses,
         })
     }
+}
+
+#[test]
+fn failed_receipt_compare_reads_the_winners_revision_without_applying_puts() {
+    let mut ledger = Ledger::bootstrap(vec![9], true);
+    let mut key = b"/forge/v1/b/".to_vec();
+    key.extend(Sha256::digest(MOVING));
+    key.extend((MOVING.len() as u64).to_be_bytes());
+    let request = |value| Transaction {
+        comparisons: vec![
+            Revision {
+                target: 2,
+                key: USAGE.to_vec(),
+                version: None,
+                modified: Some(1),
+            }
+            .encode_to_vec(),
+        ],
+        success: vec![
+            Op {
+                get: None,
+                put: Some(Put {
+                    key: USAGE.to_vec(),
+                    value: vec![value],
+                }),
+            }
+            .encode_to_vec(),
+        ],
+        failure: vec![get(&key), get(CONFIG), get(USAGE)],
+    };
+    let winner = ledger.transact(1, request(7)).unwrap();
+    assert!(winner.applied);
+    assert_eq!(winner.responses.len(), 1);
+    assert!(winner.responses[0].written.is_some());
+    let loser = ledger.transact(2, request(8)).unwrap();
+    assert!(!loser.applied);
+    assert_eq!(loser.header.unwrap().revision, 2);
+    assert_eq!(loser.responses.len(), 3);
+    let mut replies = loser.responses.into_iter().map(|r| r.range.unwrap());
+    assert_eq!(replies.next().unwrap().count, 0);
+    assert_eq!(replies.next().unwrap().rows, [ledger.rows[CONFIG].clone()]);
+    assert_eq!(replies.next().unwrap().rows, [ledger.rows[USAGE].clone()]);
+    assert_eq!(ledger.rows[USAGE].revision, 2);
+    assert_eq!(ledger.rows[USAGE].value, [7]);
 }
 
 #[derive(Clone)]

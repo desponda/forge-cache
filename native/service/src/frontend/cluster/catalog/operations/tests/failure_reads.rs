@@ -159,3 +159,127 @@ async fn malformed_or_lost_failure_response_cannot_trigger_another_mutation() {
         ledger.assert_accounting([0; 3]);
     }
 }
+
+async fn rejects_nonadvancing_failure_read(degraded: bool, rollback: i64) {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let catalog = &fixture.catalog;
+    let key = object(FIRST);
+    catalog.publish(&[FIRST, SECOND]).await.unwrap();
+    let initial = catalog.snapshot(&[]).await.unwrap().epoch;
+    let enabled = initial.routes.enable_turnover().unwrap();
+    let retired = fixture.ledger().rows[&key].clone();
+    let marked = enabled
+        .mark_turnover(vec![(FIRST.0, FIRST.1, retired.created)])
+        .unwrap();
+    {
+        let mut ledger = fixture.ledger();
+        ledger.write([put(CONFIG, enabled.encode(&catalog.base).unwrap())]);
+        ledger.write([put(CONFIG, marked.encode(&catalog.base).unwrap())]);
+        // Seed the same atomic retirement as turnover_race. The fixture's
+        // generic mutation RPC deliberately refuses receipt deletes.
+        let ops = [
+            Op::put(
+                CONFIG.to_vec(),
+                marked
+                    .clear_turnover()
+                    .unwrap()
+                    .encode(&catalog.base)
+                    .unwrap(),
+            ),
+            Op::delete(key.clone()),
+            Op::put(USAGE_KEY.to_vec(), usage([1, 0, 0])),
+        ];
+        drop(ledger.apply_mutations(ops.into_iter().map(|op| op.op.unwrap())));
+        ledger.assert_accounting([1, 0, 0]);
+        assert!(!ledger.rows.contains_key(&key));
+    }
+
+    let active = catalog.snapshot(&[]).await.unwrap().epoch;
+    let mut keys = if degraded {
+        vec![FIXTURE_DEBT_KEY.to_vec(), key.clone(), ticket(FIRST)]
+    } else {
+        vec![key.clone()]
+    };
+    keys.extend([CONFIG.to_vec(), USAGE_KEY.to_vec()]);
+    let initial_cut = {
+        let mut ledger = fixture.ledger();
+        let mut rows: Vec<_> = keys.iter().map(|key| ledger.point_read(key)).collect();
+        // Preserve pinned identities, point-read order, consistent row
+        // revisions and the exact, valid seal of the withdrawn receipt.
+        rows[usize::from(degraded)] = Reply {
+            op: Some(ResponseOp::Read(Read {
+                count: 1,
+                rows: vec![retired],
+                more: false,
+            })),
+        };
+        let cut = ledger.revision;
+        ledger.calls = Calls::default();
+        ledger.failure_branches.clear();
+        // After two bumps the last attempted cut is newer than the
+        // initial one. An initial-cut-only check would accept either row.
+        let revision = cut + 2 - rollback;
+        assert!(revision > cut);
+        ledger.fault = Fault::BumpUsageWithFailure(BadFailureReply::Stale { revision, rows });
+        cut
+    };
+
+    let result = if degraded {
+        let pins = active
+            .routes
+            .current
+            .ids
+            .iter()
+            .map(crate::incoming::member_header)
+            .collect::<Vec<_>>();
+        catalog
+            .enqueue_repairs_from(&pins, active.routes.serial(), &[FIRST])
+            .await
+    } else {
+        catalog
+            .publish_at(&[FIRST], Some(active.revision))
+            .await
+            .map(|_| ())
+    };
+    assert_eq!(
+        result.unwrap_err().code(),
+        Code::DataLoss,
+        "degraded={degraded}, rollback={rollback}"
+    );
+
+    let ledger = fixture.ledger();
+    assert_eq!(
+        ledger.calls,
+        Calls {
+            reads: 2,
+            writes: [3, 0, 0],
+            committed: 0
+        }
+    );
+    assert_eq!(ledger.failure_branches, [Vec::new(), keys.clone(), keys]);
+    assert_eq!(ledger.revision, initial_cut + 3);
+    assert_eq!(ledger.rows[CONFIG].revision, active.revision);
+    assert!(!ledger.rows.contains_key(&key));
+    assert!(!ledger.rows.contains_key(&ticket(FIRST)));
+    ledger.assert_accounting([1, 0, 0]);
+}
+
+#[tokio::test]
+async fn healthy_compare_rejects_equal_retry_cut() {
+    rejects_nonadvancing_failure_read(false, 0).await;
+}
+
+#[tokio::test]
+async fn healthy_compare_rejects_older_retry_cut() {
+    rejects_nonadvancing_failure_read(false, 1).await;
+}
+
+#[tokio::test]
+async fn degraded_compare_rejects_equal_retry_cut() {
+    rejects_nonadvancing_failure_read(true, 0).await;
+}
+
+#[tokio::test]
+async fn degraded_compare_rejects_older_retry_cut() {
+    rejects_nonadvancing_failure_read(true, 1).await;
+}

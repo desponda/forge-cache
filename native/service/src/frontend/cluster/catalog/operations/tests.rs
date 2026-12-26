@@ -182,6 +182,7 @@ enum BadFailureReply {
     MissingRow,
     WrongOrder,
     LostReply,
+    Stale { revision: i64, rows: Vec<Reply> },
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -495,7 +496,14 @@ impl Ledger {
                 fault @ (Fault::BumpUsage | Fault::BumpUsageWithFailure(_)) => {
                     let old = self.rows[USAGE_KEY].value.clone();
                     self.write([put(USAGE_KEY, old)]);
-                    if !failure.is_empty() && matches!(fault, Fault::BumpUsageWithFailure(_)) {
+                    let inject = match &fault {
+                        Fault::BumpUsageWithFailure(BadFailureReply::Stale { .. }) => {
+                            self.failure_branches.len() == 3
+                        }
+                        Fault::BumpUsageWithFailure(_) => true,
+                        _ => false,
+                    };
+                    if !failure.is_empty() && inject {
                         fault
                     } else {
                         self.fault = fault;
@@ -510,9 +518,17 @@ impl Ledger {
         let applied = predicates
             .iter()
             .all(|compare| compare.matches(self.rows.get(&compare.key)));
+        let mut reply_revision = self.revision;
         let responses = if !applied {
             let mut rows: Vec<_> = failure.iter().map(|key| self.point_read(key)).collect();
-            match fault {
+            match &fault {
+                Fault::BumpUsageWithFailure(BadFailureReply::Stale {
+                    revision,
+                    rows: stale,
+                }) => {
+                    reply_revision = *revision;
+                    rows.clone_from(stale);
+                }
                 Fault::BumpUsageWithFailure(BadFailureReply::MissingRow) => {
                     rows.pop().expect("requested USAGE row");
                 }
@@ -579,7 +595,11 @@ impl Ledger {
                     CLUSTER
                 },
                 member: VOTERS[index],
-                revision: self.revision,
+                revision: if applied {
+                    self.revision
+                } else {
+                    reply_revision
+                },
                 term: 1,
             }),
             applied,

@@ -40,7 +40,9 @@ receipt and ticket publication attempts two through seven ask the voter
 to read exactly the same keys, CONFIG and USAGE if the compare fails.
 The chosen transaction branch runs at a single revision. Validate the
 cluster, voter, revision, row count, order, key identities and versions.
-Consume this snapshot once through the ordinary configuration, accounting,
+A failed compare proves a change. Reject an equal or older revision
+relative to the immediately preceding attempt before installing any
+configuration from a failed-compare reply. Consume this snapshot once through the ordinary configuration, accounting,
 receipt and ticket checks. Every subsequent write still has its own
 compares. The first attempt carries no extra operations and the last
 cannot consume another snapshot. A timeout or malformed reply ends the

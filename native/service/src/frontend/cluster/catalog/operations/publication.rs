@@ -9,6 +9,7 @@ pub(super) struct PageRead<'a> {
     catalog: &'a Catalog,
     keys: &'a [Vec<u8>],
     conflict: Option<super::super::client::Conflict>,
+    previous_cut: i64,
 }
 
 impl<'a> PageRead<'a> {
@@ -17,13 +18,34 @@ impl<'a> PageRead<'a> {
             catalog,
             keys,
             conflict: None,
+            previous_cut: 0,
         }
     }
 
     pub(super) async fn snapshot(&mut self) -> Result<Snapshot, Status> {
-        let Some(mut cut) = self.conflict.take() else {
-            return self.catalog.snapshot(self.keys).await;
+        let snapshot = if let Some(cut) = self.conflict.take() {
+            // A failed compare proves a change since the exact snapshot
+            // used for that attempt. Reject an old cut before installing
+            // its CONFIG, even if all returned receipts have valid seals.
+            if cut.revision <= self.previous_cut {
+                return Err(invalid());
+            }
+            self.checked_conflict(cut)?
+        } else {
+            let snapshot = self.catalog.snapshot(self.keys).await?;
+            if snapshot.cut <= self.previous_cut {
+                return Err(invalid());
+            }
+            snapshot
         };
+        self.previous_cut = snapshot.cut;
+        Ok(snapshot)
+    }
+
+    fn checked_conflict(
+        &self,
+        mut cut: super::super::client::Conflict,
+    ) -> Result<Snapshot, Status> {
         let usage = cut.rows.pop().flatten().ok_or_else(invalid)?;
         let config = cut.rows.pop().flatten().ok_or_else(invalid)?;
         let epoch = self.catalog.install(config, usage.created)?;
