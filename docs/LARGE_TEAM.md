@@ -200,12 +200,86 @@ For rollback, point clients back to the prior cache endpoint, then stop and
 reap these routers. Keep this profile's catalog and volumes intact; never
 open its bootstrap with a standard-profile or older binary.
 
+## Opt in to action publication with one owner unavailable
+
+`FORGE_LARGE_ACTION_ACKS=2` is an optional per-router setting for this
+shared large profile only. It defaults to strict three-owner verification.
+Use it only with `FORGE_MIRROR_ACKS=2`, on every serving `quorum-router`
+or `quorum-pool`. It is separate from `FORGE_LOCAL_VERIFY` and changes no
+owner, growth-worker, replacement or local-authority behavior.
+
+First install a binary that understands the setting on every router and
+pool, with the setting unset. Then restart each process with both settings
+and its existing spool path. For example:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LARGE_ACTION_ACKS=2 FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" \
+  "$FORGE" quorum-router "$CONFIG" 19000
+```
+
+To start a supervised listener instead, use the same variables on
+`quorum-pool`:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LARGE_ACTION_ACKS=2 FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" \
+  "$FORGE" quorum-pool "$CONFIG" 19000
+```
+
+A mixed rollout remains conservative but can give different update results:
+an endpoint without `FORGE_LARGE_ACTION_ACKS=2` keeps the strict rule.
+After all endpoints have restarted, check normal healthy action publication
+and readback before using the option during an owner outage.
+
+The exception applies only while catalog state is `active`, with no
+prepared append or rebuild, and only to an ActionResult with no directory
+or Tree edges. Every referenced file must already have a catalog receipt.
+Across the entire action dependency closure, the only tolerated omission
+is a current transport connection failure from one specific owner. For
+every affected dependency, the other two pinned owners must each return a
+full stream that passes the existing digest and size verification. The
+router must durably create or refresh a repair ticket for every omission
+under the same CONFIG revision before it publishes the ActionResult. The
+setting changes only this action-update rule; it does not alter CAS
+acknowledgements or the checks on other RPCs.
+
+This does not tolerate a missing receipt, `NOT_FOUND`, busy or
+`RESOURCE_EXHAUSTED`, application `UNAVAILABLE`, timeout or silence, a
+partial prefix, a cooldown hint, a bad pin, an integrity failure, or
+omissions from two different owners. Those paths remain strict. Any failed
+condition refuses the update and retains the previous ActionResult. If a
+ticket was refreshed before a later action transaction failed, keep that
+obligation and inspect catalog status; do not clear or replay it manually.
+
+During an accepted degraded update, the admission path has already fully
+verified both surviving copies for each affected dependency. There is no
+separate CLI report of those per-dependency proofs. Preserve the owner
+volumes, bootstrap and router logs. Check `quorum-status` for the active
+generation and repair count. Use `quorum-health` to identify the
+unavailable owner slot and port, then map it to the catalog pin recorded
+as `expected_member` in `quorum-capacity`. Neither status nor health proves
+payload bytes. Do not treat an action update response as proof that the
+third copy is restored.
+Reopen the returning owner on its original port and volume with
+`FORGE_REQUIRE_EXISTING_STORE=1`. Keep a compatible router or pool running
+to drain repair. Wait for `quorum-health` to report the owner healthy and
+`quorum-status` to report `repairs: 0`; ticket retirement follows fresh
+verification of the repaired copy. Then repeat the client action hit and
+compare the materialized output bytes from the test above.
+
+To roll back the admission exception, unset `FORGE_LARGE_ACTION_ACKS` and
+restart the routers or pool. New action updates return to strict three-owner
+verification. Previously acknowledged actions and repair tickets remain;
+finish repair before depending on restored redundancy.
+
 ## Boundaries
 
 - One unavailable owner can leave a durable repair obligation after a
   two-owner CAS acknowledgement. New action publication still requires
-  three verified dependency copies. Restore the original pinned volume and
-  check repair status before relying on new action hits.
+  three verified dependency copies unless the opt-in [exception above](#opt-in-to-action-publication-with-one-owner-unavailable)
+  applies. Restore the original pinned volume and check repair status before
+  relying on new action hits.
 - Interrupted RPCs may need a client reconnect or retry. A large read can
   try another pinned owner within its deadline, but completion of an
   in-flight RPC is not guaranteed.

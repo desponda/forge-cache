@@ -411,3 +411,7 @@ impl Catalog {
 #[cfg(test)]
 #[path = "debt/large_tests.rs"]
 mod large_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "debt/degraded_action_tests.rs"]
+mod degraded_action_tests;

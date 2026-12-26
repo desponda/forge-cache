@@ -14,6 +14,8 @@ mod catalog;
 mod child;
 #[path = "quorum_pool/deferred.rs"]
 mod deferred;
+#[path = "quorum_pool/degraded_roles.rs"]
+mod degraded_roles;
 #[path = "quorum_pool/large_workers.rs"]
 mod large_workers;
 #[path = "quorum_pool/owner_verify.rs"]

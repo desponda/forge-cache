@@ -66,6 +66,7 @@ pub(super) struct Catalog {
     observer: Option<(u16, Arc<super::metrics::Metrics>)>,
     // Process-local verification policy. Never encoded in the catalog.
     local_verify: bool,
+    allow_degraded_actions: bool,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
 
@@ -106,6 +107,7 @@ impl Catalog {
             listener: 0,
             observer: None,
             local_verify: false,
+            allow_degraded_actions: false,
             installed: Default::default(),
         })
     }
