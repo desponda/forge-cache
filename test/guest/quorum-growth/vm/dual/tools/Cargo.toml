@@ -1,0 +1,21 @@
+[package]
+name = "forge-dual-guest-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+# Existing service dependencies, pinned to the rehearsal toolchain.
+[dependencies]
+bytes = "=1.12.2"
+h2 = "=0.4.21"
+http = "=1.6.0"
+tokio = { version = "=1.55.0", features = ["macros", "net", "rt", "sync", "time"] }
+
+[[bin]]
+name = "dual-client"
+path = "client.rs"
+
+[[bin]]
+name = "dual-relay"
+path = "relay.rs"

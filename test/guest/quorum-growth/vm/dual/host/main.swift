@@ -1,0 +1,317 @@
+import Darwin
+import Foundation
+import Virtualization
+
+let topology = [[1, 2, 3, 4], [1, 5, 6, 7], [1, 8, 9, 10], [1, 11, 12]]
+
+func mac(_ net: Int, _ slot: Int) -> [UInt8] {
+    [2, 70, 67, 0, UInt8(slot), UInt8(slot == 1 || net == 3 ? net : slot - 2)]
+}
+
+final class LAN {
+    let queue = DispatchQueue(label: "dual-isolated-lan")
+    let peers: [Int]
+    let endpoints: [FileHandle]
+    var sources = [DispatchSourceRead]()
+    var excluded = Set<Int>()
+    var sent = 0, drops = 0, retries = 0, isolated = 0
+
+    init(net: Int, peers: [Int], endpoints: [FileHandle]) {
+        self.peers = peers
+        self.endpoints = endpoints
+        let addresses = peers.map { mac(net, $0) }
+        for (ingress, handle) in endpoints.enumerated() {
+            let fd = handle.fileDescriptor
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                var frame = [UInt8](repeating: 0, count: 8192)
+                for _ in 0..<32 {
+                    let n = recv(fd, &frame, frame.count, MSG_DONTWAIT)
+                    if n < 0 {
+                        if ![EAGAIN, EWOULDBLOCK, EINTR].contains(errno) {
+                            if !self.excluded.contains(peers[ingress]) { self.drops += 1 }
+                            self.sources[ingress].cancel()
+                        }
+                        return
+                    }
+                    guard n >= 14 && n < frame.count else { self.drops += 1; return }
+                    if self.excluded.contains(peers[ingress]) { self.isolated += 1; continue }
+                    guard frame[6..<12].elementsEqual(addresses[ingress]) else { self.drops += 1; continue }
+                    let multicast = frame[0] & 1 == 1
+                    let target = addresses.firstIndex { frame[0..<6].elementsEqual($0) }
+                    if !multicast && target == nil { self.drops += 1; continue }
+                    for i in peers.indices where i != ingress && (multicast || target == i) {
+                        if self.excluded.contains(peers[i]) { self.isolated += 1; continue }
+                        for attempt in 0...20 {
+                            if send(endpoints[i].fileDescriptor, &frame, n, MSG_DONTWAIT) == n {
+                                self.sent += 1
+                                break
+                            }
+                            if attempt == 20 || ![EAGAIN, EWOULDBLOCK, ENOBUFS, EINTR].contains(errno) {
+                                self.drops += 1
+                                break
+                            }
+                            self.retries += 1
+                            usleep(50)
+                        }
+                    }
+                }
+            }
+            sources.append(source)
+            source.resume()
+        }
+    }
+}
+
+final class Launcher: NSObject, VZVirtualMachineDelegate {
+    let root: URL, phase: String, dir: URL
+    let disks: [URL], ids: [String]
+    let start = DispatchTime.now()
+    var networks = [LAN](), guests = [VZVirtualMachine](), captures = [SerialCapture]()
+    var started = Set<Int>(), stopped = Set<Int>()
+    var evidence: Evidence
+    var cut = false, failing = false
+    var drainDeadline: DispatchTime?
+    var detached = false
+
+    init(root: URL, phase: String) throws {
+        self.root = root
+        self.phase = phase
+        dir = root.appendingPathComponent(phase, isDirectory: true)
+        try require(try bounded(dir.appendingPathComponent("bin/settings"), 7) == Data("\(phase)\n".utf8), "phase setting mismatch")
+        try require(try bounded(dir.appendingPathComponent("bin/outage-mode"), 0).isEmpty, "missing outage marker")
+        let markers = freshMarks.filter { !$0.hasPrefix("@") } + ["catalog.conf", "host.log"]
+        for marker in markers {
+            let url = marker == "host.log" ? dir.appendingPathComponent(marker) : dir.appendingPathComponent("bin/\(marker)")
+            var info = stat()
+            try require(lstat(url.path, &info) != 0 && errno == ENOENT, "stale or inaccessible \(url.path)")
+        }
+        disks = (1...slots).map { root.appendingPathComponent("fresh/images/node\($0)/disk.img") }
+        ids = try disks.map(diskID)
+        try require(Set(ids).count == slots, "disk attachment reused")
+        let pin: String?
+        if phase == "reopen" {
+            let previous = try verifyPhase(root, "fresh")
+            try require(previous.disks == ids, "reopen does not use the fresh disks")
+            pin = previous.pin
+        } else { pin = nil }
+        evidence = Evidence(phase: phase, expectedBootstrap: pin)
+        super.init()
+    }
+
+    func event(_ line: String) {
+        let ms = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+        print("\(line) ms=\(ms)")
+        fflush(stdout)
+    }
+
+    func configure() throws {
+        var handles: [Int: [FileHandle]] = [:]
+        for (net, peers) in topology.enumerated() {
+            var endpoints = [FileHandle]()
+            for slot in peers {
+                var pair: [Int32] = [-1, -1]
+                guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0 else { throw systemFailure("private NIC") }
+                let guest = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
+                let host = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+                for fd in pair {
+                    guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw systemFailure("private NIC close-on-exec") }
+                    var size: Int32 = 512 << 10
+                    for name in [SO_RCVBUF, SO_SNDBUF] {
+                        guard setsockopt(fd, SOL_SOCKET, name, &size, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                            throw systemFailure("private NIC buffer")
+                        }
+                    }
+                }
+                handles[slot, default: []].append(guest)
+                endpoints.append(host)
+            }
+            networks.append(LAN(net: net, peers: peers, endpoints: endpoints))
+        }
+
+        for slot in 1...slots {
+            let cfg = VZVirtualMachineConfiguration()
+            let large = slot == 1 || slot >= 11
+            cfg.cpuCount = large ? 3 : 1
+            cfg.memorySize = large ? 1536 << 20 : 640 << 20
+            let loader = VZLinuxBootLoader(kernelURL: root.appendingPathComponent("Image"))
+            loader.initialRamdiskURL = root.appendingPathComponent("initrd")
+            loader.commandLine = "console=hvc0 quiet rdinit=/forge-init panic=0 forgeid=\(slot) forgegroups=4"
+            cfg.bootLoader = loader
+            cfg.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+            let share = VZVirtioFileSystemDeviceConfiguration(tag: "tests")
+            share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: dir.appendingPathComponent("bin"), readOnly: true))
+            cfg.directorySharingDevices = [share]
+            let log = dir.appendingPathComponent("node\(slot).log")
+            let fd = open(log.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw systemFailure("create \(log.path)") }
+            let capture = try SerialCapture(node: slot, output: FileHandle(fileDescriptor: fd, closeOnDealloc: true))
+            captures.append(capture)
+            let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+            serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: capture.writer)
+            cfg.serialPorts = [serial]
+            let nets = topology.indices.filter { topology[$0].contains(slot) }
+            cfg.networkDevices = zip(nets, handles[slot, default: []]).map { net, fd in
+                let nic = VZVirtioNetworkDeviceConfiguration()
+                nic.macAddress = VZMACAddress(string: mac(net, slot).map { String(format: "%02x", $0) }.joined(separator: ":"))!
+                nic.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: fd)
+                return nic
+            }
+            let disk = try VZDiskImageStorageDeviceAttachment(url: disks[slot-1], readOnly: false,
+                                                              cachingMode: .uncached, synchronizationMode: .full)
+            try require(try diskID(disk.url) == ids[slot-1], "disk changed during attachment")
+            cfg.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
+            try cfg.validate()
+            let vm = VZVirtualMachine(configuration: cfg)
+            vm.delegate = self
+            guests.append(vm)
+        }
+    }
+
+    func run() {
+        event("HOST_PHASE phase=\(phase)")
+        for (i, id) in ids.enumerated() { event("HOST_DISK slot=\(i+1) id=\(id)") }
+        for (index, vm) in guests.enumerated() {
+            vm.start { result in
+                switch result {
+                case .success:
+                    self.started.insert(index)
+                    if self.failing && vm.canStop { vm.stop { _ in } }
+                case .failure(let error): self.fail(Failure("slot \(index+1) start: \(error)"))
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 310) { self.fail(Failure("310s phase deadline"), status: 124) }
+        monitor()
+    }
+
+    func fail(_ error: Error, status: Int32 = 1) {
+        guard !failing else { return }
+        failing = true
+        FileHandle.standardError.write(Data("dual launcher: \(error)\n".utf8))
+        for vm in guests where vm.canStop { vm.stop { _ in } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            for capture in self.captures { try? capture.poll() }
+            exit(status)
+        }
+    }
+
+    func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) { fail(error) }
+
+    func guestDidStop(_ vm: VZVirtualMachine) {
+        guard !failing, let index = guests.firstIndex(where: { $0 === vm }) else { return }
+        if index == 11 && cut { return }
+        guard index == 0 || evidence.readyToStop else {
+            fail(Failure("slot \(index+1) stopped before stop marker"))
+            return
+        }
+        recordStop(index)
+    }
+
+    func recordStop(_ index: Int) {
+        stopped.insert(index)
+        if stopped.count == slots && drainDeadline == nil { drainDeadline = .now() + 5 }
+    }
+
+    func mark(_ name: String) throws {
+        event("HOST_MARK name=\(name)")
+        try Data().write(to: dir.appendingPathComponent("bin/\(name)"), options: .withoutOverwriting)
+    }
+
+    func forceStopB() throws {
+        let vm = guests[11]
+        try require(!cut && started.contains(11) && !stopped.contains(11) && vm.canStop,
+                    "B is not a running force-stop target")
+        cut = true
+        event("HOST_CUT_REQUEST slot=12")
+        networks[3].queue.sync { _ = networks[3].excluded.insert(12) }
+        vm.stop { error in
+            guard !self.failing else { return }
+            do {
+                if let error { throw error }
+                try require(vm.state == .stopped, "B did not stop")
+                try self.evidence.forceStopConfirmed()
+                self.event("HOST_B_STOP slot=12 boot=\(self.evidence.boots[11])")
+                self.recordStop(11)
+                try self.mark("router-b-stopped")
+            } catch { self.fail(error) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            if !self.evidence.routerBStopped { self.fail(Failure("B force-stop deadline")) }
+        }
+    }
+
+    func monitor() {
+        guard !failing else { return }
+        do {
+            if stopped.count == slots && !detached {
+                // Release all Virtualization attachments before closing our
+                // write ends. Pipe EOF is the end-of-console barrier.
+                guests.removeAll()
+                for capture in captures { try capture.closeWriter() }
+                detached = true
+            }
+            for capture in captures { try capture.poll() }
+            let consoles = try (1...slots).map { try lines(dir.appendingPathComponent("node\($0).log"), allowPartial: true) }
+            if let action = try evidence.next(consoles) {
+                switch action {
+                case .mark(let name): try mark(name)
+                case .bootstrap(_, let bytes):
+                    try bytes.write(to: dir.appendingPathComponent("bin/catalog.conf"), options: .withoutOverwriting)
+                    try mark("bootstrap-ready")
+                case .stopB: try forceStopB()
+                }
+            }
+            if let drainDeadline {
+                if captures.allSatisfy(\.drained) {
+                    try require(evidence.readyToStop && (phase != "fresh" || evidence.routerBStopped), "unfinished phase")
+                    try require(try disks.map(diskID) == ids, "disk identity changed during run")
+                    let logs = try guestLogs(dir, phase)
+                    try require(logs.map(\.boot) == evidence.boots, "guest boot changed after EOF")
+                    try confirmGuests(logs.map(\.rows), phase: phase)
+                    for (index, console) in logs.enumerated() { event(console.receipt(slot: index + 1)) }
+                    for (i, lan) in networks.enumerated() {
+                        try lan.queue.sync {
+                            event("HOST_LAN slot=\(i+1) sent=\(lan.sent) drops=\(lan.drops) retries=\(lan.retries) isolated=\(lan.isolated)")
+                            try require(lan.sent > 0 && lan.drops == 0, "private LAN \(i+1) lost frames")
+                        }
+                    }
+                    event("HOST_COMPLETE phase=\(phase)")
+                    exit(0)
+                }
+                try require(.now() < drainDeadline, "serial drain deadline")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: monitor)
+        } catch { fail(error) }
+    }
+}
+
+do {
+    let args = CommandLine.arguments
+    try require(args.count >= 2, "usage: host launch ROOT fresh|reopen / host verify ROOT / host self-test")
+    switch args[1] {
+    case "self-test" where args.count == 2: try selfTest()
+    case "clone" where args.count == 4:
+        let source = URL(fileURLWithPath: args[2]), target = URL(fileURLWithPath: args[3])
+        _ = try diskID(source)
+        guard clonefile(source.path, target.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
+            throw systemFailure("APFS disk clone")
+        }
+        _ = try diskID(target)
+    case "outage" where args.count == 3:
+        let dir = URL(fileURLWithPath: args[2], isDirectory: true).appendingPathComponent("fresh")
+        for row in try report(guestLogs(dir, "fresh")[0].rows, "outage") { print(row) }
+    case "verify" where args.count == 3:
+        try verifyRun(URL(fileURLWithPath: args[2], isDirectory: true))
+    case "launch" where args.count == 4 && ["fresh", "reopen"].contains(args[3]):
+        let launcher = try Launcher(root: URL(fileURLWithPath: args[2], isDirectory: true), phase: args[3])
+        try launcher.configure()
+        launcher.run()
+        dispatchMain()
+    default: throw Failure("unsupported host command")
+    }
+} catch {
+    FileHandle.standardError.write(Data("dual launcher: \(error)\n".utf8))
+    exit(1)
+}

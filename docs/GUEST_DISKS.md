@@ -6,6 +6,12 @@ empty `/data/actions` on the router guest and `/data/store` on each owner.
 Keep each volume and its assigned link with the same guest across
 restarts. Use only these preconfigured, isolated links.
 
+To test the loss of an entire router guest during a read, use the
+[dual-router rehearsal](../test/guest/quorum-growth/vm/dual/README.md).
+It needs a separate set of twelve disposable disks. It uses a test
+relay at the client address. The client must reconnect and retry. The
+relay and control guest stay up for the duration of each phase.
+
 For the larger one-, two- and four-group throughput sweep and its
 limitations, see [guest scale evidence](GUEST_SCALE.md). That sweep also
 documents the `guest-load scale`, `guest-load headroom`, `guest-summary` and `guest-cost` examples. The [seven-guest live append](GUEST_EXPANSION.md) uses the same isolated links and preserves all volumes for an independent replica audit.
