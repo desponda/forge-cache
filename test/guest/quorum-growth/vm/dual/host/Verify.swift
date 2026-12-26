@@ -216,9 +216,14 @@ private func placement(_ row: String) throws -> [String: String] {
 }
 
 func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], large: Bool = false) throws -> ([String], Int) {
-    let marks = phase == "disk-loss" ? diskLossMarks : !large && phase == "fresh" ? freshMarks : coldMarks
+    let marks = phase == "live-loss" ? liveLossMarks : phase == "disk-loss" ? diskLossMarks :
+        !large && phase == "fresh" ? freshMarks : coldMarks
     var expected = ["HOST_PHASE phase=\(phase)"] + (1...slots).map { "HOST_DISK slot=\($0) id=" }
     for mark in marks {
+        if mark == "@stop-owner4" {
+            expected += ["HOST_OWNER4_CUT_REQUEST ", "HOST_OWNER4_STOP "]
+            continue
+        }
         expected.append(mark == "@stop-b" ? "HOST_CUT_REQUEST slot=12" : "HOST_MARK name=\(mark)")
         if mark == "@stop-b" { expected.append("HOST_B_STOP slot=12 boot=\(consoles[11].boot)") }
     }
@@ -242,8 +247,20 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], 
                 f["retries"].flatMap(Int.init).map { $0 >= 0 } == true &&
                 f["isolated"].flatMap(Int.init).map { $0 >= 0 } == true &&
                 (!large && phase == "fresh" && f["slot"] == "4" ||
-                    phase == "disk-loss" && f["slot"] == "2" || f["isolated"] == "0"),
+                    ["disk-loss", "live-loss"].contains(phase) && f["slot"] == "2" || f["isolated"] == "0"),
                 "invalid or lossy LAN record")
+        } else if want == "HOST_OWNER4_CUT_REQUEST " {
+            guard let slot = number(f["warm_slot"]), (11...12).contains(slot),
+                  let bytes = number(f["warm_bytes"]), disks.count == slots,
+                  record == "HOST_OWNER4_CUT_REQUEST slot=5 boot=\(consoles[4].boot) disk=\(disks[4]) warm_slot=\(slot) warm_bytes=\(bytes)",
+                  try liveOwner4Relay(consoles[slot - 1].rows, slot: slot, boot: consoles[slot - 1].boot).warm == bytes else {
+                throw Failure("missing or mismatched pre-cut owner4 payload receipt")
+            }
+            requested = ms
+        } else if want == "HOST_OWNER4_STOP " {
+            try require(disks.count == slots &&
+                        record == "HOST_OWNER4_STOP slot=5 boot=\(consoles[4].boot) disk=\(disks[4])" &&
+                        requested.map { ms - $0 <= 8000 } == true, "invalid or late owner4 stop receipt")
         } else {
             try require(record == want, "expected host row \(want)")
             if record.hasPrefix("HOST_CUT_REQUEST ") { requested = ms }

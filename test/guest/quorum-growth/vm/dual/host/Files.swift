@@ -43,3 +43,5 @@ let freshMarks = baseMarks + ["arm-a", "@stop-b", "router-b-stopped", "check-a",
 let coldMarks = baseMarks + ["stop"]
 let diskLossMarks = baseMarks + ["candidate-start", "candidate-ready", "owner4-routes-ready",
     "replace-go", "replace-done", "stop"]
+
+let liveLossMarks = baseMarks + ["@stop-owner4", "owner4-cut", "owner4-routes-closed", "stop"]

@@ -15,32 +15,42 @@ func largeLaunch(_ root: URL, phase: String, recovery: RecoveryCut? = nil) throw
     let logs = try largeGuestLogs(dir, phase: phase)
     let host = try lines(dir.appendingPathComponent("host.log"))
     let (disks, duration) = try hostReceipt(host, phase, logs, large: true)
+    let live = phase == "live-loss"
     var evidence = Evidence(phase: phase, expectedBootstrap: recovery.map { sha($0.bootstrap) }, large: true,
-                            previousBoots: recovery?.boots ?? [], recovery: recovery)
+                            previousBoots: recovery?.boots ?? [], recovery: live ? nil : recovery,
+                            liveLoss: live ? recovery : nil)
     let rows = logs.map(\.rows)
     let preStop = rows.map { $0.filter { !$0.hasPrefix("FORGE_VM_EXIT=") } }
-    guard case .mark("peers-ready")? = try evidence.next(preStop),
-          case .bootstrap(_, let data)? = try evidence.next(preStop),
-          case .mark("go")? = try evidence.next(preStop) else {
+    guard case .mark("peers-ready")? = try evidence.next(preStop, replay: live),
+          case .bootstrap(_, let data)? = try evidence.next(preStop, replay: live),
+          case .mark("go")? = try evidence.next(preStop, replay: live) else {
         throw Failure("incomplete shared-large readiness at \(phase)")
     }
-    if let recovery {
-        guard case .startCandidate? = try evidence.next(preStop),
-              case .mark("candidate-ready")? = try evidence.next(preStop),
-              case .mark("owner4-routes-ready")? = try evidence.next(preStop),
-              case .replace(let pin)? = try evidence.next(preStop),
-              case .mark("replace-done")? = try evidence.next(preStop) else {
+    if live {
+        guard case .stopOwner4? = try evidence.next(preStop, replay: true) else {
+            throw Failure("missing live owner4 cut")
+        }
+        try evidence.owner4StopConfirmed()
+        guard case .mark("owner4-routes-closed")? = try evidence.next(preStop, replay: true) else {
+            throw Failure("missing live owner4 relay closures")
+        }
+    } else if let recovery {
+        guard case .startCandidate? = try evidence.next(preStop, replay: live),
+              case .mark("candidate-ready")? = try evidence.next(preStop, replay: live),
+              case .mark("owner4-routes-ready")? = try evidence.next(preStop, replay: live),
+              case .replace(let pin)? = try evidence.next(preStop, replay: live),
+              case .mark("replace-done")? = try evidence.next(preStop, replay: live) else {
             throw Failure("incomplete disk-loss transitions")
         }
         try require(try bounded(dir.appendingPathComponent("bin/recovery-pins"), 130) ==
                     Data("\(recovery.pins[3])\n\(pin)\n".utf8), "recovery handoff differs from candidate")
     }
-    guard case .mark("stop")? = try evidence.next(preStop) else {
+    guard case .mark("stop")? = try evidence.next(preStop, replay: live) else {
         throw Failure("missing shared-large stop proof")
     }
     try require(try bounded(dir.appendingPathComponent("bin/catalog.conf"), 205) == data,
                 "staged bootstrap differs at \(phase)")
-    _ = try evidence.next(rows)
+    _ = try evidence.next(rows, replay: live)
     try evidence.confirmLargeGuests(rows)
     return LargeLaunch(disks: disks, boots: Set(evidence.boots), bootstrap: data, rows: rows, duration: duration)
 }

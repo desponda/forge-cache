@@ -191,7 +191,9 @@ private func testHostArity(_ executable: URL, root: URL) throws {
         ["verify"], ["verify", absent, "extra"],
         ["verify-large"], ["verify-large", absent, "extra"],
         ["verify-disk-loss"], ["verify-disk-loss", absent, "extra"],
-        ["launch", absent, "disk-loss"], ["launch-large", absent, "disk-loss", "extra"]
+        ["launch", absent, "disk-loss"], ["launch-large", absent, "disk-loss", "extra"],
+        ["verify-live-loss"], ["verify-live-loss", absent, "extra"],
+        ["launch", absent, "live-loss"], ["launch-large", absent, "live-loss", "extra"]
     ] {
         let child = Process()
         let stdout = Pipe(), stderr = Pipe()
@@ -402,6 +404,149 @@ private func testDiskReports(_ root: URL) throws {
     }
 }
 
+private func testLiveLoss(_ root: URL) throws {
+    let cut = try recoveryCut(root)
+    let dir = root.appendingPathComponent("live-loss")
+    let bin = dir.appendingPathComponent("bin")
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try cut.bootstrap.write(to: bin.appendingPathComponent("catalog.conf"))
+    let inputs = root.appendingPathComponent("inputs")
+    try FileManager.default.createDirectory(at: inputs, withIntermediateDirectories: true)
+    let selector = Data("shared-large-live-loss-v1 owner=4\n".utf8)
+    try selector.write(to: inputs.appendingPathComponent("live-loss-plan"))
+    let stagedSelector = bin.appendingPathComponent("live-loss-plan")
+    try selector.write(to: stagedSelector)
+    try Data("shared-large-append-v1\n".utf8).write(to: bin.appendingPathComponent("profile"))
+    try validateLiveLossStage(root)
+    try Data("shared-large-live-loss-v1 owner=5\n".utf8).write(to: stagedSelector)
+    try refuses("missing exact live-loss selector") { try validateLiveLossStage(root) }
+    try selector.write(to: stagedSelector)
+    func boot(_ slot: Int) -> String { String(format: "12345678-1234-1234-0004-%012d", slot) }
+    func relay(_ slot: Int, _ state: String) -> String {
+        "DUAL_OWNER4_RELAY slot=\(slot) boot=\(boot(slot)) state=\(state)"
+    }
+
+    var consoles: [[String]] = []
+    for slot in 1...12 {
+        let cold = root.appendingPathComponent("reopen/node\(slot).log")
+        let oldBoot = String(format: "12345678-1234-1234-0002-%012d", slot)
+        var rows = try lines(cold).map { line in
+            let row = line.replacingOccurrences(of: oldBoot, with: boot(slot))
+            if row.hasPrefix("DUAL_BOOT ") || row.hasPrefix("DUAL_LARGE_PROFILE ") {
+                return row.replacingOccurrences(of: "phase=reopen", with: "phase=live-loss")
+            }
+            return row
+        }
+        switch slot {
+        case 1:
+            let probe = ProbeFixture.settled("large-disk-loss").rows.compactMap { row -> String? in
+                if row.contains(#""via":"owner4""#) { return nil }
+                return zip(ProbeFixture.pins, cut.pins).reduce(row) { text, pair in
+                    text.replacingOccurrences(of: #""pin":"\#(pair.0)""#, with: #""pin":"\#(pair.1)""#)
+                }
+            }
+            let status = try report(rows, "large-cold-status")[0]
+            let end = rows.firstIndex(of: "DUAL_REPORT_END large-cold")! + 1
+            rows.insert(contentsOf: ["DUAL_REPORT large-disk-loss"] + probe + [
+                "DUAL_REPORT_END large-disk-loss", "DUAL_REPORT large-live-loss-status", status,
+                "DUAL_REPORT_END large-live-loss-status"
+            ], at: end)
+        case 5:
+            rows.removeAll { $0.hasPrefix("OWNER_COMPLETE ") || $0.hasPrefix("FORGE_VM_EXIT=") }
+        case 11, 12:
+            let ready = rows.firstIndex(where: { $0.hasPrefix("DUAL_ROUTER ") })!
+            rows.insert(relay(slot, "open"), at: ready)
+            let spool = rows.firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!
+            let warm = slot == 11 ? [relay(slot, "warm bytes=1048576")] : []
+            rows.insert(contentsOf: warm + [relay(slot, "closed")], at: spool)
+        default: break
+        }
+        consoles.append(rows)
+    }
+
+    let cutRow = "HOST_OWNER4_CUT_REQUEST slot=5 boot=\(boot(5)) disk=\(cut.disks[4]) warm_slot=11 warm_bytes=1048576"
+    let stoppedRow = "HOST_OWNER4_STOP slot=5 boot=\(boot(5)) disk=\(cut.disks[4])"
+    func seal(_ logs: [[String]], cutEvidence: String = cutRow, stopEvidence: String = stoppedRow,
+              earlyMarker: Bool = false, slowStop: Bool = false) throws {
+        var host = ["HOST_PHASE phase=live-loss"] + cut.disks.enumerated().map { "HOST_DISK slot=\($0.offset+1) id=\($0.element)" }
+        host += ["peers-ready", "bootstrap-ready", "go"].map { "HOST_MARK name=\($0)" }
+        host += [cutEvidence, stopEvidence, "HOST_MARK name=owner4-cut", "HOST_MARK name=owner4-routes-closed",
+                 "HOST_MARK name=stop"]
+        if earlyMarker { host.swapAt(host.count - 3, host.count - 4) }
+        for (i, rows) in logs.enumerated() {
+            // The force-stopped console can end in an incomplete record.
+            let suffix = i == 4 ? "cut partway through a line" : ""
+            let data = Data((rows.joined(separator: "\n") + "\n" + suffix).utf8)
+            try data.write(to: dir.appendingPathComponent("node\(i+1).log"))
+            host.append("HOST_CONSOLE slot=\(i+1) boot=\(boot(i+1)) sha=\(sha(data))")
+        }
+        host += (1...4).map { "HOST_LAN slot=\($0) sent=23 drops=0 retries=0 isolated=\($0 == 2 ? 1 : 0)" }
+        host.append("HOST_COMPLETE phase=live-loss")
+        let stopIndex = host.firstIndex(of: stopEvidence)!
+        let timed = host.enumerated().map { i, row in
+            "\(row) ms=\(i + (slowStop && i >= stopIndex ? 8000 : 0))"
+        }
+        try Data((timed.joined(separator: "\n") + "\n").utf8).write(to: dir.appendingPathComponent("host.log"))
+    }
+    try seal(consoles)
+    _ = try largeLaunch(root, phase: "live-loss", recovery: cut)
+
+    try seal(consoles, earlyMarker: true)
+    try refuses("invalid or late owner4 stop receipt") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    try seal(consoles, slowStop: true)
+    try refuses("invalid or late owner4 stop receipt") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    try seal(consoles, cutEvidence: cutRow.replacingOccurrences(of: "warm_slot=11", with: "warm_slot=12"))
+    try refuses("missing or mismatched pre-cut owner4 payload") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    var bad = consoles
+    bad[10] = bad[10].map { $0.replacingOccurrences(of: "bytes=1048576", with: "bytes=1048575") }
+    try seal(bad)
+    try refuses("invalid warm owner4 payload receipt") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    bad = consoles
+    bad[11].removeAll { $0 == relay(12, "closed") }
+    try seal(bad)
+    try refuses("missing live owner4 relay closures") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    bad = consoles
+    bad[4].append("FORGE_VM_EXIT=0")
+    try seal(bad)
+    try refuses("force-stopped owner4 reported a clean guest shutdown") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    bad = consoles
+    let post = bad[0].firstIndex(of: "DUAL_REPORT large-live-loss-status")! + 1
+    bad[0][post] = bad[0][post].replacingOccurrences(of: #""repairs":0"#, with: #""repairs":1"#)
+    try seal(bad)
+    try refuses("wrong status schema, placement or accounting") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+
+    // The live state machine must not use a complete transcript to skip the
+    // VZ stop callback or either relay close acknowledgement.
+    var live = Evidence(phase: "live-loss", expectedBootstrap: sha(cut.bootstrap), large: true,
+                        previousBoots: cut.boots, liveLoss: cut)
+    var partial = consoles.map { $0.filter { !$0.hasPrefix("FORGE_VM_EXIT=") } }
+    partial[0] = Array(partial[0][...partial[0].firstIndex(of: "DUAL_REPORT_END large-cold")!])
+    let warmRow = relay(11, "warm bytes=1048576")
+    partial[10].removeAll { $0 == warmRow || $0 == relay(11, "closed") }
+    partial[11].removeAll { $0 == relay(12, "closed") }
+    guard case .mark("peers-ready")? = try live.next(partial),
+          case .bootstrap? = try live.next(partial) else {
+        throw Failure("live owner4 pre-cut bootstrap failed")
+    }
+    var premature = partial
+    premature[10].insert(warmRow, at: premature[10].firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
+    try refuses("owner4 payload was observed before go") { _ = try live.next(premature) }
+    guard case .mark("go")? = try live.next(partial),
+          try live.next(partial) == nil,
+          case .stopOwner4(slot: 11, bytes: 1048576)? = try live.next(premature) else {
+        throw Failure("live owner4 cut did not follow the exact warm report")
+    }
+    partial = premature
+    partial[10].insert(relay(11, "closed"), at: partial[10].firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
+    try refuses("owner4 relay closed before the owner stopped") { _ = try live.next(partial) }
+    try live.owner4StopConfirmed()
+    try require(try live.next(partial) == nil, "one router released the live-loss probe")
+    partial[11].insert(relay(12, "closed"), at: partial[11].firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
+    guard case .mark("owner4-routes-closed")? = try live.next(partial) else {
+        throw Failure("both route closures did not release the live-loss probe")
+    }
+}
+
 private func testTranscripts(_ root: URL) throws {
     let test = Transcript(root: root)
     try test.write("fresh")
@@ -409,6 +554,7 @@ private func testTranscripts(_ root: URL) throws {
     try verifyLarge(root)
     try testRecoveryCut(root)
     try testDiskReports(root)
+    try testLiveLoss(root)
 
     // Recompute the host's console receipt for each mutation. The verifier
     // must reject the guest ordering itself, even when the capture is intact.

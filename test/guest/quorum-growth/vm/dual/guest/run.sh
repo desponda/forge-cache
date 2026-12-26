@@ -14,7 +14,7 @@ for word in $cmdline; do
 done
 [ -n "$id" ] && [ "$groups" = 4 ] || fail 'missing private topology'
 phase=$(cat /host/settings)
-case "$phase" in fresh|reopen|disk-loss) ;; *) fail 'unexpected phase';; esac
+case "$phase" in fresh|reopen|disk-loss|live-loss) ;; *) fail 'unexpected phase';; esac
 read -r boot </proc/sys/kernel/random/boot_id
 mkdir -p /run /data
 awk '$2=="/host" && $3=="virtiofs" && $4 ~ /(^|,)ro(,|$)/ {n++}
@@ -37,6 +37,14 @@ if [ "$phase" = disk-loss ]; then
         fail 'invalid disk-loss selector'
     role_phase=reopen
     if [ "$id" = 5 ]; then role_phase=fresh; fi
+elif [ "$phase" = live-loss ]; then
+    [ "$DUAL_PROFILE" = shared-large-append-v1 ] &&
+        [ -f /host/settings ] && [ ! -L /host/settings ] &&
+        printf 'live-loss\n' | cmp -s - /host/settings &&
+        [ -f /host/live-loss-plan ] && [ ! -L /host/live-loss-plan ] &&
+        printf 'shared-large-live-loss-v1 owner=4\n' | cmp -s - /host/live-loss-plan ||
+        fail 'invalid live-loss selector'
+    role_phase=reopen
 fi
 DUAL_PHASE=$phase
 export DUAL_PHASE

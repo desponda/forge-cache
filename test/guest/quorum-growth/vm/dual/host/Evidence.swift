@@ -83,6 +83,7 @@ enum Action {
     case mark(String)
     case bootstrap(String, Data)
     case stopB
+    case stopOwner4(slot: Int, bytes: Int)
     case startCandidate
     case replace(String)
 }
@@ -93,32 +94,42 @@ struct Evidence {
     let large: Bool
     let previousBoots: Set<String>
     let recovery: RecoveryCut?
+    let liveLoss: RecoveryCut?
 
-    init(phase: String, expectedBootstrap: String?, large: Bool = false, previousBoots: Set<String> = [], recovery: RecoveryCut? = nil) {
+    init(phase: String, expectedBootstrap: String?, large: Bool = false, previousBoots: Set<String> = [], recovery: RecoveryCut? = nil, liveLoss: RecoveryCut? = nil) {
         self.phase = phase
         self.expectedBootstrap = expectedBootstrap
         self.large = large
         self.previousBoots = previousBoots
         self.recovery = recovery
+        self.liveLoss = liveLoss
     }
     private(set) var boots = Array(repeating: "", count: slots)
     private(set) var step = 0
     private(set) var pin = ""
     private(set) var routerBStopped = false
+    private(set) var owner4Stopped = false
     private var aHeld: [String: String]?
     private var candidatePin: String?
     private static let outage = ["offline", "owner", "voter"]
 
-    var readyToStop: Bool { step == (recovery != nil ? 9 : !large && phase == "fresh" ? 14 : 4) }
+    var readyToStop: Bool { step == (liveLoss != nil ? 6 : recovery != nil ? 9 : !large && phase == "fresh" ? 14 : 4) }
 
     private func rolePhase(_ index: Int) -> String {
-        recovery == nil ? phase : index == 4 ? "fresh" : "reopen"
+        if liveLoss != nil { return "reopen" }
+        return recovery == nil ? phase : index == 4 ? "fresh" : "reopen"
     }
 
     mutating func forceStopConfirmed() throws {
         try require(!large && phase == "fresh" && step == 5 && !routerBStopped && !boots[11].isEmpty,
                     "unexpected router B force-stop completion")
         routerBStopped = true
+    }
+
+    mutating func owner4StopConfirmed() throws {
+        try require(liveLoss != nil && step == 4 && !owner4Stopped && !boots[4].isEmpty,
+                    "unexpected owner4 force-stop completion")
+        owner4Stopped = true
     }
 
     private func role(_ index: Int, _ label: String, _ rows: [String]) throws -> [String: String]? {
@@ -186,10 +197,12 @@ struct Evidence {
 
     // Live callers supply the physical candidate start fence. Offline replay
     // uses the sealed host marker order and already-complete guest consoles.
-    mutating func next(_ lines: [[String]], candidateAttached: Bool? = nil) throws -> Action? {
+    mutating func next(_ lines: [[String]], candidateAttached: Bool? = nil, replay: Bool = false) throws -> Action? {
         try require(lines.count == slots, "bad console roster")
         var profiles = 0
         var owner4RoutesOpen = 0
+        var liveClosed = 0
+        var warm: (slot: Int, bytes: Int)?
         for (index, rows) in lines.enumerated() {
             if let boot = try one(rows, "DUAL_BOOT ") {
                 let f = try words(boot)
@@ -216,11 +229,28 @@ struct Evidence {
                 }
             }
             let routerRecovery = recovery != nil && (10...11).contains(index)
-            try require(routerRecovery || !rows.contains { $0.hasPrefix("DUAL_OWNER4_RELAY ") },
+            let liveRouter = liveLoss != nil && (10...11).contains(index)
+            try require(routerRecovery || liveRouter || !rows.contains { $0.hasPrefix("DUAL_OWNER4_RELAY ") },
                         "misplaced owner4 listener witness at slot \(index+1)")
             if routerRecovery, try owner4RelayOpen(index, rows) {
                 try require(candidateAttached == nil || step >= 5, "owner4 listener opened before candidate-ready")
                 owner4RoutesOpen += 1
+            }
+
+            if liveRouter {
+                let receipt = try liveOwner4Relay(rows, slot: index + 1, boot: boots[index])
+                if let bytes = receipt.warm {
+                    try require(replay || step >= 3, "owner4 payload was observed before go")
+                    if warm == nil { warm = (index + 1, bytes) }
+                }
+                if receipt.closed {
+                    try require(replay || owner4Stopped, "owner4 relay closed before the owner stopped")
+                    liveClosed += 1
+                }
+            }
+            if liveLoss != nil && index == 4 {
+                try require(try one(rows, "OWNER_COMPLETE ") == nil && one(rows, "FORGE_VM_EXIT=") == nil,
+                            "force-stopped owner4 reported a clean guest shutdown")
             }
 
             if let terminal = try one(rows, "FORGE_VM_EXIT=") {
@@ -236,6 +266,10 @@ struct Evidence {
         let observed = boots.filter { !$0.isEmpty }
         try require(Set(observed).count == observed.count, "duplicate boot identity")
         let control = lines[0]
+        if liveLoss != nil && !replay && step < 5 {
+            try require(try one(control, "DUAL_REPORT large-disk-loss") == nil,
+                        "degraded probe started before owner4-routes-closed")
+        }
         if candidateAttached != nil && step < 6 {
             try require(try one(control, "DUAL_REPORT large-disk-candidate") == nil,
                         "candidate probe began before owner4-routes-ready")
@@ -270,6 +304,24 @@ struct Evidence {
             guard a != nil, b != nil else { return nil }
             step = 3
             return .mark("go")
+        case 3 where liveLoss != nil:
+            guard let liveLoss, let warm, control.contains("DUAL_REPORT_END large-cold") else { return nil }
+            try validateLiveWarm(control, cut: liveLoss)
+            step = 4
+            return .stopOwner4(slot: warm.slot, bytes: warm.bytes)
+        case 4 where liveLoss != nil:
+            guard owner4Stopped && liveClosed == 2 else { return nil }
+            step = 5
+            return .mark("owner4-routes-closed")
+        case 5 where liveLoss != nil:
+            guard let liveLoss, let row = try one(control, "DUAL_CONTROL_COMPLETE ") else { return nil }
+            try require(row == "DUAL_CONTROL_COMPLETE boot=\(boots[0])" &&
+                        required(control, "DUAL_LARGE_SPOOL ") ==
+                            "DUAL_LARGE_SPOOL slot=1 boot=\(boots[0]) path=/data/copy-spool empty=1",
+                        "invalid live-loss controller completion")
+            try validateLiveLossReports(control, cut: liveLoss)
+            step = 6
+            return .mark("stop")
         case 3 where recovery != nil:
             guard let recovery, let witness = try one(control, "DUAL_DISK_ABSENT ") else { return nil }
             try require(witness == "DUAL_DISK_ABSENT owner=4 port=19104 revision=\(recovery.revision)",
@@ -402,6 +454,12 @@ extension Evidence {
     // Keep shutdown supervision separate from the independent workload audit.
     func confirmLargeGuests(_ logs: [[String]]) throws {
         for (i, rows) in logs.enumerated() {
+            if liveLoss != nil && i == 4 {
+                try require(owner4Stopped && one(rows, "FORGE_VM_EXIT=") == nil &&
+                            one(rows, "OWNER_COMPLETE ") == nil && role(i, "READY", rows) != nil,
+                            "missing abrupt owner4 stop proof")
+                continue
+            }
             try require(try one(rows, "FORGE_VM_EXIT=") == "FORGE_VM_EXIT=0" && finished(rows),
                         "missing clean exit at slot \(i+1)")
             if (1...9).contains(i) {

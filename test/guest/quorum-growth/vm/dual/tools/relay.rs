@@ -7,7 +7,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -16,6 +16,9 @@ use std::{
 const BACKEND: u16 = 19000;
 const OWNER4_PORT: u16 = 19104;
 const CANDIDATE_READY: &str = "/host/candidate-ready";
+const OWNER4_CUT: &str = "/host/owner4-cut";
+const OWNER4_WARM_BYTES: usize = 1 << 20;
+const OWNER4_DRAIN_LIMIT: Duration = Duration::from_secs(2);
 const CONTROL: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
 const ROUTER_A: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 11);
 const ROUTER_B: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 12);
@@ -111,7 +114,12 @@ impl Direction {
         }
     }
 
-    fn poll(&mut self, input: &mut TcpStream, output: &mut TcpStream) -> io::Result<bool> {
+    fn poll(
+        &mut self,
+        input: &mut TcpStream,
+        output: &mut TcpStream,
+        written: impl FnOnce(usize),
+    ) -> io::Result<bool> {
         if self.eof {
             return Ok(false);
         }
@@ -133,6 +141,7 @@ impl Direction {
             Ok(0) => Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => {
                 self.first += count;
+                written(count);
                 Ok(true)
             }
             Err(error) if retry(&error) => Ok(false),
@@ -159,6 +168,7 @@ fn pump(
     server: &mut TcpStream,
     deadline: Instant,
     stopped: impl Fn() -> bool,
+    return_bytes: impl Fn(usize),
 ) -> io::Result<PumpEnd> {
     client.set_nodelay(true)?;
     server.set_nodelay(true)?;
@@ -172,8 +182,8 @@ fn pump(
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let sent = request.poll(client, server)?;
-        let returned = response.poll(server, client)?;
+        let sent = request.poll(client, server, |_| {})?;
+        let returned = response.poll(server, client, &return_bytes)?;
         if !sent && !returned {
             thread::sleep(Duration::from_millis(1));
         }
@@ -195,8 +205,13 @@ fn withhold_route(routes: &mut Vec<Route>, address: SocketAddrV4) -> io::Result<
         .iter()
         .position(|route| route.listen == address)
         .ok_or_else(|| io::Error::other("missing gated owner relay route"))?;
-    match TcpStream::connect_timeout(&address.into(), CONNECT_LIMIT) {
-        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(routes.remove(index)),
+    require_refused(address, CONNECT_LIMIT)?;
+    Ok(routes.remove(index))
+}
+
+fn require_refused(address: SocketAddrV4, limit: Duration) -> io::Result<()> {
+    match TcpStream::connect_timeout(&address.into(), limit) {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
         Err(error) => Err(error),
         Ok(_) => Err(io::Error::other(
             "gated owner relay port already accepts connections",
@@ -204,31 +219,146 @@ fn withhold_route(routes: &mut Vec<Route>, address: SocketAddrV4) -> io::Result<
     }
 }
 
-fn candidate_ready() -> io::Result<bool> {
-    match std::fs::symlink_metadata(CANDIDATE_READY) {
+fn empty_marker(path: &str, invalid: &str) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && metadata.len() == 0 => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
-        Ok(_) => Err(io::Error::other("invalid owner candidate readiness marker")),
+        Ok(_) => Err(io::Error::other(invalid)),
     }
 }
 
-fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
-    let mut routes = routes(role)?;
-    let mut pending_owner4 = if owner4_gated {
-        if !matches!(role, "router-a" | "router-b") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "owner4 gate requires a router relay",
-            ));
+fn candidate_ready() -> io::Result<bool> {
+    empty_marker(CANDIDATE_READY, "invalid owner candidate readiness marker")
+}
+
+fn owner4_cut() -> io::Result<bool> {
+    empty_marker(OWNER4_CUT, "invalid owner4 cut marker")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner4Mode {
+    Normal,
+    Gated,
+    Live,
+}
+
+#[derive(Default)]
+struct Owner4Witness {
+    fenced: AtomicBool,
+    bytes: AtomicUsize,
+}
+
+impl Owner4Witness {
+    fn fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
+
+    fn record(&self, count: usize) {
+        // This is a lower bound on successful downstream TCP writes. Once
+        // the proof threshold is reached no further accounting is needed.
+        let mut seen = self.bytes.load(Ordering::Relaxed);
+        while seen < OWNER4_WARM_BYTES {
+            let next = seen.saturating_add(count).min(OWNER4_WARM_BYTES);
+            match self
+                .bytes
+                .compare_exchange(seen, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(current) => seen = current,
+            }
         }
+    }
+}
+
+struct Session {
+    owner4: bool,
+    task: JoinHandle<()>,
+}
+
+fn reap_finished(running: &mut Vec<Session>) -> io::Result<()> {
+    let mut index = 0;
+    while index < running.len() {
+        if running[index].task.is_finished() {
+            running
+                .swap_remove(index)
+                .task
+                .join()
+                .map_err(|_| io::Error::other("lab relay worker panicked"))?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+enum LiveCut {
+    Open,
+    Draining(Instant),
+    Closed,
+}
+
+impl LiveCut {
+    fn poll(
+        &mut self,
+        cut: bool,
+        witness: &Owner4Witness,
+        address: SocketAddrV4,
+        listeners: &mut Vec<(TcpListener, Route)>,
+        running: &[Session],
+        deadline: Instant,
+    ) -> io::Result<bool> {
+        if matches!(self, Self::Open) && cut {
+            // The accept loop owns the listener. After removal, only
+            // already accepted sessions can touch the retiring route.
+            let index = listeners
+                .iter()
+                .position(|(_, route)| route.listen == address)
+                .ok_or_else(|| io::Error::other("missing live owner4 listener"))?;
+            drop(listeners.swap_remove(index));
+            witness.fenced.store(true, Ordering::Release);
+            *self = Self::Draining(deadline.min(Instant::now() + OWNER4_DRAIN_LIMIT));
+        }
+        if let Self::Draining(until) = self {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "owner4 relay drain",
+                ));
+            }
+            if !running.iter().any(|session| session.owner4) {
+                require_refused(address, remaining.min(CONNECT_LIMIT))?;
+                *self = Self::Closed;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn serve(role: &str, mode: Owner4Mode) -> io::Result<()> {
+    let mut routes = routes(role)?;
+    if mode != Owner4Mode::Normal && role == "control" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "owner4 mode requires a router relay",
+        ));
+    }
+    let owner4_address = SocketAddrV4::new(LOCAL, OWNER4_PORT);
+    let live_owner4 = if mode == Owner4Mode::Live {
+        if owner4_cut()? {
+            return Err(io::Error::other("stale owner4 cut marker"));
+        }
+        Some(Arc::new(Owner4Witness::default()))
+    } else {
+        None
+    };
+    let mut pending_owner4 = if mode == Owner4Mode::Gated {
         if candidate_ready()? {
             return Err(io::Error::other("stale owner candidate readiness marker"));
         }
-        Some(withhold_route(
-            &mut routes,
-            SocketAddrV4::new(LOCAL, OWNER4_PORT),
-        )?)
+        Some(withhold_route(&mut routes, owner4_address)?)
     } else {
         None
     };
@@ -238,10 +368,14 @@ fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     if pending_owner4.is_some() {
         println!("LAB_RELAY_OWNER4 role={role} state=closed");
+    } else if live_owner4.is_some() {
+        println!("LAB_RELAY_OWNER4 role={role} state=open");
     }
     println!("LAB_RELAY_READY role={role}");
     let until = Instant::now() + PROCESS_LIMIT;
-    let mut running: Vec<JoinHandle<()>> = Vec::new();
+    let mut running: Vec<Session> = Vec::new();
+    let mut live_cut = LiveCut::Open;
+    let mut warm_reported = false;
     let router_b_stopped = Arc::new(AtomicBool::new(false));
     let mut accepted = 0;
     let mut witnessed = 0;
@@ -261,15 +395,18 @@ fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
             }
         }
 
-        let mut index = 0;
-        while index < running.len() {
-            if running[index].is_finished() {
-                running
-                    .swap_remove(index)
-                    .join()
-                    .map_err(|_| io::Error::other("lab relay worker panicked"))?;
-            } else {
-                index += 1;
+        reap_finished(&mut running)?;
+        if let Some(owner4) = &live_owner4 {
+            let cut = matches!(live_cut, LiveCut::Open) && owner4_cut()?;
+            if live_cut.poll(cut, owner4, owner4_address, &mut listeners, &running, until)? {
+                println!("LAB_RELAY_OWNER4 role={role} state=closed");
+            }
+            if matches!(live_cut, LiveCut::Open)
+                && !warm_reported
+                && owner4.bytes.load(Ordering::Relaxed) == OWNER4_WARM_BYTES
+            {
+                println!("LAB_RELAY_OWNER4 role={role} state=warm bytes={OWNER4_WARM_BYTES}");
+                warm_reported = true;
             }
         }
         for (listener, route) in &listeners {
@@ -307,10 +444,19 @@ fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
             }
             let mut route = route.clone();
             let stopped = Arc::clone(&router_b_stopped);
-            running.push(
-                thread::Builder::new()
+            let owner4 = live_owner4
+                .as_ref()
+                .filter(|_| route.listen == owner4_address)
+                .cloned();
+            running.push(Session {
+                owner4: owner4.is_some(),
+                task: thread::Builder::new()
                     .stack_size(128 << 10)
                     .spawn(move || {
+                        let owner4_fenced = || owner4.as_deref().is_some_and(Owner4Witness::fenced);
+                        if owner4_fenced() {
+                            return;
+                        }
                         if route.witness && stopped.load(Ordering::Acquire) {
                             route.first = route.fallback.take().expect("control fallback");
                         }
@@ -337,9 +483,15 @@ fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
                                 &mut server,
                                 until.min(Instant::now() + SESSION_LIMIT),
                                 || {
-                                    route.witness
-                                        && target.ip() == &ROUTER_B
-                                        && stopped.load(Ordering::Acquire)
+                                    owner4_fenced()
+                                        || (route.witness
+                                            && target.ip() == &ROUTER_B
+                                            && stopped.load(Ordering::Acquire))
+                                },
+                                |count| {
+                                    if let Some(owner4) = &owner4 {
+                                        owner4.record(count);
+                                    }
                                 },
                             );
                             if route.witness {
@@ -355,7 +507,7 @@ fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
                             }
                         }
                     })?,
-            );
+            });
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -368,12 +520,13 @@ fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let role = args.next().unwrap_or_default();
-    let owner4_gated = match args.next().as_deref() {
-        None => false,
-        Some("--owner4-gated") if args.next().is_none() => true,
+    let mode = match args.next().as_deref() {
+        None => Owner4Mode::Normal,
+        Some("--owner4-gated") if args.next().is_none() => Owner4Mode::Gated,
+        Some("--owner4-live") if args.next().is_none() => Owner4Mode::Live,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    serve(&role, owner4_gated)
+    serve(&role, mode)
 }
 
 #[cfg(test)]
@@ -442,6 +595,98 @@ mod tests {
     }
 
     #[test]
+    fn live_cut_counts_only_downstream_bytes_and_closes_before_acknowledging() {
+        let ingress = bind();
+        let address = addr(&ingress);
+        let upstream = bind();
+        let other = bind();
+        let other_address = addr(&other);
+        let mut client = TcpStream::connect(address).unwrap();
+        let (mut input, _) = ingress.accept().unwrap();
+        let mut output = TcpStream::connect(addr(&upstream)).unwrap();
+        let (mut server, _) = upstream.accept().unwrap();
+        for peer in [&client, &server] {
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+        }
+        let mut listeners = vec![
+            (ingress, route(LOCAL, CONTROL, address.port())),
+            (other, route(LOCAL, CONTROL, other_address.port())),
+        ];
+        let witness = Arc::new(Owner4Witness::default());
+        let worker_witness = Arc::clone(&witness);
+        let until = Instant::now() + Duration::from_secs(8);
+        let mut running = vec![Session {
+            owner4: true,
+            task: thread::spawn(move || {
+                assert_eq!(
+                    pump(
+                        &mut input,
+                        &mut output,
+                        until,
+                        || worker_witness.fenced(),
+                        |count| worker_witness.record(count),
+                    )
+                    .unwrap(),
+                    PumpEnd::Fenced,
+                );
+            }),
+        }];
+        let payload = [0xa9; 8192];
+        let mut received = [0; 8192];
+        for _ in 0..OWNER4_WARM_BYTES / payload.len() {
+            client.write_all(&payload).unwrap();
+            server.read_exact(&mut received).unwrap();
+            assert_eq!(received, payload);
+        }
+        assert_eq!(witness.bytes.load(Ordering::Relaxed), 0);
+        for _ in 0..=OWNER4_WARM_BYTES / payload.len() {
+            server.write_all(&payload).unwrap();
+            client.read_exact(&mut received).unwrap();
+            assert_eq!(received, payload);
+        }
+        while witness.bytes.load(Ordering::Relaxed) != OWNER4_WARM_BYTES {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+
+        let mut cut = LiveCut::Open;
+        assert!(
+            !cut.poll(true, &witness, address, &mut listeners, &running, until)
+                .unwrap()
+        );
+        assert!(witness.fenced());
+        require_refused(address, CONNECT_LIMIT).unwrap();
+        // Both ends of the established pump must see closure before the
+        // route can be reported closed, and the selected handle must be joined.
+        assert_eq!(client.read(&mut received).unwrap(), 0);
+        assert_eq!(server.read(&mut received).unwrap(), 0);
+        assert!(
+            !cut.poll(false, &witness, address, &mut listeners, &running, until)
+                .unwrap()
+        );
+        let drain = short();
+        while !running.is_empty() {
+            assert!(Instant::now() < drain);
+            reap_finished(&mut running).unwrap();
+            thread::yield_now();
+        }
+        assert!(
+            cut.poll(false, &witness, address, &mut listeners, &running, until)
+                .unwrap()
+        );
+        assert!(
+            !cut.poll(true, &witness, address, &mut listeners, &running, until)
+                .unwrap()
+        );
+        assert_eq!(listeners.len(), 1);
+        let _other_client =
+            TcpStream::connect_timeout(&other_address.into(), CONNECT_LIMIT).unwrap();
+        listeners[0].0.accept().unwrap();
+    }
+
+    #[test]
     fn idle_nonblocking_reads_do_not_replay_drained_bytes() {
         let ingress = bind();
         let mut client = TcpStream::connect(ingress.local_addr().unwrap()).unwrap();
@@ -456,17 +701,17 @@ mod tests {
         let mut transfer = Direction::new();
         client.write_all(b"first").unwrap();
         let until = Instant::now() + Duration::from_secs(1);
-        while !transfer.poll(&mut input, &mut output).unwrap() {
+        while !transfer.poll(&mut input, &mut output, |_| {}).unwrap() {
             assert!(Instant::now() < until);
             thread::yield_now();
         }
         let mut seen = [0; 5];
         server.read_exact(&mut seen).unwrap();
         assert_eq!(&seen, b"first");
-        assert!(!transfer.poll(&mut input, &mut output).unwrap());
-        assert!(!transfer.poll(&mut input, &mut output).unwrap());
+        assert!(!transfer.poll(&mut input, &mut output, |_| {}).unwrap());
+        assert!(!transfer.poll(&mut input, &mut output, |_| {}).unwrap());
         client.write_all(b"fresh").unwrap();
-        while !transfer.poll(&mut input, &mut output).unwrap() {
+        while !transfer.poll(&mut input, &mut output, |_| {}).unwrap() {
             assert!(Instant::now() < until);
             thread::yield_now();
         }
@@ -523,7 +768,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let (mut relay, _) = client_side.accept().unwrap();
-        let task = thread::spawn(move || pump(&mut relay, &mut server, short(), || false));
+        let task = thread::spawn(move || pump(&mut relay, &mut server, short(), || false, |_| {}));
         client.write_all(b"attempt").unwrap();
         let mut expected = [0; 7];
         accepted.read_exact(&mut expected).unwrap();
@@ -565,7 +810,7 @@ mod tests {
         let mut server = TcpStream::connect(addr(&upstream)).unwrap();
         let (_upstream_peer, _) = upstream.accept().unwrap();
         assert_eq!(
-            pump(&mut downstream, &mut server, short(), || true).unwrap(),
+            pump(&mut downstream, &mut server, short(), || true, |_| {}).unwrap(),
             PumpEnd::Fenced,
         );
         // The relay can publish the fence while it still owns the socket.
@@ -591,7 +836,7 @@ mod tests {
         let mut client = TcpStream::connect(addr(&client_side)).unwrap();
         let (mut peer, _) = server_side.accept().unwrap();
         let (mut relay, _) = client_side.accept().unwrap();
-        let task = thread::spawn(move || pump(&mut relay, &mut server, short(), || false));
+        let task = thread::spawn(move || pump(&mut relay, &mut server, short(), || false, |_| {}));
         for socket in [&peer, &client] {
             socket
                 .set_read_timeout(Some(Duration::from_secs(2)))
