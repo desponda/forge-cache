@@ -41,7 +41,10 @@ fn cas_digest(row: &Value) -> Option<CasDigest<'_>> {
     {
         return None;
     }
-    let digest = row.get("digest")?;
+    file_digest(row.get("digest")?)
+}
+
+fn file_digest(digest: &Value) -> Option<CasDigest<'_>> {
     let hash = digest["hash"].as_str().filter(|hash| sha256(hash))?;
     let size = digest["sizeBytes"].as_u64().or_else(|| {
         let raw = digest["sizeBytes"].as_str()?;
@@ -92,7 +95,7 @@ impl Outcome {
         "unknown outcomes",
     ];
 
-    fn from_log(runner: Option<&str>, cache_hit: Option<&Value>) -> Self {
+    pub(super) fn from_log(runner: Option<&str>, cache_hit: Option<&Value>) -> Self {
         match (runner, cache_hit.map(Value::as_bool)) {
             (Some("remote cache hit"), Some(Some(true))) => Self::RemoteHit,
             (Some("disk cache hit"), Some(Some(true))) => Self::DiskHit,
@@ -150,6 +153,10 @@ fn open(path: &Path) -> Result<File, String> {
 }
 
 pub(super) fn read(path: &Path, selection: Selection<'_>) -> Result<Log, String> {
+    parse_selected(&read_text(path)?, selection)
+}
+
+pub(super) fn read_text(path: &Path) -> Result<String, String> {
     let file = open(path)?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
@@ -165,10 +172,10 @@ pub(super) fn read(path: &Path, selection: Selection<'_>) -> Result<Log, String>
     if text.len() as u64 > FILE_LIMIT {
         return Err("execution log exceeds 32 MiB".into());
     }
-    parse_selected(&text, selection)
+    Ok(text)
 }
 
-fn key(row: &Value) -> Option<Key> {
+pub(super) fn key(row: &Value) -> Option<Key> {
     let mnemonic = row["mnemonic"].as_str().filter(|s| !s.is_empty())?;
     let target = row.get("targetLabel").map_or(Some(None), |value| {
         value
@@ -251,6 +258,63 @@ fn inputs(rows: &[Value]) -> Option<Inputs> {
     Some(all)
 }
 
+// Preserve the separate typed fields in the serialized identity. In particular,
+// a link target or tool flag cannot alias the digest or path of another input.
+type TimingInput<'a> = (bool, &'a str, Option<(&'a str, u64)>);
+
+fn timing_inputs(rows: &[Value]) -> Option<BTreeMap<&str, TimingInput<'_>>> {
+    let mut inputs = BTreeMap::new();
+    for row in rows {
+        let path = row["path"].as_str().filter(|path| !path.is_empty())?;
+        let tool = row.get("isTool").map_or(Some(false), Value::as_bool)?;
+        let link = row
+            .get("symlinkTargetPath")
+            .map_or(Some(""), Value::as_str)?;
+        let digest = match row.get("digest").filter(|value| !value.is_null()) {
+            Some(raw) => {
+                let digest = file_digest(raw)?;
+                Some((digest.hash, digest.size))
+            }
+            None if !link.is_empty() => None,
+            None => return None,
+        };
+        if inputs.insert(path, (tool, link, digest)).is_some() {
+            return None;
+        }
+    }
+    Some(inputs)
+}
+
+// Corroborate the logged action digest with fields shared by both spawn records.
+pub(super) fn timing_identity(row: &Value) -> Option<Fingerprint> {
+    let executable = row["commandArgs"].as_array()?.first()?.as_str()?;
+    if executable.is_empty() {
+        return None;
+    }
+    let args = command(row)?;
+    let env = environment(row)?;
+    let inputs = timing_inputs(row["inputs"].as_array()?)?;
+    let properties = match row.get("platform") {
+        None => &[][..],
+        Some(platform) => match platform.as_object()?.get("properties") {
+            Some(properties) => properties.as_array()?.as_slice(),
+            None => &[][..],
+        },
+    };
+    let mut platform = properties
+        .iter()
+        .map(|item| Some((item["name"].as_str()?, item["value"].as_str()?)))
+        .collect::<Option<Vec<_>>>()?;
+    platform.sort_unstable();
+    let timeout = row.get("timeoutMillis").map_or(Some("0"), Value::as_str)?;
+    let timeout = timeout
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0 && n.to_string() == timeout)?;
+    let evidence = serde_json::to_vec(&(args, env, inputs, platform, timeout)).ok()?;
+    Some(Sha256::digest(evidence).into())
+}
+
 fn runner(row: &Value) -> Option<&'static str> {
     [
         "remote cache hit",
@@ -273,20 +337,22 @@ pub(super) fn parse(text: &str) -> Result<Log, String> {
     parse_selected(text, Selection::All)
 }
 
-pub(super) fn parse_selected(mut text: &str, selection: Selection<'_>) -> Result<Log, String> {
-    let mut log = Log::default();
-    let mut entries = 0;
+pub(super) fn scan(
+    mut text: &str,
+    mut visit: impl FnMut(Value) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut records = 0;
     loop {
         text = text.trim_start_matches([' ', '\t', '\r', '\n']);
         if text.is_empty() {
             break;
         }
-        if log.records == RECORD_LIMIT {
+        if records == RECORD_LIMIT {
             return Err("execution log exceeds 32768 records".into());
         }
-        log.records += 1;
+        records += 1;
         if !text.starts_with('{') {
-            return Err(format!("record {} is not a spawn object", log.records));
+            return Err(format!("record {records} is not a spawn object"));
         }
         let mut end = text.len().min(RECORD_BYTES);
         while !text.is_char_boundary(end) {
@@ -295,14 +361,23 @@ pub(super) fn parse_selected(mut text: &str, selection: Selection<'_>) -> Result
         let mut stream = Deserializer::from_str(&text[..end]).into_iter::<Value>();
         let row = stream.next().ok_or("missing JSON object")?.map_err(|err| {
             if err.is_eof() && end < text.len() {
-                format!("record {} exceeds 1 MiB", log.records)
+                format!("record {records} exceeds 1 MiB")
             } else {
-                format!("invalid JSON at record {}", log.records)
+                format!("invalid JSON at record {records}")
             }
         })?;
         let (record, rest) = text.split_at(stream.byte_offset());
-        json_fields::unique(record).map_err(|err| format!("record {}: {err}", log.records))?;
+        json_fields::unique(record).map_err(|err| format!("record {records}: {err}"))?;
         text = rest;
+        visit(row)?;
+    }
+    Ok(records)
+}
+
+pub(super) fn parse_selected(text: &str, selection: Selection<'_>) -> Result<Log, String> {
+    let mut log = Log::default();
+    let mut entries = 0;
+    log.records = scan(text, |row| {
         let cacheable = row["cacheable"].as_bool();
         let runner = runner(&row);
         let cache_hit = row.get("cacheHit");
@@ -363,12 +438,12 @@ pub(super) fn parse_selected(mut text: &str, selection: Selection<'_>) -> Result
         };
         let Some(key) = key else {
             log.unkeyed += 1;
-            continue;
+            return Ok(());
         };
         let action = match log.actions.entry(key) {
             Entry::Occupied(mut prior) => {
                 prior.insert(None);
-                continue;
+                return Ok(());
             }
             Entry::Vacant(action) => action,
         };
@@ -398,6 +473,7 @@ pub(super) fn parse_selected(mut text: &str, selection: Selection<'_>) -> Result
             hit: cache_hit.and_then(Value::as_bool),
             cacheable,
         }));
-    }
+        Ok(())
+    })?;
     Ok(log)
 }

@@ -71,6 +71,35 @@ checks only the known artifact names, bounds receipts and Forge output to
 GNU `timeout --foreground` for those explanation subprocesses so the outer
 process group can stop descendants.
 
+## Check execution-time-weighted cache hits
+
+After the four-phase run, point the offline acceptance tool at the
+printed evidence directory. Build matching `forge-service` and
+`bazel-evidence` binaries from this checkout with
+`cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --example bazel-evidence`.
+
+```sh
+"$BIN/examples/bazel-evidence" workspace-weighted "$BIN/forge-service" "$EVIDENCE_DIR"
+```
+
+Set `BIN` to the build output directory and `EVIDENCE_DIR` to the runner's
+printed path. The command reads the four finished Bazel 7.6.1 execution
+logs and writes one JSON result after all six comparisons pass. It
+reuses the same cold receipt as a zero-hit control. Cold to warm credits
+all timed actions. Cold to edit and cold to repeat exclude the changed
+`disk.report` and `release.report` actions, even when the edited results
+hit on repeat. Warm as the reference yields no eligible local execution.
+In a private copy of the warm log, the checker removes one timed action's
+hit marker and requires both its match and its weight to be excluded.
+
+The checker derives nanosecond totals from the recorded reference
+durations. A reference action without a positive duration earns no
+weight. The trial needs at least one timed changed action and one timed
+unchanged action to distinguish the cases. No measured duration is
+used as a speed threshold. The command runs offline and leaves the
+original receipts intact. Keep the original build and output checks from
+the runner alongside this timing report.
+
 This checks one pinned toolchain on one Linux machine. The rules use the
 supplied host compiler and linker. The trial does not establish cross-host
 cache compatibility, physical replica correctness, performance, or

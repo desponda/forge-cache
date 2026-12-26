@@ -1,5 +1,9 @@
 # Compare cache costs
 
+Use [weighted execution-log coverage](CACHE_DIAGNOSIS.md#weight-remote-hits-by-reference-execution-time)
+to see which recorded local execution time corresponds to remote hits.
+Collect billing and worker cost inputs separately.
+
 Run the `economics` command offline with `FORGE_*` settings unset. It
 reads the supplied measurement files without opening a store or starting
 a listener. If your owner directory is named `economics`, start the

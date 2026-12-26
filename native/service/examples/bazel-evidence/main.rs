@@ -48,6 +48,8 @@ mod tree_fixture;
 mod tree_runner;
 #[cfg(target_os = "linux")]
 mod workspace;
+#[cfg(unix)]
+mod workspace_weighted;
 
 use std::borrow::Borrow;
 use std::path::Path;
@@ -64,6 +66,7 @@ const USAGE: &str = concat!(
     "bazel-evidence tree-verify ROOT control|cold|warm|edit|reopen\n",
     "bazel-evidence workspace FORGE_SERVICE BAZEL RUSTC RUNNER\n",
     "bazel-evidence migrate [--evidence PATH] BAZEL WORKSPACE PREVIOUS_URL DESTINATION_URL TARGET OUTPUT [OUTPUT ...]\n",
+    "bazel-evidence workspace-weighted FORGE_SERVICE EVIDENCE_DIR\n",
     "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
     "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--live-recovery|--rebuild|--tree-outputs|--tree-shards]",
 );
@@ -148,6 +151,10 @@ fn run(args: &[String]) -> evidence::Result<()> {
             Path::new(rustc),
             Path::new(runner),
         ),
+        #[cfg(unix)]
+        [command, service, evidence] if command == "workspace-weighted" => {
+            workspace_weighted::run(Path::new(service), Path::new(evidence))
+        }
         #[cfg(unix)]
         [command, owner, bazel, rest @ ..] if command == "run" => {
             let (jobs, mode) = parse_run_options(rest)?;
