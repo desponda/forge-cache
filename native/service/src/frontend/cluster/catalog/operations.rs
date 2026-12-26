@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use tonic::Status;
 
 mod debt;
+pub(super) mod gather;
+mod publication;
 
 type Blob = (Key, u64);
 const RETRIES: usize = 8;
@@ -324,7 +326,30 @@ impl Catalog {
 
     /// False means that a confirmed route change requires owner evidence
     /// on the newer layout. Never translate an ambiguous reply to false.
-    pub(in super::super) async fn publish_at(
+    pub(super) async fn publish_batch_at(
+        &self,
+        items: &[Blob],
+        revision: i64,
+    ) -> Result<bool, Status> {
+        use gather::Admission;
+        match self.publications.enter(revision, items).await? {
+            Admission::Direct => self.publish_at(items, Some(revision)).await,
+            Admission::Completed(current) => Ok(current),
+            Admission::Leader(flight) => {
+                let batches = flight.batches();
+                if batches.len() == 1 {
+                    return self.publish_at(items, Some(revision)).await;
+                }
+                let results = self
+                    .publish_group(revision, batches)
+                    .await
+                    .unwrap_or_else(|error| vec![Err(error); batches.len()]);
+                flight.finish(results)
+            }
+        }
+    }
+
+    pub(super) async fn publish_at(
         &self,
         items: &[Blob],
         admitted: Option<i64>,

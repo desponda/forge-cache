@@ -1,6 +1,8 @@
 //! Bounded two-router loopback workload with routed REAPI observations.
 #![forbid(unsafe_code)]
 
+#[path = "quorum-load/receipts.rs"]
+mod receipts;
 #[path = "quorum-load/rpc.rs"]
 mod rpc;
 #[path = "quorum-load/wave.rs"]
@@ -203,15 +205,24 @@ async fn run(options: Options) -> Result<Value> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     async fn execute() -> Result<bool> {
-        let args: Vec<_> = env::args().skip(1).take(6).collect();
+        let args: Vec<_> = env::args().skip(1).take(receipts::MAX_ARGS + 1).collect();
         if args == ["--help"] {
-            println!("{USAGE}");
+            println!("{USAGE}\n\n{}", receipts::USAGE);
             return Ok(true);
         }
-        let options = Options::parse(&args)?;
-        let report = tokio::time::timeout(RUN_LIMIT, run(options))
-            .await
-            .map_err(|_| "180-second fixture deadline; outstanding writes may have committed")??;
+        let report = tokio::time::timeout(RUN_LIMIT, async {
+            match args.as_slice() {
+                [mode, rest @ ..] if mode == "receipts" => {
+                    receipts::run(rest, receipts::Mode::Batches).await
+                }
+                [mode, rest @ ..] if mode == "singletons" => {
+                    receipts::run(rest, receipts::Mode::Singletons).await
+                }
+                _ => run(Options::parse(&args)?).await,
+            }
+        })
+        .await
+        .map_err(|_| "180-second fixture deadline; outstanding writes may have committed")??;
         let mut out = io::stdout().lock();
         serde_json::to_writer(&mut out, &report)?;
         writeln!(out)?;

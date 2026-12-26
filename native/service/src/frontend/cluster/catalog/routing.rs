@@ -213,10 +213,18 @@ impl Cluster {
         catalog: &Catalog,
         source: &Cluster,
         mut revision: i64,
-        items: &[([u8; 32], u64)],
+        ready: super::Publication<'_>,
     ) -> Result<(), Status> {
+        let items: &[_] = match ready {
+            super::Publication::Batch(items) => items,
+            super::Publication::Stream(item) => item,
+        };
         for attempt in 0..3 {
-            if catalog.publish_at(items, Some(revision)).await? {
+            let current = match ready {
+                super::Publication::Batch(_) => catalog.publish_batch_at(items, revision).await?,
+                super::Publication::Stream(_) => catalog.publish_at(items, Some(revision)).await?,
+            };
+            if current {
                 return Ok(());
             }
             if attempt == 2 {

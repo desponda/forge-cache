@@ -269,6 +269,17 @@ impl Cluster {
         }
     }
 
+    // The eight admitted unary RPCs share four owner body slots. Give a
+    // quorum batch a short FIFO wait across all members and groups. The
+    // original deadline is never renewed on fallback or another group.
+    fn batch_kind(&self) -> WaveKind {
+        if self.catalog().is_some() {
+            WaveKind::AdmittedUnary(Instant::now() + Duration::from_millis(25))
+        } else {
+            self.unary_kind()
+        }
+    }
+
     async fn read_group(
         &self,
         group: usize,
@@ -555,6 +566,10 @@ impl Cluster {
                 }
             }
         }
+        let _turn = match self.catalog() {
+            Some(catalog) if !debt.is_empty() => Some(catalog.batch_repair_turn().await?),
+            _ => None,
+        };
         self.record_mutation(debt, replacement).await?;
         for (group, count) in degraded.into_iter().enumerate() {
             if count != 0
@@ -690,7 +705,7 @@ impl ContentAddressableStorage for Cluster {
                 }
             }
         }
-        let kind = route.unary_kind();
+        let kind = route.batch_kind();
         let (writer, revision) = if let Some(group) = route.replacement_group()
             && !groups[group].is_empty()
         {
@@ -791,7 +806,12 @@ impl ContentAddressableStorage for Cluster {
                 accepted.retain(|key| pending.contains(key));
             }
             if let Err(error) = self
-                .publish_routed(catalog, &writer, revision, &accepted)
+                .publish_routed(
+                    catalog,
+                    &writer,
+                    revision,
+                    super::catalog::Publication::Batch(&accepted),
+                )
                 .await
             {
                 if !matches!(error.code(), Code::ResourceExhausted | Code::Aborted) {
@@ -889,7 +909,7 @@ impl ContentAddressableStorage for Cluster {
             }
         }
         drop(leaders);
-        let kind = route.unary_kind();
+        let kind = route.batch_kind();
         let mut active = groups
             .iter_mut()
             .enumerate()
@@ -953,6 +973,10 @@ impl ContentAddressableStorage for Cluster {
         Ok(Response::new(api::BatchReadBlobsResponse { responses }))
     }
 }
+
+#[cfg(test)]
+#[path = "cas/batch_wait_tests.rs"]
+mod batch_wait_tests;
 
 #[cfg(test)]
 #[path = "cas/large_missing.rs"]

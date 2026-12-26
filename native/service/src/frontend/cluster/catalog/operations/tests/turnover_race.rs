@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     api::{ActionResult, Digest as ApiDigest, OutputFile},
-    frontend::cluster::catalog::{base_router, routing::Epoch},
+    frontend::cluster::catalog::{Publication, base_router, routing::Epoch},
 };
 
 async fn enable(catalog: &Catalog) -> Arc<Epoch> {
@@ -81,7 +81,12 @@ async fn stale_full_ack_cannot_republish_a_withdrawn_receipt_with_unchanged_pins
 
     let before = attempts(&fixture);
     let error = root
-        .publish_routed(&writer, &admitted, revision, &[FIRST, SECOND])
+        .publish_routed(
+            &writer,
+            &admitted,
+            revision,
+            Publication::Batch(&[FIRST, SECOND]),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::Aborted);
@@ -108,9 +113,14 @@ async fn stale_full_ack_cannot_republish_a_withdrawn_receipt_with_unchanged_pins
     let (fresh, revision) = root.routed().unwrap();
     assert_eq!(revision, barrier.revision);
     assert_eq!(fresh.receipt_serial(), barrier.routes.serial());
-    root.publish_routed(&writer, &fresh, revision, &[FIRST, SECOND])
-        .await
-        .unwrap();
+    root.publish_routed(
+        &writer,
+        &fresh,
+        revision,
+        Publication::Batch(&[FIRST, SECOND]),
+    )
+    .await
+    .unwrap();
     assert_eq!(attempts(&fixture), (before.0 + 1, before.1 + 1));
     let ledger = fixture.ledger();
     assert!(ledger.rows[&object(FIRST)].created > barrier.revision);

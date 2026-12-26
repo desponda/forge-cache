@@ -3,6 +3,9 @@
 //! applying a transaction at one revision and tracks every attempted mutation.
 
 mod abort_race;
+mod group_fences;
+mod group_handoff;
+mod group_quota;
 mod rebuild_fence;
 mod replacement_debt;
 mod retire_action;
