@@ -77,7 +77,9 @@ env_clean=(env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$run/home" TMPDIR="$run/tmp"
 start_owner() {
     local slot=$1 tag=$2 port=$3 prior=$4 ready deadline=$((SECONDS + 20))
     : >"$run/$tag.stdout"
-    (ulimit -f 2048; exec setsid "${env_clean[@]}" TOKIO_WORKER_THREADS=2 \
+    # RLIMIT_FSIZE also covers the owner's database. Its initial index
+    # extends beyond 2 MiB even for the smallest fixture writes.
+    (ulimit -f 65536; exec setsid "${env_clean[@]}" TOKIO_WORKER_THREADS=2 \
         FORGE_MAX_BYTES=16777216 FORGE_MAX_OBJECTS=128 FORGE_MAX_PARTS=512 \
         FORGE_REQUIRE_EXISTING_STORE="$prior" "$service" "$run/$slot" "$port") \
         >"$run/$tag.stdout" 2>"$run/$tag.stderr" &
