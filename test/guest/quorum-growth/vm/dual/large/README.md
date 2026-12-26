@@ -209,6 +209,81 @@ backend. The worker observed a broken pipe and refused startup. The
 lab now omits that listener until the candidate is ready. An endpoint
 that accepts and then closes remains a distinct, ambiguous failure.
 
+## Rejoin the original owner during live repair
+
+This opt-in third boot follows the normal large `fresh` and `reopen`
+phases. It stops owner 4 (guest slot 5, port 19104) while a client is
+reading through both routers, writes one large object with the two
+remaining acknowledgements, and requires the resulting repair ticket.
+The launcher then reboots owner 4 on its original disk, checks that the
+strictly reopened owner has the original pin, restores the routes, and
+waits for the repair ticket to drain. It is a same-host lab scenario; it
+does not establish recovery from a separate host, power, or storage
+failure.
+
+This is a separate scenario from the disk-loss and live-loss runs above;
+use a fresh stage directory and the original twelve templates.
+
+Use the same macOS host, tools, inputs, environment, and shared lock
+described above. Start with the twelve original sparse ext4 templates;
+this phase does not use `node13` or replace the volume. Use a new stage
+directory for the attempt. Staging and verification are offline; only
+`run.sh` launches guests. The runner holds `LOCK` for all three phases.
+
+```sh
+(
+  set -eu
+  dual=test/guest/quorum-growth/vm/dual
+  trial="$SCRATCH/live-repair"
+  "$dual/stage.sh" --large-live-repair "$trial" "$SCRATCH/stock" \
+    "$BOOT" "$ETCD" "$TEMPLATES" "$SCRATCH/dual-tools"
+  "$dual/run.sh" --live-repair "$trial" "$LOCK"
+  "$dual/verify.sh" --live-repair "$trial"
+)
+```
+
+The stage records the fixed `shared-large-live-repair-v1 owner=4`
+selector, transformed owner script, helper scripts, phase settings, and
+separate hashes. It refuses an existing trial, requires the same
+ARM64 `guest-lab` tools as the earlier large run, and checks 3.5 GiB of
+free physical scratch. The runner rechecks staged files and requires
+1 GiB free before each boot; the live-repair phase has a 240-second
+external deadline. Keep the stage and logs if any phase fails. Do not
+reuse or edit a failed stage.
+
+During the third phase, the client checks the exact action result on
+each of two retained router sessions before the held reads, after those
+reads finish with the owner down and after direct checks of the repaired
+owner. Each lookup gets one attempt. Both routers must report the
+expected route closure. After the degraded upload the catalog must
+show one repair ticket and the same CONFIG cut. The
+host writes the prior owner boot ID to the restart marker only after the
+old guest and disk attachment are released and its console is drained.
+The guest accepts that marker only for owner 4 in this phase, with its
+prior `running` receipt and existing empty guard. It does not format the
+disk or bypass strict reopen. After readiness, the service reports the
+member ID loaded from that disk; the verifier matches it against the
+recorded pin before restoring the relay. The client and catalog checks
+then require the original data and route to work and repair debt to be
+zero.
+
+For a retained stage, repeat the evidence check without booting guests:
+
+```sh
+test/guest/quorum-growth/vm/dual/verify.sh --live-repair "$SCRATCH/live-repair"
+```
+
+Require `DUAL_LIVE_REPAIR_VERIFIED`. It reports the phase duration,
+CONFIG revision and generation, two surviving copies and one
+repair ticket before rejoin, then three copies and zero tickets. A successful run verifies
+the scripted client reads and writes, the restart witness and pin,
+unchanged CONFIG, and matching staged transcripts. It does not measure
+production recovery time, test arbitrary process or disk failures, or
+show that writes can continue when fewer than two owners acknowledge.
+On failure, inspect `live-repair/host.err`, `host.running` if present,
+then `live-repair/node1.log` through `node12.log` and `node5-rejoin.log`.
+Keep those logs with the unchanged stage for diagnosis.
+
 ## Hold a router connection across live owner loss
 
 Use this separate third boot to test a read-only cache hit across the

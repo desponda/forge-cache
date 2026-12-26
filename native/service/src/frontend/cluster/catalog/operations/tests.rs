@@ -12,6 +12,8 @@ mod group_handoff;
 mod group_quota;
 mod large_actions;
 mod large_proof_race;
+mod protected_lookup;
+mod protected_retire;
 mod rebuild_fence;
 mod replacement_debt;
 mod retire_action;

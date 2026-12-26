@@ -11,57 +11,103 @@ func mac(_ net: Int, _ slot: Int) -> [UInt8] {
 final class LAN {
     let queue = DispatchQueue(label: "dual-isolated-lan")
     let peers: [Int]
-    let endpoints: [FileHandle]
-    var sources = [DispatchSourceRead]()
+    let addresses: [[UInt8]]
+    private var endpoints: [FileHandle]
+    private var sources = [DispatchSourceRead]()
+    private var epochs: [Int]
     var excluded = Set<Int>()
     var sent = 0, drops = 0, retries = 0, isolated = 0
 
     init(net: Int, peers: [Int], endpoints: [FileHandle]) {
         self.peers = peers
         self.endpoints = endpoints
-        let addresses = peers.map { mac(net, $0) }
-        for (ingress, handle) in endpoints.enumerated() {
-            let fd = handle.fileDescriptor
-            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-            source.setEventHandler { [weak self] in
-                guard let self else { return }
-                var frame = [UInt8](repeating: 0, count: 8192)
-                for _ in 0..<32 {
-                    let n = recv(fd, &frame, frame.count, MSG_DONTWAIT)
-                    if n < 0 {
-                        if ![EAGAIN, EWOULDBLOCK, EINTR].contains(errno) {
-                            if !self.excluded.contains(peers[ingress]) { self.drops += 1 }
-                            self.sources[ingress].cancel()
-                        }
-                        return
-                    }
-                    guard n >= 14 && n < frame.count else { self.drops += 1; return }
-                    if self.excluded.contains(peers[ingress]) { self.isolated += 1; continue }
-                    guard frame[6..<12].elementsEqual(addresses[ingress]) else { self.drops += 1; continue }
-                    let multicast = frame[0] & 1 == 1
-                    let target = addresses.firstIndex { frame[0..<6].elementsEqual($0) }
-                    if !multicast && target == nil { self.drops += 1; continue }
-                    for i in peers.indices where i != ingress && (multicast || target == i) {
-                        if self.excluded.contains(peers[i]) { self.isolated += 1; continue }
-                        for attempt in 0...20 {
-                            if send(endpoints[i].fileDescriptor, &frame, n, MSG_DONTWAIT) == n {
-                                self.sent += 1
-                                break
-                            }
-                            if attempt == 20 || ![EAGAIN, EWOULDBLOCK, ENOBUFS, EINTR].contains(errno) {
-                                self.drops += 1
-                                break
-                            }
-                            self.retries += 1
-                            usleep(50)
-                        }
-                    }
-                }
+        addresses = peers.map { mac(net, $0) }
+        epochs = Array(repeating: 0, count: peers.count)
+        // Populate before activating sources so each callback can use its index.
+        sources = endpoints.indices.map { makeSource($0) }
+        for source in sources { source.resume() }
+    }
+
+    func replaceExcludedEndpoint(slot: Int, with handle: FileHandle) throws {
+        try queue.sync {
+            guard let ingress = peers.firstIndex(of: slot), excluded.contains(slot), epochs[ingress] == 0 else {
+                throw Failure("owner4 LAN endpoint is not fenced for its sole restart")
             }
-            sources.append(source)
-            source.resume()
+            // On the LAN queue no previous handler is running. A queued
+            // old callback must pass the epoch check before touching its FD.
+            epochs[ingress] += 1
+            sources[ingress].cancel()
+            endpoints[ingress] = handle
+            sources[ingress] = makeSource(ingress)
+            sources[ingress].resume()
         }
     }
+
+    private func makeSource(_ ingress: Int) -> DispatchSourceRead {
+        let handle = endpoints[ingress]
+        let fd = handle.fileDescriptor
+        let epoch = epochs[ingress]
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        // Dispatch owns the descriptor lifetime until cancellation completes.
+        source.setCancelHandler { withExtendedLifetime(handle) {} }
+        source.setEventHandler { [weak self] in
+            guard let self, self.epochs[ingress] == epoch else { return }
+            self.forward(ingress: ingress, fd: fd)
+        }
+        return source
+    }
+
+    private func forward(ingress: Int, fd: Int32) {
+        var frame = [UInt8](repeating: 0, count: 8192)
+        for _ in 0..<32 {
+            let n = recv(fd, &frame, frame.count, MSG_DONTWAIT)
+            if n < 0 {
+                if ![EAGAIN, EWOULDBLOCK, EINTR].contains(errno) {
+                    if !excluded.contains(peers[ingress]) { drops += 1 }
+                    sources[ingress].cancel()
+                }
+                return
+            }
+            guard n >= 14 && n < frame.count else { drops += 1; return }
+            if excluded.contains(peers[ingress]) { isolated += 1; continue }
+            guard frame[6..<12].elementsEqual(addresses[ingress]) else { drops += 1; continue }
+            let multicast = frame[0] & 1 == 1
+            let target = addresses.firstIndex { frame[0..<6].elementsEqual($0) }
+            if !multicast && target == nil { drops += 1; continue }
+            for i in peers.indices where i != ingress && (multicast || target == i) {
+                if excluded.contains(peers[i]) { isolated += 1; continue }
+                for attempt in 0...20 {
+                    if send(endpoints[i].fileDescriptor, &frame, n, MSG_DONTWAIT) == n {
+                        sent += 1
+                        break
+                    }
+                    if attempt == 20 || ![EAGAIN, EWOULDBLOCK, ENOBUFS, EINTR].contains(errno) {
+                        drops += 1
+                        break
+                    }
+                    retries += 1
+                    usleep(50)
+                }
+            }
+        }
+    }
+}
+
+private func nicPair() throws -> (guest: FileHandle, host: FileHandle) {
+    var pair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0 else { throw systemFailure("private NIC") }
+    let guest = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
+    let host = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+    for fd in pair {
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw systemFailure("private NIC close-on-exec") }
+        var size: Int32 = 512 << 10
+        for name in [SO_RCVBUF, SO_SNDBUF] {
+            guard setsockopt(fd, SOL_SOCKET, name, &size, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                throw systemFailure("private NIC buffer")
+            }
+        }
+    }
+    return (guest, host)
 }
 
 func directoryDevice(_ url: URL) throws -> UInt32 {
@@ -88,7 +134,7 @@ func largeGuestLogs(_ dir: URL, phase: String) throws -> [GuestConsole] {
     try (1...slots).map { slot in
         let data = try bounded(dir.appendingPathComponent("node\(slot).log"))
         let console = try PendingConsole(data)
-        try require(console.complete || (phase == "live-loss" && slot == 5),
+        try require(console.complete || (["live-loss", "live-repair"].contains(phase) && slot == owner4GuestSlot),
                     "truncated large console at slot \(slot)")
         let boot = try words(required(console.lines, "DUAL_BOOT "))
         try require(boot.count == 3 && boot["slot"] == String(slot) && boot["phase"] == phase &&
@@ -110,9 +156,12 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     let originalDisk: (URL, String)?
     let recovery: RecoveryCut?
     let liveLoss: RecoveryCut?
+    let restart: Owner4Restart?
+    var rejoinCapture: SerialCapture?
+    var stoppedOwner4Digest: String?
     var spaceCheck = DispatchTime.now()
     let start = DispatchTime.now()
-    var networks = [LAN](), guests = [VZVirtualMachine](), captures = [SerialCapture]()
+    var networks = [LAN](), guests = [VZVirtualMachine?](), captures = [SerialCapture]()
     var started = Set<Int>(), stopped = Set<Int>()
     var evidence: Evidence
     var cut = false, failing = false
@@ -124,7 +173,9 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         self.phase = phase
         self.large = large
         dir = root.appendingPathComponent(phase, isDirectory: true)
-        try require(try bounded(dir.appendingPathComponent("bin/settings"), 10) == Data("\(phase)\n".utf8), "phase setting mismatch")
+        let setting = Data("\(phase)\n".utf8)
+        try require(try bounded(dir.appendingPathComponent("bin/settings"), setting.count) == setting,
+                    "phase setting mismatch")
         let profile = root.appendingPathComponent("inputs/profile")
         let phaseProfile = dir.appendingPathComponent("bin/profile")
         if large {
@@ -163,7 +214,19 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             try validateLiveLossStage(root)
             try absent(root.appendingPathComponent("inputs/disk-loss-plan"))
         }
-        let markers = (freshMarks + (phase == "live-loss" ? liveLossMarks : [])).filter { !$0.hasPrefix("@") }
+        if phase == "live-repair" {
+            try require(large, "live-repair requires shared large")
+            try validateLiveRepairStage(root)
+            for name in ["disk-loss-plan", "live-loss-plan"] {
+                try absent(root.appendingPathComponent("inputs/\(name)"))
+                try absent(dir.appendingPathComponent("bin/\(name)"))
+            }
+            try absent(dir.appendingPathComponent(owner4RejoinLog))
+        }
+        restart = phase == "live-repair" ? Owner4Restart() : nil
+        let marks = ["live-loss", "live-repair"].contains(phase) ? liveLossMarks : []
+        let rejoinMarks = restart == nil ? [] : owner4RejoinMarks + ["owner4-restart-boot"]
+        let markers = (freshMarks + marks + rejoinMarks).filter { !$0.hasPrefix("@") }
             + ["catalog.conf", "host.log"] + (phase == "disk-loss" ? diskLossMarks + ["recovery-pins"] : [])
         for marker in Set(markers) {
             let url = marker == "host.log" ? dir.appendingPathComponent(marker) : dir.appendingPathComponent("bin/\(marker)")
@@ -190,7 +253,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         let pin: String?
         var previousBoots = Set<String>()
         recovery = phase == "disk-loss" ? try recoveryCut(root) : nil
-        liveLoss = phase == "live-loss" ? try recoveryCut(root) : nil
+        liveLoss = ["live-loss", "live-repair"].contains(phase) ? try recoveryCut(root) : nil
         if let prior = recovery ?? liveLoss {
             try require(prior.disks == originalIDs, "third phase differs from verified reopen disks")
             pin = sha(prior.bootstrap)
@@ -219,26 +282,22 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         for (net, peers) in topology.enumerated() {
             var endpoints = [FileHandle]()
             for slot in peers {
-                var pair: [Int32] = [-1, -1]
-                guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0 else { throw systemFailure("private NIC") }
-                let guest = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
-                let host = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
-                for fd in pair {
-                    guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw systemFailure("private NIC close-on-exec") }
-                    var size: Int32 = 512 << 10
-                    for name in [SO_RCVBUF, SO_SNDBUF] {
-                        guard setsockopt(fd, SOL_SOCKET, name, &size, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-                            throw systemFailure("private NIC buffer")
-                        }
-                    }
-                }
-                handles[slot, default: []].append(guest)
-                endpoints.append(host)
+                let pair = try nicPair()
+                handles[slot, default: []].append(pair.guest)
+                endpoints.append(pair.host)
             }
             networks.append(LAN(net: net, peers: peers, endpoints: endpoints))
         }
 
         for slot in 1...slots {
+            let (vm, capture) = try makeGuest(slot: slot, handles: handles[slot, default: []], logName: "node\(slot).log")
+            guests.append(vm)
+            captures.append(capture)
+        }
+    }
+
+    private func makeGuest(slot: Int, handles: [FileHandle], logName: String, rejoin: Bool = false) throws -> (VZVirtualMachine, SerialCapture) {
+        try autoreleasepool {
             let cfg = VZVirtualMachineConfiguration()
             let routed = slot == 1 || slot >= 11
             cfg.cpuCount = routed ? 3 : 1
@@ -247,21 +306,21 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             let loader = VZLinuxBootLoader(kernelURL: root.appendingPathComponent("Image"))
             loader.initialRamdiskURL = root.appendingPathComponent("initrd")
             loader.commandLine = "console=hvc0 quiet rdinit=/forge-init panic=0 forgeid=\(slot) forgegroups=4"
+            if rejoin { loader.commandLine += " forgeowner4rejoin=1" }
             cfg.bootLoader = loader
             cfg.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
             let share = VZVirtioFileSystemDeviceConfiguration(tag: "tests")
             share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: dir.appendingPathComponent("bin"), readOnly: true))
             cfg.directorySharingDevices = [share]
-            let log = dir.appendingPathComponent("node\(slot).log")
+            let log = dir.appendingPathComponent(logName)
             let fd = open(log.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw systemFailure("create \(log.path)") }
             let capture = try SerialCapture(node: slot, output: FileHandle(fileDescriptor: fd, closeOnDealloc: true))
-            captures.append(capture)
             let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
             serial.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: capture.writer)
             cfg.serialPorts = [serial]
             let nets = topology.indices.filter { topology[$0].contains(slot) }
-            cfg.networkDevices = zip(nets, handles[slot, default: []]).map { net, fd in
+            cfg.networkDevices = zip(nets, handles).map { net, fd in
                 let nic = VZVirtioNetworkDeviceConfiguration()
                 nic.macAddress = VZMACAddress(string: mac(net, slot).map { String(format: "%02x", $0) }.joined(separator: ":"))!
                 nic.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: fd)
@@ -274,7 +333,10 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             try cfg.validate()
             let vm = VZVirtualMachine(configuration: cfg)
             vm.delegate = self
-            guests.append(vm)
+            if slot == owner4GuestSlot && !rejoin {
+                try restart?.retainOriginalAttachment(disk)
+            }
+            return (vm, capture)
         }
     }
 
@@ -287,16 +349,26 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         for index in guests.indices where recovery == nil || index != 4 {
             startGuest(index)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 310) { self.fail(Failure("310s phase deadline"), status: 124) }
+        let duration = restart == nil ? 310 : 240
+        let deadlineBase = restart == nil ? DispatchTime.now() : start
+        DispatchQueue.main.asyncAfter(deadline: deadlineBase + .seconds(duration)) {
+            self.fail(Failure("\(duration)s phase deadline"), status: 124)
+        }
         monitor()
     }
 
     private func startGuest(_ index: Int) {
-        let vm = guests[index]
+        guard let vm = guests[index] else {
+            fail(Failure("slot \(index+1) start without attached guest"))
+            return
+        }
         vm.start { result in
             switch result {
             case .success:
                 self.started.insert(index)
+                if index == owner4Index, let restart = self.restart, restart.replacing, !self.failing {
+                    do { try restart.didStart() } catch { self.fail(error) }
+                }
                 if self.recovery != nil && index == 4 {
                     self.networks[1].queue.sync { _ = self.networks[1].excluded.remove(5) }
                 }
@@ -310,9 +382,10 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         guard !failing else { return }
         failing = true
         FileHandle.standardError.write(Data("dual launcher: \(error)\n".utf8))
-        for vm in guests where vm.canStop { vm.stop { _ in } }
+        for vm in guests.compactMap({ $0 }) where vm.canStop { vm.stop { _ in } }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
             for capture in self.captures { try? capture.poll() }
+            try? self.rejoinCapture?.poll()
             exit(status)
         }
     }
@@ -321,7 +394,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
     func guestDidStop(_ vm: VZVirtualMachine) {
         guard !failing, let index = guests.firstIndex(where: { $0 === vm }) else { return }
-        if cut && (liveLoss == nil ? index == 11 : index == 4) { return }
+        if cut && (liveLoss == nil ? index == 11 : index == owner4Index && restart?.replacing != true) { return }
         guard index == 0 || evidence.readyToStop else {
             fail(Failure("slot \(index+1) stopped before stop marker"))
             return
@@ -340,7 +413,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     }
 
     func forceStopB() throws {
-        let vm = guests[11]
+        guard let vm = guests[11] else { throw Failure("missing router B") }
         try require(!cut && started.contains(11) && !stopped.contains(11) && vm.canStop,
                     "B is not a running force-stop target")
         cut = true
@@ -363,7 +436,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     }
 
     func forceStopOwner4(warmSlot: Int, bytes: Int) throws {
-        let vm = guests[4]
+        guard let vm = guests[owner4Index] else { throw Failure("missing owner4") }
         try require(liveLoss != nil && !cut && started.count == slots && stopped.isEmpty && vm.canStop,
                     "owner4 is not a live cut target with all peers running")
         cut = true
@@ -378,13 +451,58 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                 try self.evidence.owner4StopConfirmed()
                 try self.captures[4].closeWriter()
                 self.event("HOST_OWNER4_STOP slot=5 boot=\(boot) disk=\(disk)")
-                self.recordStop(4)
+                if let restart = self.restart {
+                    try restart.stopped(vm)
+                    self.guests[owner4Index] = nil
+                    self.started.remove(owner4Index)
+                } else {
+                    self.recordStop(owner4Index)
+                }
                 try self.mark("owner4-cut")
             } catch { self.fail(error) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
             if !self.evidence.owner4Stopped { self.fail(Failure("owner4 force-stop deadline")) }
         }
+    }
+
+    private func attachOwner4IfReleased() throws {
+        guard let restart, try restart.claim(drained: captures[owner4Index].drained) else { return }
+        try require(guests[owner4Index] == nil && !started.contains(owner4Index) &&
+                    !stopped.contains(owner4Index) && !evidence.readyToStop,
+                    "owner4 restart overlaps original guest or phase shutdown")
+        let disk = ids[owner4Index]
+        try require(try diskID(disks[owner4Index]) == disk, "owner4 disk changed before restart")
+        try checkLargeSpace(root, minimum: 1 << 30)
+        stoppedOwner4Digest = sha(try bounded(dir.appendingPathComponent("node5.log")))
+        // Only the released original VM may leave a running receipt on this disk.
+        // Bind the one-time takeover to that boot before the next VM can start.
+        try Data("\(evidence.boots[owner4Index])\n".utf8).write(
+            to: dir.appendingPathComponent("bin/owner4-restart-boot"), options: .withoutOverwriting)
+        event("HOST_OWNER4_RESTART slot=5 boot=\(evidence.boots[owner4Index]) disk=\(disk)")
+        let pair = try nicPair()
+        let (vm, capture) = try makeGuest(slot: owner4GuestSlot, handles: [pair.guest],
+                                          logName: owner4RejoinLog, rejoin: true)
+        try networks[1].replaceExcludedEndpoint(slot: owner4GuestSlot, with: pair.host)
+        guests[owner4Index] = vm
+        rejoinCapture = capture
+        startGuest(owner4Index)
+    }
+
+    private func publishOwner4Rejoined() throws {
+        guard let restart, let boot = evidence.owner4RejoinBoot else {
+            throw Failure("owner4 rejoin lacks validated readiness")
+        }
+        try require(guests[owner4Index]?.state == .running && started.contains(owner4Index),
+                    "owner4 rejoin guest is not running")
+        let disk = ids[owner4Index]
+        try require(try diskID(disks[owner4Index]) == disk, "owner4 disk changed during rejoin")
+        try restart.publish()
+        try networks[1].queue.sync {
+            try require(networks[1].excluded.remove(owner4GuestSlot) != nil, "owner4 LAN was not fenced")
+        }
+        event("HOST_OWNER4_REJOINED slot=5 boot=\(boot) disk=\(disk)")
+        try mark("owner4-rejoined")
     }
 
     func monitor() {
@@ -399,21 +517,38 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                 // write ends. Pipe EOF is the end-of-console barrier.
                 guests.removeAll()
                 for capture in captures { try capture.closeWriter() }
+                try rejoinCapture?.closeWriter()
                 detached = true
             }
             for capture in captures { try capture.poll() }
             let consoles = try (1...slots).map { try lines(dir.appendingPathComponent("node\($0).log"), allowPartial: true) }
+            try rejoinCapture?.poll()
+            if let restart, restart.deadline == nil, consoles[0].contains("DUAL_REPORT_END large-repair-degraded") {
+                restart.observeDegraded()
+                event("HOST_DEGRADED slot=5 boot=\(evidence.boots[owner4Index]) disk=\(ids[owner4Index])")
+            }
+            try restart?.checkDeadline()
+            let rejoinURL = dir.appendingPathComponent(owner4RejoinLog)
+            let rejoin = restart?.started == true ? try lines(rejoinURL, allowPartial: true) : nil
             let candidateAttached = recovery.map { _ in started.contains(4) }
-            if let action = try evidence.next(consoles, candidateAttached: candidateAttached) {
+            if let action = try evidence.next(consoles, candidateAttached: candidateAttached, rejoin: rejoin) {
                 switch action {
+                case .mark("owner4-rejoined"): try publishOwner4Rejoined()
+                case .mark("owner4-repair-complete"):
+                    guard let restart else { throw Failure("repair completion outside live-repair") }
+                    try restart.finishRepair()
+                    try mark("owner4-repair-complete")
                 case .mark(let name): try mark(name)
+                case .restartOwner4:
+                    guard let restart else { throw Failure("restart outside live-repair") }
+                    try restart.authorize()
                 case .bootstrap(_, let bytes):
                     try bytes.write(to: dir.appendingPathComponent("bin/catalog.conf"), options: .withoutOverwriting)
                     try mark("bootstrap-ready")
                 case .stopB: try forceStopB()
                 case .stopOwner4(let slot, let bytes): try forceStopOwner4(warmSlot: slot, bytes: bytes)
                 case .startCandidate:
-                    try require(recovery != nil && guests[4].state == .stopped && consoles[4].isEmpty &&
+                    try require(recovery != nil && guests[4]?.state == .stopped && consoles[4].isEmpty &&
                                 !started.contains(4), "candidate already started")
                     try mark("candidate-start")
                     startGuest(4)
@@ -424,8 +559,9 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                     try mark("replace-go")
                 }
             }
+            try attachOwner4IfReleased()
             if let drainDeadline {
-                if captures.allSatisfy(\.drained) {
+                if captures.allSatisfy(\.drained) && rejoinCapture?.drained != false {
                     try require(evidence.readyToStop && (large || phase != "fresh" || evidence.routerBStopped), "unfinished phase")
                     try require(try disks.map(diskID) == ids, "disk identity changed during run")
                     if let (original, id) = originalDisk {
@@ -435,12 +571,22 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                     try require(logs.map(\.boot) == evidence.boots, "guest boot changed after EOF")
                     if large {
                         try checkLargeSpace(root, minimum: 1 << 30)
-                        _ = try evidence.next(logs.map(\.rows))
-                        try evidence.confirmLargeGuests(logs.map(\.rows))
+                        _ = try evidence.next(logs.map(\.rows), rejoin: rejoin)
+                        try evidence.confirmLargeGuests(logs.map(\.rows), rejoin: rejoin)
                     } else {
                         try confirmGuests(logs.map(\.rows), phase: phase)
                     }
                     for (index, console) in logs.enumerated() { event(console.receipt(slot: index + 1)) }
+                    if let restart {
+                        try require(logs[owner4Index].digest == stoppedOwner4Digest, "original owner4 console changed after EOF")
+                        guard restart.repaired, let boot = evidence.owner4RejoinBoot else {
+                            throw Failure("live-repair completed without rejoin and repair")
+                        }
+                        let data = try bounded(rejoinURL)
+                        let sealed = try PendingConsole(data)
+                        try require(sealed.complete && sealed.lines == rejoin, "rejoin console changed after EOF")
+                        event("HOST_REJOIN_CONSOLE slot=5 boot=\(boot) sha=\(sha(data))")
+                    }
                     for (i, lan) in networks.enumerated() {
                         try lan.queue.sync {
                             event("HOST_LAN slot=\(i+1) sent=\(lan.sent) drops=\(lan.drops) retries=\(lan.retries) isolated=\(lan.isolated)")
@@ -459,11 +605,12 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
 do {
     let args = CommandLine.arguments
-    try require(args.count >= 2, "usage: host launch[-large] ROOT fresh|reopen / host launch-large ROOT disk-loss|live-loss / host verify[-large|-disk-loss|-live-loss] ROOT / host self-test")
+    try require(args.count >= 2, "usage: host launch[-large] ROOT fresh|reopen / host launch-large ROOT disk-loss|live-loss|live-repair / host verify[-large|-disk-loss|-live-loss|-live-repair] ROOT / host self-test")
     switch args[1] {
     case "self-test" where args.count == 2:
         try selfTest()
         try selfTestLargeLaunch()
+        try selfTestOwner4Restart()
     case "clone" where args.count == 4:
         let source = URL(fileURLWithPath: args[2]), target = URL(fileURLWithPath: args[3])
         _ = try diskID(source)
@@ -480,11 +627,13 @@ do {
         try verifyDiskLoss(URL(fileURLWithPath: args[2], isDirectory: true))
     case "verify-live-loss" where args.count == 3:
         try verifyLiveLoss(URL(fileURLWithPath: args[2], isDirectory: true))
+    case "verify-live-repair" where args.count == 3:
+        try verifyLiveRepair(URL(fileURLWithPath: args[2], isDirectory: true))
     case "verify-large" where args.count == 3:
         try verifyLarge(URL(fileURLWithPath: args[2], isDirectory: true))
     case let command where ["launch", "launch-large"].contains(command) &&
         args.count == 4 && (["fresh", "reopen"].contains(args[3]) ||
-            (command == "launch-large" && ["disk-loss", "live-loss"].contains(args[3]))):
+            (command == "launch-large" && ["disk-loss", "live-loss", "live-repair"].contains(args[3]))):
         let launcher = try Launcher(root: URL(fileURLWithPath: args[2], isDirectory: true),
                                     phase: args[3], large: command == "launch-large")
         try launcher.configure()

@@ -215,8 +215,12 @@ private func placement(_ row: String) throws -> [String: String] {
     return f
 }
 
-func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], large: Bool = false) throws -> ([String], Int) {
-    let marks = phase == "live-loss" ? liveLossMarks : phase == "disk-loss" ? diskLossMarks :
+func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole],
+                 large: Bool = false, rejoin: GuestConsole? = nil) throws -> ([String], Int) {
+    let repairing = phase == "live-repair"
+    try require(consoles.count == slots && repairing == (rejoin != nil) && (!repairing || large),
+                "host receipt has the wrong console set")
+    let marks = repairing ? liveRepairMarks : phase == "live-loss" ? liveLossMarks : phase == "disk-loss" ? diskLossMarks :
         !large && phase == "fresh" ? freshMarks : coldMarks
     var expected = ["HOST_PHASE phase=\(phase)"] + (1...slots).map { "HOST_DISK slot=\($0) id=" }
     for mark in marks {
@@ -224,17 +228,24 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], 
             expected += ["HOST_OWNER4_CUT_REQUEST ", "HOST_OWNER4_STOP "]
             continue
         }
+        if mark == "@rejoin-owner4" {
+            expected += ["HOST_DEGRADED ", "HOST_OWNER4_RESTART ", "HOST_OWNER4_REJOINED "]
+            continue
+        }
         expected.append(mark == "@stop-b" ? "HOST_CUT_REQUEST slot=12" : "HOST_MARK name=\(mark)")
         if mark == "@stop-b" { expected.append("HOST_B_STOP slot=12 boot=\(consoles[11].boot)") }
     }
     expected += consoles.enumerated().map { $0.element.receipt(slot: $0.offset + 1) }
+    if let rejoin {
+        expected.append("HOST_REJOIN_CONSOLE slot=5 boot=\(rejoin.boot) sha=\(rejoin.digest)")
+    }
     expected += (1...4).map { "HOST_LAN slot=\($0) " } + ["HOST_COMPLETE phase=\(phase)"]
     try require(rows.count == expected.count, "missing or extra host records")
-    var disks = [String](), previous = 0, requested: Int?
+    var disks = [String](), previous = 0, requested: Int?, degraded: Int?
     for (line, want) in zip(rows, expected) {
         let f = try words(line)
         guard let timestamp = f["ms"], let ms = Int(timestamp), String(ms) == timestamp,
-              ms >= previous, ms <= 315000, line.hasSuffix(" ms=\(ms)") else {
+              ms >= previous, ms <= (repairing ? 240000 : 315000), line.hasSuffix(" ms=\(ms)") else {
             throw Failure("out of order or unbounded host clock")
         }
         previous = ms
@@ -247,13 +258,13 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], 
                 f["retries"].flatMap(Int.init).map { $0 >= 0 } == true &&
                 f["isolated"].flatMap(Int.init).map { $0 >= 0 } == true &&
                 (!large && phase == "fresh" && f["slot"] == "4" ||
-                    ["disk-loss", "live-loss"].contains(phase) && f["slot"] == "2" || f["isolated"] == "0"),
+                    ["disk-loss", "live-loss", "live-repair"].contains(phase) && f["slot"] == "2" || f["isolated"] == "0"),
                 "invalid or lossy LAN record")
         } else if want == "HOST_OWNER4_CUT_REQUEST " {
-            guard let slot = number(f["warm_slot"]), slot == 11,
+            guard let slot = number(f["warm_slot"]), slot == 11 || (repairing && slot == 12),
                   let bytes = number(f["warm_bytes"]), disks.count == slots,
                   record == "HOST_OWNER4_CUT_REQUEST slot=5 boot=\(consoles[4].boot) disk=\(disks[4]) warm_slot=\(slot) warm_bytes=\(bytes)",
-                  try liveOwner4Relay(consoles[slot - 1].rows, slot: slot, boot: consoles[slot - 1].boot).warm == bytes else {
+                  try verifiedWarmBytes(consoles[slot - 1], slot: slot, repairing: repairing) == bytes else {
                 throw Failure("missing or mismatched pre-cut owner4 payload receipt")
             }
             requested = ms
@@ -261,7 +272,15 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], 
             try require(disks.count == slots &&
                         record == "HOST_OWNER4_STOP slot=5 boot=\(consoles[4].boot) disk=\(disks[4])" &&
                         requested.map { ms - $0 <= 8000 } == true, "invalid or late owner4 stop receipt")
+        } else if want == "HOST_DEGRADED " || want == "HOST_OWNER4_RESTART " || want == "HOST_OWNER4_REJOINED " {
+            guard let rejoin, disks.count == slots else { throw Failure("unexpected restart event") }
+            let boot = want == "HOST_OWNER4_REJOINED " ? rejoin.boot : consoles[4].boot
+            try require(record == "\(want)slot=5 boot=\(boot) disk=\(disks[4])", "owner4 restart identity changed")
+            if want == "HOST_DEGRADED " { degraded = ms }
         } else {
+            if want == "HOST_MARK name=owner4-repair-complete" {
+                try require(degraded.map { ms - $0 <= 68000 } == true, "late owner4 repair")
+            }
             try require(record == want, "expected host row \(want)")
             if record.hasPrefix("HOST_CUT_REQUEST ") { requested = ms }
             if record.hasPrefix("HOST_B_STOP ") {
