@@ -346,6 +346,12 @@ remote hits for a 128 MiB file and 31-byte companion across two routers,
 one stopped owner, and strict owner-store reopen with the original voters
 still running. The trial used one VM on one physical host.
 
+The opt-in [large guest harness](../test/guest/quorum-growth/vm/dual/large/README.md)
+runs the pool behind fixed private relays and caps the lab at two triples.
+The guest commands explicitly select the large profile. A profile mismatch
+stops the command. This lab wiring does not change the ordinary service
+or enable independent-host deployment.
+
 A [large owner rebuild](QUORUM_REPLACE.md#replace-a-large-owner) preserves
 placement weights and the port of the lost volume. The coordinator checks
 the two surviving identities and the empty replacement, then changes

@@ -93,9 +93,11 @@ which reports both phase durations, the committed revision and the
 receipt and direct-copy counts. It consumes boot, exit, listener,
 profile and scratch rows plus named `DUAL_REPORT` blocks. Validate exact probe
 digests, sizes, routes, pin identities, completed RPCs and phase expectations
-independently. Require immutable observed receipts across activation and cold
+independently. Require the same committed CONFIG bytes and revision on cold
 boot, generation 2 with zero repair debt, and exact copy coverage of four
-receipts with three moving and 33,554,625 logical bytes. The controller reports
+receipts with three moving and 33,554,625 logical bytes. The drill checks
+object counts and retrieved contents. It does not compare the individual
+receipt revisions in etcd. The controller reports
 prepared, committed and cold CONFIG revisions and hashes, plus the validated
 status and growth outputs. `DUAL_LARGE_CONFIG phase=prepared|committed|cold`
 carries the same revision and exact base64 CONFIG value for independent pin
@@ -115,8 +117,10 @@ missing receipt invalidates the phase. Correct the cause and stage a new trial.
 
 ## Observed result
 
-One ARM64 run on the source from `7872da20` took 21.697 seconds for the
-fresh phase and 15.488 seconds for strict reopen, including boot and shutdown.
+An ARM64 trial at `ff01edc1` took 28.115 seconds for the fresh phase and
+16.152 seconds for strict reopen, including boot and shutdown. An earlier
+trial took 21.697 and 15.488 seconds respectively. These are whole lab
+durations on a shared host. They cannot establish a storage latency target.
 The two router pools each retained both workers and the same listener until
 the stop check. The four receipts included three moving objects. Direct reads
 verified all 12 assigned copies (100,664,178 bytes) after cutover and again

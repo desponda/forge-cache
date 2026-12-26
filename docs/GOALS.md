@@ -42,7 +42,9 @@ after strict reopen. The voters stayed up.
 [Online expansion](QUORUM_GROWTH.md#large-quorum-append) now adds a
 three-node group to this profile. The [focused trials](VERIFICATION.md#live-shared-large-growth-and-refusal-gates)
 cover writes during transfer, explicit abort and retry, and unchanged
-metadata after a refusal. [Large owner recovery](QUORUM_REPLACE.md#exercise-original-and-appended-slots)
+metadata after a refusal. A [twelve-guest trial](VERIFICATION.md#expand-a-large-team-across-guest-disks)
+on one machine verified 12 assigned copies after expansion and again
+after a complete cold restart. [Large owner recovery](QUORUM_REPLACE.md#exercise-original-and-appended-slots)
 also covers replacement of an original or appended slot. The Linux
 loopback tests interrupted a rebuild, resumed it under a new claim and
 rejected the original disk after replacing its identity. One process died

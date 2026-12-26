@@ -8,6 +8,11 @@ two-worker `quorum-pool`. The host uses private UNIX datagram socketpairs
 for guest networking. No guest uses a host network interface, a default
 route or an external endpoint.
 
+For large outputs, use the [shared large-file run](large/README.md).
+It uses the same topology with a different catalog and explicit owner
+profile. It verifies committed placement and cold reopen. Use the standard
+run below for the router crash and retry.
+
 ## Prepare inputs from a clean checkout
 
 Use macOS 14 or newer with a local Apple SDK and Virtualization entitlement,
