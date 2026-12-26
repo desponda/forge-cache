@@ -8,6 +8,13 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [large-file launcher](FIRST_BUILD.md#cache-a-project-with-large-file-outputs)
+served a Bazel action with a 128 MiB file and a 31-byte companion after
+clean restart on one host. [Verify both outputs](VERIFICATION.md#persistent-large-files)
+on fresh output bases. This profile still uses a single action authority.
+Next measure the extra disk and network work of a hit followed by a full
+download, including the cost of a second read during repair.
+
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.
 The separate [deferred download test](VERIFICATION.md#deferred-bazel-downloads)

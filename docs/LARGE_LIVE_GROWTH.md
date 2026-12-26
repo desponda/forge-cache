@@ -20,9 +20,11 @@ binaries and preserve both the current and proposed ordered port lists.
 | Authority | Run the explicit `forge-service cluster ACTION_DIR PORT P1,P2,P3 ...` with at least one triple, `FORGE_MIRROR_ACKS=3` and `FORGE_CLUSTER_SPOOL_DIR` pointing to an existing absolute private directory separate from the action directory. Keep owner-only settings out of this process. Leave `FORGE_LOCAL_VERIFY`, `FORGE_CLUSTER_READ_FALLBACK` and `FORGE_EDGE_REPAIR` unset or `0`. |
 | Control client | Run `forge-service grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3` on the authority host as its user. Clear the spool and dashboard settings from the control client environment. |
 
-The profile excludes `cluster-current`, local supervision, edges,
-shared-catalog routing, two-copy writes and standard offline placement or
-repair workflows. `FORGE_CLUSTER_PARALLEL` defaults to serial foreground
+This example uses three acknowledgements and explicit processes.
+See [supervised startup](LOCAL_CLUSTER.md#use-dedicated-large-owners)
+and [two-copy growth](LARGE_REPAIR.md#append-a-triple-while-serving)
+for those variants. All three exclude `cluster-current`, edges,
+shared-catalog routing and standard offline placement or repair workflows. `FORGE_CLUSTER_PARALLEL` defaults to serial foreground
 mirror calls and selects ordinary foreground scheduling. The large-object
 copy path performs destination checks and uploads serially. The optional
 [large dashboard](LARGE_CLUSTER.md#inspect-large-cas-metadata) reads pinned
@@ -145,10 +147,11 @@ allows a copy write. Each written replica is verified before
 publication. An unreachable owner, bad pin, bad payload, exhausted
 admission or failed readback can stop the append.
 
-The ActionCache stays on the local authority. Each result may reference
-up to 64 MiB of **distinct** file, stdout and stderr dependency bytes.
-Repeated references count once. Directory outputs and inline output
-bytes are unsupported. A 128 MiB blob can be stored in CAS by itself.
+The ActionCache stays on the local authority. An action may reference
+[up to 192 MiB of distinct dependencies](LARGE_CLUSTER.md#publish-and-read-action-results),
+including 128 MiB files and supported directory outputs. Distinct stdout
+and stderr digests have a combined 64 MiB limit. Repeated references count
+once. The final dependency audit allows 45 seconds per large action.
 The bridge checks new or replaced actions against the next placement.
 Before publication the authority also scans existing action rows and
 verifies their dependencies on all three assigned owners in the proposed

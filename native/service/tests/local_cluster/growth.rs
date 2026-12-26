@@ -1,4 +1,7 @@
 //! A supervised base triple can reopen an expanded, externally owned layout.
+#[path = "large_growth.rs"]
+mod large_growth;
+
 use super::{
     Cas, Launch, PORT_FIXTURE, RPC, START, Service, TestRoot, address, api, closed, connect, exact,
     put, refused, request, reserve,

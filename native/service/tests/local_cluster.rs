@@ -17,11 +17,21 @@ mod growth;
 mod http;
 #[path = "local_cluster/inventory.rs"]
 mod inventory;
+#[path = "local_cluster/large.rs"]
+mod large;
+#[path = "local_cluster/large_lease.rs"]
+mod large_lease;
+#[path = "local_cluster/large_pressure.rs"]
+mod large_pressure;
+#[path = "local_cluster/large_restart.rs"]
+mod large_restart;
 #[path = "local_cluster/lifecycle.rs"]
 mod lifecycle;
 #[allow(dead_code)]
 #[path = "../examples/growth-load/process.rs"]
 mod process;
+#[path = "large_two_ack/protocol.rs"]
+mod protocol;
 #[path = "local_cluster/ram.rs"]
 mod ram;
 #[path = "local_cluster/recover_missing.rs"]
@@ -273,13 +283,22 @@ fn refused(result: Result<Service, StartError>) -> String {
 }
 
 fn persistent_files(dir: &Path) -> Vec<(u64, u64)> {
+    profile_files(dir, "index.v1.redb")
+}
+
+fn profile_files(dir: &Path, owner_index: &str) -> Vec<(u64, u64)> {
     let mut files = Vec::new();
     for role in ROLES {
         let path = dir.join(role);
         let meta = fs::symlink_metadata(&path).unwrap();
         assert!(meta.is_dir(), "expected a real role directory at {path:?}");
         files.push((meta.dev(), meta.ino()));
-        for name in ["payload.v1.seg", "index.v1.redb"] {
+        let index = if role == "actions" {
+            "index.v1.redb"
+        } else {
+            owner_index
+        };
+        for name in ["payload.v1.seg", index] {
             let path = path.join(name);
             let meta = fs::symlink_metadata(&path).unwrap();
             assert!(meta.is_file(), "expected a regular store file at {path:?}");

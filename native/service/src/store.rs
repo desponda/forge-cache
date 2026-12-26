@@ -26,6 +26,9 @@ pub enum Placement {
 
 pub const OBJECT_LIMIT: usize = 16 << 20;
 pub const LARGE_OBJECT_LIMIT: usize = 128 << 20;
+pub const STORE_SEGMENT_FILE: &str = "payload.v1.seg";
+pub const STANDARD_INDEX_FILE: &str = "index.v1.redb";
+pub const LARGE_INDEX_FILE: &str = "index.large.v1.redb";
 
 /// A buffered upload that owns its bytes and optionally records their validation.
 pub struct BatchInput {
@@ -147,8 +150,8 @@ enum StoreFormat {
 impl StoreFormat {
     fn index_name(self) -> &'static str {
         match self {
-            Self::Standard => "index.v1.redb",
-            Self::Large => "index.large.v1.redb",
+            Self::Standard => STANDARD_INDEX_FILE,
+            Self::Large => LARGE_INDEX_FILE,
             Self::Mapping => "index.mapping.v1.redb",
         }
     }
@@ -158,7 +161,10 @@ enum OpenMode {
     CreateOrOpen,
     Existing,
     #[cfg(target_os = "linux")]
-    Pinned([File; 2]),
+    Pinned {
+        files: [File; 2],
+        expected_large_member: Option<Key>,
+    },
 }
 
 // End offsets order the segment, but an offset alone cannot identify
@@ -324,8 +330,36 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
-            OpenMode::Pinned(files),
+            OpenMode::Pinned {
+                files,
+                expected_large_member: None,
+            },
             StoreFormat::Standard,
+            debt::Policy::Standard,
+        )
+    }
+
+    /// Strict large-owner recovery using live segment and index pins. Check
+    /// the enrolled member before authenticating or truncating a payload tail.
+    #[cfg(target_os = "linux")]
+    pub fn open_large_pinned(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        files: [File; 2],
+        expected_member: Key,
+    ) -> io::Result<Self> {
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            OpenMode::Pinned {
+                files,
+                expected_large_member: Some(expected_member),
+            },
+            StoreFormat::Large,
             debt::Policy::Standard,
         )
     }
@@ -446,7 +480,7 @@ impl Store {
                 }
             }
         }
-        let seg = dir.join("payload.v1.seg");
+        let seg = dir.join(STORE_SEGMENT_FILE);
         let index = dir.join(format.index_name());
         for other in [
             StoreFormat::Standard,
@@ -503,7 +537,10 @@ impl Store {
                 }
                 let (mut payload, db) = match &mode {
                     #[cfg(target_os = "linux")]
-                    OpenMode::Pinned([segment, database]) => {
+                    OpenMode::Pinned {
+                        files: [segment, database],
+                        ..
+                    } => {
                         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
                         let payload = Segment::open_pinned(&seg, max_bytes, segment)?;
                         let named = index.symlink_metadata()?;
@@ -523,6 +560,18 @@ impl Store {
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
                 let member = member::read_for(&tx, format)?;
+                #[cfg(target_os = "linux")]
+                if let OpenMode::Pinned {
+                    expected_large_member: Some(expected),
+                    ..
+                } = &mode
+                    && member != Some(*expected)
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "pinned large owner identity changed on restart",
+                    ));
+                }
                 if repair_policy == debt::Policy::LargeAuthority && member.is_some() {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,

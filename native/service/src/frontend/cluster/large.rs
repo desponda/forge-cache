@@ -13,6 +13,7 @@ pub(super) fn configure(
     edge_repair: bool,
     local_verify: bool,
     early_fallback: bool,
+    inherited: Option<File>,
 ) -> Result<Option<SpoolLease>> {
     let Some(path) = std::env::var_os("FORGE_CLUSTER_SPOOL_DIR") else {
         return Ok(None);
@@ -27,7 +28,11 @@ pub(super) fn configure(
     if !path.is_absolute() || path.canonicalize()? == root.canonicalize()? {
         return Err("large cluster requires a separate absolute scratch directory".into());
     }
-    let spool = SpoolLease::open(path, SLOTS, (SLOTS * LARGE_OBJECT_LIMIT) as u64)?;
+    let bytes = (SLOTS * LARGE_OBJECT_LIMIT) as u64;
+    let spool = match inherited {
+        Some(directory) => SpoolLease::inherit(path, directory, SLOTS, bytes)?,
+        None => SpoolLease::open(path, SLOTS, bytes)?,
+    };
     Ok(Some(spool))
 }
 

@@ -21,6 +21,8 @@ mod growth_fault;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
+#[path = "large_cluster/large_refusal.rs"]
+mod large_refusal;
 #[path = "large_cluster/lost_target.rs"]
 mod lost_target;
 #[allow(dead_code)]
@@ -36,6 +38,8 @@ mod profile_growth;
 mod quota_retry;
 #[path = "large_cluster/restore_profile.rs"]
 mod restore_profile;
+#[path = "large_cluster/supervised_file.rs"]
+mod supervised_file;
 #[allow(dead_code)]
 mod support;
 #[path = "large_cluster/tree_move.rs"]

@@ -2,6 +2,9 @@
 mod process;
 mod recovery;
 
+use forge_service::store::{
+    LARGE_INDEX_FILE, LARGE_OBJECT_LIMIT, STANDARD_INDEX_FILE, STORE_SEGMENT_FILE,
+};
 use process::{ChildRole, Group};
 pub(crate) use process::{Nonblocking, Signals};
 use rustix::{
@@ -24,7 +27,9 @@ use tokio::time::{Instant, timeout_at};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const ROLES: [&str; 4] = ["actions", "owner-1", "owner-2", "owner-3"];
-const STORE_FILES: [&str; 2] = ["payload.v1.seg", "index.v1.redb"];
+const STORE_FILES: [&str; 2] = [STORE_SEGMENT_FILE, STANDARD_INDEX_FILE];
+const LARGE_OWNER_FILES: [&str; 2] = [STORE_SEGMENT_FILE, LARGE_INDEX_FILE];
+const SPOOL_SETTING: &str = "FORGE_CLUSTER_SPOOL_DIR";
 const AUTHORITY_FILES: [&str; 2] = ["placement.v1", "members.v1"];
 const STARTUP_LIMIT: Duration = Duration::from_secs(30);
 
@@ -42,6 +47,8 @@ struct Settings {
     owner: Vec<(OsString, OsString)>,
     router: Vec<(OsString, OsString)>,
     inventory: Option<u16>,
+    spool: Option<PathBuf>,
+    scratch_lease: Option<File>,
     root: RootPolicy,
     restart_owner: bool,
 }
@@ -73,6 +80,14 @@ impl Settings {
                 "FORGE_MIN_FREE_BYTES" => {
                     number()?;
                     &mut settings.owner
+                }
+                SPOOL_SETTING => {
+                    let path = PathBuf::from(text);
+                    if !path.is_absolute() {
+                        return Err("FORGE_CLUSTER_SPOOL_DIR must be absolute".into());
+                    }
+                    settings.spool = Some(path);
+                    continue;
                 }
                 "FORGE_INVENTORY_PORT" => {
                     settings.inventory =
@@ -124,10 +139,36 @@ impl Settings {
         }
         // Live growth needs pinned inventory pages even on a headless
         // cluster. Only the router may optionally expose an HTTP listener.
+        let owner_flags = if settings.large() {
+            &["FORGE_LARGE_BLOBS", "FORGE_LARGE_INVENTORY"][..]
+        } else {
+            &["FORGE_PREFILL_SOURCE"][..]
+        };
         settings
             .owner
-            .push(("FORGE_PREFILL_SOURCE".into(), "1".into()));
+            .extend(owner_flags.iter().map(|&key| (key.into(), "1".into())));
         Ok(settings)
+    }
+
+    fn large(&self) -> bool {
+        self.spool.is_some()
+    }
+
+    fn prepare_spool(&mut self, root: &Path) -> Result<()> {
+        if let Some(path) = &self.spool {
+            let path = spool_path(path, root)?;
+            // Keep the flock through provisioning and the router's exec.
+            // Only the router can reserve space after this startup probe.
+            let lease = crate::frontend::spool_lease::SpoolLease::open(
+                &path,
+                2,
+                2 * LARGE_OBJECT_LIMIT as u64,
+            )?;
+            self.scratch_lease = Some(lease.clone_directory()?);
+            self.router
+                .push((SPOOL_SETTING.into(), path.into_os_string()));
+        }
+        Ok(())
     }
 }
 
@@ -197,7 +238,7 @@ impl RootLease {
     }
 }
 
-fn open_root(path: &Path, policy: RootPolicy) -> Result<RootLease> {
+fn root_path(path: &Path) -> Result<PathBuf> {
     // Resolve only the parent, preserving the final entry for the no-follow
     // open. Never create an absent parent or replace an existing directory.
     let path = std::path::absolute(path)?;
@@ -212,6 +253,42 @@ fn open_root(path: &Path, policy: RootPolicy) -> Result<RootLease> {
     if root.to_str().is_none() {
         return Err("local-cluster path must be UTF-8".into());
     }
+    Ok(root)
+}
+
+fn spool_path(path: &Path, root: &Path) -> Result<PathBuf> {
+    if !metadata(path)?.is_some_and(|meta| meta.is_dir()) {
+        return Err("large local-cluster scratch must be an existing real directory".into());
+    }
+    let path = path.canonicalize()?;
+    if path.starts_with(root) || root.starts_with(&path) || ancestor_alias(&path, root)? {
+        return Err("large local-cluster scratch overlaps the cache root".into());
+    }
+    // Canonical paths do not identify bind aliases of the cache or its roles.
+    for role in std::iter::once(root.to_path_buf()).chain(ROLES.map(|role| root.join(role))) {
+        if ancestor_alias(&role, &path)? {
+            return Err("large local-cluster scratch overlaps a cache volume".into());
+        }
+    }
+    Ok(path)
+}
+
+fn ancestor_alias(directory: &Path, path: &Path) -> io::Result<bool> {
+    let Some(expected) = metadata(directory)? else {
+        return Ok(false);
+    };
+    for ancestor in path.ancestors() {
+        if metadata(ancestor)?.is_some_and(|found| {
+            found.is_dir() && (found.dev(), found.ino()) == (expected.dev(), expected.ino())
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_root(path: &Path, policy: RootPolicy) -> Result<RootLease> {
+    let root = root_path(path)?;
     // A launcher's new-cache request must claim the leaf atomically, only
     // after the prebinds. Never adopt an existing root, even an empty one.
     if policy == RootPolicy::CreateNew {
@@ -253,7 +330,7 @@ fn check_file(path: &Path, identities: &mut HashSet<(u64, u64)>) -> Result<()> {
     Ok(())
 }
 
-fn inspect(root: &Path, strict: bool) -> Result<bool> {
+fn inspect(root: &Path, strict: bool, large: bool) -> Result<bool> {
     for entry in root.read_dir()? {
         let entry = entry?;
         if !ROLES
@@ -285,10 +362,17 @@ fn inspect(root: &Path, strict: bool) -> Result<bool> {
             continue;
         }
         populated += 1;
-        if metadata(&path.join("index.mapping.v1.redb"))?.is_some() {
+        let (files, foreign_index) = if large && slot != 0 {
+            (LARGE_OWNER_FILES, STANDARD_INDEX_FILE)
+        } else {
+            (STORE_FILES, LARGE_INDEX_FILE)
+        };
+        if metadata(&path.join("index.mapping.v1.redb"))?.is_some()
+            || metadata(&path.join(foreign_index))?.is_some()
+        {
             return Err(format!("{}: store uses a different index format", path.display()).into());
         }
-        for name in STORE_FILES {
+        for name in files {
             check_file(&path.join(name), &mut identities)?;
         }
         for name in AUTHORITY_FILES {
@@ -313,7 +397,7 @@ fn inspect(root: &Path, strict: bool) -> Result<bool> {
 }
 
 pub(crate) async fn run(dir: &str, args: [&str; 4]) -> Result<()> {
-    let settings = Settings::parse(std::env::vars_os())?;
+    let mut settings = Settings::parse(std::env::vars_os())?;
     let ports = ports(args, settings.inventory)?;
     let mut signals = Signals::install()?;
     // Hold the unused sockets until each child is about to bind. If an
@@ -327,10 +411,13 @@ pub(crate) async fn run(dir: &str, args: [&str; 4]) -> Result<()> {
         .filter(|&port| port != 0)
         .map(prebind)
         .transpose()?;
-    let lease = open_root(Path::new(dir), settings.root)?;
+    let root = root_path(Path::new(dir))?;
+    settings.prepare_spool(&root)?;
+    let lease = open_root(&root, settings.root)?;
     let root = &lease.path;
     lease.check()?;
-    let reopen = inspect(root, settings.root == RootPolicy::Existing)?;
+    let large = settings.large();
+    let reopen = inspect(root, settings.root == RootPolicy::Existing, large)?;
     if reopen && settings.root == RootPolicy::CreateNew {
         return Err("new local-cluster directory already contains a cache".into());
     }
@@ -343,21 +430,23 @@ pub(crate) async fn run(dir: &str, args: [&str; 4]) -> Result<()> {
     let router_socket = sockets.remove(0);
     let ready = {
         let startup = async {
+            let owner_ports = [ports[1], ports[2], ports[3]];
+            if large && reopen {
+                group.enable_recovery(root, owner_ports, true)?;
+            }
             for ((role, port), socket) in ROLES[1..].iter().zip(&ports[1..]).zip(sockets) {
                 lease.check()?;
                 drop(socket);
-                group.launch(
-                    ChildRole::Owner,
-                    &root.join(role),
-                    *port,
-                    &settings,
-                    reopen,
-                    None,
-                )?;
+                let child = if large && reopen {
+                    group.pinned_owner(*port)?
+                } else {
+                    ChildRole::Owner
+                };
+                group.launch(child, &root.join(role), *port, &settings, reopen, None)?;
                 group.ready(*port, None).await?;
             }
             let actions = root.join(ROLES[0]);
-            if reopen {
+            if reopen && !large {
                 lease.check()?;
                 group.launch(ChildRole::Health, &actions, 0, &settings, true, None)?;
                 group.health().await?;
@@ -374,9 +463,9 @@ pub(crate) async fn run(dir: &str, args: [&str; 4]) -> Result<()> {
                 Some(&triple),
             )?;
             let line = group.ready(ports[0], settings.inventory).await?;
-            if settings.restart_owner {
+            if settings.restart_owner && !(large && reopen) {
                 lease.check()?;
-                group.enable_recovery(root, [ports[1], ports[2], ports[3]])?;
+                group.enable_recovery(root, owner_ports, large)?;
             }
             group.announce(&line, &lease).await
         };
@@ -452,7 +541,8 @@ pub(crate) async fn child(parent: &str, args: &[String]) -> Result<()> {
             crate::serve_owner(dir, port, false, None).await
         }
         [role, dir, port, id, volume] if role == "owner" && crate::require_existing_store()? => {
-            let files = recovery::pin(Path::new(dir), volume)?;
+            let large = std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value == "1");
+            let files = recovery::pin(Path::new(dir), volume, large)?;
             crate::serve_owner(dir, port, false, Some((crate::parse_hash(id)?, files))).await
         }
         [role, dir, port, triple] if role == "router" => {
@@ -468,6 +558,7 @@ pub(crate) async fn child(parent: &str, args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::cas_dir::Dir;
+    use crate::frontend::spool_lease::SpoolLease;
     use std::fs;
 
     fn settings(vars: &[(&str, &str)]) -> Result<Settings> {
@@ -639,6 +730,143 @@ mod tests {
     }
 
     #[test]
+    fn large_settings_use_dedicated_owner_flags_and_preserve_router_settings() {
+        assert!(settings(&[(SPOOL_SETTING, "")]).is_err());
+        assert!(settings(&[(SPOOL_SETTING, "relative")]).is_err());
+        for forbidden in [
+            "FORGE_LARGE_BLOBS",
+            "FORGE_LARGE_INVENTORY",
+            "FORGE_PREFILL_SOURCE",
+        ] {
+            assert!(settings(&[(SPOOL_SETTING, "/scratch"), (forbidden, "1")]).is_err());
+        }
+        let settings = settings(&[
+            (SPOOL_SETTING, "/scratch with spaces"),
+            ("FORGE_MIRROR_ACKS", "2"),
+            ("FORGE_FRONTEND_RAM_BYTES", "33554432"),
+            ("FORGE_LOCAL_CREATE_NEW", "1"),
+        ])
+        .unwrap();
+        assert!(settings.large());
+        assert_eq!(
+            settings.spool.as_deref(),
+            Some(Path::new("/scratch with spaces"))
+        );
+        assert_eq!(settings.root, RootPolicy::CreateNew);
+        assert!(settings.restart_owner);
+        assert!(settings.common.is_empty());
+        assert_eq!(
+            settings.owner,
+            ["FORGE_LARGE_BLOBS", "FORGE_LARGE_INVENTORY"]
+                .map(|key| (OsString::from(key), OsString::from("1")))
+        );
+        assert_eq!(
+            settings.router,
+            [
+                ("FORGE_MIRROR_ACKS", "2"),
+                ("FORGE_FRONTEND_RAM_BYTES", "33554432")
+            ]
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        );
+    }
+
+    #[test]
+    fn scratch_must_exist_and_cannot_overlap_the_cache_or_use_a_leaf_link() {
+        let base = Dir::new();
+        let root = base.0.join("fresh");
+        let scratch = base.0.join("separate scratch");
+        assert!(spool_path(&scratch, &root).is_err());
+        assert!(spool_path(&base.0, &root).is_err());
+        fs::create_dir(&scratch).unwrap();
+        assert_eq!(
+            spool_path(&scratch, &root).unwrap(),
+            scratch.canonicalize().unwrap()
+        );
+        assert!(!root.exists(), "scratch preflight created the cache");
+
+        fs::create_dir(&root).unwrap();
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(spool_path(&root, &root).is_err());
+        assert!(spool_path(&nested, &root).is_err());
+        let alias = base.0.join("alias");
+        std::os::unix::fs::symlink(&scratch, &alias).unwrap();
+        assert!(spool_path(&alias, &root).is_err());
+        assert!(spool_path(&scratch, &root_path(&alias.join("cache")).unwrap()).is_err());
+    }
+
+    #[test]
+    fn scratch_probe_refuses_a_busy_directory_and_hands_off_to_the_router() {
+        let base = Dir::new();
+        let spool = base.0.join("spool");
+        fs::create_dir(&spool).unwrap();
+        let root = root_path(&base.0.join("fresh")).unwrap();
+        let mut settings = settings(&[(SPOOL_SETTING, spool.to_str().unwrap())]).unwrap();
+        let held = SpoolLease::open(&spool, 1, 8).unwrap();
+        assert!(settings.prepare_spool(&root).is_err());
+        assert!(settings.router.is_empty());
+        assert!(!root.exists());
+        drop(held);
+
+        settings.prepare_spool(&root).unwrap();
+        assert_eq!(
+            settings.router,
+            [(
+                OsString::from(SPOOL_SETTING),
+                spool.canonicalize().unwrap().into_os_string()
+            )]
+        );
+        assert!(SpoolLease::open(&spool, 1, 8).is_err());
+        let directory = settings.scratch_lease.as_ref().unwrap();
+        let router = SpoolLease::inherit(&spool, directory.try_clone().unwrap(), 1, 8).unwrap();
+        let other = base.0.join("other");
+        fs::create_dir(&other).unwrap();
+        assert!(SpoolLease::inherit(&other, directory.try_clone().unwrap(), 1, 8).is_err());
+        drop(settings);
+        assert!(SpoolLease::open(&spool, 1, 8).is_err());
+        drop(router);
+        assert!(SpoolLease::open(&spool, 1, 8).is_ok());
+        assert!(fs::read_dir(&spool).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn strict_large_layout_requires_large_owner_indexes_and_a_standard_action_index() {
+        let root = Dir::new();
+        let actions = root.0.join(ROLES[0]);
+        for (slot, role) in ROLES.iter().enumerate() {
+            let dir = root.0.join(role);
+            fs::create_dir(&dir).unwrap();
+            for name in if slot == 0 {
+                STORE_FILES
+            } else {
+                LARGE_OWNER_FILES
+            } {
+                fs::write(dir.join(name), b"fixture").unwrap();
+            }
+        }
+        for name in AUTHORITY_FILES {
+            fs::write(actions.join(name), b"fixture").unwrap();
+        }
+        assert!(inspect(&root.0, true, true).unwrap());
+        assert!(inspect(&root.0, true, false).is_err());
+
+        let owner = root.0.join(ROLES[1]);
+        fs::rename(
+            owner.join(LARGE_INDEX_FILE),
+            owner.join(STANDARD_INDEX_FILE),
+        )
+        .unwrap();
+        assert!(inspect(&root.0, true, true).is_err());
+        fs::rename(
+            owner.join(STANDARD_INDEX_FILE),
+            owner.join(LARGE_INDEX_FILE),
+        )
+        .unwrap();
+        fs::write(actions.join(LARGE_INDEX_FILE), b"extra").unwrap();
+        assert!(inspect(&root.0, true, true).is_err());
+    }
+
+    #[test]
     fn provision_refuses_a_replaced_root_even_when_its_name_is_empty() {
         let scratch = Dir::new();
         let root = scratch.0.join("cluster");
@@ -650,7 +878,7 @@ mod tests {
         assert!(lease.check().is_err(), "missing root accepted");
         fs::create_dir(&root).unwrap();
         assert!(
-            !inspect(&root, false).unwrap(),
+            !inspect(&root, false, false).unwrap(),
             "replacement looks fresh by name"
         );
         assert!(
@@ -680,19 +908,19 @@ mod tests {
     #[test]
     fn preflight_rejects_partial_existing_or_aliased_material() {
         let root = Dir::new();
-        assert!(!inspect(&root.0, false).unwrap());
-        assert!(inspect(&root.0, true).is_err());
+        assert!(!inspect(&root.0, false, false).unwrap());
+        assert!(inspect(&root.0, true, false).is_err());
         for role in ROLES {
             fs::create_dir(root.0.join(role)).unwrap();
         }
         assert!(
-            inspect(&root.0, false).is_err(),
+            inspect(&root.0, false, false).is_err(),
             "empty role directories were treated as a fresh root"
         );
 
         let first = root.0.join(ROLES[1]).join(STORE_FILES[0]);
         fs::write(&first, b"partial store").unwrap();
-        assert!(inspect(&root.0, false).is_err());
+        assert!(inspect(&root.0, false, false).is_err());
         for role in ROLES {
             for name in STORE_FILES {
                 fs::write(root.0.join(role).join(name), b"fixture").unwrap();
@@ -701,10 +929,10 @@ mod tests {
         for name in AUTHORITY_FILES {
             fs::write(root.0.join(ROLES[0]).join(name), b"fixture").unwrap();
         }
-        assert!(inspect(&root.0, false).unwrap());
+        assert!(inspect(&root.0, false, false).unwrap());
         let other = root.0.join(ROLES[2]).join(STORE_FILES[0]);
         fs::remove_file(&other).unwrap();
         fs::hard_link(first, other).unwrap();
-        assert!(inspect(&root.0, false).is_err());
+        assert!(inspect(&root.0, false, false).is_err());
     }
 }

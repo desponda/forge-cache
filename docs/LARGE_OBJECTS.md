@@ -9,12 +9,14 @@ profiles enforce a 3 MiB aggregate limit for batch reads and updates.
 Transfer larger blobs using ByteStream with identity encoding, a
 SHA-256 digest and the default instance.
 
-The direct owner and the large authority apply the same ActionCache limit
-of **64 MiB total** across distinct file, stdout, stderr and supported
+The direct owner applies an ActionCache limit of **64 MiB total** across distinct file, stdout, stderr and supported
 directory dependencies in a result. Repeated references count once.
 For example, a 128 MiB CAS artifact can use direct ByteStream transfer,
 but the owner refuses an action result that references it. Account for
 the combined output size when qualifying builds for remote cache hits.
+For a 128 MiB file in an action result use a
+[large local authority](LARGE_CLUSTER.md#publish-and-read-action-results)
+and three dedicated owners.
 
 Initialize this profile in a fresh, dedicated directory on the intended
 filesystem. The filesystem must support anonymous temporary files

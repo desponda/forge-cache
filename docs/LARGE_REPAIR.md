@@ -1,10 +1,11 @@
 # Recover a large-object cluster with two acknowledgements
 
-This opt-in profile uses one explicit `cluster` authority with dedicated
-large owners on trusted Linux loopback. Three acknowledgements remain the
-default. Use a build with [live append support](#append-a-triple-while-serving)
-for the append procedure. Owner replacement, edges and quorum routing
-are outside this profile.
+This opt-in profile uses one local authority with dedicated large owners
+on trusted Linux loopback. Three acknowledgements remain the default.
+The commands below use the explicit `cluster` authority. The
+[local launcher](LOCAL_CLUSTER.md#use-dedicated-large-owners) can supervise
+the original triple and the authority under the same two-ack policy.
+Owner replacement, edges and quorum routing are outside this profile.
 
 ## Start and record the layout
 
@@ -74,8 +75,9 @@ validate the bytes.
 `UpdateActionResult` requires all three verified copies of each output
 dependency, including file and log blobs and supported directory closure.
 A degraded CAS acknowledgement can therefore precede action publication.
-The 64 MiB cap on distinct output dependency bytes still applies. Check
-previously published actions through `GetActionResult`.
+The [large action limits](LARGE_CLUSTER.md#publish-and-read-action-results)
+apply in both policies. Check previously published actions through
+`GetActionResult`, which verifies dependencies from surviving copies.
 
 From the authority's Linux host, network namespace and effective user,
 sample the running authority with the same build of the CLI. Keep
@@ -104,6 +106,10 @@ a slower interval and investigate persistent errors.
 
 ## Restore the original owner
 
+For a managed owner, let the [launcher retry the original
+store](LOCAL_CLUSTER.md#recover-from-a-managed-owner-exit). Use the owner
+command below only for a separately managed process.
+
 1. Confirm the old writer has exited and [verify the recorded mount and
    original volume](VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store).
    Keep `payload.v1.seg`, `index.large.v1.redb` and the persisted member
@@ -123,7 +129,9 @@ a slower interval and investigate persistent errors.
    triples in order. Set `FORGE_REQUIRE_EXISTING_STORE=1` and keep
    `FORGE_MIRROR_ACKS=2`. Strict authority startup can tolerate one
    locally classified disconnected endpoint across the entire placement.
-   It requires the existing membership and action receipt.
+   It requires the existing membership and action receipt. For a
+   supervised restart, use the original launcher command and bring the
+   external owners back first.
 4. Watch the affected group's obligations drain. The worker verifies the
    pinned copies, fills confirmed missing copies, checks the bytes again
    and durably retires the exact rows. Errors and incomplete verification
@@ -194,8 +202,11 @@ port with its original volume, including the incoming group. Keep
 `FORGE_LARGE_INVENTORY=1` and set `FORGE_REQUIRE_EXISTING_STORE=1` on
 the owners. Reopen the authority on the same action volume, scratch
 path and listener, passing every committed triple in publication order
-and preserving the order within each triple. For the successful append
-above, use the following command.
+and preserving the order within each triple. A
+[supervised restart](LOCAL_CLUSTER.md#use-dedicated-large-owners) instead
+loads the committed list from disk using the original launcher arguments.
+For the successful append above, the explicit authority uses the following
+command.
 
 ```sh
 FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=2 \

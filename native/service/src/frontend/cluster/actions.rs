@@ -4,14 +4,14 @@ use super::{
 };
 use crate::{
     Backend,
-    actions::{Closure, Stored, action_key, validate_publication},
+    actions::{Closure, OutputProfile, Stored, action_key, validate_publication},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
         action_cache_server::ActionCache,
     },
     scope, storage_error,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 
@@ -24,29 +24,50 @@ fn publication_error(error: Status) -> Status {
 }
 
 impl Cluster {
+    pub(in crate::frontend::cluster) fn action_output_profile(&self) -> OutputProfile {
+        if self.spool.is_some() && matches!(&self.actions, Authority::Local(_)) {
+            OutputProfile::Large
+        } else {
+            OutputProfile::Standard
+        }
+    }
+
     async fn verify_outputs(
         &self,
         result: &ActionResult,
         publish: bool,
     ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
-        let call = self.check_outputs(result, publish);
-        if result.output_directories.is_empty() {
+        let profile = self.action_output_profile();
+        let deadline = match profile {
+            OutputProfile::Large => Some(Instant::now() + crate::frontend::OWNER_TIMEOUT),
+            OutputProfile::Standard if !result.output_directories.is_empty() => {
+                Some(Instant::now() + Duration::from_secs(30))
+            }
+            OutputProfile::Standard => None,
+        };
+        let call = self.check_outputs(result, publish, profile, deadline);
+        let Some(deadline) = deadline else {
             return call.await;
-        }
-        // Many tiny leaves must not multiply the owner deadline by the
-        // entire graph. No action has been published at this point.
-        tokio::time::timeout(std::time::Duration::from_secs(30), call)
-            .await
-            .map_err(|_| Status::deadline_exceeded("directory output verification timed out"))?
+        };
+        // Bound the entire proof, including every owner attempt and any
+        // destination work. A file-only large action needs the same guard.
+        timeout_at(deadline, call).await.map_err(|_| {
+            Status::deadline_exceeded(match profile {
+                OutputProfile::Large => "large action output verification timed out",
+                OutputProfile::Standard => "directory output verification timed out",
+            })
+        })?
     }
 
     async fn check_outputs(
         &self,
         result: &ActionResult,
         publish: bool,
+        profile: OutputProfile,
+        deadline: Option<Instant>,
     ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let mut pending = Vec::new();
-        let mut outputs = Closure::new(result)?;
+        let mut outputs = Closure::with_profile(result, profile)?;
         let descriptors = outputs.descriptors();
         // Reading an unpublished descriptor must never reveal its leaves.
         // For file-only actions preserve the single receipt query.
@@ -73,11 +94,7 @@ impl Cluster {
         // CAS route would skip a cooling owner. Lookups retain their
         // existing behavior and dependency checks still stream the bytes.
         let strict;
-        let verifier = if publish
-            && route.tolerate_one
-            && route.spool.is_some()
-            && matches!(&route.actions, Authority::Local(_))
-        {
+        let verifier = if publish && route.tolerate_one && profile == OutputProfile::Large {
             strict = Self {
                 tolerate_one: false,
                 ..route.clone()
@@ -137,7 +154,11 @@ impl Cluster {
                     pending.push((key, size));
                 }
                 if publish && let Some(target) = route.destination() {
-                    let until = Instant::now() + super::stream::PEER_TIMEOUT;
+                    let until = if profile == OutputProfile::Large {
+                        deadline.expect("large action proof deadline")
+                    } else {
+                        Instant::now() + super::stream::PEER_TIMEOUT
+                    };
                     route
                         .stage_write(until, super::live::stage_output(route, target, key, size))
                         .await?;

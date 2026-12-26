@@ -1,13 +1,20 @@
 //! Final closure check while the live write bridge still protects new actions.
 
 use super::super::{Cluster, reconcile, stream};
-use crate::{Backend, actions::stored_dependencies, storage_error};
+use crate::{
+    Backend,
+    action_record::Edge,
+    actions::{OutputProfile, stored_dependencies_with_profile},
+    storage_error,
+};
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT, Store};
 use std::{
     collections::{HashSet, VecDeque},
     error::Error,
     sync::RwLock,
+    time::Duration,
 };
+use tokio::time::timeout;
 use tonic::Status;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -20,7 +27,7 @@ enum Profile {
 
 impl Profile {
     fn for_target(target: &Cluster) -> std::result::Result<Self, Status> {
-        if target.spool.is_none() {
+        if target.action_output_profile() == OutputProfile::Standard {
             return Ok(Self::Standard {
                 local_verify: target.local_verify,
             });
@@ -35,6 +42,14 @@ impl Profile {
             ));
         }
         Ok(Self::Large)
+    }
+
+    fn dependencies(self, bytes: &[u8]) -> std::io::Result<Vec<Edge>> {
+        let outputs = match self {
+            Self::Standard { .. } => OutputProfile::Standard,
+            Self::Large => OutputProfile::Large,
+        };
+        stored_dependencies_with_profile(bytes, outputs)
     }
 }
 
@@ -100,24 +115,38 @@ async fn walk(
                                 Status::data_loss("listed action disappeared during live growth")
                             })
                     })?;
-                    stored_dependencies(&bytes).map_err(storage_error)
+                    profile.dependencies(&bytes).map_err(storage_error)
                 })
                 .await?
                 .into_inner();
-            for (digest, size) in dependencies {
-                if group.is_some_and(|group| target.shard(&digest) != group) {
-                    continue;
-                }
-                let dependency = (digest, size);
-                if !verified.contains(&dependency) {
-                    verify_dependency(target, profile, digest, size).await?;
-                    advanced()?;
-                    if order.len() == REMEMBER {
-                        verified.remove(&order.pop_front().expect("nonempty audit FIFO"));
+            let proof = async {
+                for (digest, size) in dependencies {
+                    if group.is_some_and(|group| target.shard(&digest) != group) {
+                        continue;
                     }
-                    verified.insert(dependency);
-                    order.push_back(dependency);
+                    let dependency = (digest, size);
+                    if !verified.contains(&dependency) {
+                        verify_dependency(target, profile, digest, size).await?;
+                        advanced()?;
+                        if order.len() == REMEMBER {
+                            verified.remove(&order.pop_front().expect("nonempty audit FIFO"));
+                        }
+                        verified.insert(dependency);
+                        order.push_back(dependency);
+                    }
                 }
+                Ok::<_, Box<dyn Error>>(())
+            };
+            if matches!(profile, Profile::Large) {
+                // At 32 MiB/s the three-copy pacing charge for the full
+                // 192 MiB closure is 18 seconds, before owner readback.
+                timeout(Duration::from_secs(45), proof)
+                    .await
+                    .map_err(|_| {
+                        Status::deadline_exceeded("large action audit proof timed out")
+                    })??;
+            } else {
+                proof.await?;
             }
             if after.is_some_and(|cursor| key <= cursor) {
                 return Err(Status::data_loss("live action audit cursor did not advance").into());

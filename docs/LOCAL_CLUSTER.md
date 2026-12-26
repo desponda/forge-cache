@@ -1,8 +1,9 @@
 # Run a local cluster in the foreground
 
-On a trusted Linux host, run one loopback router and three standard,
-non-evicting owners as an unprivileged foreground job with a private
-storage directory. See the [launcher settings](NATIVE_CONFIG.md#supervised-local-cluster).
+On a trusted Linux host, run one loopback router and three non-evicting
+owners as an unprivileged foreground job with a private storage directory.
+The examples use standard owners. See the [launcher settings](NATIVE_CONFIG.md#supervised-local-cluster)
+and the [dedicated large-owner option](#use-dedicated-large-owners).
 
 For a ready-to-run two-ack profile with a 32 MiB router cache, use
 [`./try-forge --new-cache DIR`](FIRST_BUILD.md#use-a-persistent-cache).
@@ -63,8 +64,9 @@ FORGE_REQUIRE_EXISTING_STORE=1 FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=0 
 
 After readiness, rerun only `"$load" verify 19092 0 8` and use the new HTTP
 address. After an append, start external owners on their committed ports
-before restarting the launcher. Even in two-ack mode, cold startup
-checks every committed owner's identity and requires all to respond.
+before restarting the launcher. For standard owners, cold startup checks
+every committed owner's identity and requires all to respond, including
+in two-ack mode.
 If strict reopen refuses, preserve the stores and follow
 [volume recovery](VOLUME_RECOVERY.md).
 
@@ -132,3 +134,34 @@ default strict mode, an external owner outage prevents writes to its
 group from receiving the third acknowledgement.
 
 See [Linux launcher verification](VERIFICATION.md#supervised-local-cluster) for the tests.
+
+## Use dedicated large owners
+
+For a new large placement, set `FORGE_CLUSTER_SPOOL_DIR` on the same
+`local-cluster` command used above. Use a fresh cache root and an existing
+absolute, private scratch directory outside the cache root and its role
+volumes. The launcher validates scratch before provisioning the stores.
+It sets `FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1` on its three
+owner children. Leave those variables and `FORGE_PREFILL_SOURCE` unset
+in the launcher environment. Follow the [large profile limits](LARGE_CLUSTER.md),
+including the shared scratch budget and the all-three ActionCache proof.
+
+For live growth, start external owners using the
+[dedicated owner command](LARGE_CLUSTER.md#append-a-triple-while-serving)
+and pass `"$root/actions"` to `grow-live` without the spool setting.
+Use the [two-ack append procedure](LARGE_REPAIR.md#append-a-triple-while-serving)
+if the launcher uses two acknowledgements. Record the committed generation
+and ordered port list. Appends add no managed children.
+
+For strict reopen, restore the original root, action store, scratch
+path, policy and managed owner ports in their original order. Set
+`FORGE_REQUIRE_EXISTING_STORE=1` with the same spool setting. Start the
+external owners first on their committed ports using their original
+volumes, large flags and strict reopen. Pass only the original triple
+to the launcher. The router loads the full committed placement from
+disk. The launcher requires all three original stores and member pins.
+The router then checks the committed owner identities and capabilities
+and allows at most one classified disconnected endpoint across the
+placement during strict startup. Restore every external owner before
+checking all copies. The launcher handles exits and restarts of its
+own children. Manage external owners separately.

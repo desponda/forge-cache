@@ -2,9 +2,9 @@ use super::*;
 use crate::store::cas_dir::Dir;
 use std::{fs, io::Cursor, os::unix::fs::symlink, sync::Barrier};
 
-const SEGMENT: &str = "payload.v1.seg";
-const STANDARD_INDEX: &str = "index.v1.redb";
-const LARGE_INDEX: &str = "index.large.v1.redb";
+const SEGMENT: &str = STORE_SEGMENT_FILE;
+const STANDARD_INDEX: &str = STANDARD_INDEX_FILE;
+const LARGE_INDEX: &str = LARGE_INDEX_FILE;
 
 fn open(path: &Path, large: bool, existing: bool) -> io::Result<Store> {
     match (large, existing) {
@@ -196,4 +196,104 @@ fn fences_maintenance_and_retention_on_a_small_only_large_store() {
     assert_eq!(fs::read(dir.0.join(SEGMENT)).unwrap(), b"kept");
     let reopened = open(&dir.0, true, true).unwrap();
     assert_eq!(reopened.get(key, 4).unwrap().as_deref(), Some(&b"kept"[..]));
+}
+
+#[cfg(target_os = "linux")]
+mod pinned {
+    use super::*;
+
+    fn pins(dir: &Path) -> [File; 2] {
+        [SEGMENT, LARGE_INDEX].map(|file| File::open(dir.join(file)).unwrap())
+    }
+
+    fn reopen(dir: &Path, files: &[File; 2], member: Key) -> io::Result<Store> {
+        Store::open_large_pinned(
+            dir,
+            1 << 20,
+            8,
+            16,
+            [files[0].try_clone()?, files[1].try_clone()?],
+            member,
+        )
+    }
+
+    #[test]
+    fn authenticates_member_before_recovering_an_unpublished_tail() {
+        let dir = Dir::new();
+        let mut store = open(&dir.0, true, false).unwrap();
+        let key = digest(b"kept");
+        store.put(key, b"kept").unwrap();
+        store.payload.append(b"tail").unwrap();
+        drop(store);
+        let files = pins(&dir.0);
+        // An otherwise valid but unenrolled index cannot acquire this pin.
+        assert!(reopen(&dir.0, &files, [1; 32]).is_err());
+        assert_eq!(fs::read(dir.0.join(SEGMENT)).unwrap(), b"kepttail");
+
+        let mut store = open(&dir.0, true, true).unwrap();
+        let member = store.ensure_member_id().unwrap();
+        store.payload.append(b"tail").unwrap();
+        drop(store);
+        let mut foreign_member = member;
+        foreign_member[0] ^= 1;
+        let error = reopen(&dir.0, &files, foreign_member)
+            .err()
+            .expect("wrong member must refuse before payload recovery");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(fs::read(dir.0.join(SEGMENT)).unwrap(), b"kepttail");
+
+        let store = reopen(&dir.0, &files, member).unwrap();
+        assert_eq!(fs::read(dir.0.join(SEGMENT)).unwrap(), b"kept");
+        assert_eq!(store.member_id().unwrap(), Some(member));
+        assert_eq!(store.object_limit(), LARGE_OBJECT_LIMIT);
+        assert_eq!(store.get(key, 4).unwrap().as_deref(), Some(&b"kept"[..]));
+    }
+
+    #[test]
+    fn rejects_live_locks_missing_files_and_byte_identical_substitutions() {
+        let dir = Dir::new();
+        let mut store = open(&dir.0, true, false).unwrap();
+        let member = store.ensure_member_id().unwrap();
+        let files = pins(&dir.0);
+        let error = reopen(&dir.0, &files, member).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        drop(store);
+        let index = Database::builder().open(dir.0.join(LARGE_INDEX)).unwrap();
+        let error = reopen(&dir.0, &files, member).err().unwrap();
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<redb::DatabaseError>()),
+            Some(redb::DatabaseError::DatabaseAlreadyOpen)
+        ));
+        drop(index);
+
+        for (name, reason) in [
+            (SEGMENT, "payload file identity changed"),
+            (LARGE_INDEX, "index file identity changed"),
+        ] {
+            let path = dir.0.join(name);
+            let parked = dir.0.join("original");
+            fs::rename(&path, &parked).unwrap();
+            assert!(reopen(&dir.0, &files, member).is_err());
+            assert!(!path.exists());
+            fs::copy(&parked, &path).unwrap();
+            let error = reopen(&dir.0, &files, member).err().unwrap();
+            assert_eq!(error.to_string(), reason);
+            fs::rename(&parked, &path).unwrap();
+            assert!(reopen(&dir.0, &files, member).is_ok());
+        }
+        let empty = Dir::new();
+        assert!(reopen(&empty.0, &files, member).is_err());
+        assert!(fs::read_dir(&empty.0).unwrap().next().is_none());
+
+        let standard = Dir::new();
+        let mut store = open(&standard.0, false, false).unwrap();
+        let member = store.ensure_member_id().unwrap();
+        drop(store);
+        let standard_files =
+            [SEGMENT, STANDARD_INDEX].map(|file| File::open(standard.0.join(file)).unwrap());
+        assert!(reopen(&standard.0, &standard_files, member).is_err());
+        assert!(!standard.0.join(LARGE_INDEX).exists());
+    }
 }
