@@ -86,9 +86,13 @@ case $1 in
         echo mock-degraded-health
         exit 1
         ;;
+    quorum-capacity)
+        [[ -s $2 && $FORGE_MIRROR_ACKS == 2 && -z ${FORGE_PREFILL_SOURCE+x} ]]
+        echo mock-capacity
+        ;;
     *)
         [[ $# == 2 && -s $1/index.v1.redb && -f $1/payload.v1.seg &&
-           $FORGE_REQUIRE_EXISTING_STORE == 1 && $FORGE_MAX_BYTES == 1073741824 &&
+           $FORGE_REQUIRE_EXISTING_STORE == 1 && $FORGE_PREFILL_SOURCE == 1 && $FORGE_MAX_BYTES == 1073741824 &&
            $FORGE_MAX_OBJECTS == 65536 && $FORGE_MAX_PARTS == 262144 &&
            -z ${FORGE_LARGE_BLOBS+x} && $2 == 1910${1##*-} ]]
         echo 'strict owner'
@@ -130,7 +134,7 @@ if run check >"$tmp/out"; then
     echo 'degraded health should return a failed check' >&2
     exit 1
 fi
-[[ $(cat "$tmp/out") == $'mock-status\nmock-degraded-health' ]]
+[[ $(cat "$tmp/out") == $'mock-status\nmock-degraded-health\nmock-capacity' ]]
 
 mv "$root/bootstrap.complete" "$tmp/kept-marker"
 ln -s "$tmp/kept-marker" "$root/bootstrap.complete"

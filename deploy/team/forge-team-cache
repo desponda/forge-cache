@@ -87,7 +87,7 @@ voter_exec() {
         --auto-compaction-retention 1h --log-level warn
     )
     if [[ $state == new ]]; then
-        exec timeout --foreground --preserve-status --kill-after=2s 90s "${command[@]}"
+        exec timeout --foreground --preserve-status --kill-after=20s 90s "${command[@]}"
     fi
     exec "${command[@]}"
 }
@@ -98,7 +98,7 @@ stop_bootstrap_voters() {
     for pid in "${pids[@]}"; do
         kill -TERM "$pid" 2>/dev/null || failed=1
     done
-    for ((i=0; i<50; i++)); do
+    for ((i=0; i<220; i++)); do
         active=0
         for pid in "${pids[@]}"; do
             if kill -0 "$pid" 2>/dev/null; then active=1; fi
@@ -113,10 +113,26 @@ stop_bootstrap_voters() {
     for pid in "${pids[@]}"; do
         rc=0
         wait "$pid" || rc=$?
-        if [[ $rc != 0 && $rc != 143 ]]; then failed=1; fi
+        if [[ $rc != 0 && $rc != 143 ]]; then
+            printf 'temporary voter exit status: %s\n' "$rc" >&2
+            failed=1
+        fi
     done
     pids=()
     return "$failed"
+}
+
+wait_voters() {
+    local n
+    # A cold systemd start can precede the election. Wait on read-only
+    # health probes before submitting the one enrollment request.
+    for ((n=0; n<10; n++)); do
+        if timeout --kill-after=1s 3s "${clean[@]}" "$ctl" \
+            --endpoints="$endpoints" --dial-timeout=1s --command-timeout=2s \
+            endpoint health; then return; fi
+        sleep 1
+    done
+    die 'three-voter health deadline expired'
 }
 
 bootstrap() {
@@ -145,14 +161,7 @@ bootstrap() {
         (voter_exec "$n" new) &
         pids+=("$!")
     done
-    # etcdctl returns nonzero if any of the three endpoints fails health.
-    for ((n=0; n<10; n++)); do
-        if timeout --kill-after=1s 3s "${clean[@]}" "$ctl" \
-            --endpoints="$endpoints" --dial-timeout=1s --command-timeout=2s \
-            endpoint health; then break; fi
-        sleep 1
-    done
-    ((n < 10)) || die 'three-voter bootstrap health deadline expired'
+    wait_voters
     stop_bootstrap_voters || die 'temporary voter exit could not be confirmed'
     trap - EXIT HUP INT TERM
     for n in 1 2 3; do check_voter "$n"; done
@@ -176,15 +185,18 @@ case $action in
         dir=$root/owner-$slot
         private_dir "$dir"
         exec "${clean[@]}" FORGE_REQUIRE_EXISTING_STORE=1 \
-            FORGE_MAX_BYTES=1073741824 FORGE_MAX_OBJECTS=65536 FORGE_MAX_PARTS=262144 \
+            FORGE_PREFILL_SOURCE=1 FORGE_MAX_BYTES=1073741824 \
+            FORGE_MAX_OBJECTS=65536 FORGE_MAX_PARTS=262144 \
             "$forge" "$dir" "$((19100 + slot))"
         ;;
     enroll)
         executable "$forge"
+        executable "$ctl"
         check_ready
         exec 9<"$root"
         flock -n 9 || die 'enrollment already in progress'
         [[ ! -e $config && ! -L $config ]] || die 'quorum.conf already exists; preserve it and run check'
+        wait_voters >&2
         "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-init "$config" "$ports" "$owners"
         check_config
         ;;
@@ -200,9 +212,9 @@ case $action in
         check_ready
         check_config
         "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config"
-        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-health "$config"
-        timeout --kill-after=1s 2s /bin/bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "$router" ||
-            die 'stable loopback listener unavailable'
-        printf 'Catalog, owner pins and TCP listener checked at 127.0.0.1:%s\n' "$router"
+        result=0
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-health "$config" || result=1
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-capacity "$config" || result=1
+        exit "$result"
         ;;
 esac
