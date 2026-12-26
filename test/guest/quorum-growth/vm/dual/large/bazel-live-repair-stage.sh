@@ -23,8 +23,49 @@ kit() {
 }
 selector() { printf 'shared-large-bazel-live-repair-v1 owner=4\n'; }
 pins() { printf '%s %s\n' "$bazel_sha" "$rootfs_sha"; }
-exact_once() {
-    awk -v entry="$2" '$2 == entry {n++} END {exit n != 1}' "$1" ||
+# Restrict every path before handing the manifest to shasum. In particular,
+# a mislabeled phase, symlink, or FIFO must never become a checksum input.
+stage_manifest() {
+    local root=$1 manifest=$2 names entry limit
+    plain "$root/$manifest"
+    [ "$(stat -f '%z' -- "$root/$manifest")" -le 16384 ] ||
+        fail "oversized pilot manifest $manifest"
+    [ "$(tail -c 1 "$root/$manifest" | od -An -tx1 | tr -d '[:space:]')" = 0a ] ||
+        fail "unterminated pilot manifest $manifest"
+    names=$(awk -v manifest="$manifest" '
+        {
+            digest=substr($0,1,64)
+            path=substr($0,67)
+            leaf="[A-Za-z0-9][A-Za-z0-9._-]*"
+            if (manifest=="inputs.sha256")
+                allowed=path ~ ("^inputs/" leaf "$") || path ~ /^(Image|initrd|dual-host|source-commit)$/
+            else if (manifest=="phase-inputs.sha256")
+                allowed=path ~ ("^(fresh|reopen)/bin/" leaf "$") && path !~ /\/bazel-/
+            else
+                allowed=path ~ ("^live-repair/bin/" leaf "$")
+            if (!allowed || NR>128 || digest !~ /^[a-f0-9]+$/ ||
+                length(digest)!=64 || substr($0,65,2)!="  " || seen[path]++) exit 1
+            print path
+        }
+        END {if (NR==0) exit 1}
+    ' "$root/$manifest") || fail "invalid path, count or hash in pilot manifest $manifest"
+    while IFS= read -r entry; do
+        plain "$root/$entry"
+        case "${entry##*/}" in
+            bazel-live-repair-plan) limit=128 ;;
+            bazel-pins) limit=130 ;;
+            bazel-hit.sh|bazel-live-repair.sh) limit=32768 ;;
+            bazel-input.bin) limit=16777253 ;;
+            bazel-linux-arm64) limit=56211933 ;;
+            bazel-rootfs.tgz) limit=29936675 ;;
+            *) limit=100663296 ;;
+        esac
+        [ "$(stat -f '%z' -- "$root/$entry")" -le "$limit" ] ||
+            fail "oversized pilot manifest input $entry"
+    done <<<"$names"
+}
+manifest_hash() {
+    awk -v entry="$2" '$2 == entry {hash=$1; n++} END {if (n!=1) exit 1; print hash}' "$1" ||
         fail "missing or duplicate manifest entry $2"
 }
 absent() {
@@ -45,7 +86,9 @@ case "${1:-}" in
     stage)
         [ "$#" = 3 ] || fail 'usage: stage KIT_BIN ROOT'
         root=$3
+        [ -d "$root/inputs" ] && [ ! -L "$root/inputs" ] || fail 'invalid staging input directory'
         absent "$root/inputs"
+        kit "$2"
         install -m 0444 "$2/bazel" "$root/inputs/bazel-linux-arm64"
         install -m 0444 "$2/rootfs.tgz" "$root/inputs/bazel-rootfs.tgz"
         pin "$root/inputs/bazel-linux-arm64" 56211933 "$bazel_sha"
@@ -66,21 +109,33 @@ case "${1:-}" in
             absent "$root/inputs" "$root/live-repair/bin"
             exit 0
         fi
-        plain "$root/inputs.sha256"
-        plain "$root/live-repair-inputs.sha256"
-        for name in "${assets[@]}"; do
-            plain "$root/inputs/$name"
-            plain "$root/live-repair/bin/$name"
-            exact_once "$root/inputs.sha256" "inputs/$name"
-            exact_once "$root/live-repair-inputs.sha256" "live-repair/bin/$name"
-            cmp -s "$root/inputs/$name" "$root/live-repair/bin/$name" ||
-                fail "pilot input differs across shares: $name"
+        for dir in inputs fresh fresh/bin reopen reopen/bin live-repair live-repair/bin; do
+            [ -d "$root/$dir" ] && [ ! -L "$root/$dir" ] || fail "invalid pilot directory $dir"
+        done
+        for manifest in inputs.sha256 phase-inputs.sha256 live-repair-inputs.sha256; do
+            stage_manifest "$root" "$manifest"
         done
         selector | cmp -s - "$root/inputs/bazel-live-repair-plan" || fail 'wrong pilot selector'
         pins | cmp -s - "$root/inputs/bazel-pins" || fail 'wrong pilot asset pins'
-        pin "$root/inputs/bazel-linux-arm64" 56211933 "$bazel_sha"
-        pin "$root/inputs/bazel-rootfs.tgz" 29936675 "$rootfs_sha"
-        pin "$root/inputs/bazel-input.bin" 16777253 "$artifact_sha"
+        for name in "${assets[@]}"; do
+            hash=$(manifest_hash "$root/inputs.sha256" "inputs/$name")
+            share_hash=$(manifest_hash "$root/live-repair-inputs.sha256" "live-repair/bin/$name")
+            [ "$hash" = "$share_hash" ] || fail "pilot input pin differs across shares: $name"
+            case "$name" in
+                bazel-linux-arm64) expected=$bazel_sha; size=56211933 ;;
+                bazel-rootfs.tgz) expected=$rootfs_sha; size=29936675 ;;
+                bazel-input.bin) expected=$artifact_sha; size=16777253 ;;
+                *) continue ;;
+            esac
+            [ "$hash" = "$expected" ] &&
+                [ "$(stat -f '%z' -- "$root/inputs/$name")" = "$size" ] &&
+                [ "$(stat -f '%z' -- "$root/live-repair/bin/$name")" = "$size" ] ||
+                fail "wrong size or digest for $name"
+        done
+        (cd "$root" &&
+            for manifest in inputs.sha256 phase-inputs.sha256 live-repair-inputs.sha256; do
+                shasum -a 256 -c "$manifest" --quiet || fail "pilot checksum mismatch in $manifest"
+            done)
         ;;
     *) fail 'usage: check-kit KIT_BIN | stage KIT_BIN ROOT | check|absent ROOT' ;;
 esac

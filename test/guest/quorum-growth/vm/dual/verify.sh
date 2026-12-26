@@ -12,9 +12,11 @@ esac
 [ "$#" = 1 ] || { echo 'usage: verify.sh [--disk-loss|--live-loss|--live-repair|--bazel-live-repair] STAGED_TRIAL' >&2; exit 2; }
 root=$(cd -- "$1" && pwd -P)
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-(cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
-if [ -z "$bazel_live_repair" ]; then
+if [ -n "$bazel_live_repair" ]; then
+    bash "$here/large/bazel-live-repair-stage.sh" check "$root"
+else
     bash "$here/large/bazel-live-repair-stage.sh" absent "$root"
+    (cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
 fi
 if [ -e "$root/inputs/profile" ] || [ -L "$root/inputs/profile" ]; then
     [ -f "$root/inputs/profile" ] && [ ! -L "$root/inputs/profile" ] &&
@@ -49,9 +51,8 @@ if [ -e "$root/inputs/profile" ] || [ -L "$root/inputs/profile" ]; then
         awk '$2 == "live-repair/bin/settings" {n++} END {exit n != 1}' "$root/live-repair-inputs.sha256"
         [ -f "$root/live-repair/bin/profile" ] && [ ! -L "$root/live-repair/bin/profile" ] &&
             cmp -s "$root/inputs/profile" "$root/live-repair/bin/profile" || exit 2
-        (cd "$root" && shasum -a 256 -c live-repair-inputs.sha256 --quiet)
-        if [ -n "$bazel_live_repair" ]; then
-            bash "$here/large/bazel-live-repair-stage.sh" check "$root"
+        if [ -z "$bazel_live_repair" ]; then
+            (cd "$root" && shasum -a 256 -c live-repair-inputs.sha256 --quiet)
         fi
         "$root/dual-host" verify-large "$root" >/dev/null
         exec "$root/dual-host" verify-live-repair "$root"

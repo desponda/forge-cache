@@ -20,12 +20,16 @@ zmodload zsh/system
 zsystem flock -t 720 -f worker "${2:A}"
 set -o noclobber
 check() {
-    (cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
+    if [[ -n "$bazel_live_repair" ]]; then
+        bash "$here/large/bazel-live-repair-stage.sh" check "$root"
+    else
+        (cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
+    fi
 }
-check
 if [[ -z "$bazel_live_repair" ]]; then
     bash "$here/large/bazel-live-repair-stage.sh" absent "$root"
 fi
+check
 launch_verb=launch
 if [[ -e "$root/inputs/profile" || -L "$root/inputs/profile" ]]; then
     [[ -f "$root/inputs/profile" && ! -L "$root/inputs/profile" ]] &&
@@ -59,9 +63,8 @@ check_extra() {
             printf 'live-repair\n' | cmp -s - "$root/live-repair/bin/settings" || exit 2
         awk '$2 == "live-repair/bin/settings" {n++} END {exit n != 1}' "$root/live-repair-inputs.sha256"
     fi
-    (cd "$root" && shasum -a 256 -c "$extra_phase-inputs.sha256" --quiet)
-    if [[ -n "$bazel_live_repair" ]]; then
-        bash "$here/large/bazel-live-repair-stage.sh" check "$root"
+    if [[ -z "$bazel_live_repair" ]]; then
+        (cd "$root" && shasum -a 256 -c "$extra_phase-inputs.sha256" --quiet)
     fi
 }
 phases=(fresh reopen)

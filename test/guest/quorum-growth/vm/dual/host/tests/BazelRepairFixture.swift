@@ -109,8 +109,15 @@ private struct PilotTranscript {
     }
 }
 
-private func refuses(_ name: String, _ attempt: () throws -> Void) throws {
-    do { try attempt() } catch { return }
+private func refuses(_ name: String, diagnostic: String? = nil, _ attempt: () throws -> Void) throws {
+    do { try attempt() }
+    catch {
+        if let diagnostic {
+            try require(String(describing: error).contains(diagnostic),
+                        "wrong rejection for \(name): \(error)")
+        }
+        return
+    }
     throw Failure("accepted invalid Bazel repair evidence: \(name)")
 }
 
@@ -126,9 +133,13 @@ private func checkPilotParser(_ pilot: PilotTranscript, cut: RecoveryCut) throws
         try require(try validateBazelRepair(prefix, cut: cut, complete: false) == pilot.objectCount,
                     "incremental pilot lost exact seed count")
     }
+    try validateRepairWarm(warm, cut: cut, bazel: true)
+    try validateRepairDebt(debt, cut: cut, bazel: true)
+    try validateRepairComplete(repaired, cut: cut, bazel: true)
     for transcript in [final, all] {
         try require(try validateBazelRepair(transcript, cut: cut, complete: true) == pilot.objectCount,
                     "complete pilot lost exact seed count")
+        try validateRepairReports(transcript, cut: cut, bazel: true)
     }
 
     let prepare = "DUAL_BAZEL stage=prepare "
@@ -156,21 +167,28 @@ private func checkPilotParser(_ pilot: PilotTranscript, cut: RecoveryCut) throws
         ("excessive outage duration", try pilot.field(outage, "elapsed_seconds=121", "elapsed_seconds=126")),
         ("insufficient remaining scratch", try pilot.field(repairedRow, "free_kib=125000", "free_kib=98303")),
         ("wrong action count after seed", try pilot.field(catalog, "actions=2", "actions=1")),
-        ("unbounded seed objects", try pilot.field(catalog, "objects_after_seed=5", "objects_after_seed=7")),
-        ("debt status has no additional object",
-         try pilot.status("large-debt-status", #""objects":6"#, #""objects":5"#)),
-        ("cold status already includes the extra action",
-         try pilot.status("large-cold-status", #""actions":1"#, #""actions":2"#)),
-        ("post-write status omitted the Bazel action",
-         try pilot.status("large-repaired-status", #""actions":2"#, #""actions":1"#)),
-        ("repair status still has debt",
-         try pilot.status("large-repaired-status", #""repairs":0"#, #""repairs":1"#)),
-        ("outage status claims no debt",
-         try pilot.status("large-debt-status", #""repairs":1"#, #""repairs":0"#))
+        ("unbounded seed objects", try pilot.field(catalog, "objects_after_seed=5", "objects_after_seed=7"))
     ]
     for (name, altered) in mutations {
         try refuses(name) { _ = try validateBazelRepair(altered, cut: cut, complete: true) }
     }
+
+    // The pilot marker parser returns the expected count. The composed
+    // repair verifier checks the JSON report bodies against that count.
+    let accounting: [(String, String, String, String)] = [
+        ("debt status has no additional object", "large-debt-status", #""objects":6"#, #""objects":5"#),
+        ("cold status already includes the extra action", "large-cold-status", #""actions":1"#, #""actions":2"#),
+        ("post-write status omitted the Bazel action", "large-repaired-status", #""actions":2"#, #""actions":1"#),
+        ("repair status still has debt", "large-repaired-status", #""repairs":0"#, #""repairs":1"#),
+        ("outage status claims no debt", "large-debt-status", #""repairs":1"#, #""repairs":0"#)
+    ]
+    for (name, report, old, new) in accounting {
+        let altered = try pilot.status(report, old, new)
+        try refuses(name, diagnostic: "accounting in \(report)") {
+            try validateRepairReports(altered, cut: cut, bazel: true)
+        }
+    }
+
     for prefix in [prepare, preflight, seed, catalog, warmRow, outage, repairedRow] {
         try refuses("missing \(prefix)") {
             _ = try validateBazelRepair(pilot.replacing(prefix) { _ in [] }, cut: cut, complete: true)
@@ -315,16 +333,24 @@ private func checkPilotGates(_ pilot: PilotTranscript, consoles: [GuestConsole],
 @main
 enum BazelRepairFixture {
     static func main() throws {
-        try selfTestLiveRepairHostReceipt { _, consoles, rejoin, cut in
-            try validateRepairReports(consoles[0].rows, cut: cut)
-            let pilot = try PilotTranscript(stock: consoles[0], seedObjects: 5)
-            try checkPilotParser(pilot, cut: cut)
-            try checkPilotGates(pilot, consoles: consoles, rejoin: rejoin, cut: cut)
-            for count in [4, 6] {
-                let boundary = try PilotTranscript(stock: consoles[0], seedObjects: count)
-                try require(try validateBazelRepair(boundary.rows, cut: cut, complete: true) == count,
-                            "pilot rejected allowed seed count \(count)")
-            }
+        // This helper supplies both the valid stock trace and mutated host
+        // rows. Verify the complete stock receipt before using its consoles.
+        var stock: (consoles: [GuestConsole], rejoin: GuestConsole, cut: RecoveryCut)?
+        try selfTestLiveRepairHostReceipt { host, consoles, rejoin, cut in
+            _ = try repairHostReceipt(host, consoles, rejoin, cut)
+            stock = (consoles, rejoin, cut)
+        }
+        guard let (consoles, rejoin, cut) = stock else {
+            throw Failure("no verified stock trace for Bazel fixture")
+        }
+        let pilot = try PilotTranscript(stock: consoles[0], seedObjects: 5)
+        try checkPilotParser(pilot, cut: cut)
+        try checkPilotGates(pilot, consoles: consoles, rejoin: rejoin, cut: cut)
+        for count in [4, 6] {
+            let boundary = try PilotTranscript(stock: consoles[0], seedObjects: count)
+            try require(try validateBazelRepair(boundary.rows, cut: cut, complete: true) == count,
+                        "pilot rejected allowed seed count \(count)")
+            try validateRepairReports(boundary.rows, cut: cut, bazel: true)
         }
         print("Bazel live-repair transcript fixture passed")
     }
