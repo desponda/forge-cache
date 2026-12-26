@@ -92,7 +92,7 @@ check_unit_paths() {
         file=$name
         if [[ $name == *@[1-6].service ]]; then file=${name%@*}@.service; fi
         local status=0
-        info=$(control show "$name" --property=LoadState,FragmentPath,DropInPaths) || status=$?
+        info=$(control show "$name" --property=LoadState,FragmentPath,DropInPaths --all) || status=$?
         info=$'\n'$info$'\n'
         [[ $info == *$'\nDropInPaths=\n'* ]] || die "refusing overrides for user unit $name"
         if [[ $policy == before && $info == *$'\nLoadState=not-found\n'* && $info == *$'\nFragmentPath=\n'* ]]; then continue; fi
@@ -152,6 +152,64 @@ wait_ready() {
     die "$unit did not report readiness; inspect journalctl --user -u $unit"
 }
 
+pending_stop=()
+check_stopped() {
+    local deadline=$1 unit info left failed=0
+    pending_stop=()
+    for unit in "${unit_names[@]}"; do
+        left=$((deadline - SECONDS))
+        if ((left <= 0)); then
+            printf 'team-cache: shutdown state check reached its deadline before %s\n' "$unit" >&2
+            return 2
+        fi
+        if ((left > 3)); then left=3; fi
+        info=$(timeout --kill-after=1s "${left}s" systemctl --user show "$unit" \
+            --property=ActiveState,Result,MainPID,ControlPID,ExecMainCode,ExecMainStatus,Job --all) || {
+            printf 'team-cache: could not read shutdown state for %s\n' "$unit" >&2
+            return 2
+        }
+        info=$'\n'$info$'\n'
+        if [[ $info == *$'\nActiveState=failed\n'* ]] ||
+            [[ $unit == *.service && $info != *$'\nResult=success\n'* ]]; then
+            printf 'team-cache: %s did not stop cleanly:%sInspect journalctl --user -u %s\n' \
+                "$unit" "$info" "$unit" >&2
+            failed=1
+        elif [[ $info != *$'\nActiveState=inactive\n'* ]] ||
+            [[ $info != *$'\nJob=\n'* && $info != *$'\nJob=0\n'* && $info != *$'\nJob=0 '* ]] ||
+            [[ $unit == *.service && ( $info != *$'\nMainPID=0\n'* || $info != *$'\nControlPID=0\n'* ) ]]; then
+            pending_stop+=("$unit")
+        fi
+    done
+    ((failed == 0)) || return 2
+    ((${#pending_stop[@]} == 0))
+}
+
+stop_team() {
+    local deadline result=0 prior=0 stop_result=0
+    check_stopped "$((SECONDS + 15))" || prior=$?
+    # Include every role in one stop transaction, even if the extra target
+    # is disabled or a dependency has already begun deactivating.
+    control stop "${unit_names[@]}" || stop_result=$?
+    deadline=$((SECONDS + 45))
+    while ((SECONDS < deadline)); do
+        result=0
+        check_stopped "$deadline" || result=$?
+        case $result in
+            0)
+                if ((stop_result != 0)); then return "$stop_result"; fi
+                ((prior != 2)) || return 1
+                return 0
+                ;;
+            2) return 1 ;;
+        esac
+        sleep 1
+    done
+    if ((${#pending_stop[@]})); then
+        printf 'team-cache: units still pending: %s\n' "${pending_stop[*]}" >&2
+    fi
+    die 'clean shutdown was not confirmed before the deadline; inspect the unit journals before volume work'
+}
+
 if [[ $action != start ]]; then
     check_kit_files
     check_unit_paths installed
@@ -159,7 +217,8 @@ if [[ $action != start ]]; then
     exec 9<"$state_parent"
     flock -n 9 || die 'another team-cache command is running'
     if [[ $action == stop ]]; then
-        control stop "$pool" "$backend"
+        need sleep
+        stop_team
     else
         check_state
         control is-active "$pool" >&2 || {

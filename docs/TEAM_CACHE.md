@@ -48,7 +48,11 @@ journalctl --user -u forge-team-pool.service -n 30
 ```
 
 `status` shows pool activity and probes status, owner health and capacity.
-`stop` stops the pool and its backend units and keeps the data. Startup
+`stop` requests a coordinated stop and waits for the pool, voters and all
+owner units, including any expanded triple, to become inactive. It returns
+an error for failed units or if it cannot confirm clean shutdown within its
+deadline. Review the named unit journals on error before touching any
+volumes. The command keeps the data. Startup
 at login follows the existing user manager policy. The command leaves
 unit enablement and linger settings alone.
 
@@ -195,8 +199,9 @@ missing committed owner.
 Use `systemctl --user restart forge-team-owner@2.service` or
 `forge-team-voter@2.service` for a single role. Keep the store and port
 together. Check status, debt and exact readback of known artifacts
-after rejoin. Use `systemctl --user stop forge-team-backend.target`
-for a coordinated stop including the pool. The pool has 40 seconds to
+after rejoin. Use `./team-cache stop` for a coordinated stop including the
+pool. Wait for a successful exit before volume work. The backend target can
+be inactive while individual roles are still deactivating. The pool has 40 seconds to
 stop and reap its two workers before systemd can force-kill the unit.
 Each owner has 35 seconds to stop, allowing its 30-second gRPC drain.
 Restarting the whole pool
