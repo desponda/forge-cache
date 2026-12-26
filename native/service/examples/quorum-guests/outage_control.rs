@@ -110,9 +110,13 @@ fn respawn(line: &str, boot: &str) -> Result<Value> {
     Ok(row)
 }
 
-pub(crate) fn check(events: &[&str], pooled: bool) -> Result<(String, String, u64, Option<Value>)> {
+pub(crate) fn check(
+    events: &[&str],
+    pooled: bool,
+    continuous: bool,
+) -> Result<(String, String, u64, Option<Value>)> {
     let ports = if pooled { [19000; 2] } else { [19000, 19001] };
-    check_with(events, pooled, |rows| {
+    check_with(events, pooled, continuous, |rows| {
         crate::outage_receipts::check_ports(rows, ports)
     })
 }
@@ -120,6 +124,7 @@ pub(crate) fn check(events: &[&str], pooled: bool) -> Result<(String, String, u6
 fn check_with(
     events: &[&str],
     pooled: bool,
+    continuous: bool,
     receipts: impl FnOnce(&[&str]) -> Result<u64>,
 ) -> Result<(String, String, u64, Option<Value>)> {
     let mut trace = Timeline {
@@ -159,6 +164,9 @@ fn check_with(
     let live = trace.debt("outage-live", 6)?;
     if pooled {
         trace.expect("pool_worker_respawned endpoint=127.0.0.1:19000")?;
+        if continuous {
+            trace.expect("pool_continuity_verified endpoint=127.0.0.1:19000")?;
+        }
     } else {
         trace.expect("stopped role=router-a-initial signal=KILL status=137")?;
         trace.expect("stopped role=router-b-initial signal=KILL status=137")?;
@@ -213,7 +221,17 @@ fn check_with(
         .ok_or("missing saved outage receipt rows")?;
     let (proof, tail) = if pooled {
         let (first, rest) = tail.split_first().ok_or("missing pool respawn receipt")?;
-        (Some(respawn(first, boot)?), rest)
+        let mut proof = respawn(first, boot)?;
+        let remaining = if continuous {
+            let (extra, rest) = rest
+                .split_first()
+                .ok_or("missing pool continuity receipt")?;
+            proof["continuity"] = crate::pool_continuity::check(extra, &proof)?;
+            rest
+        } else {
+            rest
+        };
+        (Some(proof), remaining)
     } else {
         (None, tail)
     };
@@ -302,6 +320,7 @@ outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0";
     fn verdict(lines: &[String]) -> Result<(String, String, u64)> {
         check_with(
             &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            false,
             false,
             |rows| {
                 // The receipt module owns the content oracle. Here verify
@@ -401,6 +420,7 @@ outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0";
             check_with(
                 &rows.iter().map(String::as_str).collect::<Vec<_>>(),
                 true,
+                false,
                 |_| Ok(41),
             )
         };

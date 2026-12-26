@@ -1,11 +1,14 @@
 //! Verify one worker replacement in the fixed, otherwise isolated guest.
-use super::{Record, Result, Router, emit, failure, json};
+#[path = "pooled/continuity.rs"]
+mod continuity;
+
+use super::{Record, Result, Router, emit, failure, json, micros};
 use rustix::process::{Pid, PidfdFlags, Signal, getppid, pidfd_open, pidfd_send_signal};
 use std::{
     fs::{self, File},
     io::{self, Read as _},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout};
 
@@ -91,7 +94,8 @@ fn initial_workers(records: &[(usize, u32)]) -> Result<(u32, u32)> {
     }
 }
 
-pub(super) async fn respawn(parent: u32, log: &Path) -> Result<()> {
+pub(super) async fn respawn(parent: u32, log: &Path, continuous: bool) -> Result<()> {
+    let epoch = Instant::now();
     let supervisor = process(parent)?;
     if getppid().map(|pid| pid.as_raw_nonzero().get() as u32) != Some(supervisor.parent)
         || bounded(format!("/proc/{parent}/cmdline"), 4096)?
@@ -121,10 +125,65 @@ pub(super) async fn respawn(parent: u32, log: &Path) -> Result<()> {
 
     let record = Record::new(RECORD);
     Router::connect(PORT).await?.verify(&record).await?;
+    let write_record = continuous.then(continuity::write_fixture).transpose()?;
+    let armed = if let Some(write_record) = &write_record {
+        let before = continuity::acknowledged(epoch, write_record).await?;
+        let held = timeout(
+            Duration::from_secs(8),
+            continuity::Held::arm(&record, victim, survivor),
+        )
+        .await??;
+        Some((before, micros(epoch), held, write_record))
+    } else {
+        None
+    };
     if process(victim)? != first || process(parent)? != supervisor {
         return Err(failure("pool or victim changed before the fault").into());
     }
     pidfd_send_signal(&victim_fd, Signal::KILL)?;
+    let kill_us = micros(epoch);
+    let during = if let Some((before, prefix_us, held, write_record)) = armed {
+        let client_port = held.client_port;
+        // The production worker has a bounded restart backoff. Use live
+        // child membership to witness an operation entirely inside the gap.
+        let attempt = timeout(Duration::from_secs(8), async {
+            while !continuity::only_survivor(parent, survivor, second)? {
+                sleep(Duration::from_millis(2)).await;
+            }
+            let gap_start_us = micros(epoch);
+            let ((failure_kind, retry), write) = tokio::try_join!(
+                async {
+                    let kind = held.interrupted().await?;
+                    let failed = micros(epoch);
+                    let retry_start = micros(epoch);
+                    Router::connect(PORT).await?.reread_stream(&record).await?;
+                    Ok::<_, Box<dyn std::error::Error>>((
+                        kind,
+                        [failed, retry_start, micros(epoch)],
+                    ))
+                },
+                continuity::acknowledged(epoch, write_record),
+            )?;
+            let gap_end_us = micros(epoch);
+            if !continuity::only_survivor(parent, survivor, second)?
+                || process(parent)? != supervisor
+            {
+                return Err(failure("continuity operations exceeded the single-worker gap").into());
+            }
+            Ok::<_, Box<dyn std::error::Error>>((
+                gap_start_us,
+                gap_end_us,
+                failure_kind,
+                retry,
+                write,
+            ))
+        })
+        .await
+        .map_err(|_| failure("deadline establishing single-worker continuity"))??;
+        Some((before, prefix_us, client_port, attempt))
+    } else {
+        None
+    };
     let replacement = timeout(Duration::from_secs(35), async {
         loop {
             if process(parent)? != supervisor || process(survivor)? != second {
@@ -147,6 +206,12 @@ pub(super) async fn respawn(parent: u32, log: &Path) -> Result<()> {
     })
     .await??;
 
+    let replacement_ready_us = micros(epoch);
+    let after = if let Some(write_record) = &write_record {
+        Some(continuity::acknowledged(epoch, write_record).await?)
+    } else {
+        None
+    };
     Router::connect(PORT).await?.verify(&record).await?;
     if process(parent)? != supervisor
         || process(survivor)? != second
@@ -169,7 +234,26 @@ pub(super) async fn respawn(parent: u32, log: &Path) -> Result<()> {
         "verified_before": 1,
         "verified_after": 1,
         "passed": true,
-    }))
+    }))?;
+    if let (
+        Some((before, prefix_us, client_port, (gap_start_us, gap_end_us, transport, retry, write))),
+        Some(after),
+        Some(write_record),
+    ) = (during, after, write_record)
+    {
+        emit(json!({
+            "event": "pool_continuity", "boot": boot.trim_end(), "port": PORT,
+            "retired": victim, "survivor": survivor, "replacement": replacement,
+            "read_id": RECORD, "write_id": continuity::WRITE_ID, "client_port": client_port,
+            "write_sha256": write_record.digest.hash,
+            "writes_acknowledged": 3, "writes_verified": 3, "retry_verified_bytes": record.data.len(),
+            "prefix_wire_bytes": continuity::WINDOW, "prefix_us": prefix_us, "kill_us": kill_us,
+            "gap_start_us": gap_start_us, "gap_end_us": gap_end_us, "replacement_ready_us": replacement_ready_us,
+            "transport": transport, "read_failures": 1, "write_refusals": 0,
+            "read_retry_us": retry, "writes_us": [before, write, after], "passed": true,
+        }))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

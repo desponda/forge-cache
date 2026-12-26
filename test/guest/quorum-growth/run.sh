@@ -22,7 +22,7 @@ fail() {
 
 # In guest mode a separate launcher supervises owner and voter lifetimes.
 # Its control VM can only reach the fixed lab links.
-repair=0 pooled=0 negative=0 loss_order=
+repair=0 pooled=0 negative=0 loss_order= pool_fault=respawn
 magic=666f7267652d636174616c6f672d636f6e6669672d763100
 case "$#:${1:-}" in
     0:|1:verify-negative)
@@ -30,11 +30,12 @@ case "$#:${1:-}" in
         if [ "$#" = 1 ]; then negative=1; fi
         ;;
     1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
-    1:repair|1:guest-repair|1:guest-pool-repair|1:batch-first|1:stream-first|1:guest-batch-first|1:guest-stream-first)
+    1:repair|1:guest-repair|1:guest-pool-repair|1:guest-pool-continuity|1:batch-first|1:stream-first|1:guest-batch-first|1:guest-stream-first)
         case "$1" in
-            guest-repair|guest-pool-repair)
+            guest-repair|guest-pool-repair|guest-pool-continuity)
                 remote=1 prefix=guest- first_voter=198.51.100.2
-                if [ "$1" = guest-pool-repair ]; then pooled=1; fi
+                if [ "$1" != guest-repair ]; then pooled=1; fi
+                if [ "$1" = guest-pool-continuity ]; then pool_fault=continuity; fi
                 ;;
             guest-*-first) remote=1 prefix=guest- first_voter=198.51.100.2 loss_order=$1 ;;
             repair) remote=0 prefix= first_voter=127.0.0.1 ;;
@@ -43,7 +44,7 @@ case "$#:${1:-}" in
         repair=1 abort_count=0000000000000000
         magic=666f7267652d636174616c6f672d636f6e6669672d326100
         ;;
-    *) fail 'usage: sh run.sh [guest|repair|guest-repair|guest-pool-repair|verify-negative|batch-first|stream-first|guest-batch-first|guest-stream-first]' ;;
+    *) fail 'usage: sh run.sh [guest|repair|guest-repair|guest-pool-repair|guest-pool-continuity|verify-negative|batch-first|stream-first|guest-batch-first|guest-stream-first]' ;;
 esac
 [ -r /proc/uptime ] || fail 'expected Linux procfs'
 awk '$2 == "/data" {

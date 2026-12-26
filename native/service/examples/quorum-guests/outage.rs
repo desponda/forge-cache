@@ -61,7 +61,12 @@ fn disk(events: &mut Vec<&str>, id: usize, first: &str) -> Result<()> {
     Ok(())
 }
 
-fn controller(fresh: &[&str], cold: &[&str], pooled: bool) -> Result<(String, String, Value)> {
+fn controller(
+    fresh: &[&str],
+    cold: &[&str],
+    pooled: bool,
+    continuous: bool,
+) -> Result<(String, String, Value)> {
     // Both fresh summaries are emitted after the final router shutdown.
     // Validate the cold summaries independently before comparing them.
     let (second, config, revision) = outage_cold::check(cold, pooled)?;
@@ -81,7 +86,8 @@ fn controller(fresh: &[&str], cold: &[&str], pooled: bool) -> Result<(String, St
     compare_copies(copies, cold.get(3).ok_or("missing cold copies")?)?;
     let mut timeline = initial.to_vec();
     timeline.push(complete);
-    let (first, fingerprint, overlap, respawn) = outage_control::check(&timeline, pooled)?;
+    let (first, fingerprint, overlap, respawn) =
+        outage_control::check(&timeline, pooled, continuous)?;
     require(fingerprint == config, "bootstrap changed during reboot")?;
     let mut audit = json!({
             "config_sha256": config, "catalog_revision": revision, "first_write_overlap_us": overlap,
@@ -119,16 +125,20 @@ pub(super) fn check(root: &Path) -> Result<Value> {
         root,
         "forge-quorum-outage-guests-v1",
         Provenance::Legacy,
-        |a, b| controller(a, b, false),
+        |a, b| controller(a, b, false, false),
     )
 }
 
-pub(super) fn pooled(root: &Path) -> Result<Value> {
+pub(super) fn pooled(root: &Path, continuous: bool) -> Result<Value> {
     check_boots(
         root,
-        "forge-quorum-pool-guests-v1",
+        if continuous {
+            "forge-quorum-pool-continuity-guests-v1"
+        } else {
+            "forge-quorum-pool-guests-v1"
+        },
         Provenance::Pooled,
-        |a, b| controller(a, b, true),
+        |a, b| controller(a, b, true, continuous),
     )
 }
 
