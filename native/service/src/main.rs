@@ -605,13 +605,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let accepts_spool = match args.as_slice() {
             [_, cmd, _, _, _, ..] if cmd == "cluster" => true,
             [_, cmd, _, _] if matches!(cmd.as_str(), "quorum-router" | "quorum-pool") => true,
-            [_, cmd, _, _, _, _, _] if cmd == "quorum-pool-worker" => true,
+            [_, cmd, _, _, _, _] if cmd == "quorum-grow" => true,
+            [_, cmd, _, _, _, _, _]
+                if matches!(cmd.as_str(), "quorum-pool-worker" | "quorum-resume") =>
+            {
+                true
+            }
             [_, cmd, _, _, _, _, _] if cmd == "local-cluster" => true,
             [_, cmd, _, role, _, _, _] if cmd == "local-cluster-child" && role == "router" => true,
             _ => false,
         };
         if !accepts_spool {
-            return Err("FORGE_CLUSTER_SPOOL_DIR requires cluster or local-cluster or a serving large quorum router".into());
+            return Err("FORGE_CLUSTER_SPOOL_DIR requires cluster, local-cluster, a large quorum router or a large quorum copy worker".into());
         }
     }
     let directory_outputs = match std::env::var_os("FORGE_DIRECTORY_OUTPUTS").as_deref() {

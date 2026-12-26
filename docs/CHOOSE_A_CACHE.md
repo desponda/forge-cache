@@ -11,8 +11,33 @@ share a physical failure domain.
 | See a real cache hit | Run [`./try-forge`](FIRST_BUILD.md#try-kiln). | A disposable six-action Bazel project. The trial cleans up after itself. |
 | Speed up repeated local builds | Run [`./try-forge --new-cache DIR`](FIRST_BUILD.md#use-a-persistent-cache) from the checkout. | A foreground router, three owner processes, two write acknowledgements and repair. Choose an absent directory and preserve it between sessions. |
 | Cache output files larger than 16 MiB | Run [`./try-forge --new-large-cache DIR SPOOL`](FIRST_BUILD.md#cache-a-project-with-large-file-outputs). | Files through 128 MiB, a separate scratch directory and three verified copies of every output to publish an action. |
-| Try the shared catalog and grow it | Follow the [team setup](TEAM_CACHE.md#start-from-source) and run `./team-cache start`. | Three metadata voters, two workers, systemd user units and standard storage triples. Rehearse a live append before onboarding a workload. |
+| Try the shared catalog and grow it | Follow the [team setup](TEAM_CACHE.md#start-from-source) and run `./team-cache start`. | A single endpoint with two workers. The systemd user kit manages three etcd processes for the catalog and three storage processes for the files. Rehearse a live append before onboarding a workload. |
 | Use a single storage process | Start a [single store](README.md#rust-service). | The cache becomes unavailable when that store goes offline. |
+
+## Do I need etcd?
+
+A single server and both persistent local launchers work without etcd.
+Choose the [team setup](TEAM_CACHE.md) when multiple routers need to
+publish results and agree on which builds can reuse them.
+
+Suppose a router finishes an upload while a copy worker activates a new
+storage group. The router uses the file digest and the current placement
+rules to find its group. If the rules changed, it must verify the new
+copies before publishing the upload. The shared catalog records those
+rules, upload receipts, build results and pending repairs. The file bytes
+stay on the storage nodes.
+
+| One process stops | What happens in the team setup |
+| --- | --- |
+| A router worker | The other worker accepts new connections at the same address. Clients on the failed connection must reconnect. |
+| An etcd process | Two of the three can still agree on the catalog. A leader election can briefly interrupt requests. |
+| A storage process | A verified copy can still serve the file. Outside an expansion, eligible uploads can finish on two copies and record the third for repair. |
+
+Two of three etcd processes form a **quorum**. With fewer than two,
+requests that need the catalog can fail even if all the files are on disk.
+Bazel can see an error instead of a cache miss. The
+[storage policy](#what-happens-when-an-owner-stops) independently controls
+how many copies an upload needs. All processes in this kit share one host.
 
 ## How will I know it worked?
 
@@ -33,15 +58,19 @@ that copy. Larger files rely on storage even when hot.
 
 ## What happens when an owner stops?
 
-With a two-ack policy, eligible writes can use both survivors and leave a
-durable repair obligation. [Review the large-file rules](LARGE_REPAIR.md)
+In steady operation, the two-copy policy lets eligible writes use both
+survivors and record the missing copy for repair. While a team expansion
+is pending, writes need all three current copies. Files that move also
+need all three destination copies. A stopped process can block those writes
+until recovery or cancellation of the expansion. [Review the large-file rules](LARGE_REPAIR.md)
 before depending on new action hits during an outage. Losing a second
 managed owner or the router can stop a local cluster. All profiles need
 a surviving copy from a hit through the later file download.
 
-In the large profile, [verification at the owner](LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
-can avoid moving file bytes during a hit check. A download still needs
-those bytes. A failed read can try another owner before the response
+In the local large-file setup, [verification at the owner](LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
+can avoid moving file bytes during a hit check. The shared large-file
+setup streams the dependencies to verify them. A download still needs
+the file bytes. A failed read can try another owner before the response
 starts. If the client loses an open response, it must retry. Publishing
 a large action requires three verified copies even when a two-ack policy
 allows degraded [blob uploads](LARGE_REPAIR.md).

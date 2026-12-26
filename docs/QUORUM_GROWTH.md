@@ -13,6 +13,10 @@ placement, its revision, and any prepared destination. Routers and coordinators 
 the original file after growth and restart. Preserve it together with the
 catalog. A router restart does not clear a prepared append or its worker claim.
 
+Use the standard-owner procedures below for standard catalogs. For a
+shared large catalog, use [large quorum append](#large-quorum-append) with
+append-capable binaries.
+
 ## Two-copy admission before an append
 
 The examples below use the default three-copy catalog. To exercise growth
@@ -440,3 +444,146 @@ the controller's network receipts. See the
 [recorded builds and prior launcher failure](../test/guest/quorum-growth/vm/OUTAGE.md#recorded-v2-trials).
 An independent-host outage, power interruption and sustained foreground
 availability remain open.
+
+## Large quorum append
+
+Use this procedure in a disposable Linux loopback lab with a catalog
+created by `quorum-init-large` and the [direct large setup](LARGE_TEAM.md).
+Use append-capable binaries for both routers or pool workers and the
+coordinator. Fixed-roster binaries cannot participate. The installed team
+kit and the local `grow-live` command have separate operating procedures.
+
+The operation adds one fresh dedicated large owner triple per run to the
+existing roster and retains the original voters, bootstrap, pins, catalog
+and all old owner volumes. The existing profile begins with one or two
+triples and is bounded by the placement limit of eight groups; append does
+not replace or remove owners. Preserve the immutable bootstrap when
+restarting routers or rerunning operator commands.
+
+### Prepare and copy
+
+Use three fresh owner directories and ports distinct from every voter,
+current owner and router port. Start the new owners with the same dedicated
+large profile flags as the current owners. Example for one target owner (run
+the same command separately for each target):
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_LARGE_BLOBS=1 \
+  FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  "$FORGE" "$LAB/owner-4" 19104
+```
+
+Before prepare, require `quorum-status` to report `state: active`,
+`acks: 2` and `repairs: 0`; also confirm the original owners and target
+triple answer their pinned profile checks. Nonzero repair debt blocks a new
+prepare. `quorum-capacity` and owner filesystem checks are advisory: they do
+not reserve target payload space, so actual owner quota or disk refusal must
+still fail closed.
+
+```sh
+GEN=1
+WEIGHT=1
+TRIPLE=19104,19105,19106
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  "$FORGE" quorum-prepare "$CONFIG" "$GEN" "$WEIGHT" "$TRIPLE"
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  "$FORGE" quorum-status "$CONFIG"
+```
+
+`GEN=1` is for the first append from a fresh bootstrap; later runs use the
+current generation reported by status.
+
+`quorum-prepare` does not need the coordinator scratch setting. Continue only
+after status confirms `state: copying`, the expected destination and weight,
+and the exact prepared `revision`. Readers remain on the current placement.
+Pending writes require all three copies: stationary objects on the current
+triple, and moving objects on the destination triple before the current
+triple. Those rules apply while that prepare remains authoritative.
+
+Give the worker a private, existing, empty canonical absolute directory
+separate from serving scratch, owner stores and voter state. It holds one
+exclusive lease and can reserve one anonymous file up to 128 MiB. The
+filesystem must support `O_TMPFILE` and read-only reopen through
+`/proc/self/fd`. Set `FORGE_CLUSTER_SPOOL_DIR` on the coordinator's
+`quorum-grow` and `quorum-resume` invocations. Leave it unset for
+`quorum-prepare`, `quorum-abort` and status checks. Keep
+`FORGE_LOCAL_VERIFY` unset and preserve the routers' own spool paths.
+
+```sh
+GROW_SPOOL="$LAB/grow-scratch"
+mkdir -m 700 "$GROW_SPOOL"
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="$GROW_SPOOL" \
+  "$FORGE" quorum-grow "$CONFIG" "$GEN" "$WEIGHT" "$TRIPLE"
+```
+
+`quorum-grow` can also prepare and copy in one invocation. After an
+interruption, stop and reap the prior coordinator and read status. If
+the same prepare is still present, restore any unavailable owner on its
+original pinned volume and port in strict mode. Confirm the prepared
+CONFIG revision, generation, weight and ordered ports.
+
+If `worker_revision` is `null`, rerun `quorum-grow` with the same arguments
+to obtain the first claim. If it is positive, use `quorum-resume` with that
+exact claim revision and the same pre-append generation, weight and
+triple. The claim revision is separate from the prepared CONFIG revision.
+If status is already active, reconcile the observed generation, groups
+and abort count before attempting another mutation.
+
+```sh
+WORKER_REVISION=REPLACE_WITH_STATUS_VALUE
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="$GROW_SPOOL" \
+  "$FORGE" quorum-resume "$CONFIG" "$GEN" "$WEIGHT" "$TRIPLE" "$WORKER_REVISION"
+```
+
+### Destination loss and rollback
+
+If a copy worker encounters an unavailable destination, a failed
+verification or a capacity refusal, it cannot activate the new generation
+with that failed proof. Read status after an ambiguous command outcome.
+Restore the original pinned destination and resume, or abort the exact
+prepare. Abort compares the observed CONFIG `revision`, needs neither
+coordinator scratch nor destination contact, and leaves partial target
+bytes in place:
+
+```sh
+REVISION=REPLACE_WITH_PREPARED_STATUS_REVISION
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  "$FORGE" quorum-abort "$CONFIG" "$GEN" "$WEIGHT" "$TRIPLE" "$REVISION"
+```
+
+A moving sealed ByteStream upload over 16 MiB whose destination wave
+fails returns an error before writing to the current triple. That path
+leaves the prepare in place. Batch writes and buffered ByteStream writes
+can take a different path on a recognized destination disconnect. After
+they confirm rollback of the exact prepare, they may continue on the
+original placement under the active two-acknowledgement policy. A degraded
+acknowledgement then requires a durable repair ticket. A destination loss
+alone does not tell you whether CONFIG changed. Read status and retain
+the original owner volumes and any partial destination data.
+
+### Cutover and client behavior
+
+The worker verifies moved receipts from its cut. Later publications rely
+on proofs fenced to the prepared placement. Stationary writes need only
+the current triple. An in-flight request can fail at cutover even after
+owner bytes were stored. For an uncertain ByteStream result, query write
+status on the current router. That read cannot publish a missing receipt.
+If status reports the upload missing, retry the exact immutable object
+through the current route.
+
+After a successful run, use `quorum-status` and `quorum-health` to confirm
+`active`, one generation advance, the expected ordered groups, a null
+`destination` and the expected owner pins. Check `repairs` separately.
+Once active, a later degraded write can create debt before the next status
+sample. Require drained debt and healthy owners before another append.
+Verify exact blob bytes and action results through both routers and after
+strict reopen. Action publication still requires three verified copies.
+Keep all previous owner data. Append performs no reclamation.
+
+The local Linux fixtures cover real-voter growth, prepared writes and cold
+readback, a failed copy worker followed by explicit abort and retry, and
+refusals that preserve the catalog. The worker-loss fixture does not cover
+every foreground disconnect branch. These checks do not establish
+independent-host recovery or availability under sustained load.

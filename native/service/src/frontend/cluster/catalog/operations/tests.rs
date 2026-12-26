@@ -733,6 +733,10 @@ impl Fixture {
     }
 
     async fn start_profile(baseline: [u64; 3], two_copy: bool, large: bool) -> Self {
+        Self::start_on(baseline, two_copy, large, [1, 2, 3]).await
+    }
+
+    async fn start_on(baseline: [u64; 3], two_copy: bool, large: bool, source: [u16; 3]) -> Self {
         let mut listeners = Vec::new();
         for _ in 0..3 {
             listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
@@ -742,7 +746,7 @@ impl Fixture {
             cluster_id: CLUSTER,
             member_ids: VOTERS,
             endpoints,
-            groups: vec![[1, 2, 3]],
+            groups: vec![source],
             two_copy,
             members: Members {
                 large,

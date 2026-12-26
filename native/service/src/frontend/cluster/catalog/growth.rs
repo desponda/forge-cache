@@ -1,16 +1,17 @@
 //! Online growth and member recovery in the replicated catalog. The selected
 //! route is durable before the scan. A physical copy without a receipt is
 //! never a reason to publish an object.
+#[cfg(test)]
+use super::wire::Entry;
 use super::{
-    super::{Cluster, Ports, live, members::Members, prefill::Pacer, repair},
+    super::{Cluster, Ports, members::Members, prefill::Pacer},
     CONFIG, Catalog, Config, Role, base_router, bootstrap, layout,
     operations::Snapshot,
     record::{self, Key},
     routes::Routes,
     routing::Epoch,
-    wire::{Compare, Entry, Op, Txn},
+    wire::{Compare, Op, Txn},
 };
-use forge_service::store::OBJECT_LIMIT;
 use std::{error::Error, path::Path, sync::Arc};
 use tokio::time::{Instant, sleep_until};
 use tonic::{Code, Status};
@@ -53,39 +54,12 @@ impl Coverage {
             original: 0,
         }
     }
+    #[cfg(test)]
     pub(super) fn observe(
         &mut self,
         row: &Entry,
     ) -> std::result::Result<Option<(Key, u64)>, Status> {
-        if row.created <= self.origin
-            || row.created != row.revision
-            || row.version != 1
-            || row.lease != 0
-            || self.scanned >= record::MAX_BLOBS
-            || self.last.as_ref().is_some_and(|prior| *prior >= row.key)
-            || record::open(&row.key, &row.value)? != self.fingerprint
-        {
-            return Err(damaged());
-        }
-        let key = row
-            .key
-            .strip_prefix(record::OBJECT_PREFIX)
-            .ok_or_else(damaged)?;
-        let (hash, suffix) = key.split_first_chunk::<32>().ok_or_else(damaged)?;
-        let size = u64::from_be_bytes(suffix.try_into().map_err(|_| damaged())?);
-        if size == 0 || size > OBJECT_LIMIT as u64 {
-            return Err(damaged());
-        }
-        self.scanned += 1;
-        self.last = Some(row.key.clone());
-        if row.created > self.barrier {
-            return Ok(None);
-        }
-        self.original += 1;
-        if self.original > self.expected {
-            return Err(damaged());
-        }
-        Ok(Some((*hash, size)))
+        self.observe_profile(row, false)
     }
     pub(super) fn finish(&self) -> std::result::Result<(), Status> {
         if self.original != self.expected {
@@ -135,7 +109,8 @@ impl Catalog {
     }
 
     /// Compare both the exact route bytes and the observed revision.
-    /// A lost response allows observation of the requested state only.
+    /// A lost response allows observation of the requested state and,
+    /// for worker cutover, the exact claim that authorized it.
     /// Never replay the mutation or interpret a different append as success.
     pub(super) async fn advance(
         &self,
@@ -178,14 +153,24 @@ impl Catalog {
         if let Some(worker) = worker {
             change.conditions.push(worker.guard());
         }
-        let reply = self.client.transact(change).await;
-        if let Err(e) = &reply
-            && !matches!(e.code(), Code::Unavailable | Code::DeadlineExceeded)
-        {
-            return Err(e.clone().into());
-        }
+        let applied = match self.client.transact(change).await {
+            Ok(reply) => reply.is_some(),
+            Err(error) if matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded) => {
+                false
+            }
+            Err(error) => return Err(error.into()),
+        };
         let current = self.snapshot(&[]).await?.epoch;
-        Ok((current.revision > before.revision && current.bytes == bytes).then_some(current))
+        if current.revision <= before.revision || current.bytes != bytes {
+            return Ok(None);
+        }
+        if let Some(worker) = worker
+            && !applied
+            && !self.confirm_cutover_worker(&current, worker).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(current))
     }
 }
 
@@ -235,7 +220,7 @@ impl Append {
             ports.push(self.ports);
             #[cfg(feature = "guest-lab")]
             crate::guest::validate(&ports)?;
-            let discovered = Members::discover(&ports).await?;
+            let discovered = discover(&ports, catalog.large()).await?;
             let Some(ids) = discovered.ids.strip_prefix(routes.current.ids.as_slice()) else {
                 return Err("current storage member identity changed".into());
             };
@@ -245,8 +230,22 @@ impl Append {
     }
 }
 
+async fn discover(ports: &[Ports], large: bool) -> Result<Members> {
+    let found = Members::discover_profile(ports, large).await?;
+    if large {
+        // Discovering the capability is insufficient. Check that every
+        // owner accepts its pinned inventory request before changing CONFIG.
+        super::large::probe_inventory(ports, &found.ids).await?;
+    }
+    Ok(found)
+}
+
 async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
-    if Members::discover(&members.ports(&base.groups)?).await?.ids != members.ids {
+    if discover(&members.ports(&base.groups)?, base.members.large)
+        .await?
+        .ids
+        != members.ids
+    {
         return Err("storage member identity changed during growth".into());
     }
     Ok(())
@@ -255,10 +254,8 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
 pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
     let policy = super::policy(role)?;
     let base = bootstrap(Path::new(file), &policy)?;
-    if base.members.large && role != Role::Inspect {
-        return Err(
-            "large catalogs currently require a fixed owner roster and immutable receipts".into(),
-        );
+    if base.members.large && !matches!(role, Role::Inspect | Role::Append | Role::AppendWorker) {
+        return Err("large catalogs support append and inspection only".into());
     }
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(base.endpoints, &base.groups)?;
@@ -365,10 +362,17 @@ pub(crate) async fn grow(
         ports: layout(&[triple.to_string()], 0)?[0],
     };
     let role = match operation {
-        Operation::Grow | Operation::Resume(_) => Role::CopyWorker,
-        Operation::Prepare | Operation::Abort(_) => Role::Operator,
+        Operation::Grow | Operation::Resume(_) => Role::AppendWorker,
+        Operation::Prepare | Operation::Abort(_) => Role::Append,
     };
     let catalog = open(file, role).await?;
+    // Take and probe the exclusive lease before preparing an append or
+    // claiming a worker. A failed scratch check leaves CONFIG untouched.
+    let spool = if role == Role::AppendWorker {
+        super::large::copy_spool(&catalog.base)?
+    } else {
+        None
+    };
     // Cancellation does not require any destination to remain reachable.
     // Match the precise attempt even if a later one reuses the same ports.
     if let Operation::Abort(revision) = operation {
@@ -435,7 +439,8 @@ pub(crate) async fn grow(
         .filter(|m| request.matches(m))
         .ok_or("prepared placement changed")?;
     let worker = catalog.claim(epoch, takeover).await?;
-    let router = base_router(catalog.clone())?;
+    let mut router = base_router(catalog.clone())?;
+    router.spool = spool;
     let (current, revision) = router.routed()?;
     let target = current
         .destination()
@@ -480,6 +485,7 @@ async fn scan(
     goal: CopyGoal<'_>,
 ) -> Result<(Coverage, u64, u64)> {
     let epoch = &barrier.epoch;
+    worker::validate_scan_profile(catalog, epoch, current, &goal)?;
     let mut coverage = Coverage::new(
         epoch.origin,
         barrier.revision,
@@ -495,7 +501,7 @@ async fn scan(
             .receipt_page(epoch.revision, worker.guard(), coverage.last.as_deref())
             .await?;
         for row in page {
-            let Some((key, size)) = coverage.observe(&row)? else {
+            let Some((key, size)) = coverage.observe_catalog(&row, catalog)? else {
                 continue;
             };
             let group = current.shard(&key);
@@ -505,24 +511,9 @@ async fn scan(
                 _ => {}
             }
             sleep_until(pace.schedule(Instant::now(), size)).await;
-            window.admit(catalog, epoch, worker, size).await?;
-            match goal {
-                CopyGoal::Append(target) => live::stage_output(current, target, key, size).await?,
-                CopyGoal::Rebuild(slot) => {
-                    // Start with a survivor. Check every replica before
-                    // writing, then verify each restored copy.
-                    repair::copy_verified(
-                        &current.shards[group],
-                        key,
-                        size,
-                        current.stream_permit().await?,
-                        current.local_verify,
-                        (slot + 1) % 3,
-                    )
-                    .await
-                    .map_err(|failure| failure.status)?;
-                }
-            }
+            window
+                .copy_receipt(catalog, epoch, worker, current, &goal, (key, size))
+                .await?;
             objects += 1;
             bytes += size;
         }

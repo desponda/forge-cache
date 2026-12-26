@@ -80,7 +80,7 @@ impl VerifiedUpload {
 type SealedReplies = [Option<Result<replay_upload::PeerAck, Status>>; 3];
 type UploadReceipt = ([u8; 32], u64);
 
-fn sealed_omission(replies: SealedReplies) -> Result<bool, Status> {
+fn sealed_omission(replies: SealedReplies, tolerate_one: bool) -> Result<bool, Status> {
     let mut omitted = 0;
     let mut first = None;
     for reply in replies {
@@ -92,7 +92,7 @@ fn sealed_omission(replies: SealedReplies) -> Result<bool, Status> {
             }
         }
     }
-    if omitted > 1 {
+    if omitted > usize::from(tolerate_one) {
         return Err(first.expect("omitted peers supplied a disconnect"));
     }
     Ok(omitted == 1)
@@ -104,17 +104,38 @@ async fn finish_sealed_wave(
     until: Instant,
     record: impl AsyncFnOnce(UploadReceipt) -> Result<(), Status>,
 ) -> Result<bool, Status> {
-    finish_large_upload(sealed_omission(replies)?, ticket, until, record).await
+    finish_large_upload(sealed_omission(replies, true)?, ticket, until, record).await
 }
 
-async fn publish_shared_sealed_wave(
-    replies: SealedReplies,
+#[derive(Clone, Copy)]
+enum SharedSealedRoute {
+    Active,
+    PendingStationary,
+    PendingMoving,
+}
+
+#[derive(Clone, Copy)]
+enum SealedWave {
+    Destination,
+    Current,
+}
+
+async fn publish_shared_sealed_waves<F: Future<Output = Result<SealedReplies, Status>>>(
     receipt: UploadReceipt,
+    route: SharedSealedRoute,
+    send: impl Fn(SealedWave) -> F,
     publish: impl AsyncFnOnce(UploadReceipt, bool) -> Result<(), Status>,
 ) -> Result<(), Status> {
-    let omitted = sealed_omission(replies)?;
-    // Both successful owner outcomes need a catalog publication barrier.
-    // On omission this is the same transaction that installs the ticket.
+    if matches!(route, SharedSealedRoute::PendingMoving) {
+        // Refuse before the current wave on any failed destination proof.
+        // The operator may abort the exact pending CONFIG independently.
+        sealed_omission(send(SealedWave::Destination).await?, false)?;
+    }
+    let replies = send(SealedWave::Current).await?;
+    let omitted = sealed_omission(replies, matches!(route, SharedSealedRoute::Active))?;
+    // Release the shared spool and transfer before catalog publication. A
+    // late route change may need to acquire scratch to verify a new copy.
+    drop(send);
     publish(receipt, omitted).await
 }
 
@@ -459,7 +480,7 @@ impl Cluster {
         Ok(replies.iter().any(Option::is_none))
     }
 
-    async fn sealed_degraded_wave(
+    async fn sealed_attempts(
         &self,
         group: usize,
         name: String,
@@ -489,18 +510,38 @@ impl Cluster {
 
     fn check_shared_sealed_view(&self, revision: i64) -> Result<(), Status> {
         self.check_stream_replacement_profile()?;
+        // The prepared view is strict. Only the committed view can charge
+        // a degraded write to the repair ledger.
+        let pending = self.staging.is_some();
         if revision <= 0
-            || !self.tolerate_one
             || self.spool.is_none()
             || self.debt.is_some()
-            || self.staging.is_some()
+            || self.tolerate_one == pending
             || self.receipt_serial() != 0
         {
             return Err(Status::failed_precondition(
-                "sealed quorum uploads require a fixed large two-ack roster",
+                "sealed quorum uploads require an active or prepared large roster",
             ));
         }
         Ok(())
+    }
+
+    fn shared_sealed_pins(&self) -> Result<Vec<hyper::header::HeaderValue>, Status> {
+        self.shards
+            .iter()
+            .flatten()
+            .map(|peer| {
+                peer.replica
+                    .as_ref()
+                    .filter(|pin| pin.as_bytes().starts_with(b"large-v1."))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Status::failed_precondition(
+                            "sealed quorum uploads require pinned large owners",
+                        )
+                    })
+            })
+            .collect()
     }
 
     async fn write_shared_sealed(
@@ -523,46 +564,82 @@ impl Cluster {
             let (view, revision) = self.routed()?;
             let route = view.as_ref();
             route.check_shared_sealed_view(revision)?;
-            let pins = route
-                .shards
-                .iter()
-                .flatten()
-                .map(|peer| {
-                    peer.replica
-                        .as_ref()
-                        .filter(|pin| pin.as_bytes().starts_with(b"large-v1."))
-                        .cloned()
-                        .ok_or_else(|| {
-                            Status::failed_precondition(
-                                "sealed quorum uploads require pinned large owners",
-                            )
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let pins = route.shared_sealed_pins()?;
             let group = route.shard(&receipt.0);
-            let replies = route
-                .sealed_degraded_wave(group, name.to_owned(), spool, transfer, until)
-                .await?;
-            publish_shared_sealed_wave(replies, receipt, async |item, omitted| {
-                if Instant::now() >= until {
-                    return Err(expired());
-                }
-                if omitted {
-                    catalog
-                        .enqueue_repairs_from_at(&pins, route.receipt_serial(), revision, &[item])
-                        .await?;
-                    if let Some(metrics) = route.mirror_metrics(group) {
-                        metrics.degraded_write_items.add(1);
-                    }
-                } else if !catalog.publish_at(&[item], Some(revision)).await? {
-                    // A definite compare loss requires a new client upload.
-                    // Never replay owner I/O or rebind proofs to a new epoch.
-                    return Err(Status::aborted(
-                        "placement changed during sealed publication",
+            let target = route
+                .destination()
+                .filter(|target| target.shard(&receipt.0) != group);
+            let admission = if let Some(target) = target {
+                target.check_stream_replacement_profile()?;
+                if target.tolerate_one || target.spool.is_none() {
+                    return Err(Status::failed_precondition(
+                        "sealed quorum upload destination requires a strict large roster",
                     ));
                 }
-                Ok(())
-            })
+                target.shared_sealed_pins()?;
+                SharedSealedRoute::PendingMoving
+            } else if route.staging.is_some() {
+                SharedSealedRoute::PendingStationary
+            } else {
+                SharedSealedRoute::Active
+            };
+            publish_shared_sealed_waves(
+                receipt,
+                admission,
+                move |wave| {
+                    let spool = spool.clone();
+                    let transfer = transfer.clone();
+                    async move {
+                        let (writer, end) = match wave {
+                            SealedWave::Current => (route, until),
+                            SealedWave::Destination => (
+                                target.ok_or_else(|| {
+                                    Status::internal("missing sealed destination")
+                                })?,
+                                route.destination_deadline(until),
+                            ),
+                        };
+                        writer
+                            .sealed_attempts(
+                                writer.shard(&receipt.0),
+                                name.to_owned(),
+                                spool,
+                                transfer,
+                                end,
+                            )
+                            .await
+                    }
+                },
+                async |item, omitted| {
+                    if Instant::now() >= until {
+                        return Err(expired());
+                    }
+                    if omitted {
+                        catalog
+                            .enqueue_repairs_from_at(
+                                &pins,
+                                route.receipt_serial(),
+                                revision,
+                                &[item],
+                            )
+                            .await?;
+                        if let Some(metrics) = route.mirror_metrics(group) {
+                            metrics.degraded_write_items.add(1);
+                        }
+                        return Ok(());
+                    }
+                    // A definite CONFIG compare loss can re-stage verified
+                    // bytes through the normal routed publication path. A
+                    // lost mutation reply remains an error.
+                    self.publish_routed(
+                        catalog,
+                        route,
+                        revision,
+                        super::catalog::Publication::Stream(&[item]),
+                    )
+                    .await
+                },
+            )
             .await
         })
         .await
@@ -595,7 +672,7 @@ impl Cluster {
                 if self.tolerate_one {
                     let size = spool.len();
                     let replies = self
-                        .sealed_degraded_wave(group, name, spool, transfer, until)
+                        .sealed_attempts(group, name, spool, transfer, until)
                         .await?;
                     let degraded = finish_sealed_wave(replies, (key, size), until, async |item| {
                         self.record(vec![item]).await

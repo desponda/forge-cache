@@ -66,6 +66,33 @@ impl Cluster {
         })?
     }
 
+    async fn publish_catalog_action(
+        &self,
+        catalog: &super::catalog::Catalog,
+        key: [u8; 32],
+        size: u64,
+        result: &ActionResult,
+    ) -> Result<(), Status> {
+        // A confirmed placement mismatch invalidates the owner proofs.
+        // Re-check the outputs. A lost transaction reply is never retried.
+        for _ in 0..3 {
+            let (revision, outputs, _) = self
+                .verify_outputs(result, true)
+                .await
+                .map_err(publication_error)?;
+            let encoded = outputs.encode(result)?;
+            if catalog
+                .put_action_at(key, size, &encoded, Some(revision))
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(Status::aborted(
+            "placement changed repeatedly during action publication",
+        ))
+    }
+
     async fn check_outputs(
         &self,
         result: &ActionResult,
@@ -252,24 +279,9 @@ impl ActionCache for Cluster {
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
         validate_publication(&result)?;
         if let Some(catalog) = self.catalog() {
-            // A confirmed placement mismatch invalidates the owner proofs.
-            // Re-check the outputs. A lost transaction reply is never retried.
-            for _ in 0..3 {
-                let (revision, outputs, _) = self
-                    .verify_outputs(&result, true)
-                    .await
-                    .map_err(publication_error)?;
-                let encoded = outputs.encode(&result)?;
-                if catalog
-                    .put_action_at(key, size, &encoded, Some(revision))
-                    .await?
-                {
-                    return Ok(Response::new(result));
-                }
-            }
-            return Err(Status::aborted(
-                "placement changed repeatedly during action publication",
-            ));
+            self.publish_catalog_action(catalog, key, size, &result)
+                .await?;
+            return Ok(Response::new(result));
         }
         let (_, outputs, replacement) = self
             .verify_outputs(&result, true)
@@ -301,4 +313,4 @@ impl ActionCache for Cluster {
 #[cfg(test)]
 mod large_lookup_tests;
 #[cfg(test)]
-mod large_two_ack_tests;
+pub(super) mod large_two_ack_tests;

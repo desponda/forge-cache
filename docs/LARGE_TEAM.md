@@ -1,4 +1,4 @@
-# Fixed-roster large team cache
+# Share large files across team builds
 
 This opt-in profile is for a fresh, trusted Linux loopback lab: three
 metadata voters, one or two dedicated owner triples, two acknowledgements,
@@ -144,11 +144,23 @@ open its bootstrap with a standard-profile or older binary.
 - Interrupted RPCs may need a client reconnect or retry. A large read can
   try another pinned owner within its deadline, but completion of an
   in-flight RPC is not guaranteed.
-- This first profile is fixed-roster: online append, replacement, rebuild,
-  reclaim, turnover and sweep are unsupported. Do not mix standard and
-  large owners or use retention, owner tracking, prefill or edges.
+- Use the procedure below to add three storage nodes at a time.
+  Replacement, rebuild, reclaim, turnover and sweep remain unsupported.
+  Keep owner profiles uniform and leave retention,
+  owner tracking, prefill and edge roles disabled.
 - Keep `FORGE_LOCAL_VERIFY` unset. Scratch does not replace owner pins,
   receipt checks, three-copy action publication, or streaming verification
   and repair.
 - One machine is one failure domain. This is a lab profile, not production
   qualification.
+
+## Online append
+
+Use the [large quorum append procedure](QUORUM_GROWTH.md#large-quorum-append)
+with matching append-capable readers and coordinators. Keep the original
+bootstrap and voter state and give the coordinator a scratch directory
+separate from the serving routers. The append procedure changes placement
+while preserving the old volumes. Check status after an interruption
+before choosing to resume or abort. If you lose a volume, the
+[standard owner replacement guide](QUORUM_REPLACE.md) does not apply.
+Restore the original pinned volume or start a new cache.

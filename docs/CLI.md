@@ -2,7 +2,7 @@
 
 These commands target the Rust service binary built from `native/service/`. Use trusted local paths and stop the relevant owners and router before offline store maintenance or weighted growth. Live operations contact enrolled owners over loopback. See [repair status](REPAIR_STATUS.md) and [live estimates](ESTIMATE.md).
 
-## Fixed large quorum catalogs
+## Shared catalogs for large files
 
 The large quorum profile is a separate immutable bootstrap format for one or
 two triples of dedicated large owners. Start all three etcd voters and every
@@ -27,8 +27,10 @@ includes
 Invalid acknowledgement values fail policy validation. Initialization
 creates no listener and prints no stdout. Keep this bootstrap with its
 catalog. The standard `quorum-init` format and owner roster cannot be mixed
-with the large profile. Growth and replacement are not supported by this
-quorum profile.
+with the large profile. [Add a storage group](QUORUM_GROWTH.md#large-quorum-append)
+only after upgrading all routers and coordinators to support large append.
+This profile supports inspection and growth. Owner replacement and
+other maintenance remain unsupported.
 
 Serve the existing large bootstrap with either a single router or a two-worker
 Linux pool. Each standalone router needs its own existing, empty, canonical
@@ -53,8 +55,30 @@ and `FORGE_CLUSTER_SPOOL_DIR`. The pool assigns one scratch lease to each
 worker. The configured port must be nonzero and separate from voter and owner
 ports. Standard quorum routers and pools reject `FORGE_CLUSTER_SPOOL_DIR`;
 large quorum routers reject startup without it. Large quorum serving rejects
-`FORGE_LOCAL_VERIFY=1`. Do not run quorum growth, replacement or maintenance
-commands against this profile.
+`FORGE_LOCAL_VERIFY=1`.
+
+### Coordinator scratch for large append
+
+On an append-capable binary, `quorum-grow` and `quorum-resume` on a large
+catalog also require `FORGE_CLUSTER_SPOOL_DIR`, but as a separate coordinator
+directory. The large router keeps its own spool path. The coordinator uses
+one bounded file of up to 128 MiB. `quorum-prepare` and `quorum-abort` do not
+use coordinator scratch. If set on either command, the role gate rejects it
+before config validation. The directory must exist, be empty, absolute and
+canonical. See [the growth procedure](QUORUM_GROWTH.md) for the operator
+sequence.
+
+Validation is ordered. On `quorum-grow` or `quorum-resume`, acknowledgement
+policy and `CONFIG` are checked before coordinator scratch. A large catalog
+must match `FORGE_MIRROR_ACKS=2`; invalid values or an acknowledgement
+mismatch fail first. `FORGE_LOCAL_VERIFY=1` on a large catalog is rejected
+before scratch validation. With a valid large config, the missing-scratch
+diagnostic is `large quorum routers and copy workers require FORGE_CLUSTER_SPOOL_DIR`;
+an invalid path reports `large quorum scratch requires an empty absolute scratch directory`.
+A standard catalog with the setting reports `standard quorum commands do not use FORGE_CLUSTER_SPOOL_DIR`.
+Setting it on commands other than the listed cluster, local-cluster, serving
+router/pool and append/resume commands fails earlier with
+`FORGE_CLUSTER_SPOOL_DIR requires cluster, local-cluster, a large quorum router or a large quorum copy worker`.
 
 ## Offline owner maintenance
 

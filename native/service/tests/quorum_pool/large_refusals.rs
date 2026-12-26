@@ -1,4 +1,4 @@
-//! Unsupported fixed-roster operations must fail before durable or scratch I/O.
+//! Invalid large-catalog operations must fail before durable or scratch I/O.
 #[path = "large_observe.rs"]
 mod large_observe;
 use super::{
@@ -126,11 +126,9 @@ impl<'a> Unchanged<'a> {
         Ok(())
     }
 
-    async fn fixed_roster_refusal(&self, command: &mut Command) -> Result<()> {
+    async fn maintenance_refusal(&self, command: &mut Command) -> Result<()> {
         self.expect(command, |why| {
-            why.contains(
-                "large catalogs currently require a fixed owner roster and immutable receipts",
-            )
+            why.contains("large catalogs support append and inspection only")
         })
         .await
     }
@@ -187,7 +185,7 @@ fn volume_digest(directory: &Path) -> Result<[[u8; 32]; 2]> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires trusted local etcd and etcdctl on Linux"]
-async fn fixed_roster_refuses_mutations_without_consuming_catalog_or_scratch() -> Result<()> {
+async fn invalid_transitions_preserve_large_catalog_and_scratch() -> Result<()> {
     timeout(Duration::from_secs(180), exercise()).await?
 }
 
@@ -202,7 +200,7 @@ async fn exercise() -> Result<()> {
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let initial = triple([ports[0], ports[1], ports[2]]);
     let target = triple([ports[3], ports[4], ports[5]]);
-    let config = root.path().join("fixed-large.conf");
+    let config = root.path().join("large.conf");
     let init = process::output(
         operator("quorum-init-large", &config).args([triple(endpoints), initial]),
         START,
@@ -254,23 +252,46 @@ async fn exercise() -> Result<()> {
         .expect("seed creation revision");
     let size = item.digest.size_bytes.to_string();
 
-    // The group is real, fresh and disjoint. Resume and rebuild cannot have
-    // live worker claims on this profile and must fail at the profile gate.
-    for verb in [
-        "quorum-grow",
-        "quorum-prepare",
-        "quorum-abort",
-        "quorum-resume",
-    ] {
+    // The disjoint triple is valid. The coordinator needs scratch before
+    // claiming a worker, even when no prepare exists. Without a worker,
+    // stale attempts cannot take over or cancel a placement.
+    for verb in ["quorum-grow", "quorum-resume"] {
         let mut command = operator(verb, &config);
         command.args(["1", "1", &target]);
-        if matches!(verb, "quorum-abort" | "quorum-resume") {
+        if verb == "quorum-resume" {
             command.arg(&rev);
         }
-        proof.fixed_roster_refusal(&mut command).await?;
+        proof
+            .expect(&mut command, |why| {
+                why.contains("copy workers require forge_cluster_spool_dir")
+            })
+            .await?;
     }
     proof
-        .fixed_roster_refusal(operator("quorum-replace", &config).args([
+        .expect(
+            operator("quorum-prepare", &config).args(["2", "1", &target]),
+            |why| why.contains("expected generation differs from the published placement"),
+        )
+        .await?;
+    proof
+        .expect(
+            operator("quorum-abort", &config).args(["1", "1", &target, &rev]),
+            |why| why.contains("abort does not match the prepared placement revision"),
+        )
+        .await?;
+    let coordinator = root.store("coordinator")?.canonicalize()?;
+    proof
+        .expect(
+            operator("quorum-resume", &config)
+                .env(SPOOL, &coordinator)
+                .args(["1", "1", &target, &rev]),
+            |why| why.contains("resume does not match a prepared append"),
+        )
+        .await?;
+    assert!(coordinator.read_dir()?.next().is_none());
+    File::open(&coordinator)?.try_lock()?;
+    proof
+        .maintenance_refusal(operator("quorum-replace", &config).args([
             "1",
             &old_port,
             &old_pin,
@@ -278,7 +299,7 @@ async fn exercise() -> Result<()> {
         ]))
         .await?;
     proof
-        .fixed_roster_refusal(operator("quorum-rebuild", &config).args([
+        .maintenance_refusal(operator("quorum-rebuild", &config).args([
             "1",
             &old_port,
             &candidate_pin,
@@ -297,7 +318,7 @@ async fn exercise() -> Result<()> {
         if verb == "mark" {
             command.args([&item.digest.hash, &size, created]);
         }
-        proof.fixed_roster_refusal(&mut command).await?;
+        proof.maintenance_refusal(&mut command).await?;
     }
 
     let other = listen_address()?;
@@ -354,7 +375,7 @@ async fn exercise() -> Result<()> {
     let entries_before = paths[0].read_dir()?.count();
     for verb in ["preview", "apply"] {
         proof
-            .fixed_roster_refusal(
+            .maintenance_refusal(
                 service("quorum-reclaim")
                     .env("FORGE_MIRROR_ACKS", "2")
                     .arg(verb)
@@ -367,7 +388,7 @@ async fn exercise() -> Result<()> {
         assert_eq!(paths[0].read_dir()?.count(), entries_before);
     }
     proof
-        .fixed_roster_refusal(
+        .maintenance_refusal(
             operator("quorum-sweep", &config)
                 .args(["1", &rev, &old_port])
                 .arg(&paths[0])

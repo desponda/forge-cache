@@ -199,8 +199,18 @@ fn copy_profile(source: &Cluster, target: &Cluster) -> std::result::Result<Profi
                     .iter()
                     .all(|route| !route.tolerate_one && !route.early_fallback) =>
         {
-            source.local_actions()?;
-            target.local_actions()?;
+            match (source.catalog(), target.catalog()) {
+                (None, None) => {
+                    source.local_actions()?;
+                    target.local_actions()?;
+                }
+                (Some(a), Some(b)) if std::ptr::eq(a, b) && a.large() && !source.local_verify => {}
+                _ => {
+                    return Err(Status::failed_precondition(
+                        "large copy requires matching placement authorities",
+                    ));
+                }
+            }
             Ok(Profile::Large)
         }
         _ => Err(Status::failed_precondition(

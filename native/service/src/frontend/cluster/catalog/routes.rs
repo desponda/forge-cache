@@ -8,7 +8,7 @@
 //! replacement count and one-byte rebuild flag before the nested records,
 //! followed by that many (u64 LE generation, u8 slot, old pin, new pin) entries.
 //! V3 wraps the unchanged canonical placement record with the turnover state.
-//! The fixed-roster large profile accepts only its original base encoding.
+//! Large catalogs use V1 for append and abort with large-profile member seals.
 
 mod replacement;
 mod turnover;
@@ -79,10 +79,6 @@ impl Routes {
             return Ok(Self::initial(base));
         }
 
-        if base.members.large {
-            return Err(fixed_large_roster());
-        }
-
         let body_len = bytes
             .len()
             .checked_sub(DIGEST_BYTES)
@@ -92,6 +88,9 @@ impl Routes {
         let (replaced, content) = if let Some(v1) = body.strip_prefix(MAGIC) {
             (false, v1)
         } else if let Some(v2) = body.strip_prefix(REPLACED) {
+            if base.members.large {
+                return Err(unsupported_large_route());
+            }
             (true, v2)
         } else {
             return Err(invalid("unknown catalog route record format"));
@@ -122,7 +121,14 @@ impl Routes {
             return Err(invalid("invalid catalog member record lengths"));
         }
         let (current, next) = members.split_at(current_len);
-        let decode = |bytes| Members::decode(bytes, &base.groups).map_err(invalid);
+        let decode = |bytes| {
+            if base.members.large {
+                Members::decode_profile(bytes, &base.groups, true)
+            } else {
+                Members::decode(bytes, &base.groups)
+            }
+            .map_err(invalid)
+        };
         let current = decode(current)?;
         let next = (next_len != 0).then(|| decode(next)).transpose()?;
         if aborts == 0 && current.generation == 1 && next.is_none() {
@@ -256,15 +262,8 @@ impl Routes {
     }
 
     pub(super) fn version(&self) -> io::Result<i64> {
-        if self.current.large
-            && (self.current.generation != 1
-                || !self.current.added.is_empty()
-                || self.next.is_some()
-                || self.aborts != 0
-                || self.has_replacements()
-                || self.serial() != 0)
-        {
-            return Err(fixed_large_roster());
+        if self.current.large && (!self.two_copy || self.has_replacements() || self.serial() != 0) {
+            return Err(unsupported_large_route());
         }
         self.placement_version()?
             .checked_add(i64::try_from(self.serial()).map_err(invalid)?)
@@ -288,9 +287,6 @@ impl Routes {
 
     fn validate_members(&self, base: &Config, listener: u16) -> io::Result<()> {
         self.version()?;
-        if base.members.large && (self.current != base.members || !self.two_copy) {
-            return Err(fixed_large_roster());
-        }
         self.turnover.validate(base.two_copy, self.is_active())?;
         let validate = |members: &Members| -> io::Result<()> {
             let ports = members.ports(&base.groups).map_err(invalid)?;
@@ -353,8 +349,8 @@ fn require_successor(current: &Members, next: &Members) -> io::Result<()> {
     Ok(())
 }
 
-fn fixed_large_roster() -> io::Error {
-    invalid("large catalog requires its original fixed owner roster")
+fn unsupported_large_route() -> io::Error {
+    invalid("large catalog routes support two-copy append and abort only")
 }
 
 fn invalid(message: impl std::fmt::Display) -> io::Error {

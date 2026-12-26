@@ -14,9 +14,9 @@ of evidence. A passing trial qualifies only the configuration it ran.
 ## Candidate and work in parallel
 
 The target for a team is the [shared catalog](QUORUM.md). Start with
-three metadata voters, two router processes at one client address, one
-triple of standard owners, two acknowledgements with durable repair debt,
-and bounded RAM per router. Run the [first rehearsal](TEAM_ACCEPTANCE.md) on a
+two routers at one client address. Each has a RAM budget. Three etcd
+processes share the catalog and three storage nodes hold the files.
+Eligible writes can finish on two copies, with the third recorded for repair. Run the [first rehearsal](TEAM_ACCEPTANCE.md) on a
 trusted Linux host. Expand to a second triple with the client running. Repeat on separate
 hosts before making an availability claim. Prove the default three-copy
 policy separately.
@@ -96,11 +96,12 @@ checks a 128 MiB file before and after a clean restart. An optional
 [owner check](VERIFY_LOAD.md#large-action-lookup) avoids transferring
 file contents during action lookup. Measure the extra owner reads when
 clients download those same files and when repair competes for capacity.
-The [large team profile](LARGE_TEAM.md) now serves a fixed roster of
-three or six dedicated owners through a shared catalog. Single-host RPC
+The [large team profile](LARGE_TEAM.md) starts with three or six
+dedicated owners and can [add another group](QUORUM_GROWTH.md#large-quorum-append)
+while routers serve traffic. Single-host RPC
 trials verify large action outputs, strict reopen and repair. A
 [Bazel build](VERIFICATION.md#shared-fixed-roster-large-catalog) reused both
 files with one owner down. Qualify sustained contention, interrupted
 transfers and independent host loss for this profile.
-Online append remains a separate milestone. A petabyte of unique live
-payload remains a design target.
+Qualify owner replacement and space recovery for large files before
+promotion. A petabyte of unique live payload remains a design target.
