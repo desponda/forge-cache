@@ -700,6 +700,40 @@ transcripts. The held reads prove continuity of public responses.
 A router may already have staged the owner payload before the cut.
 Independent hardware and sustained concurrent builds remain open.
 
+### Bazel during live repair
+
+Run the [offline Bazel procedure](../test/guest/quorum-growth/vm/dual/large/BAZEL_RECOVERY.md).
+Check the stage validator, guest controller and saved report parser separately.
+
+```sh
+dual=test/guest/quorum-growth/vm/dual
+bash "$dual/tests/bazel-stage.sh"
+bash "$dual/tests/bazel-stage-host.sh" "$KIT_BIN"
+bash "$dual/tests/bazel-repair-shell.sh"
+bash "$dual/tests/bazel-repair-transcripts.sh"
+```
+
+A first twelve-guest run completed fresh startup and cold reopen but the
+launcher misread the two spaces before each file name in a checksum
+manifest. It refused to start the third phase. A fresh run after the
+parser fix took 28.264, 15.178 and 35.441 seconds for the three phases
+on one ARM64 Mac. At 19.815 seconds into phase three the host stopped
+guest 5. It waited until 26.422 seconds to restart it. During that gap,
+Bazel 7.6.1 retrieved the expected 16,777,253 bytes from router A in a
+clean output base. It reported one remote hit and no local execution.
+Router B served the same hit before the stop and after repair.
+Uploads were disabled on all three reads. A second run with the shared
+Rust fixture generator and exact native runtime pins passed in 21.956,
+16.421 and 40.373 seconds. The stop and restart were 6.352 seconds apart,
+including the time spent on the outage probes.
+
+The two held client reads finished. A separate upload went to two
+survivors with one outstanding repair. After the original disk returned,
+the catalog showed seven objects, two actions and zero repairs at the
+same generation and placement revision. This only covers a warmed hit
+during the outage. A new action published during an outage has its own
+[installed test](#publish-a-build-result-during-an-owner-outage).
+
 ### Recover a large owner volume
 
 Run [the real-voter replacement checks](QUORUM_REPLACE.md#exercise-original-and-appended-slots)
