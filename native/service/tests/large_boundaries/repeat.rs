@@ -1,5 +1,8 @@
 //! The owner must keep the two upload reservations even without scratch files.
 
+#[path = "repeat_cancel.rs"]
+mod repeat_cancel;
+
 use super::*;
 use hyper_util::rt::TokioIo;
 use std::sync::{Arc, Mutex};
