@@ -1,11 +1,12 @@
 #!/bin/bash
-# Offline cold-start ordering test. No real services or sockets.
+# Offline large-team readiness test. No real services or sockets.
 set -euo pipefail
 [[ $(uname -s) == Linux && $EUID != 0 ]] || {
     echo 'run as an unprivileged Linux user' >&2
     exit 1
 }
 umask 077
+unset BASH_ENV ENV FORGE_TEAM_PROFILE XDG_CONFIG_HOME
 source=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
@@ -50,11 +51,17 @@ case ${0##*/} in
     journalctl)
         case " $* " in
             *' MESSAGE=127.0.0.1:19000 '*) [[ -f $FIXTURE/pool ]]; echo '127.0.0.1:19000' ;;
-            *' MESSAGE=127.0.0.1:1910'[456]' '*)
-                [[ -f $FIXTURE/backend && ! -f $FIXTURE/pool ]]
+            *' MESSAGE=127.0.0.1:1910'[1-6]' '*)
                 for arg do case $arg in MESSAGE=*) addr=${arg#MESSAGE=} ;; esac; done
-                echo "$addr" >>"$FIXTURE/events"
-                echo "$addr"
+                printf '%s\n' "$addr" >>"$FIXTURE/probes"
+                [[ -f $FIXTURE/backend && ! -f $FIXTURE/pool ]]
+                if [[ $addr == 127.0.0.1:19102 && ! -f $FIXTURE/late-owner ]]; then
+                    # The unit has exec'd, but it has no readiness record yet.
+                    : >"$FIXTURE/late-owner"
+                    exit 1
+                fi
+                printf '%s\n' "$addr" >>"$FIXTURE/events"
+                printf '%s\n' "$addr"
                 ;;
             *) exit 1 ;;
         esac
@@ -72,7 +79,11 @@ case ${0##*/} in
                         if [[ $name == *@[1-6].service ]]; then name=${name%@*}@.service; fi
                         printf 'LoadState=loaded\nFragmentPath=%s/.config/systemd/user/%s\nDropInPaths=\n' "$HOME" "$name"
                         ;;
-                    *Wants*) echo 'forge-team-extra.target' ;;
+                    *Wants*)
+                        printf '%s' 'forge-team-owner@1.service forge-team-owner@2.service forge-team-owner@3.service'
+                        if [[ -f $FIXTURE/extra ]]; then printf ' %s' forge-team-extra.target; fi
+                        printf '\n'
+                        ;;
                     *) exit 1 ;;
                 esac
                 ;;
@@ -82,7 +93,10 @@ case ${0##*/} in
                     forge-team-backend.target) : >"$FIXTURE/backend" ;;
                     forge-team-pool.service)
                         if [[ ! -f $FIXTURE/pool ]]; then
-                            [[ $(cat "$FIXTURE/events") == $'127.0.0.1:19104\n127.0.0.1:19105\n127.0.0.1:19106' ]]
+                            if ! sort "$FIXTURE/events" | diff -u "$FIXTURE/expected" - >&2; then
+                                echo 'pool started before all required owner readiness records' >&2
+                                exit 1
+                            fi
                         fi
                         : >"$FIXTURE/pool"
                         ;;
@@ -104,7 +118,7 @@ done
 cp "$fixture/bin/tool" "$bin/etcd"
 cp "$fixture/bin/tool" "$bin/etcdctl"
 entry=$checkout/team-cache
-: >"$fixture/events"
+: >"$fixture/extra"
 mv "$state/extra.complete" "$fixture/complete"
 rc=0
 timeout -k 2s 12s "$entry" start >"$fixture/out" 2>"$fixture/err" || rc=$?
@@ -112,11 +126,50 @@ timeout -k 2s 12s "$entry" start >"$fixture/out" 2>"$fixture/err" || rc=$?
 grep -Fq 'enabled extra target has no complete large owner provision' "$fixture/err"
 mv "$fixture/complete" "$state/extra.complete"
 
+cold_start() {
+    local count=$1 slot
+    rm -f -- "$fixture"/{backend,pool,late-owner}
+    : >"$fixture/events"
+    : >"$fixture/probes"
+    : >"$fixture/expected"
+    for ((slot = 1; slot <= count; slot++)); do
+        printf '127.0.0.1:%s\n' "$((19100 + slot))" >>"$fixture/expected"
+    done
+    if ! PS4='+${SECONDS} ' BASH_XTRACEFD=19 timeout -k 2s 12s bash -x "$entry" start \
+        19>"$fixture/trace" >"$fixture/out" 2>"$fixture/err"; then
+        cat "$fixture/err" >&2
+        return 1
+    fi
+    grep -Fxq 'grpc://127.0.0.1:19000' "$fixture/out"
+    sort "$fixture/events" | cmp "$fixture/expected" -
+    [[ $(grep -Fxc '127.0.0.1:19102' "$fixture/probes") == 2 ]]
+    # Check the actual absolute deadline passed by the launcher. SECONDS
+    # can tick once between establishing the deadline and the first wait.
+    awk -v expected="$count" '
+        $2 == "wait_ready" && $3 ~ /^forge-team-owner@[1-6]\.service$/ {
+            if (NF != 5 || $5 !~ /^[0-9]+$/) exit 1
+            if (++seen == 1) {
+                clock = $1
+                sub(/^\++/, "", clock)
+                if (clock !~ /^[0-9]+$/ || $5 - clock < 29 || $5 - clock > 30) exit 1
+                deadline = $5
+            }
+            if ($5 != deadline) exit 1
+        }
+        END { if (seen != expected) exit 1 }
+    ' "$fixture/trace" || { echo 'owner waits did not share one 30-second deadline' >&2; return 1; }
+}
+
+rm -- "$fixture/extra"
+mv "$state/extra.complete" "$fixture/complete"
+cold_start 3
+mv "$fixture/complete" "$state/extra.complete"
+: >"$fixture/extra"
+cold_start 6
+
+# An already serving pool skips all owner waits, even with the extra target.
+: >"$fixture/probes"
 timeout -k 2s 12s "$entry" start
-[[ -f $fixture/pool ]]
-# An already serving pool skips waiting on extra owner units.
-: >"$fixture/events"
-timeout -k 2s 12s "$entry" start
-[[ ! -s $fixture/events ]]
+[[ ! -s $fixture/probes ]]
 grep -Fxq 'immutable bootstrap fixture' "$state/quorum.conf"
-printf 'large team extra cold-start ordering passed\n'
+printf 'large team owner readiness ordering passed\n'

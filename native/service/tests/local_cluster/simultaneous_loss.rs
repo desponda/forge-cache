@@ -1,5 +1,5 @@
 //! Stop the supervised group when its authority or write quorum is lost.
-use super::recover_owner::{PausedController, children, wait_state};
+use super::recover_owner::{PausedController, children, wait_group_exit};
 use super::{
     Launch, PAYLOAD, PORT_FIXTURE, Service, TestRoot, closed, persistent_files, ready, reserve,
 };
@@ -64,7 +64,7 @@ async fn two_ack_refuses_new_writes_when_two_managed_owners_are_lost() {
 
     let controller = PausedController::pause(parent).await;
     pidfd_send_signal(&roles[3], Signal::KILL).unwrap();
-    wait_state(original[3], b'Z').await;
+    wait_group_exit(&roles[3]).await;
     closed(ports[3]);
     assert_eq!(
         client.upload(&admitted).await.unwrap(),
@@ -72,7 +72,7 @@ async fn two_ack_refuses_new_writes_when_two_managed_owners_are_lost() {
     );
 
     pidfd_send_signal(&roles[2], Signal::KILL).unwrap();
-    wait_state(original[2], b'Z').await;
+    wait_group_exit(&roles[2]).await;
     closed(ports[2]);
     assert_eq!(
         children(parent, ports),

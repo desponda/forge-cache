@@ -639,6 +639,11 @@ private func testTranscripts(_ root: URL) throws {
 }
 
 let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+try RepairReportTests.run()
+try selfTestLiveRepairEvidence()
+try selfTestLiveRepairHostReceipt { host, consoles, rejoin, cut in
+    _ = try repairHostReceipt(host, consoles, rejoin, cut)
+}
 try testTranscripts(root)
 try testHostArity(URL(fileURLWithPath: CommandLine.arguments[2]), root: root)
 print("disk-loss replay and host arity refusals passed")
