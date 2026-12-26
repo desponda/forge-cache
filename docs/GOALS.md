@@ -20,11 +20,16 @@ preserved six verified hits across growth and a guest reboot. The
 [pooled ten-guest run](../test/guest/quorum-growth/vm/POOL.md) kept all
 six repair tickets through worker replacement, drained them with one
 voter still offline and reopened 27 copies on the same ten disks. Every
-guest ran on one physical host.
+guest ran on one physical host. [Successive worker failures](VERIFICATION.md#successive-worker-failures-at-the-readiness-boundary)
+also exercised a replacement already serving before the supervisor read
+its readiness announcement.
 
 [Quorum capacity](QUORUM_CAPACITY.md) reported the incomplete owner sample
-during that outage. Next qualify the installed service under load, reclaim
-space with active clients, and test upgrades and rollback. Shared filesystem
+during that outage. The [rebuild procedure](QUORUM_REPLACE.md) handles
+one permanently lost volume in an active two-copy catalog. The
+[interruption check](VERIFICATION.md#recover-a-lost-team-volume) requires
+a fresh coverage scan after worker death. Next test upgrade and rollback
+on both sides of the route format change, and recover space during traffic. Shared filesystem
 limits and sustained etcd growth remain separate qualification work.
 
 [Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for

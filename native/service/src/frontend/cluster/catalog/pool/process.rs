@@ -327,3 +327,6 @@ mod tests {
         assert!(worker.child.try_wait().unwrap().is_some());
     }
 }
+
+#[cfg(test)]
+mod handoff_tests;

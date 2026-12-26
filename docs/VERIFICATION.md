@@ -1,5 +1,49 @@
 # Verification and benchmark protocol
 
+## Recover a lost team volume
+
+Follow the [two-copy procedure](QUORUM_REPLACE.md) in a disposable
+Linux environment. Use absolute paths to etcd and etcdctl 3.7.5 in
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` for these two real voter tests.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --test-threads=1 replace::
+```
+
+One test exhausts the new owner's quota and verifies the published
+selection, refusals on stale inputs, recovery through the original
+bootstrap, five receipts and three actions. It drains repair and appends
+a third triple. The other kills the copy worker after the first copy
+while another is blocked. It checks the partial state, publishes through
+the surviving routers, rejects a stale claim and requires takeover to
+scan again. Confirm the same pins and exact results after strict reopen.
+Exercise capacity reporting and the installed wrapper with the
+[persistent service checks](#persistent-team-service) below.
+
+For the installed test, complete the [live expansion](TEAM_ACCEPTANCE.md#3-append-a-triple-and-strictly-reopen)
+on isolated test volumes. Select an owner that holds known outputs.
+Stop its unit and preserve its original files offline. Require six exact
+Bazel hits on an empty output base with uploads disabled. Check the
+partial summary before and after provisioning the new owner. Complete
+replacement and check the assignment, all six pins and ticket count.
+Stop every unit, reboot on the same volumes, check all identities again
+and repeat the six hits. Confirm that no retired file changed.
+
+An ARM64 Linux guest ran this sequence at `bb8ae6e5` with real systemd
+user units and a private ext4 image. A first cold build reported an upload
+warning despite a successful Bazel exit. The harness rejected the run
+before disk loss. The RPC status was unavailable and the cause remains
+open. The same three-job build on a fresh image with diagnostic logging
+passed. With owner 19105 offline the six actions hit. Both the missing
+and unselected owners produced incomplete reports. Selection advanced
+generation 2 to 3. The worker covered 22 receipts and verified the seven
+affected objects (983 logical bytes). Both boots ended with all 12 units
+inactive. All six actions hit on the second boot with the original
+bootstrap, matching installed binary and six post-replacement pins.
+These small trials exercise the protocol and leave sustained availability
+and throughput on independent disks open.
+
 ## Shared catalog at the action limit
 
 Run the [inventory checks](QUORUM_INVENTORY.md) and the
@@ -31,6 +75,36 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --exact \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
+
+### Successive worker failures at the readiness boundary
+
+In the same disposable environment with both voter binaries set, run
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service handoff_tests
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact \
+  quorum_pool_keeps_replacement_when_sibling_dies_before_readiness_is_consumed
+```
+
+The child-pipe tests cover each slot order. Check both the queued
+announcement and the case where neither worker is ready. The real voter
+test pauses the supervisor after a new worker inherits the listener,
+holds the original worker stopped and requires a fresh connection to get
+the correct bytes. Kill the original worker before the supervisor can
+consume the announcement. The serving worker must survive resumption.
+Require the same connection to work again, a new worker on the original
+listener, a fresh upload and exact readback. Verify that both remaining
+children exit during shutdown.
+
+Before the fix, the replacement served the expected bytes and then
+exited when the supervisor resumed. The supervisor treated the sibling
+failure as a failed restart. Both tests passed on ARM64 Linux after the
+supervisor checked both workers and restarted the failed slot. An
+independent rolling-loss drill also passed eight consecutive runs. These
+checks require a surviving ready worker. They cannot preserve a connection
+on an exiting process.
 
 ### Installed service and cold reboot
 

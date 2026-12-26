@@ -54,7 +54,7 @@ use std::{
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use support::{Service, StartError, TestRoot};
 use tokio::time::timeout;
@@ -173,14 +173,73 @@ fn reserve() -> ([TcpListener; 4], [u16; 4]) {
 }
 
 fn closed(port: u16) {
-    match TcpStream::connect_timeout(&address(port).into(), RPC) {
-        Ok(_) => panic!("listener remained on port {port}"),
+    check_closed(port, |budget| {
+        TcpStream::connect_timeout(&address(port).into(), budget)
+    });
+}
+
+fn check_closed(port: u16, mut connect: impl FnMut(Duration) -> io::Result<TcpStream>) {
+    let deadline = Instant::now() + RPC;
+    let result = match connect(RPC) {
+        Ok(stream) if stream.local_addr().unwrap() == stream.peer_addr().unwrap() => {
+            // Linux may pick the just-freed destination as the ephemeral source
+            // and connect to itself. Keep that tuple occupied while requiring a
+            // real refusal within the original probe budget.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "port {port}: closure probe deadline");
+            let result = connect(remaining);
+            drop(stream);
+            result
+        }
+        result => result,
+    };
+    match result {
+        Ok(stream) => panic!(
+            "listener remained on port {port}: local {:?}, peer {:?}",
+            stream.local_addr(),
+            stream.peer_addr()
+        ),
         Err(error) => assert_eq!(
             error.kind(),
             io::ErrorKind::ConnectionRefused,
             "port {port}: {error}"
         ),
     }
+}
+
+#[tokio::test]
+async fn a_tcp_self_connection_is_not_a_live_listener() {
+    let _ports = PORT_FIXTURE.lock().await;
+    // Linux can establish a loopback connection with identical endpoints.
+    // Explicitly bind the source to reproduce it without guessing what the
+    // next automatic ephemeral port will be.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(address(0).into()).unwrap();
+    let endpoint = socket.local_addr().unwrap();
+    let self_connected = timeout(RPC, socket.connect(endpoint))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(self_connected.local_addr().unwrap(), endpoint);
+    assert_eq!(self_connected.peer_addr().unwrap(), endpoint);
+    let mut self_connected = Some(self_connected.into_std().unwrap());
+    let mut attempts = 0;
+    check_closed(endpoint.port(), |budget| {
+        attempts += 1;
+        match self_connected.take() {
+            Some(stream) => Ok(stream),
+            None => TcpStream::connect_timeout(&endpoint, budget),
+        }
+    });
+    assert_eq!(attempts, 2, "requires a real connection-refusal probe");
+}
+
+#[tokio::test]
+#[should_panic(expected = "listener remained on port")]
+async fn a_real_listener_fails_the_closed_port_check() {
+    let _ports = PORT_FIXTURE.lock().await;
+    let listener = TcpListener::bind(address(0)).unwrap();
+    closed(listener.local_addr().unwrap().port());
 }
 
 fn ready(root: &TestRoot, command: Command, ports: [u16; 4]) -> Service {

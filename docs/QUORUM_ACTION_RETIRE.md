@@ -13,8 +13,9 @@ forge-service quorum-retire-action "$CONFIG" "$HASH" "$SIZE" "$ACTION_REVISION"
 
 Use the enrolled bootstrap and acknowledgement policy. For a two-copy catalog,
 set `FORGE_MIRROR_ACKS=2` as for the other operator commands. Retirement
-requires an active placement. Finish or abort a prepared append before
-attempting it.
+requires an active placement. Finish or abort a prepared append and
+complete any [member rebuild](QUORUM_REPLACE.md) first. After a placement
+change, restart inventory and confirm the desired action revision.
 
 The command checks the exact action revision, the pinned CONFIG value and
 revision, and the usage revision in one transaction. It removes the action

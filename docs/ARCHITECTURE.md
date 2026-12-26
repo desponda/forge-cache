@@ -12,7 +12,9 @@ A supervisor binds the socket once. Two independent router processes
 accept connections directly on it. Each checks the original bootstrap
 identity, reads the shared placement and owns a separate bounded RAM cache.
 A worker restart loses its own connections and cached bytes. The other
-worker can accept new connections while a replacement starts. The
+worker can accept new connections while a replacement starts. When that
+worker exits after its replacement peer is ready, the supervisor consumes
+any pending announcement before selecting which slot to restart. The
 [pool](QUORUM_POOL.md) does not retry ambiguous writes. A supervisor or
 host failure still requires separate recovery.
 
@@ -33,6 +35,15 @@ transaction creates or renews a repair ticket with the immutable receipt.
 Prepare and the insertion of the first outstanding ticket are mutually
 exclusive. The pending placement requires all three owners in each
 participating group until activation or abort.
+
+A [lost team volume](decisions/0024-shared-owner-replacement.md) can be
+replaced in its original slot in an active two-copy catalog. The CONFIG
+transaction installs the new pin and increments the generation before
+copying. During reconstruction the two survivors can still accept writes
+with repair debt. A worker proves coverage of the affected group against
+a receipt cut. Completing the scan preserves outstanding tickets. The
+route retains up to 32 changes across the catalog. The first change
+requires all route readers to support v2, even after recovery.
 
 A [moving upload](decisions/0022-catalog-foreground-abort.md) in a
 two-copy catalog may abandon a prepare on a
