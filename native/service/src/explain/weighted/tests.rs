@@ -306,6 +306,24 @@ fn malformed_input_digests_cannot_supply_timing_evidence() {
 }
 
 #[test]
+fn matching_timeouts_must_fit_a_nonnegative_signed_duration() {
+    for (timeout, hits) in [
+        ("9223372036854775807", 1),
+        ("9223372036854775808", 0),
+        ("18446744073709551615", 0),
+        ("-1", 0),
+        ("-0", 0),
+    ] {
+        let mut local = spawn(1, "local", false, "1s");
+        let mut hit = spawn(1, "remote cache hit", true, "0s");
+        local["timeoutMillis"] = json!(timeout);
+        hit["timeoutMillis"] = json!(timeout);
+        let result = report(&sample(&[local]), &sample(&[hit]));
+        assert_eq!(result["matched"]["remote_hits"], hits, "{timeout}");
+    }
+}
+
+#[test]
 fn optional_defaults_and_unrelated_log_metadata_preserve_identity() {
     let mut local = spawn(1, "local", false, "1s");
     local["commandArgs"] = json!(["/bin/sh", ""]);

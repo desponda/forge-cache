@@ -308,9 +308,9 @@ pub(super) fn timing_identity(row: &Value) -> Option<Fingerprint> {
     platform.sort_unstable();
     let timeout = row.get("timeoutMillis").map_or(Some("0"), Value::as_str)?;
     let timeout = timeout
-        .parse::<u64>()
+        .parse::<i64>()
         .ok()
-        .filter(|n| n.to_string() == timeout)?;
+        .filter(|n| *n >= 0 && n.to_string() == timeout)?;
     let evidence = serde_json::to_vec(&(args, env, inputs, platform, timeout)).ok()?;
     Some(Sha256::digest(evidence).into())
 }
