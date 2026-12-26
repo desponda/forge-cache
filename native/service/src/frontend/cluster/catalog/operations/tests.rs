@@ -3,6 +3,7 @@
 //! applying a transaction at one revision and tracks every attempted mutation.
 
 mod abort_race;
+mod retire_action;
 
 use super::*;
 use crate::frontend::cluster::{
@@ -337,10 +338,25 @@ impl Ledger {
                 RequestOp::Put(_) => write = true,
                 RequestOp::Delete(delete) => {
                     write = true;
-                    assert!(
-                        self.two_copy && queue_key(&delete.key),
-                        "deletion outside the repair queue"
-                    );
+                    if let Some(suffix) = delete.key.strip_prefix(b"/forge/v1/a/") {
+                        assert_eq!(suffix.len(), 40, "retirement requires an exact action key");
+                        assert!(
+                            matches!(&ops[..], [RequestOp::Delete(_), RequestOp::Put(usage)] if usage.key == USAGE_KEY)
+                        );
+                        assert_eq!(predicates.len(), 4);
+                        for (key, target) in [(CONFIG, 3), (CONFIG, 2), (USAGE_KEY, 2)] {
+                            assert!(
+                                predicates
+                                    .iter()
+                                    .any(|p| p.key == key && p.target == target)
+                            );
+                        }
+                    } else {
+                        assert!(
+                            self.two_copy && queue_key(&delete.key),
+                            "unexpected deletion"
+                        );
+                    }
                     assert!(
                         predicates.iter().any(|predicate| {
                             predicate.key == delete.key
@@ -350,7 +366,7 @@ impl Ledger {
                                 && predicate.version.is_none()
                                 && predicate.value.is_none()
                         }),
-                        "unfenced repair queue deletion"
+                        "unfenced exact deletion"
                     );
                 }
             }

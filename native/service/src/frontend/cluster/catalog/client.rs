@@ -25,7 +25,10 @@ const WAIT: Duration = Duration::from_millis(250);
 const MAX_WAITERS: usize = 16;
 const MAX_QUEUED_TXN: usize = MAX_WIRE + (32 << 10);
 pub(super) const LIMIT: usize = 64;
-use super::record::DEBT_PREFIX;
+use super::{
+    CONFIG,
+    record::{self, DEBT_PREFIX, USAGE_KEY, Usage},
+};
 
 pub(super) struct Client {
     channels: [Channel; 3],
@@ -252,6 +255,33 @@ impl Client {
             validate(self.cluster, voter, &request, reply)
         })
         .await
+    }
+
+    /// The generic transaction interface accepts deletes only for repair
+    /// tickets. This operator path can delete exactly one typed action key
+    /// together with its accounting, with no retry at the transport layer.
+    pub(super) async fn retire_action(
+        &self,
+        (config, config_revision): (&[u8], i64),
+        (digest, size, action_revision): (record::Key, u64, i64),
+        (usage, usage_revision): (Usage, i64),
+    ) -> Result<bool, Status> {
+        let key = record::action_key(digest, size);
+        let request = Txn {
+            conditions: vec![
+                Compare::value(CONFIG, config),
+                Compare::revision(CONFIG, config_revision),
+                Compare::revision(USAGE_KEY, usage_revision),
+                Compare::revision(&key, action_revision),
+            ],
+            ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), usage.encode())],
+        };
+        Ok(self
+            .send(&request, false, |voter, reply| {
+                validate(self.cluster, voter, &request, reply)
+            })
+            .await?
+            .is_some())
     }
 
     /// Read one receipt page under the current CONFIG modification revision.
