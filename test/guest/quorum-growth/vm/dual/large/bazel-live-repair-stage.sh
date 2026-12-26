@@ -95,7 +95,12 @@ case "${1:-}" in
         pin "$root/inputs/bazel-rootfs.tgz" 29936675 "$rootfs_sha"
         install -m 0444 "$here/bazel-live-repair.sh" "$root/inputs/"
         install -m 0555 "$here/bazel-hit.sh" "$root/inputs/"
-        sh "$here/bazel-hit.sh" artifact "$root/inputs/bazel-input.bin"
+        (
+            scratch=$(mktemp -d "${TMPDIR:-/tmp}/forge-bazel-input.XXXXXXXX")
+            trap 'rm -f -- "$scratch/writer"; rmdir -- "$scratch"' EXIT
+            rustc --edition=2024 -O -D warnings "$here/../tools/bazel_input.rs" -o "$scratch/writer"
+            "$scratch/writer" "$root/inputs/bazel-input.bin"
+        )
         pin "$root/inputs/bazel-input.bin" 16777253 "$artifact_sha"
         selector >"$root/inputs/bazel-live-repair-plan"
         pins >"$root/inputs/bazel-pins"

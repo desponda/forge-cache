@@ -1,4 +1,4 @@
-use super::{Result, connect, data_field, frame, invalid, mix, varint};
+use super::{Result, connect, data_field, frame, invalid, varint};
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
@@ -153,18 +153,8 @@ impl Blob {
         format!("blobs/{}/{}", self.sha, self.size)
     }
 
-    fn word(self, offset: usize) -> [u8; 8] {
-        mix(((offset / 8) as u64).wrapping_add(self.seed << 32)).to_le_bytes()
-    }
-
-    fn fill(self, mut offset: usize, mut output: &mut [u8]) {
-        while !output.is_empty() {
-            let base = offset % 8;
-            let count = output.len().min(8 - base);
-            output[..count].copy_from_slice(&self.word(offset)[base..base + count]);
-            offset += count;
-            output = &mut output[count..];
-        }
+    fn fill(self, offset: usize, output: &mut [u8]) {
+        crate::pattern::fill(self.seed, offset, output);
     }
 
     fn digest(self) -> Vec<u8> {

@@ -1,32 +1,8 @@
 #!/bin/sh
-# Standalone controller-slot probe for a separately staged Bazel live-repair arm.
-# No stock host, phase or report consumes these receipts.
-#
-# In a fresh stage, publish this script as /host/bazel-hit.sh and place trusted
-# ARM64 Bazel 7.6.1 and the Debian ARM64 rootfs archive at:
-#   /host/bazel-linux-arm64
-#   /host/bazel-rootfs.tgz
-# Use the existing installed-kit runtime assets. Seal both SHA-256s, this
-# script and bazel-input.bin in the new host stage manifest. Generate the Bazel input
-# offline with: sh bazel-hit.sh artifact /fresh/stage/inputs/bazel-input.bin
-# That command needs Python only on the host. No package install in the guest.
-#
-# Controller, on its mounted disposable /data:
-#   sh /host/bazel-hit.sh prepare BAZEL_SHA256 ROOTFS_SHA256
-#   sh /host/bazel-hit.sh preflight
-# Only proceed if Bazel runs a real local copy offline. Keep the evidence root
-# on controller ext4 and allow at least 512 MiB free there before prepare.
-# Then run seed and warm on the active generation-two placement before cutting.
-# Run outage after both closed relay receipts and one stock repair ticket, and
-# hold owner rejoin until the outage receipt. Run repaired after the stock
-# zero-debt and owner-four readback proof. Existing stage/phase deadlines need
-# a separately measured budget for these added commands.
-#
-# Seed adds one Bazel action and may add small Action/Command CAS receipts.
-# Use a derived transcript: the stock live-repair validator requires exact
-# counts and will refuse this changed workload. Bazel builds after seed have
-# uploads disabled. The held RPC and direct owner proof belong to the stock
-# client, which already uses the same large artifact digest and group.
+# Controller-only probe for the optional live-repair test. The host stages
+# and pins Bazel, the root filesystem and the deterministic Rust fixture.
+# Only the seed can upload. Each replay must fetch the exact output through
+# a fresh Bazel output base with one remote hit and no local execution.
 set -efu
 umask 077
 export LC_ALL=C PATH=/bin:/sbin:/usr/bin:/usr/sbin
@@ -35,32 +11,6 @@ fail() { printf 'DUAL_BAZEL_FAIL stage=%s %s\n' "${phase:-unknown}" "$*" >&2; ex
 size=16777253
 digest=34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3
 phase=${1:-}
-if [ "$phase" = artifact ]; then
-    [ "$#" -eq 2 ] || fail 'usage: artifact NEW_FILE'
-    exec python3 - "$2" "$digest" "$size" <<'PY'
-import hashlib
-import struct
-import sys
-
-out, expected, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
-mask = (1 << 64) - 1
-digest = hashlib.sha256()
-with open(out, "xb") as file:
-    for start in range(0, size, 65536):
-        block = bytearray()
-        length = min(65536, size - start)
-        for offset in range(start, start + length, 8):
-            word = ((2 << 32) + offset // 8) & mask
-            word = ((word ^ (word >> 30)) * 0xbf58476d1ce4e5b9) & mask
-            word = ((word ^ (word >> 27)) * 0x94d049bb133111eb) & mask
-            block.extend(struct.pack("<Q", word ^ (word >> 31)))
-        digest.update(block[:length])
-        file.write(block[:length])
-if digest.hexdigest() != expected:
-    raise SystemExit("artifact digest mismatch")
-PY
-fi
-
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] && [ "$(id -u)" -eq 0 ] ||
     fail 'requires guest root on ARM64 Linux'
 awk '{ for (i=1;i<=NF;i++) if ($i=="forgeid=1") n++ }

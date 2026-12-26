@@ -421,7 +421,9 @@ upload to the two survivors and restarts only the stopped guest. The
 Linux guest build exposes the identity loaded on strict reopen. Both
 routes stay closed until that identity matches the original pin and
 the guest reports a fresh boot on the same disk. Rejoin requires no
-placement change. A blank replacement volume follows a different path.
+placement change. In the [Bazel variant](VERIFICATION.md#bazel-during-live-repair),
+the controller also requires a fresh, upload-disabled hit before
+authorizing restart. A blank replacement volume follows a different path.
 
 A [large owner rebuild](QUORUM_REPLACE.md#replace-a-large-owner) preserves
 placement weights and the port of the lost volume. The coordinator checks

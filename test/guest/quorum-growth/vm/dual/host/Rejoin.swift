@@ -29,21 +29,33 @@ let bazelRepairControllerCPUs = 3
 let bazelRepairControllerMemoryMiB = 2048
 
 private let bazelRepairSelector = "bazel-live-repair-plan"
+private let bazelRepairPins: [String: (size: Int, digest: String)] = [
+    "bazel-input.bin": (16_777_253, "34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3"),
+    "bazel-linux-arm64": (56_211_933, "2d86d36db0c9af15747ff02a80e6db11a45d68f868ea8f62f489505c474f0099"),
+    "bazel-rootfs.tgz": (29_936_675, "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"),
+]
 private let bazelRepairAssets = [
     "bazel-live-repair-plan": 128,
     "bazel-live-repair.sh": 32 << 10,
     "bazel-hit.sh": 32 << 10,
     "bazel-pins": 130,
-    "bazel-input.bin": 16_777_253,
-    "bazel-linux-arm64": 70 << 20,
-    "bazel-rootfs.tgz": 40 << 20,
-]
+].merging(bazelRepairPins.mapValues { $0.size }) { _, size in size }
 
 private func stageEntryExists(_ url: URL) throws -> Bool {
     var info = stat()
     if lstat(url.path, &info) == 0 { return true }
     if errno == ENOENT { return false }
     throw systemFailure(url.path)
+}
+
+func validateBazelRepairShares(_ root: URL) throws {
+    for phase in ["fresh", "reopen", "disk-loss", "live-loss"] {
+        let share = root.appendingPathComponent("\(phase)/bin", isDirectory: true)
+        for name in bazelRepairAssets.keys.sorted() {
+            try require(try !stageEntryExists(share.appendingPathComponent(name)),
+                        "unexpected Bazel input in \(phase): \(name)")
+        }
+    }
 }
 
 private func stagedBazelHashes(_ manifest: URL, prefix: String) throws -> [String: String] {
@@ -53,9 +65,10 @@ private func stagedBazelHashes(_ manifest: URL, prefix: String) throws -> [Strin
     }
     var hashes: [String: String] = [:]
     for line in lines.split(separator: "\n") {
-        let fields = line.split(separator: " ", maxSplits: 1)
-        guard fields.count == 2, fields[1].hasPrefix(prefix) else { continue }
-        let name = String(fields[1].dropFirst(prefix.count))
+        // Preserve shasum's two spaces. Splitting once leaves a space before the path.
+        let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
+        guard fields.count == 3, fields[1].isEmpty, fields[2].hasPrefix(prefix) else { continue }
+        let name = String(fields[2].dropFirst(prefix.count))
         guard bazelRepairAssets[name] != nil else { continue }
         let digest = String(fields[0])
         try require(hex(digest, count: 64) && line == "\(digest)  \(prefix)\(name)" &&
@@ -76,6 +89,9 @@ private func bazelAssetHash(_ url: URL, limit: Int, device: UInt32) throws -> St
         throw Failure("invalid or oversized Bazel input \(url.lastPathComponent)")
     }
     let size = Int(info.st_size)
+    if let pin = bazelRepairPins[url.lastPathComponent] {
+        try require(size == pin.size, "unexpected Bazel input size: \(url.lastPathComponent)")
+    }
     var hasher = SHA256()
     var remaining = size
     while remaining > 0 {
@@ -87,15 +103,13 @@ private func bazelAssetHash(_ url: URL, limit: Int, device: UInt32) throws -> St
     }
     try require(try file.read(upToCount: 1)?.isEmpty != false,
                 "Bazel input changed size \(url.lastPathComponent)")
-    if url.lastPathComponent == "bazel-input.bin" {
-        try require(size == limit, "unexpected Bazel artifact size")
-    }
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
 }
 
 /// Select the pilot only from the paired, sealed stage. Check both copies
 /// before granting a longer deadline or allowing a live owner cut.
-func bazelRepairMode(_ root: URL) throws -> Bool {
+func verifiedBazelRepairRuntime(_ root: URL) throws -> String? {
+    try validateBazelRepairShares(root)
     let inputs = root.appendingPathComponent("inputs", isDirectory: true)
     let share = root.appendingPathComponent("live-repair/bin", isDirectory: true)
     let selected = try stageEntryExists(inputs.appendingPathComponent(bazelRepairSelector))
@@ -108,7 +122,7 @@ func bazelRepairMode(_ root: URL) throws -> Bool {
                             "unselected Bazel live-repair input \(name)")
             }
         }
-        return false
+        return nil
     }
     let expected = Data("shared-large-bazel-live-repair-v1 owner=4\n".utf8)
     for dir in [inputs, share] {
@@ -120,6 +134,9 @@ func bazelRepairMode(_ root: URL) throws -> Bool {
     try require(try stagedBazelHashes(root.appendingPathComponent("live-repair-inputs.sha256"),
                                       prefix: "live-repair/bin/") == expectedHashes,
                 "Bazel input pins differ across stage manifests")
+    for (name, pin) in bazelRepairPins {
+        try require(expectedHashes[name] == pin.digest, "wrong installed-kit Bazel input: \(name)")
+    }
     let device = try directoryDevice(root)
     for (name, limit) in bazelRepairAssets.sorted(by: { $0.key < $1.key }) {
         for dir in [inputs, share] {
@@ -132,18 +149,7 @@ func bazelRepairMode(_ root: URL) throws -> Bool {
         let pins = try bounded(dir.appendingPathComponent("bazel-pins"), 130)
         try require(pins == Data("\(binary) \(rootfs)\n".utf8), "Bazel runtime pins disagree with stage")
     }
-    try require(expectedHashes["bazel-input.bin"] == "34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3",
-                "wrong Bazel fixture artifact")
-    return true
-}
-
-func bazelRepairRuntime(_ root: URL) throws -> String {
-    let bytes = try bounded(root.appendingPathComponent("inputs/bazel-pins"), 130)
-    guard let pins = String(data: bytes, encoding: .utf8) else { throw Failure("invalid Bazel runtime pins") }
-    let hashes = pins.split(whereSeparator: \.isWhitespace).map(String.init)
-    try require(hashes.count == 2 && hashes.allSatisfy { hex($0, count: 64) } &&
-                pins == "\(hashes[0]) \(hashes[1])\n", "invalid Bazel runtime pins")
-    return "bazel_sha=\(hashes[0]) rootfs_sha=\(hashes[1])"
+    return "bazel_sha=\(binary) rootfs_sha=\(rootfs)"
 }
 
 func verifyBazelRepairPrepare(_ rows: [String], boot: String, runtime: String) throws {

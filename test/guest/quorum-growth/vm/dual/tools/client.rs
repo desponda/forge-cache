@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #[path = "large/probe.rs"]
 mod large;
+mod pattern;
+use pattern::mix;
 
 use bytes::Bytes;
 use h2::RecvStream;
@@ -27,12 +29,6 @@ const FIXTURES: &str = include_str!("placement.tsv");
 
 fn invalid(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
-}
-
-fn mix(word: u64) -> u64 {
-    let word = (word ^ (word >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    let word = (word ^ (word >> 27)).wrapping_mul(0x94d049bb133111eb);
-    word ^ (word >> 31)
 }
 
 fn record(id: u64) -> Result<(&'static str, Vec<u8>)> {

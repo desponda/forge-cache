@@ -175,6 +175,9 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         self.phase = phase
         self.large = large
         dir = root.appendingPathComponent(phase, isDirectory: true)
+        if phase != "live-repair" {
+            try validateBazelRepairShares(root)
+        }
         let setting = Data("\(phase)\n".utf8)
         try require(try bounded(dir.appendingPathComponent("bin/settings"), setting.count) == setting,
                     "phase setting mismatch")
@@ -224,7 +227,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                 try absent(dir.appendingPathComponent("bin/\(name)"))
             }
             try absent(dir.appendingPathComponent(owner4RejoinLog))
-            bazelRuntime = try bazelRepairMode(root) ? bazelRepairRuntime(root) : nil
+            bazelRuntime = try verifiedBazelRepairRuntime(root)
         } else {
             bazelRuntime = nil
         }

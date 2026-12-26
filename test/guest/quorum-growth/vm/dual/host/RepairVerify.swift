@@ -43,13 +43,14 @@ private func restartConsole(_ dir: URL, original: GuestConsole) throws -> GuestC
 
 func verifyLiveRepair(_ root: URL) throws {
     try validateLiveRepairStage(root)
-    let bazel = try bazelRepairMode(root)
+    let runtime = try verifiedBazelRepairRuntime(root)
+    let bazel = runtime != nil
     let cut = try recoveryCut(root)
     let dir = root.appendingPathComponent("live-repair")
     let logs = try largeGuestLogs(dir, phase: "live-repair")
     let rows = logs.map(\.rows)
-    if bazel {
-        try verifyBazelRepairPrepare(rows[0], boot: logs[0].boot, runtime: bazelRepairRuntime(root))
+    if let runtime {
+        try verifyBazelRepairPrepare(rows[0], boot: logs[0].boot, runtime: runtime)
     }
     let current = try (1...slots).map { try diskID(root.appendingPathComponent("fresh/images/node\($0)/disk.img")) }
     try require(current == cut.disks, "owner4 repair requires all original disk images")
@@ -88,5 +89,6 @@ func verifyLiveRepair(_ root: URL) throws {
     try evidence.confirmLargeGuests(rows, rejoin: rejoin.rows)
     try require(evidence.owner4RejoinBoot == rejoin.boot && Set(evidence.boots).isDisjoint(with: cut.boots),
                 "repair reused an earlier guest boot")
-    print("DUAL_LIVE_REPAIR_VERIFIED ms=\(duration) revision=\(cut.revision) generation=2 owner=4 degraded_copies=2 repairs_before=1 repaired_copies=3 repairs_after=0")
+    let verdict = bazel ? "DUAL_BAZEL_LIVE_REPAIR_VERIFIED" : "DUAL_LIVE_REPAIR_VERIFIED"
+    print("\(verdict) ms=\(duration) revision=\(cut.revision) generation=2 owner=4 degraded_copies=2 repairs_before=1 repaired_copies=3 repairs_after=0")
 }
