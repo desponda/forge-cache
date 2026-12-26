@@ -184,7 +184,17 @@ impl Cluster {
             return Ok(());
         }
         if let Some(catalog) = self.catalog() {
-            return catalog.enqueue_repairs(self.shards.len(), &items).await;
+            let pins = self
+                .shards
+                .iter()
+                .flatten()
+                .map(|peer| {
+                    peer.replica.clone().ok_or_else(|| {
+                        Status::failed_precondition("degraded publication requires pinned owners")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return catalog.enqueue_repairs_from(&pins, &items).await;
         }
         if let Some(endpoint) = &self.debt {
             endpoint
