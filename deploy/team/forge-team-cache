@@ -7,7 +7,7 @@ export PATH=/usr/bin:/bin
 
 die() { printf 'forge-team-cache: %s\n' "$*" >&2; exit 1; }
 
-[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|check|pool|voter SLOT|owner SLOT'
+[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|check|pool|voter SLOT|owner SLOT'
 root=$1 bin=$2 action=$3
 shift 3
 [[ $root == /* && $root != / && $bin == /* ]] || die 'ROOT and BIN_DIR must be absolute paths'
@@ -18,6 +18,9 @@ ctl=$bin/etcdctl
 config=$root/quorum.conf
 ready=$root/bootstrap.complete
 mark=forge-team-cache-v1
+extra_mark=forge-team-cache-extra-v1
+extra_claim=$root/extra.claimed
+extra_ready=$root/extra.complete
 ports=2379,2381,2383
 endpoints=http://127.0.0.1:2379,http://127.0.0.1:2381,http://127.0.0.1:2383
 peers=voter1=http://127.0.0.1:2380,voter2=http://127.0.0.1:2382,voter3=http://127.0.0.1:2384
@@ -28,11 +31,15 @@ clean=(env -i PATH="$PATH" LC_ALL=C)
 bounded=(timeout --kill-after=2s 30s)
 slot=''
 case $action in
-    voter|owner)
-        [[ $# == 1 && $1 == [123] ]] || die 'owner and voter require SLOT 1, 2 or 3'
+    voter)
+        [[ $# == 1 && $1 == [123] ]] || die 'voter requires SLOT 1, 2 or 3'
         slot=$1
         ;;
-    bootstrap|enroll|check|pool)
+    owner)
+        [[ $# == 1 && $1 == [1-6] ]] || die 'owner requires SLOT 1 through 6'
+        slot=$1
+        ;;
+    bootstrap|enroll|prepare-extra|check|pool)
         [[ $# == 0 ]] || die "$action takes no extra arguments"
         ;;
     *) die "unknown command $action" ;;
@@ -45,10 +52,14 @@ private_dir() {
 }
 private_file() { [[ -f $1 && ! -L $1 && -O $1 && $(stat -c %h -- "$1") == 1 ]]; }
 
+marker() {
+    private_file "$1" && [[ $(stat -c %s -- "$1") == $((${#2} + 1)) ]] &&
+        [[ $(cat -- "$1") == "$2" ]]
+}
+
 check_ready() {
     private_dir "$root"
-    private_file "$ready" && [[ $(stat -c %s -- "$ready") == $((${#mark} + 1)) ]] &&
-        [[ $(cat -- "$ready") == "$mark" ]] ||
+    marker "$ready" "$mark" ||
         die 'missing valid bootstrap completion marker; preserve the original state root'
 }
 
@@ -182,6 +193,11 @@ case $action in
     owner)
         executable "$forge"
         check_ready
+        if ((slot > 3)); then
+            private_dir "$extra_claim"
+            marker "$extra_ready" "$extra_mark" ||
+                die 'additional owner triple is incomplete; preserve its original volumes'
+        fi
         dir=$root/owner-$slot
         private_dir "$dir"
         exec "${clean[@]}" FORGE_REQUIRE_EXISTING_STORE=1 \
@@ -199,6 +215,29 @@ case $action in
         wait_voters >&2
         "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-init "$config" "$ports" "$owners"
         check_config
+        ;;
+    prepare-extra)
+        executable "$forge"
+        check_ready
+        check_config
+        exec 9<"$root"
+        flock -n 9 || die 'another operator command owns the state root'
+        for n in 4 5 6; do
+            dir=$root/owner-$n
+            [[ ! -e $dir && ! -L $dir ]] || die "preserve existing extra owner directory $dir"
+        done
+        [[ ! -e $extra_ready && ! -L $extra_ready ]] || die 'extra triple already prepared; preserve its volumes'
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config"
+        mkdir -m 700 -- "$extra_claim" || die 'extra triple already claimed; preserve the original state'
+        timeout --kill-after=2s 20s sync -f -- "$root"
+        for n in 4 5 6; do
+            dir=$root/owner-$n
+            mkdir -m 700 -- "$dir"
+            "${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir" >/dev/null
+        done
+        timeout --kill-after=2s 20s sync -f -- "$root"
+        (set -o noclobber; printf '%s\n' "$extra_mark" >"$extra_ready")
+        timeout --kill-after=2s 20s sync -f -- "$root"
         ;;
     pool)
         executable "$forge"

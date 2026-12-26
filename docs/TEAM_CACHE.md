@@ -13,7 +13,8 @@ Use a matching release of `forge-service` with `prepare-member`,
 Use a Linux systemd user manager, Bash 4.4 or later, GNU coreutils, and util-linux
 `flock`. This guide starts services for the current user only. It uses
 the [two-ack quorum profile](QUORUM.md#enroll-a-two-copy-catalog) with
-one fixed owner triple, standard 16 MiB objects and a 3 MiB batch limit.
+one initial owner triple, one optional append, standard 16 MiB objects and
+a 3 MiB batch limit.
 
 ## Provision once
 
@@ -31,7 +32,7 @@ user's directories.
 ```sh
 mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/libexec" "$HOME/.local/state"
 install -m 0755 deploy/team/forge-team-cache "$HOME/.local/libexec/forge-team-cache"
-install -m 0644 deploy/team/forge-team-{backend.target,voter@.service,owner@.service,pool.service} \
+install -m 0644 deploy/team/forge-team-{backend.target,extra.target,voter@.service,owner@.service,pool.service} \
   "$HOME/.config/systemd/user/"
 systemd-analyze --user verify \
   "$HOME/.config/systemd/user/forge-team-backend.target" \
@@ -119,6 +120,78 @@ during a cache outage. Save the hit counts and diagnostics. Keep the
 `--remote_cache` flag in a workspace-specific Bazel configuration once
 the check passes. This kit keeps directory-action publication disabled.
 
+## Add three owners without stopping the pool
+
+This kit permits one explicit append. The new members use
+`owner-4` through `owner-6` on ports **19104–19106**. The existing
+client endpoint, three voters, original owner ports and `quorum.conf`
+stay in place. Confirm capacity for the additional stores, their
+processes and stranded copies before provisioning.
+
+1. With the original pool and owners running, run `team_cache check`.
+   Require active generation 1, the original triple, healthy pins and
+   zero repair debt. Resolve existing repairs before preparing.
+2. Run the following commands from the same operator shell. Verify the
+   three added owner units print their expected listener addresses for
+   the current start. This step enables the extra target for subsequent
+   backend starts. The default backend target on an unexpanded kit has
+   no dependency on the extra target.
+
+   ```sh
+   team_cache prepare-extra
+   systemctl --user enable --now forge-team-extra.target
+   ```
+
+   Provisioning claims the extra triple once before writing any store.
+   The added units require a completed provision and use strict reopen.
+   If provisioning is interrupted, leave the pool serving the original
+   group and preserve the extra claim and partial stores for diagnosis.
+   Do not start or prepare an incomplete triple.
+3. Run the exact prepare, observe its revision, and then run one
+   grow worker. Use a clean environment for catalog commands.
+
+   ```sh
+   team_quorum() {
+     local verb=$1
+     shift
+     env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+       "$HOME/.local/bin/forge-service" "$verb" \
+       "$HOME/.local/state/forge-team-cache/quorum.conf" "$@"
+   }
+   team_quorum quorum-prepare 1 1 19104,19105,19106
+   team_quorum quorum-status
+   # Continue after confirming generation 1, copying, weight 1 and the exact destination.
+   team_quorum quorum-grow 1 1 19104,19105,19106
+   team_quorum quorum-status
+   team_cache check
+   ```
+
+   Forge pins all six owners and checks for zero debt atomically at
+   prepare. Writes can be refused during the transition because the
+   enrolled two-ack policy requires all copies during a prepared
+   append. The listener and workers stay up. Keep ordinary builds
+   running if appropriate and retain any retries or failures in the
+   workload evidence.
+4. Require active generation 2, both ordered triples, no prepared
+   destination and six healthy pinned owners. Verify exact outputs
+   from a known pre-append target and a fresh build through port 19000.
+   Use the [direct copy audit](QUORUM_GROWTH.md#prepare-and-grow) if
+   validating physical replica placement. After a later planned
+   restart, keep the extra target enabled and reopen all committed
+   volumes using the original bootstrap file. Repeat status, health
+   and application checks.
+
+If prepare or grow is interrupted or a response is lost, read
+`quorum-status` before taking further action. If generation 2 is
+active, audit the successor. For the exact pending destination, follow
+the [quorum recovery procedure](QUORUM_GROWTH.md#recover-an-interrupted-append)
+to retry, take over after the old worker has stopped, or abort using
+the current revision. If the predecessor remains active after an abort,
+restore all required pins and drain any new debt before choosing a
+fresh prepare. Keep both triples. A retry can reverify copies from
+an interrupted attempt. Never re-enroll the catalog or initialize a
+missing committed owner.
+
 ## Restart and recover
 
 Use `systemctl --user restart forge-team-owner@2.service` or
@@ -148,8 +221,10 @@ layout. See [quorum repair and limits](QUORUM.md#publication-and-limits).
 
 The units cap the pool and its two workers together at 1,536 MiB, each
 owner at 512 MiB and each voter at 768 MiB where the user memory
-controller is available. The ceilings total 5,376 MiB. Start with an
-8 GiB lab host and measure RSS and page cache under the intended load.
+controller is available. The ceilings total 5,376 MiB with three owners and 6,912 MiB with six.
+Start with an 8 GiB lab host for the initial profile and allow at least
+10 GiB for the expanded profile. Measure RSS and page cache under the
+intended load.
 The pool's **32 MiB per worker** second-hit RAM cache accounts for
 resident payload only. Transport, metadata, allocator overhead and
 file cache need separate headroom. An aggregate cgroup OOM can interrupt
@@ -175,7 +250,12 @@ two acknowledgements, three healthy owners and zero repair tickets.
 This run used a 768 MiB ext4 image and a control service binary with
 SHA-256 `18fafd55a1217396267a25044e1f43fc74fb488cce8a1f9259f158778564b1ad`.
 It ran the role executables directly under a disposable harness.
-Systemd supervision, the pool and live capacity sampling require
-verification with the integrated release. Independent machines, sustained
+A fresh repeat also prepared and activated the equal-weight second
+triple with the original single control router still running. Generation
+2 reported both ordered triples, six healthy pins and zero debt after
+reopening the control router and the added owners. The bootstrap file
+hash stayed the same. The catalog was empty during the append, so this
+run transferred no artifacts. Systemd supervision, the pool and live
+capacity sampling require verification with the integrated release. Independent machines, sustained
 tail latency and refusals, physical I/O cost, and recovery under
 device loss remain [production gates](PRODUCTION.md).
