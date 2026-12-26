@@ -262,6 +262,12 @@ prior=$(mutations)
 succeeds status
 grep -Fxq 'mock team status, health and capacity' "$fixture/stdout" || fail 'status omitted the kit report'
 [ "$(mutations)" = "$prior" ] || fail 'status mutated the running installation'
+succeeds summary
+grep -Fxq 'Capacity observation: complete' "$fixture/stdout" || fail 'summary omitted the installed service report'
+if grep -q 'mock team status' "$fixture/stdout"; then fail 'summary emitted the scriptable status report'; fi
+[ "$(mutations)" = "$prior" ] || fail 'summary mutated the running installation'
+succeeds status
+grep -Fxq 'mock team status, health and capacity' "$fixture/stdout" || fail 'summary changed later status output'
 succeeds start
 [ "$(grep -c '^kit:bootstrap$' "$fixture/events")" -eq 1 ] || fail 'repeat start bootstrapped again'
 [ "$(grep -c '^kit:enroll$' "$fixture/events")" -eq 1 ] || fail 'repeat start enrolled again'
@@ -317,6 +323,27 @@ refuses 'team pool is inactive' status
 grep -Fxq 'mock team status, health and capacity' "$fixture/stdout" || fail 'catalog and owners were not healthy in the stale-status case'
 if grep -Fxq 'grpc://127.0.0.1:19000' "$fixture/stdout"; then fail 'status announced the stopped endpoint'; fi
 [ "$(mutations)" = "$prior" ] || fail 'status changed units after the pool exited'
+refuses 'team pool is inactive' summary
+grep -Fxq 'Capacity observation: complete' "$fixture/stdout" || fail 'summary lost healthy detached backend diagnostics'
+if grep -Fxq 'grpc://127.0.0.1:19000' "$fixture/stdout"; then fail 'summary announced the stopped endpoint'; fi
+[ "$(mutations)" = "$prior" ] || fail 'summary changed units after the pool exited'
+succeeds stop
+stopped
+
+case_setup summary-race
+succeeds start
+prior=$(mutations)
+mode summary-partial
+refuses 'lack a complete capacity observation' summary
+grep -Fxq 'Capacity observation: incomplete' "$fixture/stdout" || fail 'partial summary omitted its report'
+grep -Fxq 'Port 19102: transport error' "$fixture/stdout" || fail 'partial summary omitted the failed owner'
+[ "$code" -eq 1 ] || fail 'summary discarded the observer exit status'
+for failure in summary-invocation-changes summary-pool-exits; do
+    mode "$failure"
+    refuses 'invocation or readiness changed during the summary check' summary
+    grep -Fxq 'Capacity observation: complete' "$fixture/stdout" || fail "summary lost diagnostics during $failure"
+    [ "$(mutations)" = "$prior" ] || fail "summary mutated the installation during $failure"
+done
 succeeds stop
 stopped
 

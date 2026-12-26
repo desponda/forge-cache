@@ -6,7 +6,7 @@ export LC_ALL=C
 
 usage() {
     cat <<'HELP'
-Usage: ./team-cache start|status|stop
+Usage: ./team-cache start|status|summary|stop
 
 Start builds the locked native Linux service and installs the matching user
 units and kit. Supply etcd and etcdctl 3.7.5 in ~/.local/bin before starting.
@@ -15,7 +15,8 @@ GNU coreutils, util-linux flock, and iproute2 ss for fresh provisioning.
 Cargo uses the configured registry cache (CARGO_NET_OFFLINE=true for offline).
 The team endpoint is grpc://127.0.0.1:19000. State stays in
 ~/.local/state/forge-team-cache. A repeated start strictly reopens that state.
-Status and stop use the installed kit. Login startup is never enabled here.
+Status provides scriptable diagnostics. Summary provides a human-readable
+capacity report. Login startup is never enabled here.
 HELP
 }
 
@@ -23,7 +24,7 @@ die() { printf 'team-cache: %s\n' "$*" >&2; exit 1; }
 
 case "$#:${1-}" in
     1:-h|1:--help) usage; exit 0 ;;
-    1:start|1:status|1:stop) ;;
+    1:start|1:status|1:summary|1:stop) ;;
     *) usage >&2; exit 2 ;;
 esac
 action=$1
@@ -239,14 +240,21 @@ if [[ $action != start ]]; then
     else
         check_state
         need journalctl
-        # The kit checks owners and voters directly, even when the client
+        # Observations check owners and voters directly, even when the client
         # endpoint has disappeared. Keep that diagnostic output in all cases.
         id=$(current_ready "$pool" '127.0.0.1:19000') || id=
         result=0
-        run_kit check || result=$?
+        if [[ $action == summary ]]; then
+            [[ -f $forge && ! -L $forge && -O $forge && -x $forge ]] ||
+                die 'restore the original installed forge-service executable before running summary'
+            timeout --kill-after=2s 30s env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+                "$forge" quorum-summary "$root/quorum.conf" || result=$?
+        else
+            run_kit check || result=$?
+        fi
         [[ -n $id ]] || die 'team pool is inactive or lacks current readiness'
         [[ $(current_ready "$pool" '127.0.0.1:19000') == "$id" ]] ||
-            die 'pool invocation or readiness changed during the status check'
+            die "pool invocation or readiness changed during the $action check"
         exit "$result"
     fi
     exit
