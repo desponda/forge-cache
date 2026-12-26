@@ -217,7 +217,7 @@ magic=$(od -An -tx1 -N4 -- "$bazel" | tr -d '[:space:]')
     die 'use a standalone Linux Bazel executable'
 mkdir "$run/project" "$run/coordinator" "$run/bazel-home" "$run/bazel-tmp"
 [[ $(timeout -k 1s 20s env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$run/bazel-home" \
-    "$bazel" --ignore_all_rc_files --version) == 'bazel 7.6.1' ]] ||
+    "$bazel" --version) == 'bazel 7.6.1' ]] ||
     die 'expected standalone Bazel 7.6.1'
 cp -- "$checkout/test/try-forge/large/artifact.rs" "$run/project/artifact.rs"
 printf 'workspace(name = "forge_installed_large_growth")\n' >"$run/project/WORKSPACE"

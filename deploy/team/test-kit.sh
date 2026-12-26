@@ -138,6 +138,11 @@ case $1 in
         echo mock-degraded-health
         exit 1
         ;;
+    quorum-summary)
+        "${0%/*}/check-lock" "${2%/*}" existing
+        [[ $# == 2 && -s $2 && $FORGE_MIRROR_ACKS == 2 && -z ${FORGE_PREFILL_SOURCE+x} ]]
+        echo mock-summary
+        ;;
     quorum-capacity)
         [[ -s $2 && $FORGE_MIRROR_ACKS == 2 && -z ${FORGE_PREFILL_SOURCE+x} ]]
         echo mock-capacity
@@ -181,7 +186,7 @@ refuses 'new state root' bootstrap
 (
     exec 7<"$root/bootstrap.complete"
     flock -n 7
-    for args in 'voter 1' 'owner 2' pool check enroll prepare-extra; do
+    for args in 'voter 1' 'owner 2' pool check summary enroll prepare-extra; do
         read -r -a role <<<"$args"
         refuses 'offline team copy is in progress' "${role[@]}" 7<&-
     done
@@ -216,6 +221,10 @@ refuses 'missing original quorum.conf' prepare-extra
 refuses 'quorum.conf already exists' enroll
 [[ $(cat "$root/quorum.conf") == mock-config ]]
 [[ $(run pool) == 127.0.0.1:19000 ]]
+[[ $(run summary) == mock-summary ]]
+refuses 'prepare-replacement requires SLOT 1 through 6' prepare-replacement 7
+refuses 'installed data-volume requirement is missing' prepare-replacement 2
+[[ -s $root/owner-2/index.v1.redb ]]
 if run check >"$tmp/out"; then
     echo 'degraded health should return a failed check' >&2
     exit 1
@@ -388,7 +397,7 @@ id=2876102b-56af-4ad5-b35e-27d9d39d968a
 policy=$bin/.forge-team-data-volume
 printf '%s\n' "$id" >"$policy"
 printf '%s\n' "$id" >"${root%/*}/.forge-team-data-volume"
-for action in 'volume-check' bootstrap 'owner 2' 'voter 1' prepare-extra pool; do
+for action in 'volume-check' bootstrap 'owner 2' 'voter 1' prepare-extra pool summary 'prepare-replacement 2'; do
     read -r -a args <<< "$action"
     refuses 'required data-volume mount is absent or cannot be verified' "${args[@]}"
     [[ ! -e $root ]]

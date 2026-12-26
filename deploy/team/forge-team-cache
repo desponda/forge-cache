@@ -7,7 +7,7 @@ export PATH=/usr/bin:/bin
 
 die() { printf 'forge-team-cache: %s\n' "$*" >&2; exit 1; }
 
-[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|volume-check|check|pool|voter SLOT|owner SLOT'
+[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|prepare-replacement SLOT|volume-check|check|summary|pool|voter SLOT|owner SLOT'
 root=$1 bin=$2 action=$3
 shift 3
 [[ $root == /* && $root != / && $bin == /* ]] || die 'ROOT and BIN_DIR must be absolute paths'
@@ -18,11 +18,11 @@ case $action in
         [[ $# == 1 && $1 == [123] ]] || die 'voter requires SLOT 1, 2 or 3'
         slot=$1
         ;;
-    owner)
-        [[ $# == 1 && $1 == [1-6] ]] || die 'owner requires SLOT 1 through 6'
+    owner|prepare-replacement)
+        [[ $# == 1 && $1 == [1-6] ]] || die "$action requires SLOT 1 through 6"
         slot=$1
         ;;
-    bootstrap|enroll|prepare-extra|volume-check|check|pool)
+    bootstrap|enroll|prepare-extra|volume-check|check|summary|pool)
         [[ $# == 0 ]] || die "$action takes no extra arguments"
         ;;
     *) die "unknown command $action" ;;
@@ -46,7 +46,8 @@ volume_guard() {
     local policy=$bin/.forge-team-data-volume parent=${root%/*} leaf=${root##*/}
     local id mounts mount_id options held device outside policy_device
     if [[ ! -e $policy && ! -L $policy ]]; then
-        [[ $action != volume-check && ! -e $parent/.forge-team-data-volume &&
+        [[ $action != volume-check && $action != prepare-replacement &&
+            ! -e $parent/.forge-team-data-volume &&
             ! -L $parent/.forge-team-data-volume ]] ||
             die 'installed data-volume requirement is missing'
         return
@@ -137,6 +138,12 @@ lock_ready() {
 
 check_config() {
     private_file "$config" && [[ -s $config ]] || die 'missing original quorum.conf; enrollment is explicit'
+}
+
+check_extra_owner() {
+    private_dir "$extra_claim"
+    marker "$extra_ready" "$extra_mark" ||
+        die 'additional owner triple is incomplete; preserve its original volumes'
 }
 
 check_voter() {
@@ -282,11 +289,7 @@ case $action in
         ;;
     owner)
         executable "$forge"
-        if ((slot > 3)); then
-            private_dir "$extra_claim"
-            marker "$extra_ready" "$extra_mark" ||
-                die 'additional owner triple is incomplete; preserve its original volumes'
-        fi
+        if ((slot > 3)); then check_extra_owner; fi
         dir=$root/owner-$slot
         private_dir "$dir"
         reuse_gaps=$root/owner-$slot.reuse-gaps
@@ -323,6 +326,26 @@ case $action in
         if [[ $profile == large ]]; then init=quorum-init-large; fi
         "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" "$init" "$config" "$ports" "$owners"
         check_config
+        ;;
+    prepare-replacement)
+        [[ $profile == standard ]] || die 'guarded replacement preparation requires a standard team'
+        executable "$forge"
+        check_config
+        exec 9<"$root"
+        flock -n 9 || die 'another operator command owns the state root'
+        if ((slot > 3)); then check_extra_owner; fi
+        port=$((19100 + slot))
+        occupied=$(timeout --kill-after=1s 3s ss -H -ltn "( sport = :$port )") ||
+            die 'could not check the replacement owner listener port'
+        [[ -z $occupied ]] || die 'the replacement owner port is already occupied'
+        dir=$root/owner-$slot
+        mkdir -m 700 -- "$dir" || die 'replacement requires an absent owner directory; preserve existing state'
+        pin=$("${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir") ||
+            die 'replacement provisioning failed; preserve the incomplete directory'
+        [[ $pin =~ ^[0-9a-f]{64}$ && $pin =~ [1-9a-f] ]] ||
+            die 'invalid prepared identity; preserve the replacement directory'
+        timeout --kill-after=2s 20s sync -f -- "$root"
+        printf '%s\n' "$pin"
         ;;
     prepare-extra)
         executable "$forge"
@@ -395,6 +418,12 @@ case $action in
         fi
         exec "${clean[@]}" FORGE_MIRROR_ACKS=2 FORGE_FRONTEND_RAM_BYTES=33554432 \
             FORGE_FRONTEND_RAM_ADMISSION=second-hit "$forge" quorum-pool "$config" "$router"
+        ;;
+    summary)
+        private_file "$forge" && [[ -x $forge ]] ||
+            die 'restore the original installed forge-service executable before running summary'
+        check_config
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-summary "$config"
         ;;
     check)
         executable "$forge"

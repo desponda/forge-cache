@@ -268,14 +268,9 @@ if [[ $action != start ]]; then
         # endpoint has disappeared. Keep that diagnostic output in all cases.
         id=$(current_ready "$pool" '127.0.0.1:19000') || id=
         result=0
-        if [[ $action == summary ]]; then
-            [[ -f $forge && ! -L $forge && -O $forge && -x $forge ]] ||
-                die 'restore the original installed forge-service executable before running summary'
-            timeout --kill-after=2s 30s env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
-                "$forge" quorum-summary "$root/quorum.conf" || result=$?
-        else
-            run_kit check || result=$?
-        fi
+        observer=check
+        if [[ $action == summary ]]; then observer=summary; fi
+        run_kit "$observer" || result=$?
         [[ -n $id ]] || die 'team pool is inactive or lacks current readiness'
         [[ $(current_ready "$pool" '127.0.0.1:19000') == "$id" ]] ||
             die "pool invocation or readiness changed during the $action check"

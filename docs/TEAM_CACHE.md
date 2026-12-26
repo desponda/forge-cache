@@ -178,6 +178,11 @@ Each direct kit role start also requires an exact writable mount and the
 matching volume marker. Owner and voter paths use the pinned mount
 descriptor, and strict reopen still requires their existing files. The
 catalog continues to enforce the original owner and voter identities.
+Both `./team-cache status` and `./team-cache summary` refuse observations
+when the enrolled mount cannot be verified. Use `./team-cache stop`
+during a marker failure. The [guarded standard owner
+replacement](QUORUM_REPLACE.md#provision-and-start-the-new-owner) can
+prepare a fresh slot on the intact enrolled filesystem.
 Keep both markers outside the copied state tree in your recovery records.
 A missing volume, foreign volume marker or lost store is a refusal.
 Stop the team before planned unmounts or storage changes. Reattach the

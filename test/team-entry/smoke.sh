@@ -486,6 +486,32 @@ cmp "$fixture/owner.original" "$state/owner-1/preserve"
 succeeds stop
 stopped
 
+case_setup mount-observation-live
+enroll_volume
+succeeds start
+succeeds status
+succeeds summary
+cp "$state/quorum.conf" "$fixture/config.original"
+rm "${state%/*}/$volume_marker"
+for fault in missing mismatched; do
+    if [ "$fault" = mismatched ]; then
+        printf '%s\n' '5e510287-fde1-4fc8-91fa-f75ce459cded' >"${state%/*}/$volume_marker"
+    fi
+    : >"$fixture/events"
+    for observation in status summary; do
+        refuses 'required data-volume marker is missing or different' "$observation"
+        [ ! -s "$fixture/stdout" ] || fail "$observation emitted a report with a $fault marker"
+    done
+    if grep -q '^forge:quorum-summary' "$fixture/events"; then fail 'summary bypassed the mount policy'; fi
+    [ -f "$fixture/active-pool" ] && [ -f "$fixture/active-backend" ] ||
+        fail 'observation stopped the live installation'
+    [ -z "$(mutations)" ] || fail 'observation mutated the installation'
+    cmp "$fixture/config.original" "$state/quorum.conf"
+done
+succeeds stop
+stopped
+cmp "$fixture/config.original" "$state/quorum.conf"
+
 case_setup mount-bootstrap-interrupted
 enroll_volume
 mode bootstrap-fails

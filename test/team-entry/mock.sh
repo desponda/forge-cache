@@ -225,6 +225,20 @@ kit() {
         unexpected "$*"
     event "kit:$3"
     case $3 in
+        check|summary)
+            policy=$2/.forge-team-data-volume
+            marker=$home/.local/state/.forge-team-data-volume
+            if [ -e "$policy" ] || [ -e "$marker" ]; then
+                [ -f "$policy" ] && cmp -s "$policy" "$marker" ||
+                    { printf '%s\n' 'required data-volume marker is missing or different' >&2; return 1; }
+            fi
+            ;;
+    esac
+    case $3 in
+        summary)
+            [ -s "$state/quorum.conf" ] || return 1
+            env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2                 "$2/forge-service" quorum-summary "$state/quorum.conf"
+            ;;
         volume-check)
             [ "$mode" != mount-unavailable ] && [ ! -e "$fixture/mount-lost" ] &&
                 [ -f "$2/.forge-team-data-volume" ] &&

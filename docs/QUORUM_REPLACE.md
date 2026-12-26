@@ -62,6 +62,17 @@ N=2
 PORT=$((19100 + N))
 UNIT=forge-team-owner@$N.service
 OWNER_DIR=$ROOT/owner-$N
+KIT=$HOME/.local/libexec/forge-team-cache
+```
+
+With the [opt-in data mount](TEAM_CACHE.md#require-an-installed-data-mount),
+verify the original team mount before deciding which owner can be
+replaced. If that shared volume is gone, recover the team volume first.
+The guarded procedure replaces one store in an intact enrolled mount.
+It cannot attach a separate filesystem at `owner-N`.
+
+```sh
+"$KIT" "$ROOT" "$BIN" volume-check
 ```
 
 If the team is stopped, start the original backend to reopen the pinned
@@ -125,12 +136,12 @@ exactly 64 lowercase hexadecimal digits.
 1. Stop the selected unit. Confirm it has no running service process or
    queued job and `ss` reports no listener on its port. Keep the retired
    disk out of service. Arrange a new
-   persistent volume with the usual team owner space and quotas. Preserve
-   the old data and any surviving files. Make the usual `owner-N` path
-   available for the fresh private store, with its parent already on the
-   intended volume. For a new volume mounted directly at that path, use
-   its verified empty, user-owned mode-0700 directory and omit the
-   `mkdir`. The team wrapper refuses symlinks there.
+   persistent backing with the usual team owner space and quotas.
+   Preserve the old data and any surviving files. The guarded procedure
+   requires the fixed `owner-N` path to be absent within the enrolled
+   filesystem. On a team without the mount policy, a new volume mounted
+   directly at `owner-N` can use its verified empty, user-owned mode-0700
+   directory. The team wrapper refuses symlinks there.
 2. Create and provision the fresh standard store as the service user.
    Record the printed pin as `NEW_PIN` in the recovery record with the
    path and port. Record the exact command arguments before starting.
@@ -140,6 +151,22 @@ systemctl --user stop "$UNIT"
 systemctl --user show "$UNIT" -p ActiveState -p MainPID -p ControlPID -p Job
 ss -H -ltn "sport = :$PORT"
 ```
+
+For a team with the mount policy, use the guarded kit command. It
+reverifies and pins the original volume, checks that the fixed port is
+free, and creates a new directory only at the selected slot. It prints a
+pin after durable preparation and leaves catalog placement unchanged.
+If preparation fails after creating files, preserve the directory for
+diagnosis. Keep the selected unit stopped until preparation succeeds.
+
+```sh
+"$KIT" "$ROOT" "$BIN" volume-check &&
+  "$KIT" "$ROOT" "$BIN" prepare-replacement "$N"
+```
+
+On a team installed without the mount policy, use the original standard
+provisioning command. If the verified empty volume is mounted directly at
+`owner-N`, run only the second command.
 
 ```sh
 mkdir -m 700 "$OWNER_DIR" &&

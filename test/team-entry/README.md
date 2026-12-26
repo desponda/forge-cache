@@ -29,4 +29,6 @@ The opt-in mount cases simulate a missing mount, a lone volume marker,
 loss or replacement during Cargo, restart of an enrolled installation,
 and a retry after incomplete provisioning. A normal first start also
 checks that no mount probe runs when neither marker is present. The
-suite uses local doubles for mount checks and user units.
+suite uses local doubles for mount checks and user units. It also
+checks refusal by both live observations when the volume marker is
+missing or foreign, then verifies that stop still works.
