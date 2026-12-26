@@ -24,4 +24,8 @@ done
 xcrun swiftc -j1 -warnings-as-errors -target arm64-apple-macos14.0 \
     -module-cache-path "$scratch/swift-cache" "${sources[@]}" "$here/../host/PendingEvidence.swift" \
     "$scratch/Launcher.swift" "$scratch/main.swift" -o "$scratch/test-launch"
-"$scratch/test-launch" "$scratch/trial"
+# Use the actual command parser for bad arity and legacy disk-loss launch forms.
+xcrun swiftc -j1 -warnings-as-errors -target arm64-apple-macos14.0 \
+    -module-cache-path "$scratch/swift-cache" "${sources[@]}" "$here/../host/PendingEvidence.swift" \
+    "$entry" -o "$scratch/dual-host"
+"$scratch/test-launch" "$scratch/trial" "$scratch/dual-host"

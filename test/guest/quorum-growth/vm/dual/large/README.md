@@ -134,3 +134,77 @@ already listening. The lab now checks the actual child roster, process
 start times and inherited listener before and after serving. This trial
 covers prepared-state writes and clean cold restart. It does not measure
 continuous traffic throughout migration or independent host loss.
+
+## Replace a missing disk after cold restart
+
+This optional third boot tests a failed volume after the expansion and
+clean restart above. It leaves owner 4's original image detached. Both
+router guests start without that port. The lab starts the replacement
+only after the client has verified the surviving copies.
+
+Supply one additional **empty** image as `$TEMPLATES/node13/disk.img`.
+It must have its own filesystem UUID and must never have been mounted.
+Do not copy an enrolled owner's image. On the Linux preparation machine,
+run this in a new directory alongside the other twelve templates. The
+`mkdir` must succeed. Use a new regular file and preserve sparseness
+when transferring all thirteen images to the APFS scratch volume.
+
+```sh
+(
+  set -eu
+  umask 077
+  mkdir "$TEMPLATES/node13"
+  cd "$TEMPLATES/node13"
+  set -C
+  : >disk.img
+  truncate -s 768M disk.img
+  mke2fs -t ext4 -b 4096 -m 0 -L forge-data \
+    -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 -F disk.img
+)
+```
+
+Use the same clean checkout, binaries and environment as for the
+two-boot run. Stage a new trial. This command runs all three boots.
+The last command checks the saved evidence without launching guests.
+
+```sh
+(
+  set -eu
+  dual=test/guest/quorum-growth/vm/dual
+  trial="$SCRATCH/replacement"
+  "$dual/stage.sh" --large-disk-loss "$trial" "$SCRATCH/stock" \
+    "$BOOT" "$ETCD" "$TEMPLATES" "$SCRATCH/dual-tools"
+  "$dual/run.sh" --disk-loss "$trial" "$LOCK"
+  "$dual/verify.sh" --disk-loss "$trial"
+)
+```
+
+Require `DUAL_DISK_LOSS_VERIFIED` and retain the whole trial directory.
+A successful trial proves the following sequence.
+
+1. The original eleven guests reopen. Both routers confirm that the
+   lost endpoint refuses a new local connection. Each router returns
+   the expected action and four blobs. Nine direct reads verify every
+   surviving assigned copy. CONFIG remains unchanged.
+2. Guest 5 boots on the thirteenth image. The new owner presents a
+   different identity. Both relays reopen their routes. The client
+   confirms the candidate is missing the assigned blobs and cannot
+   serve under the retired identity. Only then may router A run
+   `quorum-replace`.
+3. Both routers return the same ten results and all twelve direct
+   reads match. The verifier checks the changed placement, original
+   surviving identities, new generation, catalog counts and empty
+   repair queue. A repeat of the old boot cannot supply these receipts.
+
+At `a4a77153` the three phases took 21.693, 15.709 and 23.679 seconds,
+including startup and shutdown. The catalog advanced from revision
+10 to 13 and generation 2 to 3. The replacement verified three objects
+totaling 33,554,625 logical bytes. These are wall times on one physical
+host. The trial exercises cold loss, reads and replacement. It does
+not cover a live unplug, a client retry during transfer, sustained
+degraded writes or an independent host outage.
+
+An earlier attempt kept a loopback relay listening over the absent
+backend. The worker observed a broken pipe and refused startup. The
+lab now omits that listener until the candidate is ready. An endpoint
+that accepts and then closes remains a distinct, ambiguous failure.

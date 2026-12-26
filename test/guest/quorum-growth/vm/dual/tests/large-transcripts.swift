@@ -135,6 +135,86 @@ private func testRecoveryCut(_ root: URL) throws {
     }
 }
 
+private func replayDiskController(_ root: URL, cut: RecoveryCut, newPin: String,
+                                  consoles: [[String]]) throws {
+    let dir = root.appendingPathComponent("disk-loss")
+    let bin = dir.appendingPathComponent("bin")
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    try cut.bootstrap.write(to: bin.appendingPathComponent("catalog.conf"))
+    try Data("\(cut.pins[3])\n\(newPin)\n".utf8).write(to: bin.appendingPathComponent("recovery-pins"))
+
+    let previousBoot = "12345678-1234-1234-0002-000000000001"
+    let currentBoot = "12345678-1234-1234-0003-000000000001"
+    try require(cut.boots.contains(previousBoot), "fixture did not capture the previous controller boot")
+    func seal(replayed: Bool) throws {
+        let disks = cut.disks.enumerated().map { i, disk in i == 4 ? "1:23" : disk }
+        var host = ["HOST_PHASE phase=disk-loss"] + disks.enumerated().map { i, disk in
+            "HOST_DISK slot=\(i+1) id=\(disk)"
+        }
+        host += ["peers-ready", "bootstrap-ready", "go", "candidate-start", "candidate-ready", "owner4-routes-ready",
+                 "replace-go", "replace-done", "stop"].map { "HOST_MARK name=\($0)" }
+        for (i, rows) in consoles.enumerated() {
+            let slot = i + 1
+            var transcript = rows.joined(separator: "\n") + "\nFORGE_VM_EXIT=0\n"
+            var boot = String(format: "12345678-1234-1234-0003-%012d", slot)
+            if replayed && slot == 1 {
+                transcript = transcript.replacingOccurrences(of: currentBoot, with: previousBoot)
+                boot = previousBoot
+            }
+            let bytes = Data(transcript.utf8)
+            try bytes.write(to: dir.appendingPathComponent("node\(slot).log"))
+            host.append("HOST_CONSOLE slot=\(slot) boot=\(boot) sha=\(sha(bytes))")
+        }
+        host += (1...4).map { "HOST_LAN slot=\($0) sent=23 drops=0 retries=0 isolated=0" }
+        host.append("HOST_COMPLETE phase=disk-loss")
+        let rows = host.enumerated().map { "\($0.element) ms=\($0.offset)" }
+        try Data((rows.joined(separator: "\n") + "\n").utf8).write(to: dir.appendingPathComponent("host.log"))
+    }
+
+    try seal(replayed: false)
+    _ = try largeLaunch(root, phase: "disk-loss", recovery: cut)
+    try seal(replayed: true)
+    try refuses("guest reused a previous boot identity") {
+        _ = try largeLaunch(root, phase: "disk-loss", recovery: cut)
+    }
+    // A matching console digest and otherwise-valid report reach the boot
+    // history check. The same bytes are admissible only if that history is lost.
+    let missingHistory = RecoveryCut(disks: cut.disks, boots: cut.boots.subtracting([previousBoot]),
+                                     bootstrap: cut.bootstrap, revision: cut.revision, config: cut.config,
+                                     pins: cut.pins, manifest: cut.manifest)
+    _ = try largeLaunch(root, phase: "disk-loss", recovery: missingHistory)
+}
+
+private func testHostArity(_ executable: URL, root: URL) throws {
+    let absent = root.appendingPathComponent("no-arity-stage").path
+    for args in [
+        ["verify"], ["verify", absent, "extra"],
+        ["verify-large"], ["verify-large", absent, "extra"],
+        ["verify-disk-loss"], ["verify-disk-loss", absent, "extra"],
+        ["launch", absent, "disk-loss"], ["launch-large", absent, "disk-loss", "extra"]
+    ] {
+        let child = Process()
+        let stdout = Pipe(), stderr = Pipe()
+        let finished = DispatchSemaphore(value: 0)
+        child.executableURL = executable
+        child.arguments = args
+        child.standardOutput = stdout
+        child.standardError = stderr
+        child.terminationHandler = { _ in finished.signal() }
+        try child.run()
+        guard finished.wait(timeout: .now() + 5) == .success else {
+            child.terminate()
+            throw Failure("host arity check timed out for \(args)")
+        }
+        let output = try stdout.fileHandleForReading.read(upToCount: 512)
+        let error = try stderr.fileHandleForReading.read(upToCount: 512)
+        try require(child.terminationReason == .exit && child.terminationStatus == 1 &&
+                    (output?.isEmpty ?? true) &&
+                    error == Data("dual launcher: unsupported host command\n".utf8),
+                    "host did not reject arity or legacy launch form for \(args)")
+    }
+}
+
 private func testDiskReports(_ root: URL) throws {
     let cut = try recoveryCut(root)
     let old = cut.pins[3], new = String(repeating: "07", count: 32)
@@ -288,10 +368,11 @@ private func testDiskReports(_ root: URL) throws {
     consoles[0].append("DUAL_REPORT_END large-disk-candidate")
     guard case .replace(let pin)? = try live.next(consoles), pin == new,
           try live.next(consoles) == nil else { throw Failure("wrong replacement release") }
-    consoles[10] += [
+    let routerCleanup = consoles[10].firstIndex { $0.hasPrefix("DUAL_LARGE_SPOOL ") }!
+    consoles[10].insert(contentsOf: [
         "DUAL_RECOVERY_SPOOL slot=11 boot=12345678-1234-1234-0003-000000000011 path=/data/recovery-spool empty=1",
         "DUAL_REPLACE_RESULT state=active generation=3 covered=4 scanned=4 verified=3 logical_bytes=33554625"
-    ]
+    ], at: routerCleanup)
     guard case .mark("replace-done")? = try live.next(consoles),
           try live.next(consoles) == nil else { throw Failure("replacement completed before readback") }
     consoles[0] = staged.map { $0 == "DUAL_LARGE_SPOOL slot=1"
@@ -300,11 +381,14 @@ private func testDiskReports(_ root: URL) throws {
         throw Failure("verified replacement did not complete")
     }
 
+    try replayDiskController(root, cut: cut, newPin: new, consoles: consoles)
+
     let changes: [(String, ([String]) -> [String])] = [
         ("wrong large-disk-loss probe count", { $0.filter { $0 != lost[0] } }),
         ("wrong large-disk-recovered probe count", { $0.filter { $0 != verified.last! } }),
         ("invalid large-disk-candidate identity", { $0.map { $0 == candidate[1] ? $0.replacingOccurrences(of: old, with: new) : $0 } }),
         ("invalid large-disk-recovered identity", { $0.map { $0 == verified[0] ? $0.replacingOccurrences(of: old, with: new) : $0 } }),
+        ("invalid large-disk-recovered identity", { $0.map { $0 == verified[0] ? repaired[0] : $0 } }),
         ("unexpected or reordered", { rows in
             rows.filter { $0 != "DUAL_REPORT large-disk-candidate" } + ["DUAL_REPORT large-disk-candidate"]
         }),
@@ -367,4 +451,7 @@ private func testTranscripts(_ root: URL) throws {
     print("shared-large transcript refusals passed")
 }
 
-try testTranscripts(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
+let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+try testTranscripts(root)
+try testHostArity(URL(fileURLWithPath: CommandLine.arguments[2]), root: root)
+print("disk-loss replay and host arity refusals passed")
