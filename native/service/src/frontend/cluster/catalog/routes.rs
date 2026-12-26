@@ -32,6 +32,16 @@ pub(super) struct Routes {
 }
 
 impl Routes {
+    pub(super) fn state(&self) -> &'static str {
+        if self.rebuilding().is_some() {
+            "rebuilding"
+        } else if self.next.is_some() {
+            "copying"
+        } else {
+            "active"
+        }
+    }
+
     fn initial(base: &Config) -> Self {
         Self {
             aborts: 0,

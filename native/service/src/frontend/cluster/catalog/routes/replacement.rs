@@ -167,7 +167,7 @@ impl Lineage {
 }
 
 impl Routes {
-    pub(super) fn begin_replacement(
+    pub(in crate::frontend::cluster::catalog) fn begin_replacement(
         &self,
         base: &Config,
         slot: usize,
@@ -207,7 +207,7 @@ impl Routes {
         Ok(route)
     }
 
-    pub(super) fn finish_replacement(&self) -> io::Result<Self> {
+    pub(in crate::frontend::cluster::catalog) fn finish_replacement(&self) -> io::Result<Self> {
         if !self.lineage.rebuilding || self.next.is_some() {
             return Err(invalid("no catalog slot is rebuilding"));
         }
@@ -223,7 +223,7 @@ impl Routes {
         Ok(route)
     }
 
-    pub(super) fn rebuilding(&self) -> Option<usize> {
+    pub(in crate::frontend::cluster::catalog) fn rebuilding(&self) -> Option<usize> {
         self.lineage
             .changes
             .last()
@@ -231,13 +231,22 @@ impl Routes {
             .map(|c| usize::from(c.slot))
     }
 
-    pub(super) fn has_replacements(&self) -> bool {
+    pub(in crate::frontend::cluster::catalog) fn has_replacements(&self) -> bool {
         !self.lineage.changes.is_empty()
+    }
+
+    // Do not mistake a later pin change for the append that introduced
+    // the last group when handling a retry of an earlier growth command.
+    pub(in crate::frontend::cluster::catalog) fn last_commit_replaced_owner(&self) -> bool {
+        self.lineage
+            .changes
+            .last()
+            .is_some_and(|change| change.generation == self.current.generation)
     }
 
     /// Compare decoded routes. The caller also checks catalog origin, etcd
     /// revision monotonicity, and row version.
-    pub(super) fn follows(&self, previous: &Self) -> bool {
+    pub(in crate::frontend::cluster::catalog) fn follows(&self, previous: &Self) -> bool {
         let (Ok(version), Ok(prior_version)) = (self.version(), previous.version()) else {
             return false;
         };

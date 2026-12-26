@@ -7,7 +7,7 @@ mod catalog;
 pub(crate) use capacity::capacity;
 pub(crate) use catalog::growth::{
     Operation as QuorumOperation, grow as quorum_grow, health as quorum_health,
-    status as quorum_status,
+    rebuild as quorum_rebuild, replace as quorum_replace, status as quorum_status,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use catalog::pool::{

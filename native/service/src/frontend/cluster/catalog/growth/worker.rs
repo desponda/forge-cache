@@ -76,7 +76,7 @@ impl Catalog {
         epoch: &Epoch,
         takeover: Option<i64>,
     ) -> Result<Worker> {
-        if epoch.routes.next.is_none() {
+        if epoch.routes.next.is_none() && epoch.routes.rebuilding().is_none() {
             return Err("no prepared placement".into());
         }
         let previous = self.worker_record(epoch).await?.map(|v| v.revision);

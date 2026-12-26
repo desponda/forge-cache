@@ -31,29 +31,14 @@ fn invalid() -> Status {
 
 impl Epoch {
     fn includes(&self, earlier: &Self) -> bool {
-        // A skipped rollback can legitimately replace a proposed triple,
-        // never an already committed owner. Without an abort even a
-        // pending pin must remain in the next observed route.
         let before = &earlier.routes;
         let after = &self.routes;
-        let (Some(v), Some(prior)) = (after.version().ok(), before.version().ok()) else {
+        let (Ok(v), Ok(prior)) = (after.version(), before.version()) else {
             return false;
         };
-        if self.origin != earlier.origin
-            || v <= prior
-            || self.revision - earlier.revision < v - prior
-            || after.aborts < before.aborts
-            || !after.current.ids.starts_with(&before.current.ids)
-            || !after.current.added.starts_with(&before.current.added)
-        {
-            return false;
-        }
-        if after.aborts > before.aborts {
-            return true;
-        }
-        let old = before.next.as_ref().unwrap_or(&before.current);
-        let new = after.next.as_ref().unwrap_or(&after.current);
-        new.ids.starts_with(&old.ids) && new.added.starts_with(&old.added)
+        self.origin == earlier.origin
+            && self.revision - earlier.revision >= v - prior
+            && after.follows(before)
     }
 }
 
@@ -65,7 +50,7 @@ impl Catalog {
     pub(super) fn install(&self, row: Entry, origin: i64) -> Result<Arc<Epoch>, Status> {
         let routes =
             Routes::decode(&self.base, &row.value, self.listener).map_err(|_| invalid())?;
-        // Exactly two revisions per append. Rewriting CONFIG to identical
+        // Each append or rebuild accounts for its transitions. Rewriting CONFIG to identical
         // bytes must also be refused on a cold start.
         let expected = routes.version().map_err(|_| invalid())?;
         if row.created != origin {
@@ -169,7 +154,16 @@ impl View {
 impl Views {
     fn build(base: &Cluster, routes: &Routes) -> Result<Self, Status> {
         let latest = routes.next.as_ref().unwrap_or(&routes.current);
+        // The bootstrap binds ports and the original identities. A v2
+        // route can substitute a new member on an unchanged base port.
+        // Keep the connection and shared permits, replace the required
+        // identity header. The old view still owns its original pins.
         let mut peers = base.shards.as_ref().clone();
+        if routes.has_replacements() {
+            for (peer, id) in peers.iter_mut().flatten().zip(&latest.ids) {
+                peer.replica = Some(incoming::member_header(id));
+            }
+        }
         let mut placement = base.placement.clone();
         let mut rotation = base.rotation.clone();
         let mut current = None;
@@ -234,6 +228,18 @@ impl Cluster {
                 if size == 0 || !done.insert((key, size)) {
                     continue;
                 }
+                // A group index can survive a pin change. Staging an
+                // unchanged index is otherwise a no-op, which would grant
+                // the new owner credit for the old owner's response.
+                let origin = source.shard(&key);
+                if origin == latest.shard(&key)
+                    && !source.shards[origin]
+                        .iter()
+                        .zip(&latest.shards[origin])
+                        .all(|(old, new)| old.replica == new.replica)
+                {
+                    return Err(Status::aborted("owner changed during publication"));
+                }
                 if let Some(destination) = latest.destination() {
                     super::super::live::stage_output(source, destination, key, size).await?;
                 }
@@ -285,7 +291,10 @@ impl Cluster {
             return Ok((Cow::Borrowed(self), 0));
         };
         let epoch = catalog.installed()?.ok_or_else(invalid)?;
-        if epoch.routes.current.added.is_empty() && epoch.routes.next.is_none() {
+        if epoch.routes.current.added.is_empty()
+            && epoch.routes.next.is_none()
+            && !epoch.routes.has_replacements()
+        {
             return Ok((Cow::Borrowed(self), epoch.revision));
         }
         let views = epoch
@@ -316,6 +325,86 @@ impl Cluster {
 mod tests {
     use super::super::{CONFIG, Config, Members, base_router};
     use super::*;
+
+    #[tokio::test]
+    async fn a_replacement_rebinds_only_its_slot_and_survives_a_skipped_cutover() {
+        let base = Config {
+            two_copy: true,
+            cluster_id: 11,
+            member_ids: [12, 13, 14],
+            endpoints: [19201, 19202, 19203],
+            groups: vec![[19101, 19102, 19103]],
+            members: Members {
+                large: false,
+                ids: vec![[1; 32], [2; 32], [3; 32]],
+                generation: 1,
+                added: Vec::new(),
+            },
+        };
+        let active = Routes::decode(&base, &base.encode().unwrap(), 0).unwrap();
+        let replace = active
+            .begin_replacement(&base, 1, [2; 32], [9; 32])
+            .unwrap();
+        let finished = replace.finish_replacement().unwrap();
+        let pending_append = finished
+            .begin(&base, [19104, 19105, 19106], [[4; 32], [5; 32], [6; 32]], 1)
+            .unwrap();
+        let expanded = pending_append.finish().unwrap();
+        let next = expanded
+            .begin_replacement(&base, 3, [4; 32], [10; 32])
+            .unwrap();
+        let install = |catalog: &Catalog, routes: &Routes| {
+            let version = routes.version().unwrap();
+            catalog
+                .install(
+                    Entry {
+                        key: CONFIG.to_vec(),
+                        created: 1,
+                        revision: version,
+                        version,
+                        value: routes.encode(&base).unwrap(),
+                        lease: 0,
+                    },
+                    1,
+                )
+                .unwrap();
+        };
+        for previous in [None, Some(&active), Some(&replace)] {
+            let catalog = Arc::new(Catalog::new(&base).unwrap());
+            let router = base_router(catalog.clone()).unwrap();
+            if let Some(initial) = previous {
+                install(&catalog, initial);
+            }
+            install(&catalog, &replace);
+            let (current, revision) = router.routed().unwrap();
+            assert_eq!(revision, 2);
+            assert!(current.tolerate_one);
+            assert!(current.destination().is_none());
+            assert_eq!(current.placement.buckets(), router.placement.buckets());
+            for (index, byte) in [1, 9, 3].into_iter().enumerate() {
+                assert_eq!(
+                    current.shards[0][index].replica,
+                    Some(incoming::member_header(&[byte; 32]))
+                );
+            }
+            // A router may have been offline for the entire append.
+            install(&catalog, &next);
+            let (current, revision) = router.routed().unwrap();
+            assert_eq!(revision, 6);
+            assert_eq!(
+                current.shards[0][1].replica,
+                Some(incoming::member_header(&[9; 32]))
+            );
+            assert_eq!(
+                current.shards[1][0].replica,
+                Some(incoming::member_header(&[10; 32]))
+            );
+            assert!(current.tolerate_one);
+            // A slow historical read must not roll the serving view back.
+            install(&catalog, &finished);
+            assert_eq!(router.routed().unwrap().1, 6);
+        }
+    }
 
     #[tokio::test]
     async fn prepared_route_inherits_worker_verification_in_both_views() {

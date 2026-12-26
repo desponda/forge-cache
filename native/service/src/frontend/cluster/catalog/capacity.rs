@@ -5,6 +5,7 @@ use super::{
     record::{MAX_ACTION_BYTES, MAX_ACTIONS, MAX_BLOBS, MAX_DEBT, Usage},
 };
 use serde_json::{Value, json};
+use sha2::{Sha256, digest::Output};
 use std::{
     error::Error,
     io::{self, Write},
@@ -32,6 +33,7 @@ async fn observe(file: &str) -> Result<(bool, Value)> {
     let routes = &start.epoch.routes;
     let plan = health::plan(&routes.current, &base.groups, routes.next.as_ref())?;
     let mut readings = owner_capacity::probe_groups(&plan.ports, plan.ids).await?;
+    let authoritative = &routes.current.ids;
 
     // Usage and (in two-copy mode) the repair count arrive in the same
     // linearizable transaction. Ordinary accounting writes may race these
@@ -67,7 +69,15 @@ async fn observe(file: &str) -> Result<(bool, Value)> {
         )
         .enumerate()
         .map(|(index, (readings, (weight, buckets)))| {
-            let (usable, group) = owner_group(index, plan.ports[index], weight, buckets, readings);
+            let (usable, mut group) =
+                owner_group(index, plan.ports[index], weight, buckets, readings);
+            // Report the catalog pin, even if the disk is lost or a
+            // different store now answers on the same port.
+            for slot in 0..3 {
+                let pin = authoritative[index * 3 + slot];
+                group["owners"][slot]["expected_member"] =
+                    json!(format!("{:x}", Output::<Sha256>::from(pin)));
+            }
             complete &= usable;
             group
         })
@@ -76,7 +86,7 @@ async fn observe(file: &str) -> Result<(bool, Value)> {
         complete,
         json!({
             "schema": "forge-quorum-capacity-v1",
-            "state": if destination.is_some() { "copying" } else { "active" },
+            "state": routes.state(),
             "revision": end.epoch.revision,
             "generation": routes.current.generation,
             "acks": if base.two_copy { 2 } else { 3 },
