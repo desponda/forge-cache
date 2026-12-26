@@ -348,6 +348,13 @@ writes succeeded, including 16 reads and 13 writes during retirement.
 This fixture uses a short initial burst to overlap the faster scan. Its
 counts cannot be compared directly to the slower cadence below.
 
+A repeat completed all 15 reads and 13 of 14 writes. One write returned
+`ABORTED` because the receipt lifecycle changed while its owners were
+writing. During retirement 13 reads and 11 writes succeeded alongside
+that abort. Both routers verified the 13 acknowledged payloads and
+reported the aborted item absent. Unpublished bytes can remain on an
+owner. A passing integrity check does not imply uninterrupted admission.
+
 ### Eight-row operator pages
 
 With the same guest profile, the eight-row walker at `92cf9e8e` found the
