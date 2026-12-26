@@ -248,6 +248,16 @@ fn verify_read(expected: &api::Digest, item: ReadItem) -> Result<Bytes, Code> {
     Ok(item.data)
 }
 
+// A verified copy can supersede any failed attempt. Among failures,
+// retain evidence of corruption, then operational errors, then misses.
+fn read_failure(observed: Code, next: Code) -> Code {
+    if observed == Code::DataLoss || next == Code::NotFound {
+        observed
+    } else {
+        next
+    }
+}
+
 struct ReadJob {
     position: usize,
     copies: u64,
@@ -335,21 +345,17 @@ impl Cluster {
                 }
             };
             let mut selected = 0;
-            for job in jobs.iter_mut().filter(|j| j.outcome.is_err()) {
+            for job in jobs.iter_mut() {
+                let Err(previous) = job.outcome else { continue };
                 let next = match &mut replies {
                     Ok(items) => verify_read(&digests[job.position], items.next().unwrap()),
                     Err(c) => Err(*c),
                 };
-                // Never downgrade a detected integrity failure to a miss.
-                if next.is_ok()
-                    || (next != Err(Code::NotFound) && job.outcome != Err(Code::DataLoss))
-                {
-                    if next.is_ok() {
-                        selected += job.copies;
-                        pending -= 1;
-                    }
-                    job.outcome = next;
+                if next.is_ok() {
+                    selected += job.copies;
+                    pending -= 1;
                 }
+                job.outcome = next.map_err(|code| read_failure(previous, code));
             }
 
             if let Some(metrics) = metrics
@@ -416,14 +422,21 @@ impl Cluster {
                 {
                     return Err(error.clone());
                 }
+                let mut failure = None;
                 for (job, &(key, size)) in jobs.into_iter().zip(page) {
-                    if let Err(code) = job.outcome {
-                        if attempted.is_err() {
-                            self.verify_dependency(key, size, false).await?;
-                        } else {
-                            return Err(Status::new(code, "action dependency verification failed"));
+                    let Err(mut code) = job.outcome else { continue };
+                    // Once one file cannot be verified, do no further I/O.
+                    // Still account for every failure already seen in the page.
+                    if attempted.is_err() && failure.is_none() {
+                        match self.verify_dependency(key, size, false).await {
+                            Ok(_) => continue,
+                            Err(error) => code = read_failure(code, error.code()),
                         }
                     }
+                    failure = Some(read_failure(failure.unwrap_or(Code::NotFound), code));
+                }
+                if let Some(code) = failure {
+                    return Err(Status::new(code, "action dependency verification failed"));
                 }
             }
         }

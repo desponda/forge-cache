@@ -126,7 +126,7 @@ impl Cluster {
         } else {
             0
         };
-        let (view, revision) = self.routed()?;
+        let (view, revision, rebuilding) = self.routed_state()?;
         let route = view.as_ref();
         if route.receipt_serial() != serial {
             return Err(Status::aborted(
@@ -140,7 +140,7 @@ impl Cluster {
             && serial == 0
             && !route.local_verify
             && route.destination().is_none()
-            && route.replacement_group().is_none()
+            && !rebuilding
             && let Some(catalog) = self.catalog()
             && route
                 .verify_small_action_payloads(outputs.payloads())
