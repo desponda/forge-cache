@@ -248,6 +248,43 @@ async fn quorum_capacity_keeps_partial_owner_failure_and_fails_closed_on_metadat
     lab.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quorum_capacity_rejects_a_live_owner_with_the_wrong_identity() {
+    let root = TestRoot::new().unwrap();
+    let mut owners = std::array::from_fn(|slot| start_owner(&root, slot, 2048));
+    let mut foreign = start_owner(&root, 3, 2048);
+    assert_ne!(owners[2].pin, foreign.pin);
+    let lab = voters::Lab::start(
+        &root,
+        [
+            (owners[0].port, owners[0].pin),
+            (owners[1].port, owners[1].pin),
+            (foreign.port, owners[2].pin),
+        ],
+    )
+    .await;
+
+    let result = run(&lab.config);
+    assert_eq!(result.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout)
+        .expect("wrong owner retains a machine-readable partial report");
+    assert_eq!(report["complete"], false);
+    let group = &report["groups"][0];
+    assert_eq!(group["owners"][2]["port"], foreign.port);
+    assert_eq!(group["owners"][2]["status"], "identity_mismatch");
+    assert_eq!(group["owners"][2]["capacity"], serde_json::Value::Null);
+    assert_eq!(group["quota_headroom"], serde_json::Value::Null);
+    assert_eq!(group["filesystem_available_bytes"], serde_json::Value::Null);
+
+    stop(&mut owners);
+    let exit = foreign
+        .service
+        .terminate(EXIT)
+        .expect("stop and reap foreign owner");
+    assert!(exit.status.success(), "{exit:?}");
+    lab.shutdown().await;
+}
+
 // The gate accepts an owner probe only after the initial CONFIG snapshot. The
 // test then bumps CONFIG's mod revision while the probe is in flight.
 struct ProbeGate {
