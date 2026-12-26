@@ -12,6 +12,8 @@ These local commands use the Rust service binary from the same checkout. Keep th
 ```bash
 service=native/service/target/release/forge-service
 "$service" explain "$BEFORE_JSON" "$AFTER_JSON"
+"$service" economics "$BASELINE" --json
+"$service" economics compare "$BASELINE" "$CANDIDATE" --html > "$REPORT"
 "$service" cluster-health "$ACTION_DIR"
 "$service" cluster-capacity "$ACTION_DIR"
 "$service" inspect-cluster "$ACTION_DIR"
@@ -50,6 +52,11 @@ FORGE_MIRROR_ACKS=2 "$service" quorum-reclaim preview "$CONFIG" "$GENERATION" "$
 "$service" maintenance compact "$OWNER_DIR"
 "$service" check
 ```
+
+`economics` reads [offline measurement windows](CACHE_COST.md). Unset
+`FORGE_*` settings. To compare runs, match the corpus, client profile,
+acknowledgement policy, currency and elapsed time. Use a new path for
+the HTML report. Redirecting to an input file would truncate it.
 
 `explain` compares two completed Bazel execution logs locally. It can run
 while the cache serves builds. Use the output selector for a private,
@@ -177,6 +184,8 @@ The checker discovers command names from the service usage text and uses this JS
   "usageSource": "native/service/src/main.rs",
   "forms": [
     { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/reconcile_contract.rs", "text": "self.root.owner(&dir, port)" }] },
+    { "id": "economics-compare", "usage": "economics compare BASELINE CANDIDATE [--json|--html]", "prefix": ["economics", "compare"], "minArgs": 4, "maxArgs": 5, "evidence": [{"file": "native/service/tests/economics_cli.rs", "text": "fn offline_economics_reports_matched_windows_and_refuses_runtime_settings()"}] },
+    { "id": "economics", "usage": "economics PATH [--json|--html]", "prefix": ["economics"], "minArgs": 2, "maxArgs": 3, "evidence": [{"file": "native/service/tests/economics_cli.rs", "text": "fn offline_economics_reports_matched_windows_and_refuses_runtime_settings()"}] },
     { "id": "explain-output", "usage": "explain --output SHA256 SIZE BEFORE.json AFTER.json", "prefix": ["explain", "--output"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_output_accepts_exact_digest_and_redacts_local_names()" }] },
     { "id": "explain", "usage": "explain BEFORE.json AFTER.json", "prefix": ["explain"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_requires_exactly_two_paths_and_prints_usage()" }] },
     { "id": "team-copy-capture", "usage": "team-copy capture SOURCE NEW_COPY", "prefix": ["team-copy", "capture"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"capture\", &source" }] },

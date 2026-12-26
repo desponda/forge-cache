@@ -1,5 +1,17 @@
 # Verification and benchmark protocol
 
+## Offline cache costs
+
+Run the [synthetic comparison](CACHE_COST.md) and check the signed change
+of −100,000 micros per successful build. Unknown cross-zone traffic must
+keep the traffic total and share unknown. The CLI tests cover numeric
+paths, environment rejection, differing windows and offline HTML output.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service economics
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_cli
+```
+
 ## Concurrent batch publication
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)

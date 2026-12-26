@@ -1,5 +1,5 @@
 //! Explicit guest acceptance drill for the supervisor's real-time retry.
-use super::recover_owner::{PausedController, children, debt, expected_debt, wait_state};
+use super::recover_owner::{PausedController, children, debt, expected_debt, wait_group_exit};
 use super::restart_budget::{FAILED, OFFLINE, assert_survivors, wait_offline};
 use super::{
     Launch, PAYLOAD, PORT_FIXTURE, START, TestRoot, address, api, closed, connect, exact, owner_id,
@@ -57,7 +57,7 @@ async fn exercise() {
     let controller = PausedController::pause(parent).await;
     fs::rename(&volume, &moved).unwrap();
     pidfd_send_signal(&victim, Signal::KILL).unwrap();
-    wait_state(before[FAILED], b'Z').await;
+    wait_group_exit(&victim).await;
 
     let resume = Instant::now();
     drop(controller);
