@@ -1,3 +1,4 @@
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, pidfd_open,
     pidfd_send_signal, waitid,
@@ -6,10 +7,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{self, Read},
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::process::CommandExt,
-    },
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -157,15 +155,14 @@ impl Process {
         {
             return Ok(false);
         }
-        // Check the original pidfd after the numeric /proc reads. A reaped
-        // process reports Pid:-1 even if its number has already been reused.
-        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", self.fd.as_raw_fd()))?;
-        let pid = info
-            .lines()
-            .find_map(|line| line.strip_prefix("Pid:"))
-            .and_then(|pid| pid.trim().parse::<i64>().ok())
-            .ok_or_else(|| io::Error::other("missing pidfd process identity"))?;
-        Ok(pid == i64::from(self.pid))
+        // The original process may have exited during the numeric /proc reads.
+        // Its pidfd stays readable after exit, even before reaping or PID reuse.
+        Ok(!self.has_exited()?)
+    }
+
+    pub(super) fn has_exited(&self) -> io::Result<bool> {
+        let mut descriptors = [PollFd::new(&self.fd, PollFlags::IN)];
+        Ok(poll(&mut descriptors, Some(&Timespec::default()))? != 0)
     }
 }
 

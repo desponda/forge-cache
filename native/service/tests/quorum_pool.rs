@@ -185,10 +185,13 @@ impl LivePool {
         assert!(victim.holds_listener(parent.pid, &self.socket).unwrap());
         victim.send(Signal::KILL);
         until(CALL, "killed worker to stop serving", || {
-            child::exited(victim.pid).then_some(())
+            (child::exited(victim.pid) && victim.has_exited().unwrap()).then_some(())
         })
         .await;
         self.assert_survivor(survivor);
+        // The stopped supervisor has not reaped the victim. The pidfd
+        // must already distinguish it from its still-serving sibling.
+        assert!(victim.has_exited().unwrap());
         assert!(!victim.holds_listener(parent.pid, &self.socket).unwrap());
         assert_eq!(self.workers(), BTreeSet::from([survivor.pid]));
         parent
