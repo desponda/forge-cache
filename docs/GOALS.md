@@ -52,7 +52,10 @@ after an action hit. Both delayed downloads completed with that volume
 offline and the catalog stayed unchanged through those reads.
 [Concurrent repair trials](VERIFICATION.md#recover-a-large-owner-volume)
 also cover a rebuild arriving while both large upload slots are busy.
-Next run the
+A separate
+[guest disk replacement](../test/guest/quorum-growth/vm/dual/large/README.md#replace-a-missing-disk-after-cold-restart)
+verified nine surviving copies before enrollment and all twelve after
+rebuild. The outage began with the original guest shut down. Next run the
 [replaceable disk trial](decisions/0030-replaceable-data-volumes.md)
 under sustained traffic on independent hosts. The [installed repair and append drills](VERIFICATION.md#installed-large-team)
 passed with real Bazel and a systemd user manager. A separate guest

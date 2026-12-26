@@ -143,3 +143,37 @@ func verifyLargeConfig(_ rows: [String], stage: String, bootstrap: Data) throws
     }
     return (record.pins, record.revision, record.bytes)
 }
+
+// Construct the only legal successor of the verified two-group cut for
+// this experiment. All untouched placement bytes come from that cut.
+func expectedDiskLossConfig(_ cut: RecoveryCut, newPin: String) throws -> Data {
+    try require(cut.config.count == 358 && hex(newPin, count: 64) &&
+                newPin.contains(where: { $0 != "0" }) && !cut.pins.contains(newPin), "invalid disk-loss successor input")
+    let raw = Array(newPin.utf8)
+    let pin = try (0..<32).map { i -> UInt8 in
+        guard let byte = UInt8(String(decoding: raw[2*i..<2*i+2], as: UTF8.self), radix: 16) else {
+            throw Failure("invalid new pin")
+        }
+        return byte
+    }
+    var members = Array(cut.config[68..<294])
+    members[17] = 3 // generation 2 to 3, same placement
+    let pinOffset = 34 + 3 * 32
+    let oldPin = members[pinOffset..<pinOffset+32]
+    members.replaceSubrange(pinOffset..<pinOffset+32, with: pin)
+    var seal = SHA256()
+    seal.update(data: largeConfigManifest)
+    seal.update(data: members)
+    seal.update(data: [UInt8(1), 0])
+    seal.update(data: Data(count: 65536))
+    seal.update(data: [UInt8(1), 0, 1, 0])
+    seal.update(data: largeConfigMap)
+    var body = Data("forge-catalog-routes-v2\0".utf8)
+    body.append(cut.config[24..<68])
+    body.append(contentsOf: [1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3])
+    body.append(contentsOf: oldPin)
+    body.append(contentsOf: pin)
+    body.append(contentsOf: members)
+    body.append(contentsOf: seal.finalize())
+    return body + Data(SHA256.hash(data: body))
+}

@@ -12,8 +12,13 @@ case "$phase" in
     reopen) [ -f "$config" ] && [ ! -L "$config" ] || fail 'missing retained router config';;
 esac
 cmp -s /host/catalog.conf "$config" || fail 'router bootstrap differs'
-launch relay 65536 /host/relay "$role"
-expect_line relay "^LAB_RELAY_READY role=$role$" 8
+if [ "${DUAL_PHASE:-}" = disk-loss ]; then
+    . /host/disk-loss.sh
+    disk_loss_relay_start
+else
+    launch relay 65536 /host/relay "$role"
+    expect_line relay "^LAB_RELAY_READY role=$role$" 8
+fi
 # Warm and confirm the private forwarding path before starting stock workers.
 # This is a read-only linearizable query; never retry a mutation.
 for voter in 19201 19202 19203; do
@@ -136,6 +141,10 @@ if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = fresh ] && [ "$slot" = 11 ]; t
     printf 'DUAL_A_REPLACED boot=%s survivor=%s replacement=%s\n' "$boot" "$second" "$replacement"
 fi
 
+if [ "${DUAL_PHASE:-}" = disk-loss ]; then
+    disk_loss_relay_open
+    if [ "$slot" = 11 ]; then disk_loss_router; fi
+fi
 if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = reopen ]; then probe routed verify 254 10; fi
 bounded_marker stop 282
 if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
@@ -151,6 +160,7 @@ if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
 fi
 stop_server router-pool TERM 0 36
 stop_server relay TERM 143 5
+if [ "${DUAL_PHASE:-}" = disk-loss ]; then disk_loss_relay_receipts open; fi
 if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
     router_spool_empty "$router_spool"
     printf 'DUAL_LARGE_SPOOL slot=%s boot=%s path=%s empty=1\n' "$slot" "$boot" "$router_spool"

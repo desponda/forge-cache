@@ -426,6 +426,7 @@ capture and transcripts. Run them from the checkout root.
 (
   set -e
   cd test/guest/quorum-growth/vm/dual
+  sh tests/disk-loss.sh
   bash tests/large-launch.sh
   bash tests/large-transcripts.sh
   bash tests/pool-capture.sh
@@ -435,8 +436,13 @@ capture and transcripts. Run them from the checkout root.
 
 An ARM64 trial verified 100,664,178 bytes directly on assigned owners in
 each phase at committed revision 10. The disks were virtual volumes on
-one machine. This test covers a clean restart. Use distinct trials for
-missing disks, interrupted requests and independent hardware.
+one machine. This test covers a clean restart.
+
+To lose a volume, run the [third boot on a blank disk](../test/guest/quorum-growth/vm/dual/large/README.md#replace-a-missing-disk-after-cold-restart).
+Require nine direct reads and ten results across two routers before
+starting the new owner. Require all twelve copies after replacement.
+This passed at revision 13 on one host. Keep live interruption and
+independent hardware as separate checks.
 
 ### Recover a large owner volume
 

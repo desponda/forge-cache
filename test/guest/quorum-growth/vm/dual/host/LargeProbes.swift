@@ -1,10 +1,10 @@
 // Each row is a compact JSON object of unescaped ASCII strings, decimal
 // integers and null. Compare exact tokens to reject duplicate fields and
 // ambiguous number spellings without Foundation's value coercions.
-private func largeProbeFields(_ line: String) -> [String: Substring]? {
+private func largeProbeFields(_ line: String, count: Int) -> [String: Substring]? {
     guard line.utf8.count <= 512, line.first == "{", line.last == "}" else { return nil }
     let pairs = line.dropFirst().dropLast().split(separator: ",", omittingEmptySubsequences: false)
-    guard pairs.count == 8 else { return nil }
+    guard pairs.count == count else { return nil }
     var fields: [String: Substring] = [:]
     for pair in pairs {
         let components = pair.split(separator: ":", omittingEmptySubsequences: false)
@@ -51,7 +51,9 @@ private func largeProbePlan(_ verb: String) throws -> [LargeProbe] {
             + directLargeProbes("missing", .file, 4...6)
             + [("write", "a", .late), ("write", "b", .stationary)]
             + directLargeProbes("read", .late, 1...6)
-    case "large-active", "large-cold":
+    case "large-disk-candidate":
+        return [LargeProbeKey.file, .sidecar, .late].flatMap { directLargeProbes("missing", $0, 4...4) }
+    case "large-active", "large-cold", "large-disk-loss", "large-disk-recovered":
         var plan: [LargeProbe] = []
         for router in ["a", "b"] {
             plan.append(("get_action", router, .action))
@@ -59,8 +61,9 @@ private func largeProbePlan(_ verb: String) throws -> [LargeProbe] {
                 plan.append(("read", router, key))
             }
         }
+        let affected = verb == "large-disk-loss" ? 5...6 : 4...6
         for key in [LargeProbeKey.file, .sidecar, .late] {
-            plan += directLargeProbes("read", key, 4...6)
+            plan += directLargeProbes("read", key, affected)
         }
         return plan + directLargeProbes("read", .stationary, 1...3)
     default:
@@ -70,7 +73,7 @@ private func largeProbePlan(_ verb: String) throws -> [LargeProbe] {
 
 func validateLargeProbes(_ lines: [String], verb: String, pins: [String]) throws {
     let plan = try largeProbePlan(verb)
-    try require(pins.count == 6 && pins.allSatisfy { hex($0, count: 64) } && Set(pins).count == 6,
+    try require(pins.count == 6 && pins.allSatisfy { hex($0, count: 64) && $0.contains(where: { $0 != "0" }) } && Set(pins).count == 6,
                 "invalid large probe owner roster")
     try require(lines.count == plan.count, "wrong \(verb) probe count")
     for (index, pair) in zip(lines, plan).enumerated() {
@@ -89,8 +92,22 @@ func validateLargeProbes(_ lines: [String], verb: String, pins: [String]) throws
             "\"sha256\"": quoted(hash), "\"size\"": String(size), "\"pin\"": pin,
             "\"code\"": probe.op == "missing" ? "5" : "0"
         ]
-        guard let fields = largeProbeFields(line), expected.allSatisfy({ fields[$0.key] == Substring($0.value) }) else {
+        guard let fields = largeProbeFields(line, count: 8), expected.allSatisfy({ fields[$0.key] == Substring($0.value) }) else {
             throw Failure("invalid \(verb) probe \(index + 1) (\(probe.op) \(probe.via) \(probe.key.rawValue))")
         }
+    }
+}
+
+func validateDiskProbeIdentity(_ line: String, verb: String, op: String,
+                               oldPin: String, pin: String, code: Int) throws {
+    let quoted = { (value: String) in "\"\(value)\"" }
+    let expected: [String: String] = [
+        "\"verb\"": quoted(verb), "\"op\"": quoted(op), "\"via\"": quoted("owner4"),
+        "\"port\"": "19104", "\"old_pin\"": quoted(oldPin), "\"pin\"": quoted(pin),
+        "\"code\"": String(code)
+    ]
+    guard let fields = largeProbeFields(line, count: expected.count),
+          expected.allSatisfy({ fields[$0.key] == Substring($0.value) }) else {
+        throw Failure("invalid \(verb) identity (\(op))")
     }
 }
