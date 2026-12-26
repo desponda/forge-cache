@@ -170,6 +170,9 @@ pub(super) async fn respawn(parent: u32, log: &Path, continuous: bool) -> Result
             {
                 return Err(failure("continuity operations exceeded the single-worker gap").into());
             }
+            if retry[1].max(write[0]) >= retry[2].min(write[2]) {
+                return Err(failure("read retry and duplicate write did not overlap").into());
+            }
             Ok::<_, Box<dyn std::error::Error>>((
                 gap_start_us,
                 gap_end_us,

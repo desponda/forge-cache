@@ -57,7 +57,8 @@ pub(super) fn check(line: &str, respawn: &Value) -> Result<Value> {
             && start <= during[0]
             && during[2] <= end
             && start <= retry[0]
-            && retry[2] <= end,
+            && retry[2] <= end
+            && retry[1].max(during[0]) < retry[2].min(during[2]),
         "continuity activity did not fit the observed worker fault and recovery windows",
     )?;
     require(
@@ -108,6 +109,7 @@ mod tests {
             ("read_failures", json!(0)),
             ("transport", json!("permission-denied")),
             ("read_retry_us", json!([26, 30, 68])),
+            ("read_retry_us", json!([26, 27, 28])),
             ("write_refusals", json!(1)),
             ("writes_verified", json!(2)),
             (
