@@ -57,6 +57,69 @@ execution logs and verify them later, use the
 [workspace fixture](../test/team-workspace/README.md) on a disposable
 team service.
 
+## Use a persistent cache
+
+The shortest path to a persistent cache is a fresh directory on a
+trusted local Linux filesystem. From the Forge checkout, as an
+unprivileged user with Cargo, rustc and a C toolchain, run
+
+```sh
+./try-forge --new-cache "$HOME/forge-cache-data"
+```
+
+The launcher builds only the release service with one Cargo job. It
+does not look for or run Bazel. The parent directory must exist. The
+service reserves loopback ports 19092 and 19101–19103 before claiming
+the new directory. If a port is occupied, free it and rerun the command.
+An existing leaf, even an empty directory or a link, is refused. After
+a later startup failure, preserve any files and follow the
+[volume recovery guide](VOLUME_RECOVERY.md).
+
+Wait for a line beginning `127.0.0.1:19092 inventory=`. Open the
+[dashboard](CLUSTER_DASHBOARD.md) at `http://` followed by the exact
+inventory address. Keep this metadata private. The port can change
+after a restart.
+
+In another terminal, start in your Bazel workspace. Set `target` to a
+cacheable target. The example uses Bazel 7.6.1, synchronous uploads
+and fresh output bases for each run.
+
+```sh
+target=//:target
+endpoint=grpc://127.0.0.1:19092
+check=$(mktemp -d) || exit 1
+bazel --batch --output_base="$check/cold" build --remote_cache="$endpoint" \
+  --noexperimental_remote_cache_async --remote_download_outputs=all "$target"
+bazel --batch --output_base="$check/warm" build --remote_cache="$endpoint" \
+  --noremote_upload_local_results --remote_download_outputs=all "$target"
+```
+
+Look for a remote cache hit on the second build. Save the digest of
+an output to check its three copies in the dashboard. Press Ctrl-C
+in the first terminal, wait for shutdown and restart there.
+
+```sh
+./try-forge --resume-cache "$HOME/forge-cache-data"
+```
+
+After readiness, run this in the original workspace terminal.
+
+```sh
+bazel --batch --output_base="$check/reopened" build --remote_cache="$endpoint" \
+  --noremote_upload_local_results --remote_download_outputs=all "$target"
+```
+
+Check the output digest again. The router RAM starts empty. The
+on-disk stores retain their original identities. Resume refuses to
+initialize a missing or incomplete root. Do not run the new-cache
+command on the old path.
+
+This convenience profile uses two acknowledgements with repair and
+a second-hit 32 MiB RAM cache. A verified hot blob can outlive owner
+eviction. The direct launcher below uses all three acknowledgements
+and defaults to no RAM. Use it for custom settings or when eviction
+must revoke access immediately. [Storage limits](NATIVE_CONFIG.md#supervised-local-cluster)
+
 ## Cache a build from your project
 
 Keep a separate cache on a persistent local filesystem. From the checkout,
