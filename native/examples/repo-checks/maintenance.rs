@@ -51,6 +51,7 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-pool",
     "quorum-status",
     "quorum-capacity",
+    "quorum-summary",
     "quorum-replace",
     "quorum-rebuild",
     "quorum-inventory",
@@ -620,6 +621,50 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "stale pool guide: unknown forge-service command quorum-pool-worker",
                 "stale pool guide: missing arguments for quorum-pool: got 2, need 3",
             ]
+        );
+    }
+
+    #[test]
+    fn quorum_summary_checks_the_guide_and_exact_arity() {
+        let (data, _) = inventory(
+            include_str!("../../../docs/MAINTENANCE_COMMANDS.md"),
+            "maintenance-cli-inventory",
+            "missing machine-readable CLI inventory",
+        )
+        .unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        assert!(
+            usage
+                .split(" | ")
+                .any(|form| form == "quorum-summary CONFIG")
+        );
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .canonicalize()
+            .unwrap();
+        let guide = "docs/QUORUM_CAPACITY.md";
+        assert!(GUIDES.contains(&guide));
+        let mut scan = Scan {
+            root: &root,
+            forms: list(&data, "forms").unwrap(),
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(include_str!("../../../docs/QUORUM_CAPACITY.md"), guide);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(scan.documented.contains("quorum-summary"));
+        scan.shell(
+            "forge-service quorum-summary\nquorum-summary CONFIG EXTRA",
+            guide,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "docs/QUORUM_CAPACITY.md: missing arguments for quorum-summary: got 1, need 2",
+                "docs/QUORUM_CAPACITY.md: extra arguments for quorum-summary: got 3, max 2",
+            ],
         );
     }
 
