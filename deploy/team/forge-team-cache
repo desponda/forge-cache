@@ -57,8 +57,22 @@ marker() {
         [[ $(cat -- "$1") == "$2" ]]
 }
 
-check_ready() {
+lock_ready() {
+    local status=0
     private_dir "$root"
+    private_file "$ready" ||
+        die 'missing valid bootstrap completion marker; preserve the original state root'
+    # Keep this descriptor open across exec. Take it before the operator root
+    # lock so kit roles and the offline copy command use the same order.
+    exec 8<"$ready" || die 'could not open bootstrap completion marker for locking'
+    flock -sn -E 75 8 || status=$?
+    case $status in
+        0) ;;
+        75) die 'offline team copy is in progress; retry after it exits' ;;
+        *) die 'could not lock bootstrap completion marker' ;;
+    esac
+    [[ /proc/self/fd/8 -ef $ready ]] ||
+        die 'bootstrap completion marker changed while opening; preserve the original state root'
     marker "$ready" "$mark" ||
         die 'missing valid bootstrap completion marker; preserve the original state root'
 }
@@ -182,17 +196,17 @@ bootstrap() {
     timeout --kill-after=2s 20s sync -f -- "$root"
 }
 
+if [[ $action != bootstrap ]]; then lock_ready; fi
+
 case $action in
     bootstrap) bootstrap ;;
     voter)
         executable "$etcd"
-        check_ready
         check_voter "$slot"
         voter_exec "$slot" existing
         ;;
     owner)
         executable "$forge"
-        check_ready
         if ((slot > 3)); then
             private_dir "$extra_claim"
             marker "$extra_ready" "$extra_mark" ||
@@ -215,7 +229,6 @@ case $action in
     enroll)
         executable "$forge"
         executable "$ctl"
-        check_ready
         exec 9<"$root"
         flock -n 9 || die 'enrollment already in progress'
         [[ ! -e $config && ! -L $config ]] || die 'quorum.conf already exists; preserve it and run check'
@@ -225,7 +238,6 @@ case $action in
         ;;
     prepare-extra)
         executable "$forge"
-        check_ready
         check_config
         exec 9<"$root"
         flock -n 9 || die 'another operator command owns the state root'
@@ -248,14 +260,12 @@ case $action in
         ;;
     pool)
         executable "$forge"
-        check_ready
         check_config
         exec "${clean[@]}" FORGE_MIRROR_ACKS=2 FORGE_FRONTEND_RAM_BYTES=33554432 \
             FORGE_FRONTEND_RAM_ADMISSION=second-hit "$forge" quorum-pool "$config" "$router"
         ;;
     check)
         executable "$forge"
-        check_ready
         check_config
         "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config"
         result=0

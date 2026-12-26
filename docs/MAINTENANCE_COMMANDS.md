@@ -1,5 +1,10 @@
 # Native maintenance command contract
 
+For a [stopped team copy](TEAM_RESTORE.md), use Linux and keep the
+source offline during capture. Record the returned digest separately.
+Verification and restoration need that exact trusted digest. Restore
+writes a new directory. It never replaces a previous installation.
+
 These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. For local offline maintenance, growth, replacement or reclaim, stop the router and every owner. For shared `quorum-reclaim`, stop only the source and keep the routers, voters and all other owners online. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen an independently managed authority. On Linux, see the [foreground launcher guide](LOCAL_CLUSTER.md) for strict startup, restarting the same cluster and live growth with external owners. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
 
 ## Command examples
@@ -13,6 +18,9 @@ service=native/service/target/release/forge-service
 "$service" repair-status "$ACTION_DIR"
 "$service" cluster-current "$ACTION_DIR" "$PORT"
 "$service" local-cluster "$DIR" "$PORT" "$OWNER_PORT1" "$OWNER_PORT2" "$OWNER_PORT3"
+"$service" team-copy capture "$ROOT" "$COPY"
+"$service" team-copy verify "$COPY" "$EXPECTED"
+"$service" team-copy restore "$COPY" "$EXPECTED" "$NEW_ROOT"
 "$service" quorum-init "$CONFIG" "$E1,$E2,$E3" "$P1,$P2,$P3"
 "$service" quorum-router "$CONFIG" "$PORT"
 FORGE_MIRROR_ACKS=2 "$service" quorum-pool "$CONFIG" "$PORT"
@@ -134,6 +142,9 @@ The checker discovers command names from the service usage text and uses this JS
   "forms": [
     { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/reconcile_contract.rs", "text": "self.root.owner(&dir, port)" }] },
     { "id": "explain", "usage": "explain BEFORE.json AFTER.json", "prefix": ["explain"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_requires_exactly_two_paths_and_prints_usage()" }] },
+    { "id": "team-copy-capture", "usage": "team-copy capture SOURCE NEW_COPY", "prefix": ["team-copy", "capture"], "minArgs": 4, "maxArgs": 4, "evidence": [] },
+    { "id": "team-copy-verify", "usage": "team-copy verify SOURCE EXPECTED", "prefix": ["team-copy", "verify"], "minArgs": 4, "maxArgs": 4, "evidence": [] },
+    { "id": "team-copy-restore", "usage": "team-copy restore SOURCE EXPECTED NEW_ROOT", "prefix": ["team-copy", "restore"], "minArgs": 5, "maxArgs": 5, "evidence": [] },
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/ram_admission.rs", "text": "command.args([\"frontend\", &port.to_string(), \"0\"])" }] },
     { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
