@@ -8,9 +8,9 @@ including etcd client and peer ports, binds to IPv4 loopback. Processes
 with access to that loopback interface can use the services. Run the
 client workspace on the same host and network namespace.
 
-Use a matching release of `forge-service` with both `prepare-member`
-and `quorum-pool`, and preinstalled etcd and etcdctl **3.7.5**. Use a
-Linux systemd user manager, Bash 4.4 or later, GNU coreutils, and util-linux
+Use a matching release of `forge-service` with `prepare-member`,
+`quorum-capacity` and `quorum-pool`, plus etcd and etcdctl **3.7.5**.
+Use a Linux systemd user manager, Bash 4.4 or later, GNU coreutils, and util-linux
 `flock`. This guide starts services for the current user only. It uses
 the [two-ack quorum profile](QUORUM.md#enroll-a-two-copy-catalog) with
 one fixed owner triple, standard 16 MiB objects and a 3 MiB batch limit.
@@ -59,9 +59,12 @@ bootstrap on an existing root.
 The backend target starts strict voter and owner units independently.
 A voter requires its existing nonempty backend and WAL. An owner uses
 `FORGE_REQUIRE_EXISTING_STORE=1`, so loss of its original file pair or
-member ID stops startup. `enroll` pins all six identities with
-`FORGE_MIRROR_ACKS=2`. It requires reachable voters and owners, and
-refuses to overwrite `quorum.conf`. If the result is ambiguous, preserve
+member ID stops startup. Owners expose pinned inventory and capacity
+using `FORGE_PREFILL_SOURCE=1`. `enroll` waits for all three voters
+to pass health checks through the cold election, then runs one
+`quorum-init` with `FORGE_MIRROR_ACKS=2` to pin all six identities.
+Wait for the owners to report readiness if the first enrollment
+cannot reach them. Enrollment refuses to overwrite `quorum.conf`. If the result is ambiguous, preserve
 the state. With no file present, retry only with the same voters, owners
 and port order. With a file present, start the pool and run `check`.
 An incomplete file calls for diagnosis using the
@@ -74,16 +77,20 @@ An incomplete file calls for diagnosis using the
 | CAS owners | 19101, 19102, 19103 | `owner-1`, `owner-2`, `owner-3` |
 | Client endpoint | 19000 | Workers share the pinned `quorum.conf` |
 
-`check` reports quorum status and verifies the enrolled owner pins before
-testing the stable TCP listener. For fresh enrollment, require generation
-1, active state, two acknowledgements, the expected ports and zero
-repair tickets. On a degraded cluster, a nonzero health check can
-accompany service from a majority and two correctly pinned owners.
+`check` runs `quorum-status`, `quorum-health` and `quorum-capacity`
+with the enrolled two-ack policy. For fresh enrollment, require
+generation 1, active state, the expected ports, usable capacity samples
+and zero repair tickets. After a successful status probe the kit keeps
+both health and capacity reports, including partial reports from a
+degraded cluster. Those probes can fail while a majority and two pinned
+owners still serve some requests. Compare quota headroom and filesystem
+space separately. An unavailable owner has unknown capacity.
+
 The pool readiness line `127.0.0.1:19000` is emitted after both workers
 are ready. View it for the current start with
-`journalctl --user -u forge-team-pool.service -n 30`. A TCP check alone
-cannot prove either worker is handling RPCs. Confirm the application path
-with a real workspace.
+`journalctl --user -u forge-team-pool.service -n 30`. Confirm the
+application path with a real workspace. The `check` commands probe
+metadata and owners directly. They do not send a request through the pool.
 
 To start the pool with the user manager after subsequent logins, optionally
 run `systemctl --user enable forge-team-pool.service`. The pool unit pulls
@@ -159,6 +166,16 @@ owners reach their byte quotas. Plan capacity using both tiers.
 Run `bash deploy/team/test-kit.sh` on Linux for offline command and
 refusal checks with local stubs. It does not start systemd or open any
 sockets. The user-unit syntax check above and the workspace exercise
-qualify different parts of the setup. Independent machines, sustained
+qualify different parts of the setup.
+
+A disposable ARM64 Linux guest ran bootstrap and the role commands as
+an unprivileged user with etcd 3.7.5. After enrollment and after individual
+and full backend reopens, the pinned health report showed generation 1,
+two acknowledgements, three healthy owners and zero repair tickets.
+This run used a 768 MiB ext4 image and a control service binary with
+SHA-256 `18fafd55a1217396267a25044e1f43fc74fb488cce8a1f9259f158778564b1ad`.
+It ran the role executables directly under a disposable harness.
+Systemd supervision, the pool and live capacity sampling require
+verification with the integrated release. Independent machines, sustained
 tail latency and refusals, physical I/O cost, and recovery under
 device loss remain [production gates](PRODUCTION.md).
