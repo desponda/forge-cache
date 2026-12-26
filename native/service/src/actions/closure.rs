@@ -1,7 +1,7 @@
 //! An action is visible only with its entire transitive CAS closure. Resolve
 //! embedded directories once per distinct Tree, including logs and files at
 //! the top level. The caller owns the storage or routing guard throughout.
-use super::{ActionResult, direct_dependencies, missing, validate_result};
+use super::{ActionResult, OutputProfile, direct_dependencies, missing, validate_result};
 use crate::{
     ITEMS,
     action_record::{self, Edge},
@@ -13,7 +13,6 @@ use tonic::Status;
 
 const MAX_TREE_BYTES: u64 = 1 << 20;
 const MAX_DESCRIPTORS: usize = 32;
-const LOGICAL_LIMIT: u64 = 64 << 20;
 
 #[derive(Debug, Default)]
 struct Descriptor {
@@ -29,6 +28,7 @@ pub(crate) struct Closure {
     edges: HashSet<Edge>,
     bytes_left: u64,
     entries_left: usize,
+    profile: OutputProfile,
 }
 
 fn oversized() -> Status {
@@ -41,12 +41,20 @@ fn inconsistent() -> Status {
 
 impl Closure {
     pub(crate) fn new(result: &ActionResult) -> Result<Self, Status> {
-        let edges = direct_dependencies(result)?;
+        Self::with_profile(result, OutputProfile::Standard)
+    }
+
+    pub(crate) fn with_profile(
+        result: &ActionResult,
+        profile: OutputProfile,
+    ) -> Result<Self, Status> {
+        let (edges, bytes_left) = direct_dependencies(result, profile)?;
         let mut plan = Self {
             trees: BTreeMap::new(),
-            bytes_left: LOGICAL_LIMIT - edges.iter().map(|&(_, size)| size).sum::<u64>(),
+            bytes_left,
             edges,
             entries_left: ITEMS,
+            profile,
         };
         let mut remaining = MAX_TREE_BYTES;
         for output in &result.output_directories {
@@ -103,6 +111,9 @@ impl Closure {
         self.entries_left = self.entries_left.checked_sub(count).ok_or_else(oversized)?;
         let separate = descriptor.root.is_some();
         for file in parsed.files {
+            if file.1 > self.profile.file_limit() {
+                return Err(oversized());
+            }
             self.add(file)?;
         }
         if separate {
@@ -185,11 +196,12 @@ impl Stored {
     // The store or catalog checked the complete action checksum. Recovery
     // and eviction use the transactionally bound edges, without unpinned
     // owner I/O or an additional side index. Reads resolve the graph again.
-    pub(super) fn into_dependencies(self) -> Result<Vec<Edge>, Status> {
+    pub(super) fn into_dependencies(self, profile: OutputProfile) -> Result<Vec<Edge>, Status> {
         let Some(edges) = self.edges else {
-            return Ok(direct_dependencies(&self.result)?.into_iter().collect());
+            let (dependencies, _) = direct_dependencies(&self.result, profile)?;
+            return Ok(dependencies.into_iter().collect());
         };
-        let plan = Closure::new(&self.result)?;
+        let plan = Closure::with_profile(&self.result, profile)?;
         if !plan
             .edges
             .iter()
@@ -199,7 +211,10 @@ impl Stored {
         }
         edges
             .iter()
-            .try_fold(LOGICAL_LIMIT, |left, &(_, size)| left.checked_sub(size))
+            .try_fold(profile.logical_limit(), |left, &(_, size)| {
+                left.checked_sub(size)
+                    .filter(|_| size <= profile.file_limit())
+            })
             .ok_or_else(inconsistent)?;
         Ok(edges)
     }

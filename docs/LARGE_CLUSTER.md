@@ -4,10 +4,31 @@ The standard Linux build can serve a loopback profile with one action
 authority and triples of dedicated owners. The authority supports appending
 one triple at a time with `grow-live`. It serves SHA-256
 blobs up to 128 MiB (134,217,728 bytes) via ByteStream in the default
-instance. Batch calls
-retain the 3 MiB aggregate limit. The ActionCache still allows at most
-64 MiB of distinct output dependency bytes per action. Large objects
-that exceed that limit can be stored and read directly through CAS.
+instance. Batch calls retain the 3 MiB aggregate limit. Use the explicit
+setup below for independently managed owners, or the [supervised local
+launcher](LOCAL_CLUSTER.md#use-dedicated-large-owners) for the first triple.
+
+## Publish and read action results
+
+The local large authority allows each output file, including a leaf of a
+supported directory output, up to **128 MiB**. Each action can reference
+up to **192 MiB** of distinct CAS dependencies, including files, log
+blobs, Tree descriptors and separately referenced Directory records.
+Count each digest and size pair once. Within that total, distinct stdout
+and stderr digests have a combined **64 MiB** limit, even if a log blob
+also appears as an output file. The 1 MiB encoded result limit and the
+[directory limits and publication switch](DIRECTORY_OUTPUTS.md) still apply.
+Upload output bytes to CAS first. Direct owner and standard authority
+action results retain the 64 MiB aggregate dependency limit.
+
+Publication streams and verifies every dependency from all three pinned
+owners in its assigned triple, even under the two-ack CAS policy. During
+an append, moving dependencies also need their destination proof, and the
+final audit checks all three destination copies for committed action
+dependencies on the new placement. Lookups can verify each dependency
+from a surviving replica. The authority uses one 25-second deadline for
+each action's dependency proof. Large file checks verify the whole blob
+without retaining its bytes in the action response.
 
 ## Start a new placement
 
@@ -18,7 +39,8 @@ distinct.
 
 Use fresh private directories for the owners and the action store.
 Give the action authority its own existing, absolute scratch directory
-with exclusive use. The scratch filesystem must support `O_TMPFILE`
+with exclusive use. Put it outside the action and owner stores. The
+scratch filesystem must support `O_TMPFILE`
 and read-only reopening via `/proc/self/fd`. Start every owner with
 `FORGE_LARGE_INVENTORY=1` so its pinned CAS inventory is available for
 live growth. On a disposable Linux host or guest, set `TEST_VOLUME`
@@ -61,10 +83,10 @@ On the authority, leave `FORGE_CLUSTER_READ_FALLBACK` unset or set it
 to `0`. The `1` early-fallback setting is incompatible with this
 profile. This procedure uses three acknowledgements and streamed
 verification. For a local authority using two acknowledgements, follow the
-[repair and growth runbook](LARGE_REPAIR.md) instead. Both procedures
-require an explicit local `cluster` authority. Support for the
-ordinary cluster profile, `cluster-current`, edges, shared-catalog
-routers and offline placement workflows remains outside this profile.
+[repair and growth runbook](LARGE_REPAIR.md). Keep
+`FORGE_CLUSTER_SPOOL_DIR` unset for control commands. The large profile
+uses the local authority. `cluster-current`, edges, shared-catalog
+routers, member replacement and offline placement changes are unsupported.
 
 ## Append a triple while serving
 
@@ -162,14 +184,17 @@ connection closes. A lost reply leaves the outcome unknown. See the
 2. After a lost reply or authority exit, suspend other placement changes.
    Stop and reap any previous authority before opening its directories.
    Start or restore the original owners and the proposed destination
-   owners on their saved ports. Try the full proposed list with the
-   [strict restart command](#reopen-and-verify). Readiness confirms
+   owners on their saved ports. For an explicit authority, try the full
+   proposed list with the [strict restart command](#reopen-and-verify). Readiness confirms
    that the proposed membership matches the durable action receipt.
    If startup refuses specifically because the groups differ from
    committed membership, try the previous list with the same strict
    settings. For any other error, preserve the diagnostic and resolve
    the pin, volume or receipt problem before proceeding. Keep
    `placement.v1`, `members.v1`, and any `members.pending` file intact.
+   With the supervised launcher, use its original arguments and strict
+   reopen. Confirm the recovered generation using the [large dashboard's
+   JSON view](#inspect-large-cas-metadata) before retrying.
 3. Verify known acknowledged blobs and actions through the reopened
    authority and check their assigned replicas directly. If the
    successor is active, record it and use its generation for future
@@ -281,14 +306,15 @@ FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=3 \
   19101,19102,19103 19201,19202,19203
 ```
 
-The restart command takes the ordered triples as arguments. It loads
+The explicit restart command takes the ordered triples as arguments. It loads
 the generation from the persisted membership. Strict reopen checks the
 saved base, committed membership, action receipt and original large-owner
 identities and capabilities. It can
 start with one disconnected owner across the placement. Writes to
 that owner's triple still need all three acknowledgements. Inspect the
 startup error and restore the intended owner or mount if a pin or
-volume check fails.
+volume check fails. For a supervised restart, use the [original launcher
+arguments and start the external owners first](LOCAL_CLUSTER.md#use-dedicated-large-owners).
 
 After reopen, check exact bytes and terminal status for known
 acknowledged objects through the authority and directly on all three

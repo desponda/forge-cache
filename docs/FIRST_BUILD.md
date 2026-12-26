@@ -211,3 +211,73 @@ Check the after-build remote hit count and compare materialized outputs with
 their saved digests before resuming client writes. The dashboard port may
 change after restart. Keep the execution logs and comparison private.
 [Diagnose a miss](CACHE_DIAGNOSIS.md)
+
+## Cache a project with large file outputs
+
+Use the opt-in large cache on a trusted Linux host as an unprivileged
+user. From the checkout, run `./try-forge --new-large-cache DIR SPOOL`.
+`DIR` must be absent and its parent must exist. `SPOOL` must be an
+existing, empty, private scratch directory outside the cache tree.
+Either path can be absolute or relative to the shell's current directory.
+Use a real directory for the spool, with no symlink at the final path
+component. The owner and scratch filesystems need `O_TMPFILE` and
+read-only reopen through `/proc/self/fd`.
+
+For a disposable first build, set `TEST_VOLUME` to an existing writable
+directory on the intended filesystem. Keep the printed paths for resume.
+
+```sh
+umask 077
+test_root=$(mktemp -d "${TEST_VOLUME:?set TEST_VOLUME}/forge-large.XXXXXXXX") || exit 1
+cache="$test_root/cache"
+spool="$test_root/spool"
+mkdir "$spool" || exit 1
+printf 'Cache %s\nSpool %s\n' "$cache" "$spool"
+./try-forge --new-large-cache "$cache" "$spool"
+```
+
+Wait for the router's readiness line. Leave the launcher running and
+use its printed gRPC address in your Bazel project. With standalone Bazel
+7.6.1, choose a cacheable target that writes a file larger than 16 MiB.
+Reuse the two Bazel invocations in the [cold and warm build check](#cache-a-build-from-your-project)
+with the large router address, distinct output bases, full output
+downloads and uploads disabled on the warm build. Save the cold output's
+SHA-256 and confirm the warm log reports a remote hit with identical
+materialized bytes. If inspecting the dashboard, use the inventory address
+printed by the launcher. Its copy observations describe indexed metadata.
+
+ByteStream accepts files up to **128 MiB** with SHA-256 and identity
+encoding in the default instance. Batch calls retain the **3 MiB**
+aggregate limit. A large action can reference at most **192 MiB** of
+distinct CAS dependencies, including its files, logs and supported
+directory dependencies. Within that total, distinct stdout and stderr
+digests have a combined **64 MiB** limit. The authority verifies every
+dependency on all three pinned owners before publishing an action, even
+when two acknowledgements and durable repair debt suffice for a CAS write.
+Budget 256 MiB for authority scratch, plus [owner staging, durable copies
+and index growth](LARGE_OBJECTS.md#capacity-and-transfer-cost).
+
+This setup uses one loopback host and one local action authority. Use the
+[team guide](TEAM_CACHE.md) for the separate shared-catalog profile.
+Large volumes must retain their profile on reopen. For
+[online growth](LARGE_CLUSTER.md#append-a-triple-while-serving), keep the
+launcher running and start the new large owners separately. Use the
+authority's acknowledgement policy and its current committed generation.
+The launcher continues to supervise the original triple. You manage
+the appended owners and their volumes separately.
+
+Pause writes, press Ctrl+C and wait for the launcher to exit. Preserve
+the original cache root, role stores, mount identities and scratch path.
+If you appended a triple, strictly reopen those external owners on their
+committed ports first. From the checkout, run
+`./try-forge --resume-large-cache DIR SPOOL` with the original paths.
+
+```sh
+./try-forge --resume-large-cache "$cache" "$spool"
+```
+
+The launcher reopens the original triple and the authority loads the
+committed placement. If strict reopen refuses, preserve the data and use
+the [large-cluster recovery procedure](LARGE_CLUSTER.md#reopen-and-verify).
+After readiness, [repeat the upload-disabled check](#reopen-and-check-a-remote-hit)
+from the project shell. Require remote hits and the saved output digest.

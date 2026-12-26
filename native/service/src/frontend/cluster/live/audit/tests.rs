@@ -493,3 +493,56 @@ async fn profile_and_action_limits_refuse_before_owner_work() {
     );
     assert!(large.visits.lock().unwrap().is_empty());
 }
+
+#[test]
+fn large_audit_and_action_construction_share_the_dependency_budget() {
+    let leaf = [1; 32];
+    // The general audit fixture repeats its small large-file digest as a
+    // log. Here the full-sized file is deliberately a file reference only.
+    let mut result = api::ActionResult::decode(large_action(leaf, 128 << 20).as_slice()).unwrap();
+    result.stdout_digest = None;
+    let mut sidecar = result.output_files[0].clone();
+    sidecar.path = "sidecar".into();
+    let digest = sidecar.digest.as_mut().unwrap();
+    digest.hash = "02".repeat(32);
+    digest.size_bytes = 64 << 20;
+    result.output_files.push(sidecar);
+    let standard = Profile::Standard {
+        local_verify: false,
+    };
+    let edges = crate::actions::Closure::with_profile(&result, OutputProfile::Large)
+        .unwrap()
+        .payloads()
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        edges,
+        HashSet::from([(leaf, 128 << 20), ([2; 32], 64 << 20)])
+    );
+    let bytes = result.encode_to_vec();
+    assert_eq!(
+        Profile::Large
+            .dependencies(&bytes)
+            .unwrap()
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        edges,
+    );
+    assert!(standard.dependencies(&bytes).is_err());
+
+    result.output_files[1].digest.as_mut().unwrap().size_bytes += 1;
+    assert!(
+        Profile::Large
+            .dependencies(&result.encode_to_vec())
+            .is_err()
+    );
+    assert!(crate::actions::Closure::with_profile(&result, OutputProfile::Large).is_err());
+
+    result.output_files.pop();
+    result.stdout_digest = result.output_files[0].digest.clone();
+    assert!(
+        Profile::Large
+            .dependencies(&result.encode_to_vec())
+            .is_err()
+    );
+    assert!(crate::actions::Closure::with_profile(&result, OutputProfile::Large).is_err());
+}

@@ -304,7 +304,7 @@ The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
 | `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Standard owners, ordinary local authorities, loopback quorum routers and pools, and quorum grow and resume workers. Enable the required owners first. Authorities and routers can check outputs on the owners. Copy workers use it for destination checks. Copies still stream payloads. Disable it on all consuming processes first when rolling back. Edges, single-owner frontends, retaining stores, large-blob owners and authorities, and other quorum commands reject enablement. |
-| `FORGE_CLUSTER_SPOOL_DIR` | Unset (standard profile) | Existing absolute scratch path separate from the action directory | Explicit `cluster ACTION_DIR PORT P1,P2,P3 ...` only. Selects the [128 MiB router profile](LARGE_ROUTER.md) with dedicated pinned large owners. Requires exclusive scratch, `O_TMPFILE` and read-only reopen through `/proc/self/fd`. Leave local verification, early read fallback and edge repair off. Other commands reject this variable, including an empty value. |
+| `FORGE_CLUSTER_SPOOL_DIR` | Unset (standard profile) | Existing absolute scratch directory separate from cache stores | `cluster ACTION_DIR PORT P1,P2,P3 ...` and `local-cluster DIR PORT P1 P2 P3`. Selects the [128 MiB router profile](LARGE_CLUSTER.md) with dedicated pinned large owners. Requires exclusive scratch, `O_TMPFILE` and read-only reopen through `/proc/self/fd`. Leave local verification, early read fallback and edge repair off. Unset it for owner and operator commands. |
 | `FORGE_CLUSTER_DASHBOARD` | Unset (`0`, disabled) | `0` or `1` | `1` requires `cluster`, `cluster-current` or `local-cluster`, plus a valid `FORGE_INVENTORY_PORT`. Enables read-only views on that loopback listener. Invalid values are rejected before startup. |
 | `FORGE_EDGE_REPAIR` | `0` | `0` or `1` | Enable on both the local authority and edges with `FORGE_MIRROR_ACKS=2` to [record degraded writes](EDGE.md). Ignored by standalone owners and frontends. |
 | `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one upload wave and one lookup wave with up to two presence or batch read groups](REPLICA_BOUNDS.md) per router. Serial batch updates share the 100 ms unary admission window. |
@@ -316,10 +316,12 @@ The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_
 
 The cluster router rejects `FORGE_REUSE_GAPS`, `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_PREFILL_SOURCE`, `FORGE_MIN_FREE_BYTES`, `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` whenever present. It accepts `FORGE_MAX_*` for its local action store, `FORGE_MIRROR_ACKS` for mirror writes, and `FORGE_INVENTORY_PORT` for mirror metrics.
 
-For large-object placement, keep `FORGE_LARGE_BLOBS=1` on each dedicated
-owner and `FORGE_CLUSTER_SPOOL_DIR` on the authority. Use the full committed
+For independently managed large owners, keep `FORGE_LARGE_BLOBS=1` on
+each owner and `FORGE_CLUSTER_SPOOL_DIR` on the authority. Use the full committed
 list of triples in order and `FORGE_REQUIRE_EXISTING_STORE=1` for strict
-reopen. A three-ack large authority refuses any pending repair debt.
+reopen of an explicit authority. A three-ack large authority refuses any
+pending repair debt. See the [large ActionCache limits and proof
+requirements](LARGE_CLUSTER.md#publish-and-read-action-results).
 The profile has a separate on-disk placement marker. Keep `cluster-current`,
 edges, quorum commands, and ordinary cluster maintenance on their supported
 layouts. [Large-router capacity and recovery](LARGE_ROUTER.md) ·
@@ -438,7 +440,7 @@ original volume for restoration. [Replacement recovery states](decisions/online-
 ## Supervised local cluster
 
 On Linux, `forge-service local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3`
-supervises one loopback router and three standard owners. Use distinct
+supervises one loopback router and three owners. Use distinct
 nonzero ports and a private root directory. Stores are `DIR/actions` and
 `DIR/owner-1` through `DIR/owner-3`. Keep the original root and ordered
 owner ports on restart. A fresh root must be empty. Existing stores
@@ -461,9 +463,14 @@ and reach only the router. The default RAM budget is zero. The
 [short launcher](FIRST_BUILD.md#use-a-persistent-cache) explicitly sets
 32 MiB, second-hit admission and two acknowledgements.
 
-The launcher rejects unlisted Forge settings. It always sets
-`FORGE_PREFILL_SOURCE=1` on its three owner children for pinned inventory
-and rejects that variable in its own environment.
+The launcher rejects unlisted Forge settings. By default it starts
+standard owners with `FORGE_PREFILL_SOURCE=1` for
+pinned inventory. To start dedicated large owners, set
+`FORGE_CLUSTER_SPOOL_DIR` outside the root and its role directories.
+The launcher passes scratch to the router and enables `FORGE_LARGE_BLOBS=1`
+and `FORGE_LARGE_INVENTORY=1` on its owner children. Set none of the
+three owner flags in the launcher environment. The action store still
+uses the standard index. Use the same profile on strict reopen.
 Set `FORGE_CLUSTER_DASHBOARD=1` with `FORGE_INVENTORY_PORT` to enable
 the browser UI on the router's HTTP listener. Port `0` selects a free
 loopback port. Readiness prints the router address and, when enabled,
@@ -538,7 +545,8 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_LARGE_INVENTORY", "role": "dedicated large owner", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires FORGE_LARGE_BLOBS=1 and serves profile-marked read-only CAS pages; live growth requires it on all source and destination owners; frontends, cluster routers, edges and quorum routers reject the variable", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_LARGE_INVENTORY must be 0 or 1" }, { "file": "native/service/src/main.rs", "text": "FORGE_LARGE_INVENTORY=1 requires FORGE_LARGE_BLOBS=1" }, { "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "is unsupported on quorum routers" }] },
     { "name": "FORGE_OWNER_STARTUP_PHASES", "role": "direct owner", "default": "0", "accepted": "0 or 1", "restrictions": "One optional stderr record during startup.", "source": "native/service/src/main.rs" },
     { "name": "FORGE_RETENTION", "role": "standard storage owner", "default": "unset (off)", "accepted": "off, fifo or second-chance", "restrictions": "frontend and router reject it; prefill source must be disabled", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_PREFILL_SOURCE", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 is incompatible with retention; frontend, router and local-cluster parent reject it; supervised owner children receive 1", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_PREFILL_SOURCE", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 is incompatible with retention; frontend, router and local-cluster parent reject it; supervised standard owner children receive 1", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_LOCAL_CREATE_NEW", "role": "local-cluster launcher", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires an absent root and conflicts with FORGE_REQUIRE_EXISTING_STORE=1", "source": "native/service/src/local_cluster.rs", "rejections": [{ "file": "native/service/src/local_cluster.rs", "text": "cannot request both a new cache and strict reopen" }] },
     { "name": "FORGE_REUSE_GAPS", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires a dedicated pinned CAS owner with strict reopen and prefill, a clean tail and no stored actions, incompatible with retention, tracking and directory outputs", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_FRONTEND_RAM_BYTES", "role": "frontend or serving router", "default": "0", "accepted": "0-268435456 bytes", "restrictions": "volatile cache only", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_RAM_ADMISSION", "role": "frontend or serving router", "default": "first-hit", "accepted": "first-hit or second-hit", "restrictions": "validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
@@ -546,7 +554,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_LOCAL_VERIFY", "role": "standard owner, ordinary local cluster authority, loopback quorum router or pool, and quorum copy worker", "default": "0", "accepted": "0 or 1", "restrictions": "Enable required owners first. Standard quorum routers and pools accept it, as do quorum-grow and quorum-resume including guest-lab aliases. Guest routers, other quorum commands, standalone frontends, edges, retaining stores and large-blob profiles refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "FORGE_LOCAL_VERIFY is unsupported for this quorum role" }] },
-    { "name": "FORGE_CLUSTER_SPOOL_DIR", "role": "explicit cluster authority with pinned large owners", "default": "unset (standard profile)", "accepted": "existing absolute scratch directory separate from the action directory", "restrictions": "exclusive directory, O_TMPFILE and read-only reopening through /proc/self/fd; three acknowledgements by default, local repair with FORGE_MIRROR_ACKS=2; local verification, early read fallback and edge repair must be disabled", "source": "native/service/src/frontend/cluster/large.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster requires local repair and streaming verification" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster does not support FORGE_CLUSTER_READ_FALLBACK" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster requires a separate absolute scratch directory" }] },
+    { "name": "FORGE_CLUSTER_SPOOL_DIR", "role": "explicit cluster authority or local-cluster with pinned large owners", "default": "unset (standard profile)", "accepted": "existing absolute scratch directory separate from cache stores", "restrictions": "exclusive directory, O_TMPFILE and read-only reopening through /proc/self/fd; local-cluster requires scratch outside its root and role directories; three acknowledgements by default, local repair with FORGE_MIRROR_ACKS=2; local verification, early read fallback and edge repair must be disabled", "source": "native/service/src/frontend/cluster/large.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_SPOOL_DIR requires cluster or local-cluster" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster requires local repair and streaming verification" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster does not support FORGE_CLUSTER_READ_FALLBACK" }, { "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster requires a separate absolute scratch directory" }] },
     { "name": "FORGE_EDGE_REPAIR", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "requires two acknowledgements on the authority and edge", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_PARALLEL", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "Parallel ByteStream writes, status, CAS presence and batch reads. Serial batch updates use bounded unary admission.", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_READ_FALLBACK", "role": "ordinary cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream reads only; a large-object authority rejects 1", "source": "native/service/src/frontend/cluster.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster does not support FORGE_CLUSTER_READ_FALLBACK" }] },

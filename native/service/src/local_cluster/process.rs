@@ -229,6 +229,11 @@ impl Group {
                     );
                 match role {
                     ChildRole::Router => {
+                        if let Some(directory) = &settings.scratch_lease {
+                            // The router never reads stdin. Convey the open
+                            // file description without exposing it to owners.
+                            command.stdin(Stdio::from(directory.try_clone()?));
+                        }
                         command
                             .arg(triple.expect("router group"))
                             .envs(settings.router.iter().map(|(k, v)| (k, v)));
@@ -292,9 +297,20 @@ impl Group {
         Ok(())
     }
 
-    pub(super) fn enable_recovery(&mut self, root: &Path, ports: [u16; 3]) -> Result<()> {
-        self.recovery = recovery::capture(root, ports)?;
+    pub(super) fn enable_recovery(
+        &mut self,
+        root: &Path,
+        ports: [u16; 3],
+        large: bool,
+    ) -> Result<()> {
+        self.recovery = recovery::capture(root, ports, large)?;
         Ok(())
+    }
+
+    pub(super) fn pinned_owner(&self, port: u16) -> Result<ChildRole> {
+        Ok(ChildRole::Replacement(
+            recovery::original(&self.recovery, port)?.id,
+        ))
     }
 
     pub(super) async fn monitor(
@@ -310,7 +326,8 @@ impl Group {
                 next_check = Instant::now() + LEASE_CHECK;
             }
             if let Some((child, status)) = self.take_exited()? {
-                if self.recovery.is_empty()
+                if !settings.restart_owner
+                    || self.recovery.is_empty()
                     || missing.is_some()
                     || matches!(child.role, ChildRole::Router)
                 {

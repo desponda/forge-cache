@@ -215,28 +215,42 @@ enum Role<'a> {
 }
 
 pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
-    launch(dir, port, Role::Authority(Layout::Exact(groups))).await
+    launch(dir, port, Role::Authority(Layout::Exact(groups)), None).await
 }
 
 // On strict reopen the launcher owns only the original ordered triple.
 // Later groups remain the responsibility of their external supervisors.
 pub(crate) async fn supervised(dir: &str, port: u16, triple: &str) -> Result<(), Box<dyn Error>> {
-    if !crate::require_existing_store()? {
-        return run(dir, port, &[triple.to_owned()]).await;
-    }
-    launch(dir, port, Role::Authority(Layout::Supervised(triple))).await
+    use std::os::fd::AsFd;
+    let inherited = if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some() {
+        Some(File::from(std::io::stdin().as_fd().try_clone_to_owned()?))
+    } else {
+        None
+    };
+    let groups;
+    let layout = if crate::require_existing_store()? {
+        Layout::Supervised(triple)
+    } else {
+        groups = [triple.to_owned()];
+        Layout::Exact(&groups)
+    };
+    launch(dir, port, Role::Authority(layout), inherited).await
 }
 
 // Appending capacity never changes the original owner identities. Capture
 // the router's committed order before enabling automatic owner restarts.
 #[cfg(target_os = "linux")]
-pub(crate) fn supervised_ids(dir: &Path, triple: Ports) -> Result<[[u8; 32]; 3], Box<dyn Error>> {
+pub(crate) fn supervised_ids(
+    dir: &Path,
+    triple: Ports,
+    large: bool,
+) -> Result<[[u8; 32]; 3], Box<dyn Error>> {
     let _guard = members::lock(dir, true)?;
-    let base = read_layout(dir.to_str().ok_or("expected a UTF-8 action directory")?)?;
+    let base = read_base(dir, if large { large::manifest } else { manifest })?;
     if base != [triple] {
         return Err("supervised owner triple differs from base placement".into());
     }
-    let members = members::Members::snapshot(dir, &base)?;
+    let members = members::Members::snapshot_profile(dir, &base, large)?;
     Ok(members
         .ids
         .get(..3)
@@ -247,15 +261,15 @@ pub(crate) fn supervised_ids(dir: &Path, triple: Ports) -> Result<[[u8; 32]; 3],
 // Supervisors can use a stable command across live appends. The current
 // mode never discovers, initializes or adopts an unprepared generation.
 pub(crate) async fn current(dir: &str, port: u16) -> Result<(), Box<dyn Error>> {
-    launch(dir, port, Role::Authority(Layout::Current)).await
+    launch(dir, port, Role::Authority(Layout::Current), None).await
 }
 
 pub(crate) async fn edge(dir: &str, port: u16, authority: u16) -> Result<(), Box<dyn Error>> {
-    launch(dir, port, Role::Edge(authority)).await
+    launch(dir, port, Role::Edge(authority), None).await
 }
 
 pub(crate) async fn follow(dir: &str, port: u16, authority: u16) -> Result<(), Box<dyn Error>> {
-    launch(dir, port, Role::Following(authority)).await
+    launch(dir, port, Role::Following(authority), None).await
 }
 
 // Trusted local routing fence, never a credential. Include the directory
@@ -309,7 +323,12 @@ async fn metrics_listener() -> Result<Option<TcpListener>, Box<dyn Error>> {
     }
 }
 
-async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
+async fn launch(
+    dir: &str,
+    port: u16,
+    role: Role<'_>,
+    inherited: Option<File>,
+) -> Result<(), Box<dyn Error>> {
     let require_existing = crate::require_existing_store()?
         || matches!(
             role,
@@ -370,7 +389,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .map(|a| a.port());
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
-    let spool = large::configure(root, edge_repair, local_verify, early_fallback)?;
+    let spool = large::configure(root, edge_repair, local_verify, early_fallback, inherited)?;
     let large_repair = spool.is_some() && tolerate_one;
     let mut lease = None;
     let (ports, snapshot, mut guard, authority_port) = match role {
@@ -404,9 +423,18 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         }
         Role::Authority(groups) => {
             let guard = members::lock(root, true)?;
-            let ports = read_layout(dir)?;
+            // A supervised reopen owns only the original triple. The
+            // committed membership may also include externally managed
+            // groups appended while serving. Select the profile from the
+            // operator request, never by probing a second format on error.
+            let large = spool.is_some();
+            let ports = read_base(root, if large { large::manifest } else { manifest })?;
             guard.sync_all()?;
-            let snapshot = replacement::AuthorityMembership::load(root, &ports)?;
+            let snapshot = if large {
+                members::Members::load_profile(root, &ports, true)?.into()
+            } else {
+                replacement::AuthorityMembership::load(root, &ports)?
+            };
             let committed = snapshot.members().ports(&ports)?;
             check_ports(&committed, address.port())?;
             #[cfg(feature = "guest-lab")]

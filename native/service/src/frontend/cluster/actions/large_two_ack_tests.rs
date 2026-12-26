@@ -383,3 +383,40 @@ async fn tree_publication_requires_all_descriptors_and_large_nested_leaves() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn only_a_spooled_local_authority_uses_the_large_action_limits() {
+    let fixture = Fixture::new().await;
+    let result = ActionResult {
+        output_files: vec![api::OutputFile {
+            path: "large.out".into(),
+            digest: Some(api::Digest {
+                hash: "17".repeat(32),
+                size_bytes: 128 << 20,
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(result.output_directories.is_empty());
+    let local = &fixture.route;
+    assert_eq!(local.action_output_profile(), OutputProfile::Large);
+    assert!(Closure::with_profile(&result, local.action_output_profile()).is_ok());
+
+    let mut standard = local.clone();
+    standard.spool = None;
+    assert_eq!(standard.action_output_profile(), OutputProfile::Standard);
+    for publish in [false, true] {
+        let error = standard
+            .verify_outputs(&result, publish)
+            .await
+            .err()
+            .expect("standard actions reject a 128 MiB dependency");
+        assert_eq!(error.code(), Code::NotFound);
+    }
+
+    let mut remote = local.clone();
+    remote.actions = Authority::Remote(Arc::new(local.shards[0][0].clone()));
+    assert_eq!(remote.action_output_profile(), OutputProfile::Standard);
+    assert!(fixture.visits().is_empty());
+}

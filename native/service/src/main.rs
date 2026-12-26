@@ -467,8 +467,23 @@ fn open_owner_store(
     profile: OwnerProfile,
     pins: Option<[std::fs::File; 2]>,
 ) -> Result<Store, Box<dyn std::error::Error>> {
-    if pins.is_some() && (profile != OwnerProfile::Standard || !require_existing) {
-        return Err("pinned owner requires strict standard recovery".into());
+    open_owner_store_with_member(dir, require_existing, profile, pins, None)
+}
+
+fn open_owner_store_with_member(
+    dir: &str,
+    require_existing: bool,
+    profile: OwnerProfile,
+    pins: Option<[std::fs::File; 2]>,
+    expected_member: Option<[u8; 32]>,
+) -> Result<Store, Box<dyn std::error::Error>> {
+    if pins.is_some() && (!require_existing || profile == OwnerProfile::Mapping) {
+        return Err(if profile == OwnerProfile::Large {
+            "pinned large owner requires strict recovery"
+        } else {
+            "pinned owner requires strict standard recovery"
+        }
+        .into());
     }
     for name in ["placement.v1", "members.v1"] {
         match Path::new(dir).join(name).symlink_metadata() {
@@ -477,7 +492,31 @@ fn open_owner_store(
             Ok(_) => return Err("use cluster mode for an action directory".into()),
         }
     }
-    let store = if profile != OwnerProfile::Standard {
+    let store = if let Some(files) = pins {
+        #[cfg(target_os = "linux")]
+        {
+            let max_bytes = limit("FORGE_MAX_BYTES", 1 << 30)?;
+            let max_objects = limit("FORGE_MAX_OBJECTS", 65536)?;
+            let max_parts = limit("FORGE_MAX_PARTS", 262144)?;
+            if profile == OwnerProfile::Large {
+                Store::open_large_pinned(
+                    Path::new(dir),
+                    max_bytes,
+                    max_objects,
+                    max_parts,
+                    files,
+                    expected_member.ok_or("pinned large owner requires its existing identity")?,
+                )?
+            } else {
+                Store::open_pinned(Path::new(dir), max_bytes, max_objects, max_parts, files)?
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop((files, expected_member));
+            return Err("pinned owner requires Linux".into());
+        }
+    } else if profile != OwnerProfile::Standard {
         let open = if profile == OwnerProfile::Mapping {
             Store::open_mapping
         } else {
@@ -490,22 +529,6 @@ fn open_owner_store(
             limit("FORGE_MAX_PARTS", 262144)?,
             require_existing,
         )?
-    } else if let Some(files) = pins {
-        #[cfg(target_os = "linux")]
-        {
-            Store::open_pinned(
-                Path::new(dir),
-                limit("FORGE_MAX_BYTES", 1 << 30)?,
-                limit("FORGE_MAX_OBJECTS", 65536)?,
-                limit("FORGE_MAX_PARTS", 262144)?,
-                files,
-            )?
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            drop(files);
-            return Err("pinned owner requires Linux".into());
-        }
     } else {
         open_local_store_mode(dir, require_existing)?
     };
@@ -569,10 +592,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::Write::write_all(&mut std::io::stdout().lock(), report.as_bytes())?;
         return Ok(());
     }
-    if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some()
-        && !matches!(args.as_slice(), [_, command, _, _, _, ..] if command == "cluster")
-    {
-        return Err("FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command".into());
+    if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some() {
+        let accepts_spool = match args.as_slice() {
+            [_, cmd, _, _, _, ..] if cmd == "cluster" => true,
+            [_, cmd, _, _, _, _, _] if cmd == "local-cluster" => true,
+            [_, cmd, _, role, _, _, _] if cmd == "local-cluster-child" && role == "router" => true,
+            _ => false,
+        };
+        if !accepts_spool {
+            return Err("FORGE_CLUSTER_SPOOL_DIR requires cluster or local-cluster".into());
+        }
     }
     let directory_outputs = match std::env::var_os("FORGE_DIRECTORY_OUTPUTS").as_deref() {
         None => false,
@@ -1157,7 +1186,7 @@ async fn serve_owner(
     };
     let (expected_id, pins) = replacement.unzip();
     let mut store = startup.measure(Phase::VolumeOpen, || {
-        open_owner_store(dir, require_existing, profile, pins)
+        open_owner_store_with_member(dir, require_existing, profile, pins, expected_id)
     })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {

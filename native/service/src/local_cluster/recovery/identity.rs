@@ -1,4 +1,4 @@
-use super::{Owner, STORE_FILES, restart, volume};
+use super::{LARGE_OWNER_FILES, Owner, STORE_FILES, identity, pin, restart, volume};
 use crate::cas_dir::Dir;
 use std::{fs, os::unix::fs::symlink, time::Duration};
 use tokio::time::Instant;
@@ -12,7 +12,8 @@ fn owner(root: &Dir, port: u16, id: u8) -> Owner {
     Owner {
         port,
         id: [id; 32],
-        volume: volume(&dir).unwrap(),
+        large: false,
+        volume: volume(&dir, false).unwrap(),
         dir,
         last_restart: None,
     }
@@ -30,11 +31,11 @@ fn renamed_volume_cannot_be_replaced_with_an_empty_directory_or_copy() {
     fs::rename(&dir, &saved).unwrap();
 
     symlink(&saved, &dir).unwrap();
-    assert!(volume(&dir).is_err());
+    assert!(volume(&dir, false).is_err());
     assert!(restart(owners, port, now).is_err());
     fs::remove_file(&dir).unwrap();
     fs::create_dir(&dir).unwrap();
-    assert!(volume(&dir).is_err());
+    assert!(volume(&dir, false).is_err());
     assert!(restart(owners, port, now).is_err());
 
     for name in STORE_FILES {
@@ -44,7 +45,10 @@ fn renamed_volume_cannot_be_replaced_with_an_empty_directory_or_copy() {
             fs::read(dir.join(name)).unwrap()
         );
     }
-    assert!(volume(&dir).is_ok(), "copy has the expected file shape");
+    assert!(
+        volume(&dir, false).is_ok(),
+        "copy has the expected file shape"
+    );
     assert!(restart(owners, port, now).is_err());
 
     // Even with the two original file inodes, the owner directory must match.
@@ -73,17 +77,17 @@ fn both_store_file_inodes_must_be_private_originals() {
 
         fs::copy(&saved, &entry).unwrap();
         assert_eq!(fs::read(&saved).unwrap(), fs::read(&entry).unwrap());
-        assert!(volume(&dir).is_ok());
+        assert!(volume(&dir, false).is_ok());
         assert!(restart(&mut owners, 19001, now).is_err());
         fs::remove_file(&entry).unwrap();
 
         symlink(&saved, &entry).unwrap();
-        assert!(volume(&dir).is_err());
+        assert!(volume(&dir, false).is_err());
         assert!(restart(&mut owners, 19001, now).is_err());
         fs::remove_file(&entry).unwrap();
 
         fs::hard_link(&saved, &entry).unwrap();
-        assert!(volume(&dir).is_err());
+        assert!(volume(&dir, false).is_err());
         assert!(restart(&mut owners, 19001, now).is_err());
         fs::remove_file(&entry).unwrap();
         fs::rename(&saved, &entry).unwrap();
@@ -105,4 +109,37 @@ fn restart_budget_reopens_at_sixty_seconds_for_each_owner() {
     assert_eq!(restart(&mut owners, 19002, at(119)).unwrap().1, [2; 32]);
     assert!(restart(&mut owners, 19001, at(119)).is_err());
     assert_eq!(restart(&mut owners, 19001, at(120)).unwrap().1, [1; 32]);
+}
+
+#[test]
+fn large_restart_pins_the_original_large_index() {
+    let scratch = Dir::new();
+    let dir = &scratch.0;
+    for name in LARGE_OWNER_FILES {
+        fs::write(dir.join(name), name.as_bytes()).unwrap();
+    }
+    let mut owners = [Owner {
+        port: 19001,
+        dir: dir.clone(),
+        id: [7; 32],
+        large: true,
+        volume: volume(dir, true).unwrap(),
+        last_restart: None,
+    }];
+    let token = identity(&owners[0].volume).unwrap();
+    assert!(pin(dir, &token, false).is_err());
+
+    let index = dir.join(LARGE_OWNER_FILES[1]);
+    let original = dir.join("saved");
+    fs::rename(&index, &original).unwrap();
+    fs::copy(&original, &index).unwrap();
+    let now = Instant::now();
+    assert!(pin(dir, &token, true).is_err());
+    assert!(restart(&mut owners, 19001, now).is_err());
+    fs::rename(original, index).unwrap();
+    assert!(pin(dir, &token, true).is_ok());
+    assert_eq!(
+        restart(&mut owners, 19001, now).unwrap(),
+        (dir.clone(), [7; 32])
+    );
 }

@@ -82,17 +82,46 @@ impl SpoolLease {
     /// Exclusively lease a dedicated directory and bound aggregate scratch.
     /// A second process or independently opened lease on this root gets busy.
     pub(crate) fn open(root: &Path, max_files: usize, max_bytes: u64) -> io::Result<Self> {
+        let root = File::from(open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        Self::from_root(root, max_files, max_bytes)
+    }
+
+    /// The supervisor probes scratch before claiming the cache root and
+    /// retains a copy of the locked open file description across exec.
+    pub(crate) fn clone_directory(&self) -> io::Result<File> {
+        self.inner.root.try_clone()
+    }
+
+    pub(crate) fn inherit(
+        path: &Path,
+        root: File,
+        max_files: usize,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
+        let expected = path.symlink_metadata()?;
+        let held = root.metadata()?;
+        if !expected.is_dir() || (expected.dev(), expected.ino()) != (held.dev(), held.ino()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "supervised scratch directory changed during startup",
+            ));
+        }
+        Self::from_root(root, max_files, max_bytes)
+    }
+
+    fn from_root(root: File, max_files: usize, max_bytes: u64) -> io::Result<Self> {
         if max_files == 0 || max_bytes == 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "spool limits must be nonzero",
             ));
         }
-        let root = File::from(open(
-            root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        // On Linux the inherited directory shares the supervisor's flock.
+        // A separately opened file description is excluded until both exit.
         root.try_lock().map_err(lock_error)?;
         let lease = Self {
             inner: Arc::new(Inner {

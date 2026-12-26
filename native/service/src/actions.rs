@@ -1,11 +1,11 @@
 mod closure;
-use crate::{Cache, ITEMS, api, parse, scope, storage_error};
+use crate::{Cache, ITEMS, action_record::Edge, api, parse, scope, storage_error};
 use api::{
     ActionResult, GetActionResultRequest, UpdateActionResultRequest,
     action_cache_server::ActionCache,
 };
 pub(crate) use closure::{Closure, Stored};
-use forge_service::store::{ACTION_LIMIT, OBJECT_LIMIT, Store};
+use forge_service::store::{ACTION_LIMIT, LARGE_OBJECT_LIMIT, OBJECT_LIMIT, Store};
 use prost::Message;
 use std::collections::HashSet;
 use tonic::{Request, Response, Status};
@@ -18,27 +18,66 @@ fn missing() -> Status {
     Status::not_found("missing or incomplete action result")
 }
 
-// Bound the work of checking a hot action even when output references repeat.
-fn direct_dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u64)>, Status> {
+const STANDARD_OUTPUT_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OutputProfile {
+    Standard,
+    Large,
+}
+
+impl OutputProfile {
+    fn logical_limit(self) -> u64 {
+        match self {
+            Self::Standard => STANDARD_OUTPUT_BYTES,
+            Self::Large => LARGE_OBJECT_LIMIT as u64 + STANDARD_OUTPUT_BYTES,
+        }
+    }
+
+    fn file_limit(self) -> u64 {
+        match self {
+            Self::Standard => STANDARD_OUTPUT_BYTES,
+            Self::Large => LARGE_OBJECT_LIMIT as u64,
+        }
+    }
+}
+
+// Charge each distinct pair once, before any owner I/O.
+fn direct_dependencies(
+    result: &ActionResult,
+    profile: OutputProfile,
+) -> Result<(HashSet<Edge>, u64), Status> {
     if result.output_files.len() > ITEMS {
         return Err(missing());
     }
     let mut seen = HashSet::new();
-    let mut remaining = 64u64 << 20;
-    let mut verify = |d: &api::Digest| {
-        let (key, size) = parse(d).map_err(|_| missing())?;
-        if seen.insert((key, size)) {
-            remaining = remaining.checked_sub(size).ok_or_else(missing)?;
+    let mut remaining = profile.logical_limit();
+    let mut charge = |edge: Edge| {
+        if seen.insert(edge) {
+            remaining = remaining.checked_sub(edge.1).ok_or_else(missing)?;
         }
         Ok::<_, Status>(())
     };
     for file in &result.output_files {
-        verify(file.digest.as_ref().ok_or_else(missing)?)?;
+        let edge = parse(file.digest.as_ref().ok_or_else(missing)?).map_err(|_| missing())?;
+        if edge.1 > profile.file_limit() {
+            return Err(missing());
+        }
+        charge(edge)?;
     }
-    for d in result.stdout_digest.iter().chain(&result.stderr_digest) {
-        verify(d)?;
+    let mut log_bytes_left = STANDARD_OUTPUT_BYTES;
+    let mut previous_log = None;
+    for digest in result.stdout_digest.iter().chain(&result.stderr_digest) {
+        let edge = parse(digest).map_err(|_| missing())?;
+        // Deduplicate the two logs against each other. Their cap still
+        // applies if the same digest is also listed as a file.
+        if profile == OutputProfile::Large && previous_log != Some(edge) {
+            log_bytes_left = log_bytes_left.checked_sub(edge.1).ok_or_else(missing)?;
+            previous_log = Some(edge);
+        }
+        charge(edge)?;
     }
-    Ok(seen)
+    Ok((seen, remaining))
 }
 
 fn verify_outputs(store: &Store, result: &ActionResult) -> Result<Closure, Status> {
@@ -66,9 +105,16 @@ fn verify_outputs(store: &Store, result: &ActionResult) -> Result<Closure, Statu
     Ok(plan)
 }
 
-pub(crate) fn stored_dependencies(bytes: &[u8]) -> std::io::Result<Vec<([u8; 32], u64)>> {
+pub(crate) fn stored_dependencies(bytes: &[u8]) -> std::io::Result<Vec<Edge>> {
+    stored_dependencies_with_profile(bytes, OutputProfile::Standard)
+}
+
+pub(crate) fn stored_dependencies_with_profile(
+    bytes: &[u8],
+    profile: OutputProfile,
+) -> std::io::Result<Vec<Edge>> {
     Stored::decode(bytes)
-        .and_then(Stored::into_dependencies)
+        .and_then(|stored| stored.into_dependencies(profile))
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stored action"))
 }
 
@@ -263,3 +309,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod profile_tests;

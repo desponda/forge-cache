@@ -1,5 +1,5 @@
 //! Keep the original local owner volumes identifiable across a child exit.
-use super::{ROLES, Result, STORE_FILES};
+use super::{LARGE_OWNER_FILES, ROLES, Result, STORE_FILES};
 use rustix::fs::{Mode, OFlags, open};
 use std::{
     fs::File,
@@ -17,14 +17,15 @@ mod identity;
 pub(super) struct Owner {
     port: u16,
     dir: PathBuf,
-    id: [u8; 32],
+    pub(super) id: [u8; 32],
+    large: bool,
     // Keep the inodes allocated. Remembering dev + ino alone permits a
     // freshly created empty store to reuse the old directory's numbers.
     volume: [File; 3],
     last_restart: Option<Instant>,
 }
 
-fn volume(dir: &Path) -> Result<[File; 3]> {
+fn volume(dir: &Path, large: bool) -> Result<[File; 3]> {
     let pin = |path: &Path| -> Result<File> {
         let file = File::from(open(
             path,
@@ -33,7 +34,11 @@ fn volume(dir: &Path) -> Result<[File; 3]> {
         )?);
         Ok(file)
     };
-    let [segment, index] = STORE_FILES;
+    let [segment, index] = if large {
+        LARGE_OWNER_FILES
+    } else {
+        STORE_FILES
+    };
     let files = [pin(dir)?, pin(&dir.join(segment))?, pin(&dir.join(index))?];
     if !files[0].metadata()?.is_dir() {
         return Err("expected an owner directory".into());
@@ -56,18 +61,21 @@ fn identity(files: &[File; 3]) -> Result<String> {
     Ok(parts.join(","))
 }
 
-pub(super) fn expected(owners: &[Owner], port: u16) -> Result<String> {
-    let owner = owners
+pub(super) fn original(owners: &[Owner], port: u16) -> Result<&Owner> {
+    owners
         .iter()
         .find(|owner| owner.port == port)
-        .ok_or("unknown supervised owner port")?;
-    identity(&owner.volume)
+        .ok_or_else(|| "unknown supervised owner port".into())
+}
+
+pub(super) fn expected(owners: &[Owner], port: u16) -> Result<String> {
+    identity(&original(owners, port)?.volume)
 }
 
 // Parent-side checks alone cannot bind path lookups performed after exec.
 // Hold the checked files until the storage engine has acquired both locks.
-pub(super) fn pin(dir: &Path, expected: &str) -> Result<[File; 2]> {
-    let files = volume(dir)?;
+pub(super) fn pin(dir: &Path, expected: &str, large: bool) -> Result<[File; 2]> {
+    let files = volume(dir, large)?;
     if identity(&files)? != expected {
         return Err("owner volume identity changed".into());
     }
@@ -75,8 +83,8 @@ pub(super) fn pin(dir: &Path, expected: &str) -> Result<[File; 2]> {
     Ok([segment, index])
 }
 
-pub(super) fn capture(root: &Path, ports: [u16; 3]) -> Result<Vec<Owner>> {
-    let ids = crate::frontend::cluster::supervised_ids(&root.join(ROLES[0]), ports)?;
+pub(super) fn capture(root: &Path, ports: [u16; 3], large: bool) -> Result<Vec<Owner>> {
+    let ids = crate::frontend::cluster::supervised_ids(&root.join(ROLES[0]), ports, large)?;
     ports
         .into_iter()
         .zip(ids)
@@ -86,7 +94,8 @@ pub(super) fn capture(root: &Path, ports: [u16; 3]) -> Result<Vec<Owner>> {
             Ok(Owner {
                 port,
                 id,
-                volume: volume(&dir)?,
+                large,
+                volume: volume(&dir, large)?,
                 dir,
                 last_restart: None,
             })
@@ -109,7 +118,7 @@ pub(super) fn restart(
     {
         return Err("owner restart budget exhausted within 60 seconds".into());
     }
-    pin(&owner.dir, &identity(&owner.volume)?)
+    pin(&owner.dir, &identity(&owner.volume)?, owner.large)
         .map_err(|error| format!("owner volume unavailable: {error}"))?;
     owner.last_restart = Some(now);
     Ok((owner.dir.clone(), owner.id))
