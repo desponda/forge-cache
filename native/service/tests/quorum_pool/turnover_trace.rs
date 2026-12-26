@@ -1,21 +1,29 @@
 //! Quiescent historical scan on a disposable three-voter Linux catalog.
-//! Apply this same test patch to both source revisions. Use the same local
-//! etcd/etcdctl binaries (with client-port /metrics), filesystem and host.
-//! Leave 1 GiB free in TMPDIR. No repair, workload or benchmark may overlap.
+//! Use the same local etcd and etcdctl binaries (with client-port /metrics),
+//! filesystem and host for both runs. Leave 1 GiB free in TMPDIR and run
+//! this test by itself.
+//!
+//! For the legacy run, use a separate checkout at `c5a905e1`. Copy this file
+//! into its `native/service/tests/quorum_pool/` directory and add
+//! `#[path = "turnover_trace.rs"] mod turnover_trace;` to that directory's
+//! `turnover_actions.rs`. The legacy server keeps its original eight-row
+//! scanner. The adaptive server uses the release 64-row compact scanner.
+//!
+//! Run from the selected checkout root, setting the mode on this command
+//! only. Use `legacy` for the original scanner and `adaptive` for the release.
 //!
 //! ```sh
 //! export FORGE_TEST_ETCD=/absolute/path/to/etcd
 //! export FORGE_TEST_ETCDCTL=/absolute/path/to/etcdctl
-//! # Use adaptive on the candidate, with no other argument changes.
 //! FORGE_TEST_TURNOVER_TRACE=legacy cargo test --locked --offline -j 1 \
 //!   --manifest-path native/service/Cargo.toml --test quorum_pool -- \
 //!   --ignored --exact turnover_actions::turnover_trace::full_cheap_action_scan --nocapture
 //! ```
 //!
-//! Repeat on fresh temporary volumes in alternating baseline/candidate order.
-//! Compare successful JSON lines for each operation separately. elapsed_us
-//! includes process startup and catalog RPCs. Txn counts exclude metric reads,
-//! fixture fill and validation. This is a v3 measurement without the v4 wait.
+//! Alternate baseline/candidate order on fresh temporary volumes. Compare
+//! successful JSON lines for each operation separately. `elapsed_us` includes
+//! process startup and catalog RPCs. Txn counts exclude metric reads, fixture
+//! fill and validation. This v3 measurement excludes the v4 wait.
 
 use super::*;
 use hyper::http::uri::PathAndQuery;
@@ -128,9 +136,9 @@ async fn prefill(port: u16, terminal: &api::ActionResult) -> Result<u64> {
         }
         let count = success.len();
         let reply: Response<TxnReply> = tokio::time::timeout(CALL, async {
-            grpc.ready()
-                .await
-                .map_err(|error| Status::unavailable(format!("fixture voter not ready: {error}")))?;
+            grpc.ready().await.map_err(|error| {
+                Status::unavailable(format!("fixture voter not ready: {error}"))
+            })?;
             let mut request = Request::new(Txn { success });
             request.set_timeout(CALL);
             grpc.unary(
@@ -143,7 +151,12 @@ async fn prefill(port: u16, terminal: &api::ActionResult) -> Result<u64> {
         .await??;
         let reply = reply.into_inner();
         assert!(reply.applied && reply.responses.len() == count);
-        assert!(reply.responses.iter().all(|response| response.put.is_some()));
+        assert!(
+            reply
+                .responses
+                .iter()
+                .all(|response| response.put.is_some())
+        );
     }
     Ok(charged)
 }
@@ -210,8 +223,13 @@ async fn counters(endpoints: [u16; 3]) -> Result<[u64; 3]> {
                 .take(METRICS_LIMIT + 1)
                 .read_to_string(&mut reply)
                 .await?;
-            assert!(reply.len() as u64 <= METRICS_LIMIT, "voter metrics too large");
-            let (head, body) = reply.split_once("\r\n\r\n").ok_or("invalid metrics response")?;
+            assert!(
+                reply.len() as u64 <= METRICS_LIMIT,
+                "voter metrics too large"
+            );
+            let (head, body) = reply
+                .split_once("\r\n\r\n")
+                .ok_or("invalid metrics response")?;
             assert!(
                 head.starts_with("HTTP/1.0 200 ") || head.starts_with("HTTP/1.1 200 "),
                 "{head}"
@@ -245,9 +263,9 @@ async fn scan(
         .sum::<u64>()
         .checked_sub(NON_ACTION_TXNS)
         .ok_or("voter counters omitted historical action pages")?;
-    // Each of the 256 first-byte prefixes has exactly 64 rows. The legacy
-    // walk reads 8 rows per page, while the adaptive walk reads 1024 rows
-    // per range in 512-row pages. Neither arm may leave a partial scan.
+    // Each of the 256 first-byte prefixes has exactly 64 rows. Legacy
+    // uses eight pages per prefix. Adaptive uses sixteen 64-row pages
+    // in each of sixteen contiguous ranges.
     assert_eq!(action_pages, expected_pages, "{txn_ok:?}, {output:?}");
     Ok((
         output,
@@ -264,7 +282,7 @@ async fn scan(
 async fn full_cheap_action_scan() -> Result<()> {
     let expected_pages = match std::env::var("FORGE_TEST_TURNOVER_TRACE").as_deref() {
         Ok("legacy") => 2048,
-        Ok("adaptive") => 32,
+        Ok("adaptive") => 256,
         _ => return Err("set FORGE_TEST_TURNOVER_TRACE to legacy or adaptive".into()),
     };
     tokio::time::timeout(BUDGET, exercise(expected_pages)).await?
@@ -312,28 +330,40 @@ async fn exercise(expected_pages: u64) -> Result<()> {
     // CONFIG fence. No serving router can contribute background Txns.
     let (selection, select) = scan(
         catalog.endpoints,
-        operator("quorum-turnover").arg("candidates").arg(config).arg("16"),
+        operator("quorum-turnover")
+            .arg("candidates")
+            .arg(config)
+            .arg("16"),
         expected_pages,
     )
     .await?;
-    assert!(selection.status.success() && selection.stderr.is_empty(), "{selection:?}");
-    assert_eq!(serde_json::from_slice::<Value>(&selection.stdout)?, json!({
-        "schema": "forge-quorum-turnover-candidates-v1",
-        "revision": cut,
-        "placement_revision": enabled,
-        "generation": 1,
-        "entries": [{
-            "sha256": orphan.digest.hash,
-            "size": orphan.digest.size_bytes.to_string(),
-            "created_revision": orphan_created.to_string(),
-            "group": 0,
-            "ports": ports,
-        }]
-    }));
+    assert!(
+        selection.status.success() && selection.stderr.is_empty(),
+        "{selection:?}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&selection.stdout)?,
+        json!({
+            "schema": "forge-quorum-turnover-candidates-v1",
+            "revision": cut,
+            "placement_revision": enabled,
+            "generation": 1,
+            "entries": [{
+                "sha256": orphan.digest.hash,
+                "size": orphan.digest.size_bytes.to_string(),
+                "created_revision": orphan_created.to_string(),
+                "group": 0,
+                "ports": ports,
+            }]
+        })
+    );
     assert_eq!(action_cut(voter, 2, charged)?, cut);
 
     assert_eq!(
-        command_line(&mut mark(config, enabled, &protected.digest, protected_created), START)?,
+        command_line(
+            &mut mark(config, enabled, &protected.digest, protected_created),
+            START
+        )?,
         b"marked=1\n"
     );
     let protected_mark = status(config, ports, 2)?;
@@ -345,11 +375,16 @@ async fn exercise(expected_pages: u64) -> Result<()> {
     )?;
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
-    assert!(std::str::from_utf8(&refused.stderr)?.contains("receipt is referenced by a stored action"));
+    assert!(
+        std::str::from_utf8(&refused.stderr)?.contains("receipt is referenced by a stored action")
+    );
     assert_eq!(status(config, ports, 2)?, protected_mark);
     assert_eq!(action_cut(voter, 2, charged)?, marked_cut);
     assert_eq!(
-        command_line(&mut turnover(config, "cancel", revision(&protected_mark)), START)?,
+        command_line(
+            &mut turnover(config, "cancel", revision(&protected_mark)),
+            START
+        )?,
         b"cancelled\n"
     );
 
@@ -370,7 +405,10 @@ async fn exercise(expected_pages: u64) -> Result<()> {
         expected_pages,
     )
     .await?;
-    assert!(retirement.status.success() && retirement.stderr.is_empty(), "{retirement:?}");
+    assert!(
+        retirement.status.success() && retirement.stderr.is_empty(),
+        "{retirement:?}"
+    );
     assert_eq!(retirement.stdout, b"retired=1\n");
     let final_status = status(config, ports, 1)?;
     assert!(revision(&final_status) > marked);
@@ -385,11 +423,14 @@ async fn exercise(expected_pages: u64) -> Result<()> {
     assert_eq!(inventory["revision"], final_cut);
     assert_eq!(inventory["placement_revision"], revision(&final_status));
     assert_eq!(inventory["remaining"], 0);
-    assert_eq!(inventory["entries"], json!([{
-        "sha256": protected.digest.hash,
-        "size": protected.digest.size_bytes.to_string(),
-        "mod_revision": protected_created.to_string(),
-    }]));
+    assert_eq!(
+        inventory["entries"],
+        json!([{
+            "sha256": protected.digest.hash,
+            "size": protected.digest.size_bytes.to_string(),
+            "mod_revision": protected_created.to_string(),
+        }])
+    );
 
     let mut router = open()?;
     let client = Client::connect(&router).await?;
@@ -410,16 +451,19 @@ async fn exercise(expected_pages: u64) -> Result<()> {
     catalog.stop().await;
 
     for (operation, sample) in [("candidates", select), ("retire", retire)] {
-        println!("{}", json!({
-            "schema": "forge-turnover-action-scan-v1",
-            "operation": operation,
-            "actions": ACTIONS,
-            "charged_bytes": charged,
-            "voter_txn_ok": sample.txn_ok,
-            "non_action_txns": NON_ACTION_TXNS,
-            "action_pages": sample.action_pages,
-            "elapsed_us": sample.elapsed_us,
-        }));
+        println!(
+            "{}",
+            json!({
+                "schema": "forge-turnover-action-scan-v1",
+                "operation": operation,
+                "actions": ACTIONS,
+                "charged_bytes": charged,
+                "voter_txn_ok": sample.txn_ok,
+                "non_action_txns": NON_ACTION_TXNS,
+                "action_pages": sample.action_pages,
+                "elapsed_us": sample.elapsed_us,
+            })
+        );
     }
     Ok(())
 }

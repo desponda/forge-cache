@@ -143,8 +143,10 @@ at 16,384 actions. These caps remain. [Plan a batch](QUORUM_TURNOVER.md#plan-a-b
 to distinguish protected rows from repair obligations before retiring
 anything. The [repeat and refill checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
 cover three small cycles and an owner at a fixed segment length.
-Next measure sustained foreground latency and repair backlog as the
-working set changes. Full scans and manually stopping each owner for a
+The [small-action trial](VERIFICATION.md#bounded-action-scan) reduced
+historical page requests from 2,048 to 256 for a balanced 16,384-action
+catalog. Next measure sustained foreground latency and repair backlog as
+the working set changes, including catalogs above 4 MiB. Full scans and manually stopping each owner for a
 physical sweep still limit routine reclamation.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a

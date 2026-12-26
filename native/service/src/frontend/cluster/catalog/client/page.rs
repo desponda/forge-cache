@@ -9,7 +9,7 @@ const KEY_SUFFIX_BYTES: usize = 32 + size_of::<u64>();
 // *all* action payloads, including a skewed page of large dependencies.
 pub(super) const ACTION_PAGE_LIMIT: usize = 8;
 const COMPACT_ACTION_BYTES: u64 = 4 << 20;
-const COMPACT_ACTION_ROWS: usize = 512;
+const COMPACT_ACTION_ROWS: usize = 64;
 pub(in crate::frontend::cluster::catalog) const CANDIDATE_RECEIPT_LIMIT: usize = 512;
 // Version byte and checksum, followed by a 32-byte catalog fingerprint.
 // The caller authenticates the record and verifies its fingerprint.
@@ -99,7 +99,7 @@ impl ActionBucket {
     ) -> impl Iterator<Item = Self> {
         let (width, limit) = if action_bytes <= COMPACT_ACTION_BYTES {
             // Even all charged bytes in one page leave over 4 MiB for
-            // 512 record headers, keys and protobuf framing. The transport
+            // record headers, keys and protobuf framing. The transport
             // cap and the scan's final count and byte checks still apply.
             (if actions <= 4096 { 256 } else { 16 }, COMPACT_ACTION_ROWS)
         } else {
@@ -117,7 +117,7 @@ impl ActionBucket {
         self.limit
     }
 
-    fn bounds(self) -> (Vec<u8>, Vec<u8>) {
+    pub(in crate::frontend::cluster::catalog) fn bounds(self) -> (Vec<u8>, Vec<u8>) {
         self.range.bounds(Collection::Actions)
     }
 }

@@ -8,7 +8,7 @@ const VOTER: u64 = 71;
 const GUARD: i64 = 18;
 const REVISION: i64 = 27;
 const COMPACT_ACTION_BYTES: u64 = 4 * 1024 * 1024;
-const COMPACT_ROWS: usize = 512;
+const COMPACT_ROWS: usize = 64;
 
 fn key(index: u64) -> Vec<u8> {
     // Use the writer's key format as an independent source of valid keys.
@@ -454,11 +454,15 @@ fn action_key(first: u8, index: u64) -> Vec<u8> {
     record::action_key([first; 32], index)
 }
 
+fn reseal_action(row: &mut Entry, key: Vec<u8>) {
+    row.value = record::seal_action(&key, b"").unwrap();
+    row.key = key;
+}
+
 fn action_reply(first: u8, rows: usize, count: i64, more: bool) -> TxnReply {
     let mut reply = response(0, rows, count, more);
     for (i, row) in read(&mut reply).rows.iter_mut().enumerate() {
-        row.key = action_key(first, i as u64);
-        row.value = record::seal_action(&row.key, b"").unwrap();
+        reseal_action(row, action_key(first, i as u64));
     }
     reply
 }
@@ -655,7 +659,7 @@ fn compact_action_buckets_cover_every_prefix_at_the_pinned_cut() {
                 assert_eq!(range.end, end);
                 assert_eq!(
                     (range.revision, range.order, range.limit),
-                    (REVISION, 0, 512)
+                    (REVISION, 0, COMPACT_ROWS as i64)
                 );
             }
             start = end;
@@ -667,42 +671,50 @@ fn compact_action_buckets_cover_every_prefix_at_the_pinned_cut() {
 #[test]
 fn compact_action_window_rejects_malformed_counts_cursors_and_values() {
     let page = compact_action_window(15, None);
+    let cap = COMPACT_ROWS as i64;
     for (rows, count, more) in [
         (0, 0, false),
-        (511, 511, false),
-        (512, 512, false),
-        (512, 513, true),
+        (COMPACT_ROWS - 1, cap - 1, false),
+        (COMPACT_ROWS, cap, false),
+        (COMPACT_ROWS, cap + 1, true),
     ] {
         let (accepted, total) = page
             .validate(CLUSTER, VOTER, action_reply(255, rows, count, more))
             .unwrap();
         assert_eq!((accepted.len(), total), (rows, count as u64));
     }
-    let cursor = action_key(255, 0);
+    let cursor = action_key(255, cap as u64 - 1);
     let next = compact_action_window(15, Some(&cursor));
     let mut suffix = action_reply(255, 1, 1, false);
-    read(&mut suffix).rows[0].key = action_key(255, 1);
-    read(&mut suffix).rows[0].value = record::seal_action(&action_key(255, 1), b"").unwrap();
-    assert_eq!(next.validate(CLUSTER, VOTER, suffix).unwrap().1, 1);
+    let first = action_key(255, cap as u64);
+    reseal_action(&mut read(&mut suffix).rows[0], first.clone());
+    let (rows, count) = next.validate(CLUSTER, VOTER, suffix.clone()).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rows[0].key, first);
 
     for (rows, count, more) in [
         (0, -1, false),
-        (511, 513, true),
-        (512, 513, false),
-        (512, 512, true),
-        (513, 513, true),
+        (0, 0, true),
+        (0, 1, false),                     // missing entire terminal suffix
+        (1, 2, false),                     // missing row on a short terminal page
+        (2, 1, false),                     // undercounts returned rows
+        (COMPACT_ROWS - 1, cap + 1, true), // gap despite advertised continuation
+        (COMPACT_ROWS, cap + 1, false),    // suppresses a known continuation
+        (COMPACT_ROWS, cap, true),         // claims a continuation at exact exhaustion
+        (COMPACT_ROWS + 1, cap + 1, true), // oversized and claims continuation
+        (COMPACT_ROWS + 1, cap, false),    // oversized but count looks within limit
     ] {
         assert_eq!(
             page.validate(CLUSTER, VOTER, action_reply(255, rows, count, more))
                 .unwrap_err()
                 .code(),
-            Code::DataLoss
+            Code::DataLoss,
+            "rows={rows}, count={count}, more={more}"
         );
     }
+    reseal_action(&mut read(&mut suffix).rows[0], cursor.clone());
     assert_eq!(
-        next.validate(CLUSTER, VOTER, action_reply(255, 1, 1, false))
-            .unwrap_err()
-            .code(),
+        next.validate(CLUSTER, VOTER, suffix).unwrap_err().code(),
         Code::DataLoss
     );
 
@@ -744,13 +756,60 @@ fn compact_action_window_rejects_malformed_counts_cursors_and_values() {
             Code::DataLoss
         );
     }
-    let mut too_new = action_reply(255, 1, 1, false);
-    too_new.header.as_mut().unwrap().revision += 1;
-    read(&mut too_new).rows[0].revision = REVISION + 1;
-    assert_eq!(
-        page.validate(CLUSTER, VOTER, too_new).unwrap_err().code(),
-        Code::DataLoss
-    );
+}
+
+#[test]
+fn historical_action_ranges_keep_the_same_cut_when_the_voter_advances() {
+    for (before, after, start_prefix, end_prefix) in [
+        (action_window(7, None), action_window(8, None), 7, 8),
+        (
+            compact_action_window(7, None),
+            compact_action_window(8, None),
+            127,
+            128,
+        ),
+    ] {
+        for (page, prefix, header_revision) in [
+            (&before, start_prefix, REVISION),
+            (&after, end_prefix, REVISION + 3),
+        ] {
+            let txn = page.request().unwrap();
+            let [
+                Op {
+                    op: Some(RequestOp::Get(range)),
+                },
+            ] = txn.ops.as_slice()
+            else {
+                panic!("expected one historical range");
+            };
+            assert_eq!(range.revision, REVISION);
+
+            let mut reply = action_reply(prefix, 1, 1, false);
+            reply.header.as_mut().unwrap().revision = header_revision;
+            read(&mut reply).rows[0].revision = REVISION;
+            let (rows, count) = page.validate(CLUSTER, VOTER, reply).unwrap();
+            assert_eq!(rows[0].key, action_key(prefix, 0));
+            assert_eq!((rows[0].revision, count), (REVISION, 1));
+        }
+
+        let mut later = action_reply(end_prefix, 1, 1, false);
+        later.header.as_mut().unwrap().revision = REVISION + 3;
+        read(&mut later).rows[0].revision = REVISION;
+        // An otherwise valid row from the next range cannot fill a gap in
+        // this range, even when its count and revision agree with the cut.
+        assert_eq!(
+            before
+                .validate(CLUSTER, VOTER, later.clone())
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+        read(&mut later).rows[0].revision = REVISION + 1;
+        assert_eq!(
+            after.validate(CLUSTER, VOTER, later).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
 }
 
 #[test]
@@ -784,17 +843,17 @@ fn compact_historical_actions_fit_the_existing_wire_cap_at_full_charge() {
     let remaining = usage.action_bytes as usize - max_payload;
     let mut charged = 0;
     for (index, row) in read(&mut reply).rows.iter_mut().enumerate() {
-        let (size, field_overhead) = if index == 0 {
-            (max_payload, 8)
+        let size = if index == 0 {
+            max_payload
         } else {
             let n = COMPACT_ROWS - 1;
-            (remaining / n + usize::from(index <= remaining % n), 6)
+            remaining / n + usize::from(index <= remaining % n)
         };
-        // Both metadata and its worker string use one-byte tags with
-        // three-byte lengths for the largest row, two-byte otherwise.
+        // All 64 rows have three-byte lengths for both the metadata and
+        // its worker string, plus a one-byte tag for each field.
         let payload = ActionResult {
             execution_metadata: Some(ExecutedActionMetadata {
-                worker: "w".repeat(size - field_overhead),
+                worker: "w".repeat(size - 8),
                 ..Default::default()
             }),
             ..Default::default()
@@ -832,7 +891,10 @@ fn compact_historical_actions_fit_the_existing_wire_cap_at_full_charge() {
         .unwrap();
     assert_eq!((rows.len(), suffix), (COMPACT_ROWS, usage.actions));
     assert_eq!(rows[0].key, action_key(255, 0));
-    assert_eq!(rows[COMPACT_ROWS - 1].key, action_key(255, 511));
+    assert_eq!(
+        rows[COMPACT_ROWS - 1].key,
+        action_key(255, COMPACT_ROWS as u64 - 1)
+    );
 
     for limit in [1, 8, COMPACT_ROWS] {
         let ordinary = Page {

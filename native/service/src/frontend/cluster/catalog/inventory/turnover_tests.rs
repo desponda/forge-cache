@@ -69,6 +69,7 @@ fn corrupt_or_incomplete_closure_cannot_prove_absence() {
 }
 
 const COMPACT_BYTES: u64 = 4 << 20;
+const COMPACT_ROWS: usize = 64;
 const TOTAL: u64 = 16_384;
 
 fn inline_payload(worker_len: usize) -> Vec<u8> {
@@ -103,10 +104,10 @@ fn assert_scan_error(error: Box<dyn Error>, code: Code, message: &str) {
 #[test]
 fn historical_action_plan_uses_the_inclusive_compact_charge_cutoff() {
     for (actions, bytes, limit, buckets) in [
-        (0, 0, 512, 1),
-        (4096, COMPACT_BYTES, 512, 1),
-        (4097, COMPACT_BYTES, 512, 16),
-        (TOTAL, COMPACT_BYTES, 512, 16),
+        (0, 0, COMPACT_ROWS, 1),
+        (4096, COMPACT_BYTES, COMPACT_ROWS, 1),
+        (4097, COMPACT_BYTES, COMPACT_ROWS, 16),
+        (TOTAL, COMPACT_BYTES, COMPACT_ROWS, 16),
         (255, COMPACT_BYTES + 1, 8, 1),
         (256, COMPACT_BYTES + 1, 8, 16),
         (4096, COMPACT_BYTES + 1, 8, 16),
@@ -134,7 +135,7 @@ async fn walk(buckets: &[u64], limit: usize, inline_worker: usize, expected_requ
             action_bytes: (TOTAL - 1) * inline.len() as u64 + last.len() as u64,
             ..Default::default()
         };
-        assert_eq!(usage.action_bytes <= COMPACT_BYTES, limit == 512);
+        assert_eq!(usage.action_bytes <= COMPACT_BYTES, limit == COMPACT_ROWS);
         let mut ranges = 0;
         let mut fetched = 0;
         let mut range_start = 0;
@@ -155,6 +156,8 @@ async fn walk(buckets: &[u64], limit: usize, inline_worker: usize, expected_requ
                 let remaining = buckets[ranges - 1] - (fetched - range_start);
                 let high = (ranges * (256 / buckets.len()) - 1) as u8;
                 let key = |index| record::action_key([high; 32], index);
+                let (start, end) = bucket.bounds();
+                assert!((start..end).contains(&key(fetched)));
                 let previous = (fetched > range_start).then(|| key(fetched - 1));
                 assert_eq!(cursor, previous.as_deref());
                 let count = remaining.min(limit as u64);
@@ -209,18 +212,18 @@ async fn skewed_walk_checks_all_buckets_and_finds_the_last_protected_leaf() {
 
     let mut compact = [0; 16];
     compact[15] = TOTAL;
-    // 15 empty queries and 32 512-row pages.
-    walk(&compact, 512, 240, 47).await;
+    // 15 empty queries and 256 full 64-row pages.
+    walk(&compact, COMPACT_ROWS, 240, 271).await;
 }
 
 #[tokio::test]
 async fn sparse_compact_walk_restarts_cursors_across_empty_ranges() {
     let mut sparse = [0; 16];
-    sparse[0] = 513;
+    sparse[0] = 65;
     sparse[6] = 1;
-    sparse[15] = TOTAL - 514;
-    // 13 empty queries and 2 + 1 + 31 nonempty pages.
-    walk(&sparse, 512, 240, 47).await;
+    sparse[15] = TOTAL - 66;
+    // 13 empty queries and 2 + 1 + 255 nonempty pages.
+    walk(&sparse, COMPACT_ROWS, 240, 271).await;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +238,7 @@ enum Fault {
 async fn action_walk_rejects_missing_rows_and_changed_suffix_or_charge() {
     // The heavy fixture charges over 4 MiB while holding only eight
     // generated rows at once. The compact fixture needs two pages.
-    for (limit, total, worker_len) in [(8_usize, 65_u64, 64 << 10), (512, 513, 8)] {
+    for (limit, total, worker_len) in [(8_usize, 65_u64, 64 << 10), (COMPACT_ROWS, 65, 8)] {
         let payload = inline_payload(worker_len);
         for fault in [
             Fault::Missing,
@@ -254,7 +257,7 @@ async fn action_walk_rejects_missing_rows_and_changed_suffix_or_charge() {
                 action_bytes: declared_charge,
                 ..Default::default()
             };
-            assert_eq!(usage.action_bytes <= COMPACT_BYTES, limit == 512);
+            assert_eq!(usage.action_bytes <= COMPACT_BYTES, limit == COMPACT_ROWS);
             let row_count = total - u64::from(fault == Fault::Missing);
             let key = |i| record::action_key([7; 32], i);
             let mut fetched = 0;
@@ -326,7 +329,7 @@ async fn action_walk_rejects_a_row_outside_zero_usage() {
         1,
         OutputProfile::Standard,
         async |bucket, cursor: Option<&[u8]>| {
-            assert_eq!(bucket.limit(), 512);
+            assert_eq!(bucket.limit(), COMPACT_ROWS);
             assert!(cursor.is_none());
             requests += 1;
             assert_eq!(requests, 1);
