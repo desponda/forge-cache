@@ -205,14 +205,31 @@ fn action(output: &Blob, exit_code: i32) -> api::ActionResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable local Linux catalog, three owners and FORGE_TEST_TURNOVER_REUSE=1"]
 async fn swept_owner_repairs_and_reuses_interior_space_at_capacity() -> Result<()> {
+    run_trial(SweepMode::Complete).await
+}
+
+#[cfg(feature = "guest-lab")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable local Linux catalog, three owners and FORGE_TEST_TURNOVER_REUSE=1"]
+async fn disconnected_sweep_keeps_manifests_and_requires_a_fresh_revision() -> Result<()> {
+    run_trial(SweepMode::DisconnectFirst).await
+}
+
+async fn run_trial(mode: SweepMode) -> Result<()> {
     assert!(matches!(
         std::env::var("FORGE_TEST_TURNOVER_REUSE").as_deref(),
         Ok("1")
     ));
-    timeout(TRIAL, exercise()).await?
+    timeout(TRIAL, exercise(mode)).await?
 }
 
-async fn exercise() -> Result<()> {
+enum SweepMode {
+    Complete,
+    #[cfg(feature = "guest-lab")]
+    DisconnectFirst,
+}
+
+async fn exercise(mode: SweepMode) -> Result<()> {
     let root = TestRoot::new()?;
     let mut catalog = Catalog::start(&root).await;
     let config = catalog.config.clone();
@@ -346,8 +363,58 @@ async fn exercise() -> Result<()> {
     assert_eq!(client.update(&edit_key, &edited).await?, edited);
     client.read(&[&hold, &tail, &edit], &[&r1, &r2]).await?;
 
+    let prior_revision = revision(&retired);
+    let (retry_revision, sweep_serial, cancelled_revision) = match mode {
+        SweepMode::Complete => (prior_revision, 4, None::<i64>),
+        #[cfg(feature = "guest-lab")]
+        SweepMode::DisconnectFirst => {
+            let before = Cut::sample(&catalog)?;
+            let mut gate =
+                gate::SweepGate::start(sweep(&config, prior_revision, ports[0], &dir, [&r1, &r2]))?;
+            let witnessed = gate.after_absence().await?;
+            gate.disconnect().await?;
+
+            let cancelled = status(&config)?;
+            state(&cancelled, ports, 4, 3, 1);
+            assert_eq!(revision(&cancelled), witnessed);
+            assert!(witnessed > before.revision);
+            assert_eq!(cancelled["marked_receipts"], json!([]));
+
+            let after = Cut::sample(&catalog)?;
+            assert_eq!(after.revision, witnessed);
+            after.check(&[&hold, &tail, &edit], &[&edit], 2);
+            for blob in [&hold, &tail, &edit] {
+                assert_eq!(after.receipt(blob), before.receipt(blob));
+            }
+            assert_eq!(after.debt_revision(&edit), before.debt_revision(&edit));
+            assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, ports[0])).is_ok());
+            assert_eq!(segment(&dir)?, image);
+            // Strict Store open takes the lock that the cancelled CLI held.
+            // The full manifest readback detects deletion even with unchanged
+            // segment bytes and capacity.
+            occupancy(&dir, original_pin, &initial, &[])?;
+
+            let error = refusal(&mut sweep(
+                &config,
+                prior_revision,
+                ports[0],
+                &dir,
+                [&r1, &r2],
+            ));
+            assert!(
+                error
+                    .contains("expected the current active two-ack generation and CONFIG revision")
+            );
+            assert_eq!(Cut::sample(&catalog)?, after);
+            assert_eq!(segment(&dir)?, image);
+            occupancy(&dir, original_pin, &initial, &[])?;
+            (witnessed, 5, Some(witnessed))
+        }
+    };
+    // Retry from the observed committed barrier, including a new linearizable
+    // absence check. A stays stopped through both attempts.
     let started = Instant::now();
-    let cmd = sweep(&config, revision(&retired), ports[0], &dir, [&r1, &r2]);
+    let cmd = sweep(&config, retry_revision, ports[0], &dir, [&r1, &r2]);
     #[cfg(feature = "guest-lab")]
     let mut gate = gate::SweepGate::start(cmd)?;
     #[cfg(feature = "guest-lab")]
@@ -359,8 +426,8 @@ async fn exercise() -> Result<()> {
     };
 
     let swept = status(&config)?;
-    state(&swept, ports, 4, 3, 1);
-    assert!(revision(&swept) > revision(&retired));
+    state(&swept, ports, sweep_serial, 3, 1);
+    assert!(revision(&swept) > retry_revision);
     assert_eq!(segment(&dir)?, image);
     #[cfg(feature = "guest-lab")]
     {
@@ -410,7 +477,7 @@ async fn exercise() -> Result<()> {
         (report["repairs"] == 0).then_some(report)
     })
     .await;
-    state(&repaired, ports, 4, 4, 0);
+    state(&repaired, ports, sweep_serial, 4, 0);
     assert_eq!(revision(&repaired), revision(&swept));
     let repaired_cut = Cut::sample(&catalog)?;
     repaired_cut.check(&[&hold, &tail, &edit, &r1], &[], 2);
@@ -494,11 +561,12 @@ async fn exercise() -> Result<()> {
     assert_eq!(segment(&dir)?, full);
     assert_eq!(fs::read(&config)?, bootstrap);
     assert_eq!(Cut::sample(&catalog)?, final_cut);
-    state(&status(&config)?, ports, 4, 5, 0);
+    state(&status(&config)?, ports, sweep_serial, 5, 0);
     println!(
         "{}",
         json!({
-            "schema":"forge-turnover-reuse-v1", "generation":1, "serial":4,
+            "schema":"forge-turnover-reuse-v1", "generation":1, "serial":sweep_serial,
+            "cancelled_sweep_revision":cancelled_revision,
             "sweep_revision":revision(&swept), "new_incarnation":new_revision,
             "device": "disposable-local-filesystem", "segment_bytes":CAP,
             "reused_bytes":3 * BLOCK, "trimmed_bytes":0,

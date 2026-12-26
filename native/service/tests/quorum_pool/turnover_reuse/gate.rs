@@ -2,7 +2,7 @@ use super::{CAPTURE, Command, Result, START};
 use std::{
     io::{self, Read as _},
     os::{fd::OwnedFd, unix::net::UnixStream},
-    process::{Child, Stdio},
+    process::{Child, Output, Stdio},
     time::Duration,
 };
 use tokio::{
@@ -13,7 +13,7 @@ use tokio::{
 
 pub(super) struct SweepGate {
     child: Child,
-    socket: AsyncSocket,
+    socket: Option<AsyncSocket>,
     deadline: Instant,
 }
 
@@ -32,19 +32,44 @@ impl SweepGate {
         // Drop Command's copy of the operator endpoint so exit closes it.
         Ok(Self {
             child,
-            socket,
+            socket: Some(socket),
             deadline,
         })
     }
 
     pub(super) async fn after_absence(&mut self) -> Result<i64> {
-        let revision = timeout_at(self.deadline, self.socket.read_i64()).await??;
+        let socket = self.socket.as_mut().expect("open gate controller");
+        let revision = timeout_at(self.deadline, socket.read_i64()).await??;
         assert!(revision > 0, "invalid sweep barrier revision");
         Ok(revision)
     }
 
     pub(super) async fn release(mut self) -> Result<Vec<u8>> {
-        timeout_at(self.deadline, self.socket.write_all(b"R")).await??;
+        let socket = self.socket.as_mut().expect("open gate controller");
+        timeout_at(self.deadline, socket.write_all(b"R")).await??;
+        let output = self.exit().await?;
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "sweep exit {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    }
+
+    pub(super) async fn disconnect(mut self) -> Result<()> {
+        drop(self.socket.take());
+        let output = self.exit().await?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            std::str::from_utf8(&output.stderr)?.contains("UnexpectedEof"),
+            "{output:?}"
+        );
+        Ok(())
+    }
+
+    async fn exit(&mut self) -> Result<Output> {
         let status = timeout_at(self.deadline, async {
             loop {
                 if let Some(status) = self.child.try_wait()? {
@@ -62,12 +87,11 @@ impl SweepGate {
         };
         let output = bounded(&mut self.child.stdout.take().unwrap())?;
         let errors = bounded(&mut self.child.stderr.take().unwrap())?;
-        assert!(
-            status.success() && errors.is_empty(),
-            "sweep exit {status}: {}",
-            String::from_utf8_lossy(&errors)
-        );
-        Ok(output)
+        Ok(Output {
+            status,
+            stdout: output,
+            stderr: errors,
+        })
     }
 }
 
