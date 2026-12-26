@@ -27,6 +27,7 @@ func largeLaunch(_ root: URL, phase: String, recovery: RecoveryCut? = nil) throw
     if let recovery {
         guard case .startCandidate? = try evidence.next(preStop),
               case .mark("candidate-ready")? = try evidence.next(preStop),
+              case .mark("owner4-routes-ready")? = try evidence.next(preStop),
               case .replace(let pin)? = try evidence.next(preStop),
               case .mark("replace-done")? = try evidence.next(preStop) else {
             throw Failure("incomplete disk-loss transitions")

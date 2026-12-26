@@ -1,5 +1,39 @@
 #!/bin/sh
 # Sourced by the large controller and router A after their normal startup.
+# The loopback listener must be absent before pool startup. The Rust relay
+# verifies ConnectionRefused on a fresh dial before reporting state=closed.
+disk_loss_relay_start() {
+    case "$DUAL_PROFILE:$slot:$role" in
+        shared-large-append-v1:11:router-a|shared-large-append-v1:12:router-b) ;;
+        *) fail 'invalid disk-loss relay role' ;;
+    esac
+    for marker in candidate-ready owner4-routes-ready; do
+        [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] || fail "stale $marker"
+    done
+    launch relay 65536 /host/relay "$role" --owner4-gated
+    expect_line relay "^LAB_RELAY_READY role=$role$" 8
+    expect_line relay "^LAB_RELAY_OWNER4 role=$role state=closed$" 5
+    disk_loss_relay_receipts closed
+    printf 'DUAL_OWNER4_RELAY slot=%s boot=%s state=closed\n' "$slot" "$boot"
+}
+
+disk_loss_relay_receipts() {
+    closed="LAB_RELAY_OWNER4 role=$role state=closed"
+    expected=$closed
+    if [ "$1" = open ]; then
+        expected=$(printf '%s\nLAB_RELAY_OWNER4 role=%s state=open\n' "$closed" "$role")
+    fi
+    [ "$(awk '/^LAB_RELAY_OWNER4([[:space:]]|$)/' "$out/relay.out")" = "$expected" ] ||
+        fail 'unexpected owner4 relay state sequence'
+}
+
+disk_loss_relay_open() {
+    bounded_marker candidate-ready 110
+    expect_line relay "^LAB_RELAY_OWNER4 role=$role state=open$" 5
+    disk_loss_relay_receipts open
+    printf 'DUAL_OWNER4_RELAY slot=%s boot=%s state=open\n' "$slot" "$boot"
+}
+
 disk_loss_pins() {
     [ -f /host/recovery-pins ] && [ ! -L /host/recovery-pins ] &&
         [ "$(wc -c </host/recovery-pins)" -eq 130 ] || fail 'invalid recovery pin file'
@@ -58,6 +92,7 @@ disk_loss_controller() {
     # This host marker follows the new guest's strict owner readiness. The
     # replacement gate follows the independent candidate probe instead.
     bounded_marker candidate-ready 55
+    bounded_marker owner4-routes-ready 12
     disk_loss_probe large-disk-candidate "$out/large-committed.bin" 5
     disk_loss_unchanged large-disk-candidate-cut
     candidate_old=$(sed -n '2s/^"\([0-9a-f]*\)".*/\1/p' "$out/large-committed.pins")

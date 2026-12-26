@@ -41,4 +41,5 @@ let baseMarks = ["peers-ready", "bootstrap-ready", "go"]
 let freshMarks = baseMarks + ["arm-a", "@stop-b", "router-b-stopped", "check-a", "resume-a", "a-replaced",
     "offline", "offline-confirmed", "rejoin-owner", "owner-confirmed", "rejoin-voter", "voter-confirmed", "stop"]
 let coldMarks = baseMarks + ["stop"]
-let diskLossMarks = baseMarks + ["candidate-start", "candidate-ready", "replace-go", "replace-done", "stop"]
+let diskLossMarks = baseMarks + ["candidate-start", "candidate-ready", "owner4-routes-ready",
+    "replace-go", "replace-done", "stop"]

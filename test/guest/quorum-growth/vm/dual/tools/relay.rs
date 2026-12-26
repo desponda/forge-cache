@@ -14,6 +14,8 @@ use std::{
 };
 
 const BACKEND: u16 = 19000;
+const OWNER4_PORT: u16 = 19104;
+const CANDIDATE_READY: &str = "/host/candidate-ready";
 const CONTROL: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
 const ROUTER_A: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 11);
 const ROUTER_B: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 12);
@@ -179,15 +181,64 @@ fn pump(
     Ok(PumpEnd::Eof)
 }
 
-fn serve(role: &str) -> io::Result<()> {
-    let listeners = routes(role)?
+fn bind_route(route: Route) -> io::Result<(TcpListener, Route)> {
+    let socket = TcpListener::bind(route.listen)?;
+    if socket.local_addr()? != route.listen.into() {
+        return Err(io::Error::other("relay bound the wrong address"));
+    }
+    socket.set_nonblocking(true)?;
+    Ok((socket, route))
+}
+
+fn withhold_route(routes: &mut Vec<Route>, address: SocketAddrV4) -> io::Result<Route> {
+    let index = routes
+        .iter()
+        .position(|route| route.listen == address)
+        .ok_or_else(|| io::Error::other("missing gated owner relay route"))?;
+    match TcpStream::connect_timeout(&address.into(), CONNECT_LIMIT) {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(routes.remove(index)),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other(
+            "gated owner relay port already accepts connections",
+        )),
+    }
+}
+
+fn candidate_ready() -> io::Result<bool> {
+    match std::fs::symlink_metadata(CANDIDATE_READY) {
+        Ok(metadata) if metadata.is_file() && metadata.len() == 0 => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other("invalid owner candidate readiness marker")),
+    }
+}
+
+fn serve(role: &str, owner4_gated: bool) -> io::Result<()> {
+    let mut routes = routes(role)?;
+    let mut pending_owner4 = if owner4_gated {
+        if !matches!(role, "router-a" | "router-b") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "owner4 gate requires a router relay",
+            ));
+        }
+        if candidate_ready()? {
+            return Err(io::Error::other("stale owner candidate readiness marker"));
+        }
+        Some(withhold_route(
+            &mut routes,
+            SocketAddrV4::new(LOCAL, OWNER4_PORT),
+        )?)
+    } else {
+        None
+    };
+    let mut listeners = routes
         .into_iter()
-        .map(|route| {
-            let socket = TcpListener::bind(route.listen)?;
-            socket.set_nonblocking(true)?;
-            Ok((socket, route))
-        })
+        .map(bind_route)
         .collect::<io::Result<Vec<_>>>()?;
+    if pending_owner4.is_some() {
+        println!("LAB_RELAY_OWNER4 role={role} state=closed");
+    }
     println!("LAB_RELAY_READY role={role}");
     let until = Instant::now() + PROCESS_LIMIT;
     let mut running: Vec<JoinHandle<()>> = Vec::new();
@@ -195,6 +246,11 @@ fn serve(role: &str) -> io::Result<()> {
     let mut accepted = 0;
     let mut witnessed = 0;
     while Instant::now() < until {
+        if pending_owner4.is_some() && candidate_ready()? {
+            let route = pending_owner4.take().expect("withheld owner4 route");
+            listeners.push(bind_route(route)?);
+            println!("LAB_RELAY_OWNER4 role={role} state=open");
+        }
         if role == "control" && !router_b_stopped.load(Ordering::Relaxed) {
             match std::fs::symlink_metadata("/host/router-b-stopped") {
                 Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
@@ -312,10 +368,12 @@ fn serve(role: &str) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let role = args.next().unwrap_or_default();
-    if args.next().is_some() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    serve(&role)
+    let owner4_gated = match args.next().as_deref() {
+        None => false,
+        Some("--owner4-gated") if args.next().is_none() => true,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    serve(&role, owner4_gated)
 }
 
 #[cfg(test)]
@@ -336,6 +394,51 @@ mod tests {
 
     fn short() -> Instant {
         Instant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn gated_route_is_unbound_and_accepts_only_a_fresh_connection_after_open() {
+        let reserved = bind();
+        let withheld_address = addr(&reserved);
+        let other = bind();
+        let other_address = addr(&other);
+        let mut routes = vec![
+            route(LOCAL, CONTROL, withheld_address.port()),
+            route(LOCAL, CONTROL, other_address.port()),
+        ];
+        assert!(withhold_route(&mut routes, withheld_address).is_err());
+        assert_eq!(routes.len(), 2);
+        drop(reserved);
+        let withheld = withhold_route(&mut routes, withheld_address).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].listen, other_address);
+        let dial = || TcpStream::connect_timeout(&withheld_address.into(), CONNECT_LIMIT);
+        assert_eq!(dial().unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+
+        let (socket, restored) = bind_route(withheld).unwrap();
+        assert_eq!(restored.listen, withheld_address);
+        assert_eq!(
+            restored.first,
+            SocketAddrV4::new(CONTROL, withheld_address.port())
+        );
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let fresh = dial().unwrap();
+        let until = short();
+        let client = loop {
+            match socket.accept() {
+                Ok((_, client)) => break client,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "fresh accept deadline");
+                    thread::yield_now();
+                }
+                Err(error) => panic!("fresh accept: {error}"),
+            }
+        };
+        assert_eq!(client, fresh.local_addr().unwrap());
     }
 
     #[test]

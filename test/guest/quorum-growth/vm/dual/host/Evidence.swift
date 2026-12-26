@@ -109,7 +109,7 @@ struct Evidence {
     private var candidatePin: String?
     private static let outage = ["offline", "owner", "voter"]
 
-    var readyToStop: Bool { step == (recovery != nil ? 8 : !large && phase == "fresh" ? 14 : 4) }
+    var readyToStop: Bool { step == (recovery != nil ? 9 : !large && phase == "fresh" ? 14 : 4) }
 
     private func rolePhase(_ index: Int) -> String {
         recovery == nil ? phase : index == 4 ? "fresh" : "reopen"
@@ -162,9 +162,34 @@ struct Evidence {
         return w
     }
 
-    mutating func next(_ lines: [[String]]) throws -> Action? {
+    private func owner4RelayOpen(_ index: Int, _ rows: [String]) throws -> Bool {
+        let prefix = "DUAL_OWNER4_RELAY "
+        let identity = "\(prefix)slot=\(index+1) boot=\(boots[index]) state="
+        let closed = identity + "closed", open = identity + "open"
+        let markers = rows.filter { $0.hasPrefix(prefix) }
+        try require(markers == [] || markers == [closed] || markers == [closed, open],
+                    "invalid owner4 listener witness at slot \(index+1)")
+        if !markers.isEmpty {
+            try ordered(rows, ["DUAL_LARGE_PROFILE ", closed])
+        }
+        if try one(rows, "DUAL_ROUTER ") != nil {
+            try require(markers.first == closed, "missing closed owner4 listener at slot \(index+1)")
+            try ordered(rows, [closed, "DUAL_ROUTER "])
+        }
+        guard markers.last == open else { return false }
+        try ordered(rows, ["DUAL_ROUTER ", open])
+        if try one(rows, "DUAL_LARGE_SPOOL ") != nil {
+            try ordered(rows, [open, "DUAL_LARGE_SPOOL "])
+        }
+        return true
+    }
+
+    // Live callers supply the physical candidate start fence. Offline replay
+    // uses the sealed host marker order and already-complete guest consoles.
+    mutating func next(_ lines: [[String]], candidateAttached: Bool? = nil) throws -> Action? {
         try require(lines.count == slots, "bad console roster")
         var profiles = 0
+        var owner4RoutesOpen = 0
         for (index, rows) in lines.enumerated() {
             if let boot = try one(rows, "DUAL_BOOT ") {
                 let f = try words(boot)
@@ -190,6 +215,14 @@ struct Evidence {
                     try require(recovery != nil && index == source, "misplaced disk-loss witness at slot \(index+1)")
                 }
             }
+            let routerRecovery = recovery != nil && (10...11).contains(index)
+            try require(routerRecovery || !rows.contains { $0.hasPrefix("DUAL_OWNER4_RELAY ") },
+                        "misplaced owner4 listener witness at slot \(index+1)")
+            if routerRecovery, try owner4RelayOpen(index, rows) {
+                try require(candidateAttached == nil || step >= 5, "owner4 listener opened before candidate-ready")
+                owner4RoutesOpen += 1
+            }
+
             if let terminal = try one(rows, "FORGE_VM_EXIT=") {
                 let controlFinished = index == 0 &&
                     rows.suffix(2).elementsEqual(["DUAL_CONTROL_COMPLETE boot=\(boots[0])", "FORGE_VM_EXIT=0"])
@@ -203,6 +236,10 @@ struct Evidence {
         let observed = boots.filter { !$0.isEmpty }
         try require(Set(observed).count == observed.count, "duplicate boot identity")
         let control = lines[0]
+        if candidateAttached != nil && step < 6 {
+            try require(try one(control, "DUAL_REPORT large-disk-candidate") == nil,
+                        "candidate probe began before owner4-routes-ready")
+        }
         if phase == "reopen" {
             try require(try one(control, "DUAL_ARM ") == nil, "fault in reopen")
         }
@@ -249,28 +286,35 @@ struct Evidence {
             step = 4
             return .startCandidate
         case 4 where recovery != nil:
-            guard let recovery, profiles == slots, try role(4, "READY", lines[4]) != nil else { return nil }
+            guard let recovery, candidateAttached != false, profiles == slots,
+                  try role(4, "READY", lines[4]) != nil else { return nil }
             candidatePin = try recoveryCandidate(lines[4], boot: boots[4], oldPins: recovery.pins)
             step = 5
             return .mark("candidate-ready")
         case 5 where recovery != nil:
+            guard owner4RoutesOpen == 2 else { return nil }
+            step = 6
+            return .mark("owner4-routes-ready")
+        case 6 where recovery != nil:
             guard let recovery, let pin = candidatePin,
                   try one(control, "DUAL_REPORT_END large-disk-candidate") != nil else { return nil }
             try ordered(control, ["DUAL_DISK_ABSENT ", "DUAL_REPORT large-disk-candidate",
                                   "DUAL_REPORT_END large-disk-candidate"])
             try validateCandidateReport(control, cut: recovery, newPin: pin)
-            step = 6
+            step = 7
             return .replace(pin)
-        case 6 where recovery != nil:
+        case 7 where recovery != nil:
             guard let result = try one(lines[10], "DUAL_REPLACE_RESULT ") else { return nil }
             let cleanup = try required(lines[10], "DUAL_RECOVERY_SPOOL ")
             try require(cleanup == "DUAL_RECOVERY_SPOOL slot=11 boot=\(boots[10]) path=/data/recovery-spool empty=1",
                         "missing recovery coordinator scratch cleanup")
-            try ordered(lines[10], ["DUAL_ROUTER ", "DUAL_RECOVERY_SPOOL ", "DUAL_REPLACE_RESULT "])
+            try ordered(lines[10], ["DUAL_ROUTER ",
+                                    "DUAL_OWNER4_RELAY slot=11 boot=\(boots[10]) state=open",
+                                    "DUAL_RECOVERY_SPOOL ", "DUAL_REPLACE_RESULT "])
             try validateReplaceResult(result)
-            step = 7
+            step = 8
             return .mark("replace-done")
-        case 7 where recovery != nil, 3 where large || phase == "reopen":
+        case 8 where recovery != nil, 3 where large || phase == "reopen":
             guard let row = try one(control, "DUAL_CONTROL_COMPLETE ") else { return nil }
             try require(row == "DUAL_CONTROL_COMPLETE boot=\(boots[0])", "controller identity mismatch")
             if large {
@@ -284,7 +328,7 @@ struct Evidence {
                 try require(pin == candidatePin, "candidate changed after replace-go")
                 _ = try validateRecoveryReports(control, cut: recovery, newPin: pin)
             }
-            step = recovery == nil ? 4 : 8
+            step = recovery == nil ? 4 : 9
             return .mark("stop")
         case 3:
             guard let arm = try one(control, "DUAL_ARM "), let prefix = try one(control, "DUAL_PREFIX "),

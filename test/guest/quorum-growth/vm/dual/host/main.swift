@@ -369,7 +369,8 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             }
             for capture in captures { try capture.poll() }
             let consoles = try (1...slots).map { try lines(dir.appendingPathComponent("node\($0).log"), allowPartial: true) }
-            if let action = try evidence.next(consoles) {
+            let candidateAttached = recovery.map { _ in started.contains(4) }
+            if let action = try evidence.next(consoles, candidateAttached: candidateAttached) {
                 switch action {
                 case .mark(let name): try mark(name)
                 case .bootstrap(_, let bytes):

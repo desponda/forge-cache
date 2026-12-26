@@ -210,6 +210,15 @@ private func testDiskReports(_ root: URL) throws {
         }
         consoles.append(console)
     }
+    func relay(_ slot: Int, _ state: String) -> String {
+        let boot = String(format: "12345678-1234-1234-0003-%012d", slot)
+        return "DUAL_OWNER4_RELAY slot=\(slot) boot=\(boot) state=\(state)"
+    }
+    for slot in [11, 12] {
+        let index = slot - 1
+        let router = consoles[index].firstIndex(where: { $0.hasPrefix("DUAL_ROUTER ") })!
+        consoles[index].insert(relay(slot, "closed"), at: router)
+    }
     let candidateConsole = consoles[4]
     consoles[4] = []
     let controlProfile = "DUAL_LARGE_PROFILE slot=1 phase=disk-loss boot=12345678-1234-1234-0003-000000000001 profile=shared-large-append-v1"
@@ -225,16 +234,51 @@ private func testDiskReports(_ root: URL) throws {
     var live = Evidence(phase: "disk-loss", expectedBootstrap: sha(cut.bootstrap), large: true,
                         previousBoots: cut.boots, recovery: cut)
     guard case .mark("peers-ready")? = try live.next(consoles),
-          case .bootstrap? = try live.next(consoles),
-          case .mark("go")? = try live.next(consoles),
+          case .bootstrap? = try live.next(consoles) else { throw Failure("wrong disk-loss bootstrap order") }
+    var noClosed = consoles
+    noClosed[11].removeAll { $0 == relay(12, "closed") }
+    try refuses("missing closed owner4 listener") { _ = try live.next(noClosed) }
+    noClosed[11].insert(relay(12, "closed"),
+                        at: noClosed[11].firstIndex(where: { $0.hasPrefix("DUAL_ROUTER ") })! + 1)
+    try refuses("out of order: DUAL_ROUTER") { _ = try live.next(noClosed) }
+    guard case .mark("go")? = try live.next(consoles),
           case .startCandidate? = try live.next(consoles),
           try live.next(consoles) == nil else { throw Failure("wrong live disk-loss ordering") }
     var misplaced = consoles
     misplaced[5].append("DUAL_CANDIDATE slot=4 boot=12345678-1234-1234-0003-000000000006 pin=\(new)")
     try refuses("misplaced disk-loss witness at slot 6") { _ = try live.next(misplaced) }
+    var reusedBoot = consoles
+    reusedBoot[4] = candidateConsole.map {
+        $0.replacingOccurrences(of: "-0003-000000000005", with: "-0002-000000000005")
+    }
+    try refuses("guest reused a previous boot identity") { _ = try live.next(reusedBoot) }
     consoles[4] = candidateConsole
-    guard case .mark("candidate-ready")? = try live.next(consoles),
-          try live.next(consoles) == nil else { throw Failure("candidate readiness released replacement") }
+    try require(try live.next(consoles, candidateAttached: false) == nil,
+                "candidate readiness escaped the physical start fence")
+
+    func opening(_ rows: [String], marker: String) -> [String] {
+        var rows = rows
+        rows.insert(marker, at: rows.firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
+        return rows
+    }
+    var early = consoles
+    early[10] = opening(early[10], marker: relay(11, "open"))
+    try refuses("owner4 listener opened before candidate-ready") { _ = try live.next(early, candidateAttached: true) }
+    guard case .mark("candidate-ready")? = try live.next(consoles, candidateAttached: true),
+          try live.next(consoles, candidateAttached: true) == nil else {
+        throw Failure("candidate readiness released replacement")
+    }
+    consoles[10] = early[10]
+    try require(try live.next(consoles, candidateAttached: true) == nil, "one relay released the candidate probe")
+    early = consoles
+    early[0].append("DUAL_REPORT large-disk-candidate")
+    try refuses("candidate probe began before owner4-routes-ready") { _ = try live.next(early, candidateAttached: true) }
+    var stale = consoles
+    stale[11] = opening(stale[11], marker: relay(12, "open").replacingOccurrences(of: "-0003-", with: "-0002-"))
+    try refuses("invalid owner4 listener witness") { _ = try live.next(stale) }
+    consoles[11] = opening(consoles[11], marker: relay(12, "open"))
+    guard case .mark("owner4-routes-ready")? = try live.next(consoles),
+          try live.next(consoles) == nil else { throw Failure("both relays did not release only the probe") }
     consoles[0] += ["DUAL_REPORT large-disk-candidate"] + candidate
     try require(try live.next(consoles) == nil, "unsealed candidate report released replacement")
     var wrong = consoles
