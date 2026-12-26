@@ -27,6 +27,7 @@ const GUIDES: &[&str] = &[
     "docs/SCRUB.md",
     "docs/REPAIR_STATUS.md",
     "docs/ESTIMATE.md",
+    "docs/CACHE_COST.md",
     DOC,
     "docs/LIVE_GROWTH.md",
     "docs/LOCAL_CLUSTER.md",
@@ -36,6 +37,7 @@ const GUIDES: &[&str] = &[
 const BARE_COMMANDS: &[&str] = &[
     "maintenance",
     "explain",
+    "economics",
     "scrub",
     "reconcile",
     "reclaim",
@@ -93,9 +95,20 @@ fn tokenize(line: &str) -> Vec<&str> {
 
 // A separator ends the current invocation. Quoted separators are words.
 fn shell_words(line: &str) -> impl Iterator<Item = Option<&str>> {
+    let mut output_path = false;
     TOKENS
         .captures_iter(line)
         .filter(|m| m.get(3).is_none())
+        .filter(move |m| {
+            // A separate unquoted stdout redirect and its filename are not
+            // command arguments. Keep checking all arguments that follow.
+            if output_path {
+                output_path = false;
+                return m.get(4).is_some();
+            }
+            output_path = m.get(5).is_some_and(|word| word.as_str() == ">");
+            !output_path
+        })
         .map_while(|m| {
             if m.get(5).is_some_and(|word| word.as_str().starts_with('#')) {
                 return None;
@@ -551,6 +564,29 @@ mod tests {
         let source = format!("{launcher_error}\n\"usage: forge-service {full}\"");
         assert_eq!(service_usage(&source), Some(full.as_str()));
         assert_eq!(service_usage(&launcher_error), None);
+    }
+
+    #[test]
+    fn report_redirection_preserves_following_arguments_and_quoted_words() {
+        assert_eq!(
+            tokenize("economics window.json --html > report.html extra"),
+            ["economics", "window.json", "--html", "extra"]
+        );
+        assert_eq!(
+            tokenize(r#"economics compare ">" candidate --html > "$REPORT""#),
+            ["economics", "compare", ">", "candidate", "--html"]
+        );
+        assert_eq!(
+            tokenize("economics input > out; forge-service explain previous current"),
+            [
+                "economics",
+                "input",
+                "forge-service",
+                "explain",
+                "previous",
+                "current"
+            ]
+        );
     }
 
     #[test]

@@ -388,6 +388,11 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 
 ### Client compatibility
 
+The [migration rehearsal](CACHE_MIGRATION.md) verified two Bazel actions
+against two independent local stores, including a read from the previous
+cache after warming the destination. A changed output failed the comparison.
+Repeat with representative projects and qualify a separate cache server.
+
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
 | ByteStream | Buffered up to 16 MiB by default. The [dedicated owner](LARGE_OBJECTS.md) stages up to 128 MiB with two scratch slots and retry from zero. | Bound replicated staging and verified reads across owner restart. Measure memory, filesystem traffic and tail latency under concurrent transfers. |
@@ -431,6 +436,11 @@ The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves on
 | Repair | Durable queue for degraded writes and verified replay | Corrupt a replica, verify the source, throttle repair and restart mid-copy. Reconcile inventory and never discard the last healthy copy. |
 
 ### Baselines
+
+- Compare [cost per successful build](CACHE_COST.md) across matching
+  workload windows. Include retries and failed builds in spend. Measure
+  device writes and cross-zone traffic separately. The worked example
+  is synthetic. A matched trial on independent hosts remains open.
 
 - [Reference benchmark v2](https://github.com/desponda/forge-cache/pull/8) admitted 5,905,935 mixed bytes per run. Process write calls accepted 17,355,128 bytes in whole mode and 18,158,120 with CDC before close. The [audit](https://github.com/desponda/forge-cache/pull/7#issuecomment-8015255344) found 95 action misses in 96 probes. These figures describe the Node reference.
 - Retain the slow eight-lane trial in [concurrent uploads](VERIFICATION.md#concurrent-singleton-uploads). Extend [process-loss checks](VERIFICATION.md#native-process-loss) to explicit sync boundaries. Keep external comparisons private. Match workload, hardware, capacity and durability. NVMe host writes, sustained churn, horizontal scaling and production qualification remain open.

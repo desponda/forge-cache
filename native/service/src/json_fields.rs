@@ -3,7 +3,7 @@
 use serde_json::{Deserializer, Value};
 use std::collections::BTreeSet;
 
-pub(super) fn unique(mut text: &str) -> Result<(), &'static str> {
+pub(crate) fn unique(mut text: &str) -> Result<(), &'static str> {
     value(&mut text, 0)
 }
 

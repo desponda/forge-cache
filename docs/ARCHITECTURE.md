@@ -573,6 +573,12 @@ The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full re
 
 ## Native verification boundary
 
+The [cache migration rehearsal](CACHE_MIGRATION.md) operates as a Bazel
+client. Every phase has its own output base. Only the destination seed
+permits uploads. A successful build still has to match the recorded
+actions and the selected files. The runner changes no service membership
+or client settings. A partial destination can outlive a failed trial.
+
 The [offline explain command](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
 reads two bounded local Bazel execution logs. It compares recorded spawn
 inputs and attributes observed outcomes without opening a Forge store or

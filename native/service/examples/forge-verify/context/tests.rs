@@ -17,6 +17,7 @@ const IGNORE: &str = "**\n\
     !native/service/build.rs\n\
     !native/service/src/*.rs\n\
     !native/service/src/**/*.rs\n\
+    !native/service/src/economics/report.css\n\
     !native/service/src/frontend/cluster/dashboard/dashboard.css\n\
     !native/service/protocol/*.proto\n\
     !native/service/ui/index.html\n\
@@ -40,6 +41,7 @@ fn fixture() -> (Scratch, BTreeSet<&'static str>, BTreeSet<&'static str>) {
         "native/service/ui/index.html",
         "native/service/ui/app.js",
         "native/service/ui/app.css",
+        "native/service/src/economics/report.css",
         "native/service/src/frontend/cluster/dashboard/dashboard.css",
         "proto/build/bazel/remote/execution/v2/remote_execution.proto",
         "proto/google/bytestream/bytestream.proto",
@@ -48,7 +50,10 @@ fn fixture() -> (Scratch, BTreeSet<&'static str>, BTreeSet<&'static str>) {
     let mut tracked = expected.clone();
     tracked.insert("native/service/ignored.tmp");
     let directory = Scratch::new().unwrap();
-    for path in tracked.iter().copied().chain(["proto/untracked.proto"]) {
+    for path in tracked.iter().copied().chain([
+        "proto/untracked.proto",
+        "native/service/src/economics/neighbor.css",
+    ]) {
         let destination = directory.0.join(path);
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
         fs::write(destination, format!("{path}\n")).unwrap();
@@ -71,6 +76,8 @@ fn copies_only_tracked_allowlisted_inputs_with_exact_contents() {
     let rules = parse_rules(IGNORE).unwrap();
     check_required(&tracked, &rules).unwrap();
     check_copy_layout(DOCKER).unwrap();
+    let neighbor = "native/service/src/economics/neighbor.css";
+    assert!(!included(neighbor, &rules));
     let count = reconstruct(&checkout.0, &destination.0, &tracked, &rules).unwrap();
     assert_eq!(count, expected.len());
     for path in expected {
@@ -80,6 +87,7 @@ fn copies_only_tracked_allowlisted_inputs_with_exact_contents() {
         );
     }
     assert!(!destination.0.join("proto/untracked.proto").exists());
+    assert!(!destination.0.join(neighbor).exists());
     assert!(!destination.0.join("native/service/ignored.tmp").exists());
     assert_eq!(
         fs::metadata(destination.0.join(input))
@@ -98,6 +106,7 @@ fn missing_paths_fail_even_when_present_in_checkout() {
         "native/service/Cargo.toml",
         "native/service/src/main.rs",
         "native/service/ui/app.js",
+        "native/service/src/economics/report.css",
         "native/service/src/frontend/cluster/dashboard/dashboard.css",
         "native/service/protocol/migration.proto",
         "proto/google/bytestream/bytestream.proto",
@@ -112,16 +121,16 @@ fn missing_paths_fail_even_when_present_in_checkout() {
 }
 
 #[test]
-fn excluded_tracked_rust_and_proto_files_are_reported() {
+fn excluded_required_inputs_are_reported() {
     let (_checkout, tracked, _) = fixture();
     let rules = parse_rules(&format!(
-        "{IGNORE}\nnative/service/src/nested/\nnative/src/segment/\nproto/google/rpc/"
+        "{IGNORE}\nnative/service/src/economics/report.css\nnative/service/src/nested/\nnative/src/segment/\nproto/google/rpc/"
     ))
     .unwrap();
     let error = check_required(&tracked, &rules).unwrap_err();
     assert_eq!(
         error,
-        "excluded required Docker build inputs:\n  native/service/src/nested/file with spaces.rs\n  native/src/segment/stream.rs\n  proto/google/rpc/status.proto"
+        "excluded required Docker build inputs:\n  native/service/src/economics/report.css\n  native/service/src/nested/file with spaces.rs\n  native/src/segment/stream.rs\n  proto/google/rpc/status.proto"
     );
 }
 

@@ -1,5 +1,17 @@
 # Verification and benchmark protocol
 
+## Offline cache costs
+
+Run the [synthetic comparison](CACHE_COST.md) and check the signed change
+of −100,000 micros per successful build. Unknown cross-zone traffic must
+keep the traffic total and share unknown. The CLI tests cover numeric
+paths, environment rejection, differing windows and offline HTML output.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service economics
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_cli
+```
+
 ## Concurrent batch publication
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
@@ -1588,6 +1600,26 @@ across 11 stores, including 596 KiB on the retired volume. The footprint
 counts filesystem blocks allocated to the payload and index files. The
 trial exercises process loss on one host. Independent host loss and power-loss
 recovery remain open.
+
+### Cache migration and rollback
+
+On Linux run the [two-store rehearsal](CACHE_MIGRATION.md#run-the-plain-linux-guest-acceptance)
+and keep all three journals. With Bazel 7.6.1 on ARM64, two actions hit
+the previous cache, executed locally for the destination seed, then hit
+the new and previous endpoints in fresh output bases. The changed-output
+control failed at the seed comparison. The original store's file hashes
+and change metadata stayed unchanged during that fixture.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence migration::
+```
+
+The Linux signal tests exercise interruption during the version check,
+build and output lookup. Require a failed journal entry, removal of
+scratch data and exit of a cooperative detached action even when the
+console capture fills. A forced process-group stop alone left a detached
+action running in a manual trial. Interrupting the build leader first
+allowed Bazel to reap it. Run trusted targets in disposable environments.
 
 ### Offline Bazel execution log diagnosis
 
