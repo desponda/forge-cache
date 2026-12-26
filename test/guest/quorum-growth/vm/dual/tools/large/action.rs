@@ -82,12 +82,12 @@ fn digest(message: &[u8]) -> Result<(&[u8], u64)> {
         .ok_or_else(|| invalid("missing digest hash or size").into())
 }
 
-enum Value<'a> {
+pub(super) enum Value<'a> {
     Integer(u64),
     Bytes(&'a [u8]),
 }
 
-struct Wire<'a>(&'a [u8]);
+pub(super) struct Wire<'a>(pub(super) &'a [u8]);
 
 impl<'a> Wire<'a> {
     fn integer(&mut self) -> Result<u64> {
@@ -109,7 +109,7 @@ impl<'a> Wire<'a> {
         Err(invalid("invalid protobuf varint").into())
     }
 
-    fn next(&mut self) -> Result<Option<(u8, Value<'a>)>> {
+    pub(super) fn next(&mut self) -> Result<Option<(u8, Value<'a>)>> {
         let Some((&tag, rest)) = self.0.split_first() else {
             return Ok(None);
         };

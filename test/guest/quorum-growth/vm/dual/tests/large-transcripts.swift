@@ -107,11 +107,180 @@ private struct Transcript {
     }
 }
 
+private func testRecoveryCut(_ root: URL) throws {
+    let cut = try recoveryCut(root)
+    let newPin = String(repeating: "07", count: 32)
+    let replacement = try expectedDiskLossConfig(cut, newPin: newPin)
+    // Packed wire vectors and a full, independently sorted bucket map.
+    try require(replacement.count == 433 &&
+                sha(replacement) == "87ba1478cd8a00c88e9d1459dee04ec26511ef4911fc41161de195f34553f25e",
+                "wrong disk-loss CONFIG encoding")
+    try refuses("invalid disk-loss successor input") {
+        _ = try expectedDiskLossConfig(cut, newPin: cut.pins[4])
+    }
+    let boot = "12345678-1234-1234-0003-000000000005"
+    let peer = ["DUAL_LARGE_PROFILE slot=5", "DUAL_CANDIDATE slot=4 boot=\(boot) pin=\(newPin)",
+                "OWNER_READY slot=4"]
+    try require(try recoveryCandidate(peer, boot: boot, oldPins: cut.pins) == newPin, "wrong candidate pin")
+    try refuses("out of order") {
+        _ = try recoveryCandidate([peer[0], peer[2], peer[1]], boot: boot, oldPins: cut.pins)
+    }
+    try refuses("invalid or reused disk-loss candidate pin") {
+        let reused = peer.map { $0.replacingOccurrences(of: newPin, with: cut.pins[3]) }
+        _ = try recoveryCandidate(reused, boot: boot, oldPins: cut.pins)
+    }
+    try validateReplaceResult("DUAL_REPLACE_RESULT state=active generation=3 covered=4 scanned=4 verified=3 logical_bytes=33554625")
+    try refuses("exact affected receipts") {
+        try validateReplaceResult("DUAL_REPLACE_RESULT state=active generation=3 covered=4 scanned=4 verified=2 logical_bytes=33554625")
+    }
+}
+
+private func testDiskReports(_ root: URL) throws {
+    let cut = try recoveryCut(root)
+    let old = cut.pins[3], new = String(repeating: "07", count: 32)
+    var replaced = cut.pins
+    replaced[3] = new
+    func probes(_ phase: String, _ pins: [String]) -> [String] {
+        ProbeFixture.settled(phase).rows.compactMap { row in
+            if phase == "large-disk-loss" && row.contains(#""via":"owner4""#) { return nil }
+            return zip(ProbeFixture.pins, pins).reduce(row) { text, pair in
+                text.replacingOccurrences(of: #""pin":"\#(pair.0)""#, with: #""pin":"\#(pair.1)""#)
+            }
+        }
+    }
+    func block(_ name: String, _ rows: [String]) -> [String] {
+        ["DUAL_REPORT \(name)"] + rows + ["DUAL_REPORT_END \(name)"]
+    }
+    let lost = probes("large-disk-loss", cut.pins)
+    let repaired = probes("large-disk-recovered", replaced)
+    try require(lost.count == 19 && repaired.count == 22, "inconsistent disk transcript oracle")
+    let missing = repaired.filter { $0.contains(#""via":"owner4""#) }.map { row in
+        row.replacingOccurrences(of: #""op":"read""#, with: #""op":"missing""#)
+            .replacingOccurrences(of: #""code":0"#, with: #""code":5"#)
+            .replacingOccurrences(of: "large-disk-recovered", with: "large-disk-candidate")
+    }
+    let candidate = [
+        #"{"verb":"large-disk-candidate","op":"candidate","via":"owner4","port":19104,"old_pin":"\#(old)","pin":"\#(new)","code":0}"#,
+        #"{"verb":"large-disk-candidate","op":"wrong_pin","via":"owner4","port":19104,"old_pin":"\#(old)","pin":"\#(old)","code":14}"#
+    ] + missing
+    let verified = [
+        #"{"verb":"large-disk-recovered","op":"replacement","via":"owner4","port":19104,"old_pin":"\#(old)","pin":"\#(new)","code":0}"#
+    ] + repaired
+    func status(_ name: String, _ rev: Int, _ gen: Int) -> [String] {
+        block(name, [#"{"state":"active","revision":\#(rev),"generation":\#(gen),"groups":[[19101,19102,19103],[19104,19105,19106]],"destination":null,"weight":null,"worker_revision":null,"acks":2,"objects":4,"actions":1,"aborts":0,"repairs":0}"#])
+    }
+    let replacement = try expectedDiskLossConfig(cut, newPin: new).base64EncodedString()
+    let rows = [
+        "DUAL_BOOT slot=1 phase=disk-loss boot=12345678-1234-1234-0003-000000000001",
+        "DUAL_LARGE_PROFILE slot=1 phase=disk-loss",
+        "DUAL_BOOTSTRAP sha=\(sha(cut.bootstrap))"
+    ] + receipt("cold", "DUAL_COLD", cut.config, cut.revision) +
+        status("large-cold-status", cut.revision, 2) +
+        block("large-disk-loss", lost) +
+        ["DUAL_DISK_ABSENT owner=4 port=19104 revision=\(cut.revision)"] +
+        block("large-disk-candidate", candidate) +
+        ["DUAL_RECOVERED_CONFIG revision=22 data=\(replacement)"] +
+        status("recovered-status", 22, 3) +
+        block("large-disk-recovered", verified) +
+        ["DUAL_LARGE_SPOOL slot=1", "DUAL_CONTROL_COMPLETE boot=12345678-1234-1234-0003-000000000001"]
+    try require(try validateRecoveryReports(rows, cut: cut, newPin: new) == 22, "disk report rejected")
+
+
+    // Replay into the live action state machine with owner4 absent until
+    // the disk-loss read report permits attachment of guest slot 5.
+    var consoles: [[String]] = []
+    for slot in 1...12 {
+        let url = root.appendingPathComponent("reopen/node\(slot).log")
+        let oldBoot = String(format: "12345678-1234-1234-0002-%012d", slot)
+        let boot = String(format: "12345678-1234-1234-0003-%012d", slot)
+        var console = try lines(url).filter { !$0.hasPrefix("FORGE_VM_EXIT=") }.map { row in
+            var row = row.replacingOccurrences(of: oldBoot, with: boot)
+            if row.hasPrefix("DUAL_BOOT ") || row.hasPrefix("DUAL_LARGE_PROFILE ") {
+                row = row.replacingOccurrences(of: "phase=reopen", with: "phase=disk-loss")
+            } else if slot == 5 && row.hasPrefix("OWNER_") {
+                row = row.replacingOccurrences(of: "phase=reopen", with: "phase=fresh")
+            }
+            return row
+        }
+        if slot == 5 {
+            guard let ready = console.firstIndex(where: { $0.hasPrefix("OWNER_READY ") }) else {
+                throw Failure("missing synthetic candidate readiness")
+            }
+            console.insert("DUAL_CANDIDATE slot=4 boot=\(boot) pin=\(new)", at: ready)
+        }
+        consoles.append(console)
+    }
+    let candidateConsole = consoles[4]
+    consoles[4] = []
+    let controlProfile = "DUAL_LARGE_PROFILE slot=1 phase=disk-loss boot=12345678-1234-1234-0003-000000000001 profile=shared-large-append-v1"
+    let controlBootstrap = "DUAL_BOOTSTRAP sha=\(sha(cut.bootstrap)) data=\(cut.bootstrap.base64EncodedString())"
+    let absent = "DUAL_DISK_ABSENT owner=4 port=19104 revision=\(cut.revision)"
+    let staged = rows.map { row in
+        if row.hasPrefix("DUAL_LARGE_PROFILE ") { return controlProfile }
+        if row.hasPrefix("DUAL_BOOTSTRAP ") { return controlBootstrap }
+        return row
+    }
+    let absenceEnd = staged.firstIndex(of: absent)!
+    consoles[0] = Array(staged[...absenceEnd])
+    var live = Evidence(phase: "disk-loss", expectedBootstrap: sha(cut.bootstrap), large: true,
+                        previousBoots: cut.boots, recovery: cut)
+    guard case .mark("peers-ready")? = try live.next(consoles),
+          case .bootstrap? = try live.next(consoles),
+          case .mark("go")? = try live.next(consoles),
+          case .startCandidate? = try live.next(consoles),
+          try live.next(consoles) == nil else { throw Failure("wrong live disk-loss ordering") }
+    var misplaced = consoles
+    misplaced[5].append("DUAL_CANDIDATE slot=4 boot=12345678-1234-1234-0003-000000000006 pin=\(new)")
+    try refuses("misplaced disk-loss witness at slot 6") { _ = try live.next(misplaced) }
+    consoles[4] = candidateConsole
+    guard case .mark("candidate-ready")? = try live.next(consoles),
+          try live.next(consoles) == nil else { throw Failure("candidate readiness released replacement") }
+    consoles[0] += ["DUAL_REPORT large-disk-candidate"] + candidate
+    try require(try live.next(consoles) == nil, "unsealed candidate report released replacement")
+    var wrong = consoles
+    wrong[0][wrong[0].count - 1] = candidate[0]
+    wrong[0].append("DUAL_REPORT_END large-disk-candidate")
+    try refuses("invalid large-disk-candidate probe") { _ = try live.next(wrong) }
+    consoles[0].append("DUAL_REPORT_END large-disk-candidate")
+    guard case .replace(let pin)? = try live.next(consoles), pin == new,
+          try live.next(consoles) == nil else { throw Failure("wrong replacement release") }
+    consoles[10] += [
+        "DUAL_RECOVERY_SPOOL slot=11 boot=12345678-1234-1234-0003-000000000011 path=/data/recovery-spool empty=1",
+        "DUAL_REPLACE_RESULT state=active generation=3 covered=4 scanned=4 verified=3 logical_bytes=33554625"
+    ]
+    guard case .mark("replace-done")? = try live.next(consoles),
+          try live.next(consoles) == nil else { throw Failure("replacement completed before readback") }
+    consoles[0] = staged.map { $0 == "DUAL_LARGE_SPOOL slot=1"
+        ? "DUAL_LARGE_SPOOL slot=1 boot=12345678-1234-1234-0003-000000000001 path=/data/copy-spool empty=1" : $0 }
+    guard case .mark("stop")? = try live.next(consoles), live.readyToStop else {
+        throw Failure("verified replacement did not complete")
+    }
+
+    let changes: [(String, ([String]) -> [String])] = [
+        ("wrong large-disk-loss probe count", { $0.filter { $0 != lost[0] } }),
+        ("wrong large-disk-recovered probe count", { $0.filter { $0 != verified.last! } }),
+        ("invalid large-disk-candidate identity", { $0.map { $0 == candidate[1] ? $0.replacingOccurrences(of: old, with: new) : $0 } }),
+        ("invalid large-disk-recovered identity", { $0.map { $0 == verified[0] ? $0.replacingOccurrences(of: old, with: new) : $0 } }),
+        ("unexpected or reordered", { rows in
+            rows.filter { $0 != "DUAL_REPORT large-disk-candidate" } + ["DUAL_REPORT large-disk-candidate"]
+        }),
+        ("unexpected or reordered", { $0 + ["DUAL_REPORT stray", "DUAL_REPORT_END stray"] }),
+        ("invalid large-disk-recovered probe", { $0.map { $0 == verified[11] ? $0.replacingOccurrences(of: new, with: old) : $0 } }),
+    ]
+    for (failure, mutate) in changes {
+        let changed = mutate(rows)
+        try require(changed != rows, "disk report mutation did not change evidence")
+        try refuses(failure) { _ = try validateRecoveryReports(changed, cut: cut, newPin: new) }
+    }
+}
+
 private func testTranscripts(_ root: URL) throws {
     let test = Transcript(root: root)
     try test.write("fresh")
     try test.write("reopen")
     try verifyLarge(root)
+    try testRecoveryCut(root)
+    try testDiskReports(root)
 
     // Recompute the host's console receipt for each mutation. The verifier
     // must reject the guest ordering itself, even when the capture is intact.

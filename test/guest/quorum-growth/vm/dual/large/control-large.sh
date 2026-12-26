@@ -58,7 +58,7 @@ case "$phase" in
         catalog init init
         complete init 24 4096
         ;;
-    reopen)
+    reopen|disk-loss)
         [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ "$(wc -c <"$receipt")" -le 160 ] ||
             fail 'missing or invalid fresh controller receipt'
         spool_empty "$copy_spool"
@@ -120,11 +120,18 @@ else
     printf 'DUAL_COLD revision=%s sha=%s\n' "$rev" "$(hash "$out/large-committed.bin")"
     route_witness cold large-committed
     status_check large-cold-status active 2 4 "$rev"
-    large_probe large-cold "$out/large-committed.bin"
+    if [ "$phase" = disk-loss ]; then
+        . /host/disk-loss.sh
+        disk_loss_controller
+    else
+        large_probe large-cold "$out/large-committed.bin"
+    fi
 fi
 snapshot_config large-final
-cmp -s "$out/large-committed.bin" "$out/large-final.bin" &&
-    cmp -s "$out/large-committed.revision" "$out/large-final.revision" || fail 'final CONFIG changed'
+final=large-committed
+if [ "$phase" = disk-loss ]; then final=large-recovered; fi
+cmp -s "$out/$final.bin" "$out/large-final.bin" &&
+    cmp -s "$out/$final.revision" "$out/large-final.revision" || fail 'final CONFIG changed'
 spool_empty "$copy_spool"
 printf 'DUAL_LARGE_SPOOL slot=1 boot=%s path=%s empty=1\n' "$boot" "$copy_spool"
 stop_server relay TERM 143 5 49152

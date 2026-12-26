@@ -10,19 +10,32 @@ struct LargeLaunch {
 
 // Before the second boot, recheck exactly the console snapshots committed
 // in host.log. Reuse that same bounded path to audit both completed boots.
-func largeLaunch(_ root: URL, phase: String) throws -> LargeLaunch {
+func largeLaunch(_ root: URL, phase: String, recovery: RecoveryCut? = nil) throws -> LargeLaunch {
     let dir = root.appendingPathComponent(phase)
     let logs = try largeGuestLogs(dir, phase: phase)
     let host = try lines(dir.appendingPathComponent("host.log"))
     let (disks, duration) = try hostReceipt(host, phase, logs, large: true)
-    var evidence = Evidence(phase: phase, expectedBootstrap: nil, large: true)
+    var evidence = Evidence(phase: phase, expectedBootstrap: recovery.map { sha($0.bootstrap) }, large: true,
+                            previousBoots: recovery?.boots ?? [], recovery: recovery)
     let rows = logs.map(\.rows)
     let preStop = rows.map { $0.filter { !$0.hasPrefix("FORGE_VM_EXIT=") } }
     guard case .mark("peers-ready")? = try evidence.next(preStop),
           case .bootstrap(_, let data)? = try evidence.next(preStop),
-          case .mark("go")? = try evidence.next(preStop),
-          case .mark("stop")? = try evidence.next(preStop) else {
+          case .mark("go")? = try evidence.next(preStop) else {
         throw Failure("incomplete shared-large readiness at \(phase)")
+    }
+    if let recovery {
+        guard case .startCandidate? = try evidence.next(preStop),
+              case .mark("candidate-ready")? = try evidence.next(preStop),
+              case .replace(let pin)? = try evidence.next(preStop),
+              case .mark("replace-done")? = try evidence.next(preStop) else {
+            throw Failure("incomplete disk-loss transitions")
+        }
+        try require(try bounded(dir.appendingPathComponent("bin/recovery-pins"), 130) ==
+                    Data("\(recovery.pins[3])\n\(pin)\n".utf8), "recovery handoff differs from candidate")
+    }
+    guard case .mark("stop")? = try evidence.next(preStop) else {
+        throw Failure("missing shared-large stop proof")
     }
     try require(try bounded(dir.appendingPathComponent("bin/catalog.conf"), 205) == data,
                 "staged bootstrap differs at \(phase)")
@@ -65,7 +78,7 @@ private func largeSequence(_ rows: [String], fresh: Bool) throws {
 
 // Bind execution receipts and the cross-boot comparison to one bounded
 // read of each manifest.
-private func verifiedLargeManifest(_ dir: URL, _ phase: String, _ guests: [[String]]) throws -> Data {
+func verifiedLargeManifest(_ dir: URL, _ phase: String, _ guests: [[String]]) throws -> Data {
     let all = ["forge-service", "quorum-growth-probe", "etcd", "etcdctl", "client", "relay"]
     let data = try bounded(dir.appendingPathComponent("bin/executables"), 1024)
     let manifest = try PendingConsole(data)
@@ -81,7 +94,8 @@ private func verifiedLargeManifest(_ dir: URL, _ phase: String, _ guests: [[Stri
     for (index, rows) in guests.enumerated() {
         let tools: [String], next: String
         switch index + 1 {
-        case 1: (tools, next) = (["forge-service", "quorum-growth-probe", "etcdctl", "client", "relay"], "DUAL_BOOTSTRAP ")
+        case 1:
+            (tools, next) = (["forge-service", "quorum-growth-probe", "etcdctl", "client", "relay"], "DUAL_BOOTSTRAP ")
         case 2...7: (tools, next) = (["forge-service"], "OWNER_READY ")
         case 8...10: (tools, next) = (["etcd", "etcdctl"], "VOTER_READY ")
         default:
@@ -130,4 +144,16 @@ func verifyLarge(_ root: URL) throws {
     try require(firstRevision == coldRevision && firstConfig == coldConfig, "cold placement differs from cutover")
     try require(firstManifest == coldManifest, "cold executable manifest differs from fresh")
     print("DUAL_LARGE_VERIFIED fresh_ms=\(a.duration) reopen_ms=\(b.duration) revision=\(firstRevision) receipts=4 moving=3 direct_copies_per_phase=12")
+}
+
+func recoveryCut(_ root: URL) throws -> RecoveryCut {
+    let (fresh, firstRevision, firstConfig, firstManifest) = try largePhase(root, phase: "fresh")
+    let (cold, revision, config, manifest) = try largePhase(root, phase: "reopen")
+    try require(fresh.disks == cold.disks && fresh.boots.isDisjoint(with: cold.boots) &&
+                fresh.bootstrap == cold.bootstrap && firstRevision == revision &&
+                firstConfig == config && firstManifest == manifest, "disk-loss requires verified fresh and reopen")
+    let active = try verifyLargeConfig(cold.rows[0], stage: "cold", bootstrap: cold.bootstrap)
+    return RecoveryCut(disks: cold.disks, boots: fresh.boots.union(cold.boots),
+                       bootstrap: cold.bootstrap, revision: revision, config: config,
+                       pins: active.pins, manifest: manifest)
 }

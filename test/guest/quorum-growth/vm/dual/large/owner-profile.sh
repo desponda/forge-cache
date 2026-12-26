@@ -16,4 +16,11 @@ sed -e 's|index\.v1\.redb|index.large.v1.redb|g' \
     -e 's|FORGE_PREFILL_SOURCE=1|FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1|' \
     -e 's|FORGE_MAX_BYTES=67108864|FORGE_MAX_BYTES=167772160|' \
     -e 's|FORGE_MAX_PARTS=4096|FORGE_MAX_PARTS=8192|' \
-    -e 's|guest-owner /data/store|guest-owner --large /data/store|' "$1"
+    -e 's|guest-owner /data/store|guest-owner --large /data/store|' "$1" | awk '
+    {print}
+    /^[[:space:]]*mkdir \/data\/store$/ {
+        print "        if [ \"${DUAL_PHASE:-}\" = disk-loss ]; then . /host/disk-loss.sh; disk_loss_prepare; fi"
+        count++
+    }
+    END {exit count != 1}
+'

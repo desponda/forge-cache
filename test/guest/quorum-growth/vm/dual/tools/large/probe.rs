@@ -18,6 +18,7 @@ const READ: &str = "/google.bytestream.ByteStream/Read";
 const WRITE: &str = "/google.bytestream.ByteStream/Write";
 const PUT_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
 const GET_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
+const LOST_SLOT: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -25,6 +26,9 @@ pub(super) enum Phase {
     Pending,
     Active,
     Cold,
+    DiskLoss,
+    DiskCandidate,
+    DiskRecovered,
 }
 
 impl Phase {
@@ -34,6 +38,9 @@ impl Phase {
             "large-pending" => Some(Self::Pending),
             "large-active" => Some(Self::Active),
             "large-cold" => Some(Self::Cold),
+            "large-disk-loss" => Some(Self::DiskLoss),
+            "large-disk-candidate" => Some(Self::DiskCandidate),
+            "large-disk-recovered" => Some(Self::DiskRecovered),
             _ => None,
         }
     }
@@ -44,6 +51,9 @@ impl Phase {
             Self::Pending => "large-pending",
             Self::Active => "large-active",
             Self::Cold => "large-cold",
+            Self::DiskLoss => "large-disk-loss",
+            Self::DiskCandidate => "large-disk-candidate",
+            Self::DiskRecovered => "large-disk-recovered",
         }
     }
 
@@ -278,12 +288,65 @@ async fn action(phase: Phase, target: Target<'_>, put: bool) -> Result<()> {
     Ok(())
 }
 
+fn disk_pin(phase: Phase, op: &str, old: &str, pin: &str, code: u8) {
+    println!(
+        "{{\"verb\":\"{}\",\"op\":\"{op}\",\"via\":\"owner4\",\"port\":19104,\"old_pin\":\"{old}\",\"pin\":\"{pin}\",\"code\":{code}}}",
+        phase.verb()
+    );
+}
+
+fn slots(blob: Blob, disk_lost: bool) -> std::ops::Range<usize> {
+    if blob.label == STATIONARY.label {
+        0..3
+    } else {
+        (if disk_lost { 4 } else { 3 })..6
+    }
+}
+
+async fn verify_published(phase: Phase, pins: &[String; 6]) -> Result<()> {
+    for target in ROUTERS {
+        action(phase, target, false).await?;
+        for blob in BLOBS {
+            read(phase, target, blob, 0).await?;
+        }
+    }
+    for blob in BLOBS {
+        for slot in slots(blob, phase == Phase::DiskLoss) {
+            read(phase, owner(pins, slot), blob, 0).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_candidate(phase: Phase, pins: &[String; 6]) -> Result<()> {
+    let old = owner(pins, LOST_SLOT);
+    let pin = rpc::candidate_pin(Target { pin: None, ..old }).await?;
+    if pins.contains(&pin) {
+        return Err(invalid("candidate reused an enrolled owner identity").into());
+    }
+    let fresh = Target {
+        pin: Some(&pin),
+        ..old
+    };
+    rpc::prove_owner(fresh).await?;
+    rpc::reject_retired(old).await?;
+    disk_pin(phase, "candidate", &pins[LOST_SLOT], &pin, 0);
+    disk_pin(phase, "wrong_pin", &pins[LOST_SLOT], &pins[LOST_SLOT], 14);
+    for blob in [FILE, SIDECAR, LATE] {
+        read(phase, fresh, blob, 5).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn run(phase: Phase, bootstrap: &Path, route: &Path) -> Result<()> {
     timeout(Duration::from_secs(32), async {
-        let pins = pins::read(phase, bootstrap, route)?;
-        if let Some(pins) = &pins {
+        let roster = pins::read(phase, bootstrap, route)?;
+        let pins = roster.as_ref().map(|roster| &roster.pins);
+        if let Some(pins) = pins {
             for i in 0..6 {
-                rpc::prove_owner(owner(pins, i)).await?;
+                if i != LOST_SLOT || !matches!(phase, Phase::DiskLoss | Phase::DiskCandidate) {
+                    rpc::prove_owner(owner(pins, i)).await?;
+                }
             }
         }
         let [a, b] = ROUTERS;
@@ -297,9 +360,7 @@ pub(super) async fn run(phase: Phase, bootstrap: &Path, route: &Path) -> Result<
                 action(phase, b, false).await?;
             }
             Phase::Pending => {
-                let pins = pins
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing pending roster"))?;
+                let pins = pins.ok_or_else(|| invalid("missing pending roster"))?;
                 action(phase, b, false).await?;
                 read(phase, a, FILE, 0).await?;
                 for i in 3..6 {
@@ -318,26 +379,23 @@ pub(super) async fn run(phase: Phase, bootstrap: &Path, route: &Path) -> Result<
                     read(phase, owner(pins, i), LATE, 0).await?;
                 }
             }
-            Phase::Active | Phase::Cold => {
-                let pins = pins
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing committed roster"))?;
-                for target in ROUTERS {
-                    action(phase, target, false).await?;
-                    for blob in BLOBS {
-                        read(phase, target, blob, 0).await?;
-                    }
+            Phase::Active | Phase::Cold | Phase::DiskLoss | Phase::DiskRecovered => {
+                let pins = pins.ok_or_else(|| invalid("missing committed roster"))?;
+                if phase == Phase::DiskRecovered {
+                    let retired = roster
+                        .as_ref()
+                        .and_then(|roster| roster.retired.as_deref())
+                        .ok_or_else(|| invalid("missing owner4 replacement lineage"))?;
+                    disk_pin(phase, "replacement", retired, &pins[LOST_SLOT], 0);
                 }
-                for (blob, slots) in [
-                    (FILE, 3..6),
-                    (SIDECAR, 3..6),
-                    (LATE, 3..6),
-                    (STATIONARY, 0..3),
-                ] {
-                    for i in slots {
-                        read(phase, owner(pins, i), blob, 0).await?;
-                    }
-                }
+                verify_published(phase, pins).await?;
+            }
+            Phase::DiskCandidate => {
+                verify_candidate(
+                    phase,
+                    pins.ok_or_else(|| invalid("missing candidate roster"))?,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -349,6 +407,33 @@ pub(super) async fn run(phase: Phase, bootstrap: &Path, route: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_loss_reads_nine_copies_and_recovery_restores_the_three_moved_copies() {
+        for (blob, surviving, rebuilt) in [
+            (FILE, 4..6, 3..6),
+            (SIDECAR, 4..6, 3..6),
+            (LATE, 4..6, 3..6),
+            (STATIONARY, 0..3, 0..3),
+        ] {
+            assert_eq!(slots(blob, true), surviving);
+            assert_eq!(slots(blob, false), rebuilt);
+        }
+        assert_eq!(
+            BLOBS
+                .into_iter()
+                .map(|blob| slots(blob, true).len())
+                .sum::<usize>(),
+            9
+        );
+        assert_eq!(
+            BLOBS
+                .into_iter()
+                .map(|blob| slots(blob, false).len())
+                .sum::<usize>(),
+            12
+        );
+    }
 
     #[test]
     fn large_fixture_bytes_cross_frame_and_word_boundaries() {

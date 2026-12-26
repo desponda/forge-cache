@@ -14,7 +14,7 @@ for word in $cmdline; do
 done
 [ -n "$id" ] && [ "$groups" = 4 ] || fail 'missing private topology'
 phase=$(cat /host/settings)
-case "$phase" in fresh|reopen) ;; *) fail 'unexpected phase';; esac
+case "$phase" in fresh|reopen|disk-loss) ;; *) fail 'unexpected phase';; esac
 read -r boot </proc/sys/kernel/random/boot_id
 mkdir -p /run /data
 awk '$2=="/host" && $3=="virtiofs" && $4 ~ /(^|,)ro(,|$)/ {n++}
@@ -29,6 +29,17 @@ if [ -e /host/profile ] || [ -L /host/profile ]; then
     DUAL_PROFILE=shared-large-append-v1
 fi
 export DUAL_PROFILE
+role_phase=$phase
+if [ "$phase" = disk-loss ]; then
+    [ "$DUAL_PROFILE" = shared-large-append-v1 ] &&
+        [ -f /host/disk-loss-plan ] && [ ! -L /host/disk-loss-plan ] &&
+        printf 'shared-large-disk-loss-v1 owner=4\n' | cmp -s - /host/disk-loss-plan ||
+        fail 'invalid disk-loss selector'
+    role_phase=reopen
+    if [ "$id" = 5 ]; then role_phase=fresh; fi
+fi
+DUAL_PHASE=$phase
+export DUAL_PHASE
 for mod in virtio_blk virtio_net ext4; do timeout -k 1 8 modprobe "$mod"; done
 timeout -k 1 12 mount -t ext4 -o rw,noatime /dev/vda /data
 printf 'DUAL_BOOT slot=%s phase=%s boot=%s\n' "$id" "$phase" "$boot"
@@ -49,7 +60,7 @@ case "$id" in
 esac
 DUAL_TOOLS_DIR=$(mktemp -d /tmp/forge-dual-tools.XXXXXX)
 export DUAL_TOOLS_DIR
-timeout -k 1 20 sh /host/stage-tools.sh "$role" "$phase" /host "$DUAL_TOOLS_DIR" ||
+timeout -k 1 20 sh /host/stage-tools.sh "$role" "$role_phase" /host "$DUAL_TOOLS_DIR" ||
     fail 'could not stage verified guest executables'
 
 iface() {
@@ -83,12 +94,12 @@ case "$id" in
             sh /host/control.sh "$phase" "$boot"
         fi
         ;;
-    [2-7]) sh /host/owner.sh "$((id - 1))" "$phase";;
-    8|9|10) sh /host/voter.sh "$((id - 7))" "$phase";;
+    [2-7]) sh /host/owner.sh "$((id - 1))" "$role_phase";;
+    8|9|10) sh /host/voter.sh "$((id - 7))" "$role_phase";;
     11|12)
         ip link set lo up
         iface 3; ip addr add "203.0.113.$id/24" dev "$dev"
-        sh /host/router.sh "$id" "$phase" "$boot"
+        sh /host/router.sh "$id" "$role_phase" "$boot"
         ;;
 esac
 timeout -k 1 8 sync

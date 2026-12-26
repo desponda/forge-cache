@@ -35,6 +35,9 @@ positive controller fresh forge-service quorum-growth-probe etcdctl client relay
 positive router fresh forge-service etcdctl relay
 positive router reopen forge-service etcdctl relay quorum-growth-probe
 
+# The third-boot controller uses the same six-entry executable manifest.
+DUAL_PHASE=disk-loss positive controller reopen forge-service quorum-growth-probe etcdctl client relay
+
 reject() {
     target=$tmp/$1
     mkdir "$target"

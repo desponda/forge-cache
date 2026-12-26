@@ -1,5 +1,9 @@
 //! One bounded gRPC exchange on the dual client's HTTP/2 transport.
-use super::{Result, Target, connect, invalid};
+use super::{
+    Result, Target,
+    action_response::{Value, Wire},
+    connect, invalid,
+};
 use bytes::{Buf, Bytes, BytesMut};
 use h2::{
     RecvStream, SendStream,
@@ -44,6 +48,33 @@ async fn exchange(
     code: u8,
     check: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
+    let identity = target.pin.filter(|_| path == CAPABILITIES && code == 0);
+    exchange_with_identity(
+        sender,
+        target,
+        path,
+        request,
+        code,
+        Identity::Expected(identity),
+        check,
+    )
+    .await
+}
+
+enum Identity<'a> {
+    Expected(Option<&'a str>),
+    Discover(&'a mut Option<String>),
+}
+
+async fn exchange_with_identity(
+    sender: SendRequest<Bytes>,
+    target: Target<'_>,
+    path: &str,
+    request: impl Iterator<Item = Bytes>,
+    code: u8,
+    identity: Identity<'_>,
+    check: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<usize> {
     let mut builder = Request::post(format!("http://{}{path}", target.endpoint))
         .header("content-type", "application/grpc")
         .header("te", "trailers")
@@ -55,9 +86,10 @@ async fn exchange(
         .ready()
         .await?
         .send_request(builder.body(())?, false)?;
-    let pin = target.pin.filter(|_| path == CAPABILITIES);
-    let ((), frames) =
-        tokio::try_join!(send(sender, request), receive(response, code, pin, check))?;
+    let ((), frames) = tokio::try_join!(
+        send(sender, request),
+        receive(response, code, identity, check)
+    )?;
     Ok(frames)
 }
 
@@ -82,6 +114,85 @@ pub(super) async fn prove_owner(target: Target<'_>) -> Result<()> {
     .map_err(|error| format!("{} capabilities: {error}", target.label))?;
     if count != 1 {
         return Err(invalid("expected one complete owner capability response").into());
+    }
+    Ok(())
+}
+
+/// Pin discovery is confined to the candidate's Capabilities exchange.
+pub(super) async fn candidate_pin(target: Target<'_>) -> Result<String> {
+    if target.pin.is_some() {
+        return Err(invalid("candidate discovery requires an unpinned request").into());
+    }
+    let (sender, _driver, _) = connect(target.endpoint, LARGE_WINDOW).await?;
+    let mut pin = None;
+    let count = exchange_with_identity(
+        sender,
+        target,
+        CAPABILITIES,
+        std::iter::once(envelope(&[])),
+        0,
+        Identity::Discover(&mut pin),
+        check_large_limit,
+    )
+    .await?;
+    if count != 1 {
+        return Err(invalid("expected one complete candidate capability response").into());
+    }
+    pin.ok_or_else(|| invalid("candidate omitted its typed identity").into())
+}
+
+pub(super) async fn reject_retired(target: Target<'_>) -> Result<()> {
+    if target.pin.is_none() {
+        return Err(invalid("retired owner fence requires its old pin").into());
+    }
+    let count = call(
+        target,
+        CAPABILITIES,
+        std::iter::once(envelope(&[])),
+        14,
+        |_| Err(invalid("retired pin unexpectedly returned capabilities").into()),
+    )
+    .await?;
+    if count != 0 {
+        return Err(invalid("retired pin returned a response body").into());
+    }
+    Ok(())
+}
+
+fn check_large_limit(message: &[u8]) -> Result<()> {
+    if message.len() > 4096 {
+        return Err(invalid("candidate capability response too large").into());
+    }
+    let mut server = Wire(message);
+    let mut limit = None;
+    while let Some((tag, value)) = server.next()? {
+        if tag >> 3 == 1 {
+            let Value::Bytes(cache) = value else {
+                return Err(invalid("invalid cache capability field").into());
+            };
+            if limit.is_some() {
+                return Err(invalid("duplicate cache capabilities").into());
+            }
+            let mut cache = Wire(cache);
+            let mut found = None;
+            while let Some((tag, value)) = cache.next()? {
+                if tag >> 3 == 8 {
+                    let Value::Integer(size) = value else {
+                        return Err(invalid("invalid CAS size limit").into());
+                    };
+                    if found.replace(size).is_some() {
+                        return Err(invalid("duplicate CAS size limit").into());
+                    }
+                }
+            }
+            limit = found;
+            if limit != Some(128 << 20) {
+                return Err(invalid("candidate lacks the large CAS limit").into());
+            }
+        }
+    }
+    if limit.is_none() {
+        return Err(invalid("candidate omitted its large CAS limit").into());
     }
     Ok(())
 }
@@ -127,14 +238,44 @@ fn provenance(headers: &HeaderMap, expected_pin: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn discover(headers: &HeaderMap) -> Result<String> {
+    let mut values = headers.get_all(LARGE_PIN).iter();
+    let value = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .filter(|pin| {
+            pin.len() == 64
+                && pin
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                && pin.bytes().any(|byte| byte != b'0')
+        })
+        .ok_or_else(|| invalid("candidate has no canonical large pin"))?;
+    if values.next().is_some() || headers.contains_key(STANDARD_PIN) {
+        return Err(invalid("duplicate or conflicting candidate pins").into());
+    }
+    Ok(value.to_owned())
+}
+
+fn initial_refusal(headers: &HeaderMap, code: u8, status: &[u8], end_stream: bool) -> bool {
+    end_stream
+        && exact(headers, "grpc-status", status)
+        && match code {
+            5 => true,
+            14 => exact(headers, "grpc-message", b"wrong%20storage%20member"),
+            _ => false,
+        }
+}
+
 async fn receive(
     response: ResponseFuture,
     code: u8,
-    pin: Option<&str>,
+    identity: Identity<'_>,
     mut check: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
     let response = response.await?;
-    let expected = [b'0' + code];
+    let expected = code.to_string();
+    let expected = expected.as_bytes();
     let headers = response.headers();
     if response.status() != StatusCode::OK
         || !(exact(headers, "content-type", b"application/grpc")
@@ -142,10 +283,12 @@ async fn receive(
     {
         return Err(invalid("unexpected gRPC HTTP headers").into());
     }
-    provenance(headers, pin)?;
+    match identity {
+        Identity::Expected(pin) => provenance(headers, pin)?,
+        Identity::Discover(output) => *output = Some(discover(headers)?),
+    }
     if headers.contains_key("grpc-status") {
-        if code == 5 && exact(headers, "grpc-status", &expected) && response.body().is_end_stream()
-        {
+        if initial_refusal(headers, code, expected, response.body().is_end_stream()) {
             return Ok(0);
         }
         return Err(format!(
@@ -154,6 +297,9 @@ async fn receive(
         )
         .into());
     }
+    if code == 14 {
+        return Err(invalid("expected an immediate retired-pin refusal").into());
+    }
     let mut body = response.into_body();
     let count = frames(&mut body, code == 0, &mut check).await?;
     let trailers = body
@@ -161,7 +307,7 @@ async fn receive(
         .await?
         .ok_or_else(|| invalid("missing terminal gRPC status"))?;
     provenance(&trailers, None)?;
-    if !exact(&trailers, "grpc-status", &expected) {
+    if !exact(&trailers, "grpc-status", expected) {
         return Err(format!(
             "unexpected terminal gRPC status: {:?}",
             trailers.get("grpc-status")
@@ -298,6 +444,43 @@ mod tests {
         assert!(exact(&headers, "grpc-status", b"0"));
         headers.append("grpc-status", "0".parse().unwrap());
         assert!(!exact(&headers, "grpc-status", b"0"));
+    }
+
+    #[test]
+    fn candidate_pin_requires_one_large_capability_and_one_typed_header() {
+        // ServerCapabilities.cache_capabilities(1).max_cas_blob_size_bytes(8).
+        let large = [0x0a, 0x05, 0x40, 0x80, 0x80, 0x80, 0x40];
+        assert!(check_large_limit(&large).is_ok());
+        assert!(check_large_limit(&[large, large].concat()).is_err());
+        assert!(check_large_limit(&large[..6]).is_err());
+        let mut wrong = large;
+        wrong[6] = 8;
+        assert!(check_large_limit(&wrong).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(LARGE_PIN, "31".repeat(32).parse().unwrap());
+        assert_eq!(discover(&headers).unwrap(), "31".repeat(32));
+        headers.append(LARGE_PIN, "32".repeat(32).parse().unwrap());
+        assert!(discover(&headers).is_err());
+        headers.insert(LARGE_PIN, "00".repeat(32).parse().unwrap());
+        assert!(discover(&headers).is_err());
+        headers.insert(LARGE_PIN, "31".repeat(32).parse().unwrap());
+        headers.insert(STANDARD_PIN, "31".repeat(32).parse().unwrap());
+        assert!(discover(&headers).is_err());
+    }
+
+    #[test]
+    fn retired_pin_refusal_requires_the_exact_immediate_owner_fence() {
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", "14".parse().unwrap());
+        headers.insert("grpc-message", "wrong%20storage%20member".parse().unwrap());
+        assert!(initial_refusal(&headers, 14, b"14", true));
+        assert!(!initial_refusal(&headers, 14, b"14", false));
+        headers.insert("grpc-message", "other%20unavailability".parse().unwrap());
+        assert!(!initial_refusal(&headers, 14, b"14", true));
+        headers.insert("grpc-message", "wrong%20storage%20member".parse().unwrap());
+        headers.append("grpc-status", "14".parse().unwrap());
+        assert!(!initial_refusal(&headers, 14, b"14", true));
     }
 
     #[tokio::test]

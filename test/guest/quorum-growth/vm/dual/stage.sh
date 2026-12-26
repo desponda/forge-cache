@@ -6,9 +6,12 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 vm=$here/..
 growth=$vm/..
 fail() { echo "dual stage: $*" >&2; exit 1; }
-profile=
-if [ "${1:-}" = --large ]; then profile=shared-large-append-v1; shift; fi
-[ "$#" = 6 ] || fail 'usage: stage.sh [--large] NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
+profile= disk_loss=
+case "${1:-}" in
+    --large-disk-loss) profile=shared-large-append-v1; disk_loss=1; shift ;;
+    --large) profile=shared-large-append-v1; shift ;;
+esac
+[ "$#" = 6 ] || fail 'usage: stage.sh [--large|--large-disk-loss] NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
 state=$1 stock=$2 boot=$3 etcd=$4 templates=$5 tools=$6
 [ ! -e "$state" ] && [ ! -L "$state" ] || fail 'trial already exists'
 bytes() { stat -f '%z' "$1"; }
@@ -50,7 +53,9 @@ if [ -n "$profile" ]; then
 fi
 images=()
 uuid_list=
-for slot in {1..12}; do
+slots=12
+if [ -n "$disk_loss" ]; then slots=13; fi
+for ((slot=1; slot<=slots; slot++)); do
     disk=$templates/node$slot/disk.img
     input "$disk" 805306368
     [ "$(bytes "$disk")" = 805306368 ] &&
@@ -105,6 +110,12 @@ if [ -n "$profile" ]; then
     sh "$here/large/owner-profile.sh" "$state/inputs/owner.sh" >"$state/inputs/owner.large"
     mv -- "$state/inputs/owner.large" "$state/inputs/owner.sh"
 fi
+if [ -n "$disk_loss" ]; then
+    mkdir -p "$state/disk-loss/bin" "$state/disk-loss/images/node5"
+    install -m 0444 "$here/large/disk-loss.sh" "$state/inputs/"
+    printf 'shared-large-disk-loss-v1 owner=4\n' >"$state/inputs/disk-loss-plan"
+    chmod 0444 "$state/inputs/disk-loss-plan"
+fi
 chmod 0444 "$state/inputs/"{owner,voter}.sh
 for tool in forge-service quorum-growth-probe etcd etcdctl client relay; do
     path=$state/inputs/$tool
@@ -114,12 +125,18 @@ chmod 0444 "$state/inputs/executables"
 install -m 0444 "$growth/run.sh" "$state/inputs/growth.sh"
 chmod 0444 "$state/"{Image,initrd,source-commit}
 for i in "${!images[@]}"; do
-    path=$state/fresh/images/node$((i+1))
-    mkdir "$path"
+    if [ "$i" = 12 ]; then
+        path=$state/disk-loss/images/node5
+    else
+        path=$state/fresh/images/node$((i+1))
+        mkdir "$path"
+    fi
     "$state/dual-host" clone "${images[$i]}" "$path/disk.img"
     chmod 0600 "$path/disk.img"
 done
-for phase in fresh reopen; do
+phases=(fresh reopen)
+if [ -n "$disk_loss" ]; then phases+=(disk-loss); fi
+for phase in "${phases[@]}"; do
     for item in "$state/inputs/"*; do ln -- "$item" "$state/$phase/bin/"; done
     printf '%s\n' "$phase" >"$state/$phase/bin/settings"
     if [ -z "$profile" ]; then : >"$state/$phase/bin/outage-mode"; fi
@@ -128,5 +145,6 @@ done
     cd "$state"
     shasum -a 256 -- Image initrd dual-host source-commit inputs/* >inputs.sha256
     shasum -a 256 -- fresh/bin/* reopen/bin/* >phase-inputs.sha256
+    if [ -n "$disk_loss" ]; then shasum -a 256 -- disk-loss/bin/* >disk-loss-inputs.sha256; fi
 )
 printf 'staged %s source=%s\n' "$state" "$revision"

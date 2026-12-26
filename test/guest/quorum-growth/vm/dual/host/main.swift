@@ -64,7 +64,7 @@ final class LAN {
     }
 }
 
-private func directoryDevice(_ url: URL) throws -> UInt32 {
+func directoryDevice(_ url: URL) throws -> UInt32 {
     var info = stat()
     guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
         throw Failure("expected real trial directory at \(url.path)")
@@ -106,6 +106,8 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     let root: URL, phase: String, dir: URL
     let disks: [URL], ids: [String]
     let large: Bool
+    let originalDisk: (URL, String)?
+    let recovery: RecoveryCut?
     var spaceCheck = DispatchTime.now()
     let start = DispatchTime.now()
     var networks = [LAN](), guests = [VZVirtualMachine](), captures = [SerialCapture]()
@@ -120,7 +122,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         self.phase = phase
         self.large = large
         dir = root.appendingPathComponent(phase, isDirectory: true)
-        try require(try bounded(dir.appendingPathComponent("bin/settings"), 7) == Data("\(phase)\n".utf8), "phase setting mismatch")
+        try require(try bounded(dir.appendingPathComponent("bin/settings"), phase == "disk-loss" ? 10 : 7) == Data("\(phase)\n".utf8), "phase setting mismatch")
         let profile = root.appendingPathComponent("inputs/profile")
         let phaseProfile = dir.appendingPathComponent("bin/profile")
         if large {
@@ -150,13 +152,28 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             try absent(phaseProfile)
             try require(try bounded(dir.appendingPathComponent("bin/outage-mode"), 0).isEmpty, "missing outage marker")
         }
-        let markers = freshMarks.filter { !$0.hasPrefix("@") } + ["catalog.conf", "host.log"]
-        for marker in markers {
+        if phase == "disk-loss" {
+            try require(large, "disk-loss requires shared large")
+            try validateDiskLossStage(root)
+        }
+        let markers = freshMarks.filter { !$0.hasPrefix("@") } + ["catalog.conf", "host.log"] + (phase == "disk-loss" ? diskLossMarks + ["recovery-pins"] : [])
+        for marker in Set(markers) {
             let url = marker == "host.log" ? dir.appendingPathComponent(marker) : dir.appendingPathComponent("bin/\(marker)")
             try absent(url)
         }
-        disks = (1...slots).map { root.appendingPathComponent("fresh/images/node\($0)/disk.img") }
-        ids = try disks.map(diskID)
+        var images = (1...slots).map { root.appendingPathComponent("fresh/images/node\($0)/disk.img") }
+        let originalIDs = try images.map(diskID)
+        if phase == "disk-loss" {
+            originalDisk = (images[4], originalIDs[4])
+            images[4] = root.appendingPathComponent("disk-loss/images/node5/disk.img")
+        } else {
+            originalDisk = nil
+        }
+        disks = images
+        ids = try images.map(diskID)
+        if phase == "disk-loss" {
+            try require(!originalIDs.contains(ids[4]), "candidate reuses an original volume")
+        }
         try require(Set(ids).count == slots, "disk attachment reused")
         if large {
             let device = try directoryDevice(root)
@@ -164,7 +181,12 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
         }
         let pin: String?
         var previousBoots = Set<String>()
-        if phase == "reopen" && large {
+        recovery = phase == "disk-loss" ? try recoveryCut(root) : nil
+        if let recovery {
+            try require(recovery.disks == originalIDs, "disk-loss trial differs from verified reopen disks")
+            pin = sha(recovery.bootstrap)
+            previousBoots = recovery.boots
+        } else if phase == "reopen" && large {
             let previous = try previousLargePhase(root, disks: ids)
             pin = previous.0
             previousBoots = previous.1
@@ -173,7 +195,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
             try require(previous.disks == ids, "reopen does not use the fresh disks")
             pin = previous.pin
         } else { pin = nil }
-        evidence = Evidence(phase: phase, expectedBootstrap: pin, large: large, previousBoots: previousBoots)
+        evidence = Evidence(phase: phase, expectedBootstrap: pin, large: large, previousBoots: previousBoots, recovery: recovery)
         super.init()
     }
 
@@ -250,18 +272,29 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     func run() {
         event("HOST_PHASE phase=\(phase)")
         for (i, id) in ids.enumerated() { event("HOST_DISK slot=\(i+1) id=\(id)") }
-        for (index, vm) in guests.enumerated() {
-            vm.start { result in
-                switch result {
-                case .success:
-                    self.started.insert(index)
-                    if self.failing && vm.canStop { vm.stop { _ in } }
-                case .failure(let error): self.fail(Failure("slot \(index+1) start: \(error)"))
-                }
-            }
+        if recovery != nil {
+            networks[1].queue.sync { _ = networks[1].excluded.insert(5) }
+        }
+        for index in guests.indices where recovery == nil || index != 4 {
+            startGuest(index)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 310) { self.fail(Failure("310s phase deadline"), status: 124) }
         monitor()
+    }
+
+    private func startGuest(_ index: Int) {
+        let vm = guests[index]
+        vm.start { result in
+            switch result {
+            case .success:
+                self.started.insert(index)
+                if self.recovery != nil && index == 4 {
+                    self.networks[1].queue.sync { _ = self.networks[1].excluded.remove(5) }
+                }
+                if self.failing && vm.canStop { vm.stop { _ in } }
+            case .failure(let error): self.fail(Failure("slot \(index+1) start: \(error)"))
+            }
+        }
     }
 
     func fail(_ error: Error, status: Int32 = 1) {
@@ -343,12 +376,25 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
                     try bytes.write(to: dir.appendingPathComponent("bin/catalog.conf"), options: .withoutOverwriting)
                     try mark("bootstrap-ready")
                 case .stopB: try forceStopB()
+                case .startCandidate:
+                    try require(recovery != nil && guests[4].state == .stopped && consoles[4].isEmpty &&
+                                !started.contains(4), "candidate already started")
+                    try mark("candidate-start")
+                    startGuest(4)
+                case .replace(let pin):
+                    guard let recovery else { throw Failure("replacement was not armed") }
+                    try Data("\(recovery.pins[3])\n\(pin)\n".utf8)
+                        .write(to: dir.appendingPathComponent("bin/recovery-pins"), options: .withoutOverwriting)
+                    try mark("replace-go")
                 }
             }
             if let drainDeadline {
                 if captures.allSatisfy(\.drained) {
                     try require(evidence.readyToStop && (large || phase != "fresh" || evidence.routerBStopped), "unfinished phase")
                     try require(try disks.map(diskID) == ids, "disk identity changed during run")
+                    if let (original, id) = originalDisk {
+                        try require(try diskID(original) == id, "retired owner image changed identity")
+                    }
                     let logs = try large ? largeGuestLogs(dir, phase: phase) : guestLogs(dir, phase)
                     try require(logs.map(\.boot) == evidence.boots, "guest boot changed after EOF")
                     if large {
@@ -377,7 +423,7 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
 do {
     let args = CommandLine.arguments
-    try require(args.count >= 2, "usage: host launch[-large] ROOT fresh|reopen / host verify[-large] ROOT / host self-test")
+    try require(args.count >= 2, "usage: host launch[-large] ROOT fresh|reopen / host launch-large ROOT disk-loss / host verify[-large|-disk-loss] ROOT / host self-test")
     switch args[1] {
     case "self-test" where args.count == 2:
         try selfTest()
@@ -394,10 +440,13 @@ do {
         for row in try report(guestLogs(dir, "fresh")[0].rows, "outage") { print(row) }
     case "verify" where args.count == 3:
         try verifyRun(URL(fileURLWithPath: args[2], isDirectory: true))
+    case "verify-disk-loss" where args.count == 3:
+        try verifyDiskLoss(URL(fileURLWithPath: args[2], isDirectory: true))
     case "verify-large" where args.count == 3:
         try verifyLarge(URL(fileURLWithPath: args[2], isDirectory: true))
     case let command where ["launch", "launch-large"].contains(command) &&
-        args.count == 4 && ["fresh", "reopen"].contains(args[3]):
+        args.count == 4 && (["fresh", "reopen"].contains(args[3]) ||
+            (command == "launch-large" && args[3] == "disk-loss")):
         let launcher = try Launcher(root: URL(fileURLWithPath: args[2], isDirectory: true),
                                     phase: args[3], large: command == "launch-large")
         try launcher.configure()

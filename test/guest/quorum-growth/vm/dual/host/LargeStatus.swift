@@ -21,7 +21,7 @@ private func largeStatusFields(_ line: String, report name: String) throws -> [S
     return fields
 }
 
-private func checkLargeStatus(
+func checkLargeStatus(
     _ rows: [String], name: String, revision: Int?, generation: Int, objects: Int, copying: Bool = false
 ) throws -> Int {
     let lines = try report(rows, name)

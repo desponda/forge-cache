@@ -136,6 +136,10 @@ if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = fresh ] && [ "$slot" = 11 ]; t
     printf 'DUAL_A_REPLACED boot=%s survivor=%s replacement=%s\n' "$boot" "$second" "$replacement"
 fi
 
+if [ "${DUAL_PHASE:-}" = disk-loss ] && [ "$slot" = 11 ]; then
+    . /host/disk-loss.sh
+    disk_loss_router
+fi
 if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = reopen ]; then probe routed verify 254 10; fi
 bounded_marker stop 282
 if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then

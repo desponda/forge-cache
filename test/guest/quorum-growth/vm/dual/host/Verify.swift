@@ -216,7 +216,7 @@ private func placement(_ row: String) throws -> [String: String] {
 }
 
 func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], large: Bool = false) throws -> ([String], Int) {
-    let marks = !large && phase == "fresh" ? freshMarks : coldMarks
+    let marks = phase == "disk-loss" ? diskLossMarks : !large && phase == "fresh" ? freshMarks : coldMarks
     var expected = ["HOST_PHASE phase=\(phase)"] + (1...slots).map { "HOST_DISK slot=\($0) id=" }
     for mark in marks {
         expected.append(mark == "@stop-b" ? "HOST_CUT_REQUEST slot=12" : "HOST_MARK name=\(mark)")
@@ -241,7 +241,8 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], 
             try require(record.hasPrefix(want) && f.count == 6 && number(f["sent"]) != nil && f["drops"] == "0" &&
                 f["retries"].flatMap(Int.init).map { $0 >= 0 } == true &&
                 f["isolated"].flatMap(Int.init).map { $0 >= 0 } == true &&
-                (!large && phase == "fresh" && f["slot"] == "4" || f["isolated"] == "0"),
+                (!large && phase == "fresh" && f["slot"] == "4" ||
+                    phase == "disk-loss" && f["slot"] == "2" || f["isolated"] == "0"),
                 "invalid or lossy LAN record")
         } else {
             try require(record == want, "expected host row \(want)")
