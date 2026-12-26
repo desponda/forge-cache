@@ -79,6 +79,15 @@ For a reproducible Bazel 7.6.1 gate, run the
 It checks the original logs, the edit and repeat, a cold control, and a
 private copy with one hit marker removed.
 
+Run the [paired acceptance check](../test/team-workspace/PAIRED.md)
+against the same four logs. In an ARM64 Linux release replay, 13 eligible
+local actions accounted for 782 ms. Eleven actions matched after the edit,
+covering 779 ms. The independent checks covered nine comparisons. Turning
+one hit into a known miss lowered paired credit by 118 ms. Omitting that
+row instead lowered matched coverage by 118 ms and left a zero delta on
+the smaller cohort. Recompute weights from each capture. Durations vary
+across captures.
+
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service explain
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test explain_build

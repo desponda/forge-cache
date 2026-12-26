@@ -8,6 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+For a migration, compare [remote reuse on the same measured actions](../test/team-workspace/PAIRED.md)
+alongside [spend per successful build](CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
+Keep log coverage, interrupted attempts and verified downloads visible.
+The local workspace replay covers one edit. Broader cost claims need
+matched production traces and measured spend.
+
 A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
 published a new 16 MiB output and action with the large file opt-in.
 The installed strict pool served the hit, the recovered owner served it
