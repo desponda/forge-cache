@@ -70,6 +70,9 @@ Run the [paired Bazel log comparison](CACHE_DIAGNOSIS.md#weight-remote-hits-by-r
 on two completed builds with fresh output bases. Check exact reference
 nanoseconds, coverage when a spawn changes, and full exclusion of
 ambiguous or contradictory records.
+For the [three-log comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference),
+require the same action in both arms before it contributes to the paired
+delta. The fixtures cover changed keys and equal-weight disjoint matches.
 
 For a reproducible Bazel 7.6.1 gate, run the
 [Rust workspace trial and its offline weighted acceptance check](../test/team-workspace/README.md#check-execution-time-weighted-cache-hits).
