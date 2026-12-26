@@ -155,8 +155,10 @@ pub(super) async fn respawn(parent: u32, log: &Path) -> Result<()> {
     {
         return Err(failure("pool changed before verified readback completed").into());
     }
+    let boot = bounded("/proc/sys/kernel/random/boot_id", 37)?;
     emit(json!({
         "event": "pool_respawn",
+        "boot": boot.trim_end(),
         "port": PORT,
         "id": RECORD,
         "sha256": record.digest.hash,

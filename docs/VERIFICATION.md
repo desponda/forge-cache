@@ -22,6 +22,11 @@ etcd and etcdctl binaries. The [guest trial](../test/guest/quorum/GUEST.md)
 requires a separate disposable environment and preserved volumes. Keep
 the operator, process and guest results separate.
 
+The [pooled ten-guest drill](../test/guest/quorum-growth/vm/POOL.md) adds an
+automatic router-worker replacement during the owner and voter outage.
+The offline `pooled-outage` verifier checks the two boot phases, ten
+ordered disk attachments and original role witnesses.
+
 [Quorum capacity](QUORUM_CAPACITY.md#verification) checks exact headroom
 with three real loopback owners and three synthetic catalog voters. Stop
 one owner and require exit 1 with the unchanged catalog accounting,

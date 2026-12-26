@@ -20,8 +20,11 @@ sh test/guest/quorum-growth/test-outage-evidence.sh
    using this revision's copies of all guest scripts. In each phase,
    create the empty, read-only `bin/pooled-mode` next to `bin/outage-mode`
    before launching. Leave `pending-order` and `traffic-plan` absent.
-   Use a launcher implementing the combined-outage handshake and ten-slot
-   disk mapping in that guide.
+   Build and sign the checked-in launcher as in [OUTAGE.md](OUTAGE.md).
+   The pooled marker selects the launcher mode. Use `./scale 3` in each
+   phase and keep its stdout as `host.log`. The launcher records the
+   boot identity and file identity of each attached disk before releasing
+   the guests.
 2. Run the fresh phase. Wait for all ten guests to report readiness
    before publishing `go`. Keep the standard owner and voter stop and
    rejoin confirmations. The fresh control guest runs
@@ -50,7 +53,16 @@ requires repair to zero with the third voter still down.
 The two client lanes use separate channels on one endpoint. The listener
 chooses which worker accepts each connection. The recorded reads bracket
 replacement and allow a fresh channel after it. They provide no
-measurement of RPC interruption or latency during the worker fault. The
-legacy `quorum-guests outage` verifier expects the two-port run and its
-two-router shutdown receipts. This pooled variant requires its own
-host-side receipt validation before recording a qualification result.
+measurement of RPC interruption or latency during the worker fault.
+
+On Linux, pass the paired phase directories to the offline verifier.
+It checks the host's ten ordered disk attachments,
+twenty distinct boot identities, the live owner and voter witnesses,
+the shared-endpoint receipts, and the six repair rows before and after
+worker replacement. It also matches the catalog and active copies
+across boots.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- pooled-outage "$ROOT"
+```

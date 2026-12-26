@@ -46,12 +46,13 @@ fn elapsed(row: &Value) -> Result<u64> {
         .ok_or_else(|| "missing positive probe elapsed_us".into())
 }
 
-fn routed(line: &str) -> Result<()> {
+fn routed(line: &str, pooled: bool) -> Result<()> {
     let row = parse(line, "routed probe")?;
+    let ports = if pooled { [19000; 2] } else { ROUTERS };
     require(
         row == json!({
             "count": COUNT, "elapsed_us": elapsed(&row)?, "event": "summary", "first": FIRST,
-            "mode": "verify", "passed": true, "ports": ROUTERS, "schema": SCHEMA,
+            "mode": "verify", "passed": true, "ports": ports, "schema": SCHEMA,
             "verified_bytes": ROUTES * BLOB_BYTES, "verified_items": COUNT, "verified_routes": ROUTES,
         }),
         "incorrect cold routed verification receipt",
@@ -95,7 +96,7 @@ fn direct(line: &str) -> Result<()> {
     )
 }
 
-pub(crate) fn check(events: &[&str]) -> Result<(String, String, i64)> {
+pub(crate) fn check(events: &[&str], pooled: bool) -> Result<(String, String, i64)> {
     let &[ready, status, routed_row, direct_row, reopen, complete] = events else {
         return Err("expected exactly six ordered cold control records".into());
     };
@@ -105,7 +106,7 @@ pub(crate) fn check(events: &[&str]) -> Result<(String, String, i64)> {
         .ok_or("missing or invalid cold control boot identity")?;
 
     let revision = catalog(status)?;
-    routed(routed_row)?;
+    routed(routed_row, pooled)?;
     direct(direct_row)?;
 
     let prefix = format!("QUORUM_GROWTH_REOPEN_COMPLETE boot={boot} config_sha256=");
@@ -171,12 +172,25 @@ mod tests {
     }
 
     fn read(lines: &[String]) -> Result<(String, String, i64)> {
-        check(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        check(&lines.iter().map(String::as_str).collect::<Vec<_>>(), false)
     }
 
     #[test]
     fn complete_cold_evidence_binds_boot_fingerprint_and_status_revision() {
         assert_eq!(read(&fixture()).unwrap(), (BOOT.into(), "b".repeat(64), 41));
+    }
+
+    #[test]
+    fn pooled_cold_verification_requires_the_single_stable_endpoint_twice() {
+        let mut rows = fixture();
+        let check_pooled =
+            |rows: &[String]| check(&rows.iter().map(String::as_str).collect::<Vec<_>>(), true);
+        assert!(check_pooled(&rows).is_err());
+        let mut routed = evidence::parse(&rows[2]).unwrap();
+        routed["ports"] = json!([19000, 19000]);
+        rows[2] = routed.to_string();
+        assert!(check_pooled(&rows).is_ok());
+        assert!(read(&rows).is_err());
     }
 
     #[test]
