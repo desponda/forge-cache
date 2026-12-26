@@ -433,7 +433,10 @@ async fn stage(
     }
     // Most new outputs were just written to both placements. Avoid
     // materializing them again unless a target reports a real miss.
-    match target.verify_dependency(key, size, true).await {
+    match target
+        .verify_dependency(key, size, stream::DependencyCheck::Publish)
+        .await
+    {
         Ok(false) => return Ok(()),
         Ok(true) => {
             return Err(Status::failed_precondition(

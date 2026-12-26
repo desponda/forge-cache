@@ -8,11 +8,25 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
+published a new 16 MiB output and action with the large file opt-in.
+The installed strict pool served the hit, the recovered owner served it
+alone and a cold restart preserved it. Keep the default strict. Measure
+failed publications and repair pressure across independent hosts before
+recommending this option for shared builds.
+
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
 was forcibly stopped. The HTTP/2 connection stayed open and both routers
 served subsequent reads. Repeat under sustained traffic and measure
 retry costs on independent hardware.
+
+In a [separate live repair run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
+both router sessions completed held downloads through an owner stop.
+They returned the same action before, during and after the outage.
+The team accepted a new file on two owners, tracked one repair, then
+restored the third copy on the original disk. Exercise prolonged loss
+with continued writes and verify recovery under disk pressure.
 
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
 accepted all 512 writes in eight one-owner outages and verified all
@@ -20,6 +34,17 @@ affected objects on the returned volume after every repair. The
 16-client healthy trial also completed both waves. Short one-client
 runs slowed down. Repeat against independent disks with a growing
 catalog and real build traffic before sizing a deployment.
+
+[Nearby reads](VERIFICATION.md#nearby-owner-reads) exercised standard
+and large shared catalogs with a preferred pin, its loss and fallback.
+Test independent zones under skew and count transferred bytes alongside
+tail latency before recommending an operator policy.
+
+The [paired large action replay](../native/service/examples/verify-load/SHARED_LARGE.md#measured-on-one-linux-host)
+on a shared catalog verified the same 16 MiB + 1 B file at an owner on
+every hit. The median combined lookup and download time fell by 18.8%
+across four single-client runs. Measure different layouts, concurrent
+writers and real device traffic before projecting throughput.
 
 The [small dependency trial](VERIFICATION.md#small-action-dependency-verification)
 verified 22 distinct files with three owner calls per action hit. The
@@ -69,8 +94,10 @@ A separate
 verified nine surviving copies before enrollment and all twelve after
 rebuild. The outage began with the original guest shut down. Next run the
 [replaceable disk trial](decisions/0030-replaceable-data-volumes.md)
-under sustained traffic on independent hosts. The [installed repair and append drills](VERIFICATION.md#installed-large-team)
-passed with real Bazel and a systemd user manager. A separate guest
+under sustained traffic on independent hosts. The [installed repair, append and replacement drills](VERIFICATION.md#installed-large-team)
+passed with real Bazel and a systemd user manager. Only the replacement
+was available for one remote hit. Another hit followed a full team restart.
+A separate guest
 refused a missing mount and a mismatched volume marker. The installed
 kit keeps voters and owners together. Keep it on persistent storage
 while qualifying replaceable data disks with separate voters.

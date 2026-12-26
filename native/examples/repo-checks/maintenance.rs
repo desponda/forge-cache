@@ -842,6 +842,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         scan.guide(include_str!("../../../docs/QUORUM_TURNOVER.md"), guide);
         for id in [
             "quorum-turnover-enable",
+            "quorum-turnover-protect",
             "quorum-turnover-candidates",
             "quorum-turnover-plan",
             "quorum-turnover-mark",
@@ -880,6 +881,8 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
 
         scan.shell(
             "quorum-turnover enable CONFIG 1\n\
+             quorum-turnover protect CONFIG 1\n\
+             quorum-turnover protect CONFIG 1 15 60\n\
              quorum-turnover candidates CONFIG\n\
              quorum-turnover plan CONFIG\n\
              quorum-turnover plan CONFIG 16 EXTRA\n\
@@ -904,6 +907,8 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             scan.errors,
             [
                 "missing arguments for quorum-turnover-enable: got 4, need 5",
+                "missing arguments for quorum-turnover-protect: got 4, need 5",
+                "extra arguments for quorum-turnover-protect: got 6, max 5",
                 "missing arguments for quorum-turnover-candidates: got 3, need 4",
                 "missing arguments for quorum-turnover-plan: got 3, need 4",
                 "extra arguments for quorum-turnover-plan: got 5, max 4",

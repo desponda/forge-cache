@@ -492,7 +492,48 @@ the file through the router and the companion at each original owner.
 Check [the limits and downgrade procedure](decisions/0028-large-action-files.md)
 before enabling large actions. None of these trials used independent hosts.
 
+## Nearby owner reads
+
+From `native/service` on Linux, set `FORGE_TEST_ETCD` and
+`FORGE_TEST_ETCDCTL` to absolute paths for etcd and etcdctl 3.7.5.
+Use a fresh disposable `TMPDIR` with anonymous temporary file support
+and at least 2 GiB free.
+
+```sh
+cargo test --offline --locked --bin forge-service -- nearby rotation:: catalog::routing
+cargo test --offline --locked --test quorum_pool -- nearby_roles
+cargo test --offline --locked --test quorum_pool -- --ignored --test-threads=1 nearby
+```
+
+The first checks exercise rotation across 216 health and preference
+combinations, malformed settings and pinned route changes. In the live
+trials, check per-owner counters for a plain router, a preferred router
+and pool, verify exact reads after an owner stops and require a new
+identity at the same address to lose the old preference. Both profiles
+passed on ARM64 Linux with three local voters. These runs exercise
+routing within one guest. Repeat on independent hosts before attributing
+savings to inter-zone traffic.
+
 ## Shared fixed-roster large catalog
+
+For opt-in [owner verification](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
+on Linux, use the service tests below from `native/service`. Supply
+trusted absolute paths to etcd and etcdctl 3.7.5 in `FORGE_TEST_ETCD`
+and `FORGE_TEST_ETCDCTL`. Set `TMPDIR` to a fresh disposable filesystem
+with anonymous temporary file support and at least 2 GiB free.
+
+```sh
+cargo test --locked --offline --example verify-load
+cargo test --locked --offline --bin forge-service -- large_proof_race catalog::large:: catalog::pool::tests shared_large_read large_actions
+cargo test --locked --offline --test quorum_pool -- --ignored --test-threads=1 large_action_proof invalid_transitions_preserve_large_catalog_and_scratch
+```
+
+Verify an exact hit during owner loss, continued publication refusal under
+the original three-owner policy, a failed startup probe and no stale hit
+after CONFIG changes. For traffic and CPU, follow the [paired large action
+replay](../native/service/examples/verify-load/SHARED_LARGE.md).
+Keep packet accounting separate from logical data volume, CPU time and
+physical disk reads.
 
 Run the [shared large Bazel trial](../test/try-forge/large-team/README.md)
 on a disposable Debian or compatible ARM64 Linux guest. It requires Bazel
@@ -606,8 +647,39 @@ Mac. This duration does not measure failover latency.
 Two earlier attempts stopped before the cut. The first had no routed
 payload witness. The second buffered the held client's warm rows until
 exit. Require the real launcher capture test as well as the shell
-transcript cases. Interruption during an RPC, independent hardware and
-writes during the outage remain separate checks.
+transcript cases. This trial stopped the owner between calls.
+
+### Rejoin during an upload and repair trial
+
+Follow the [same-disk live repair procedure](../test/guest/quorum-growth/vm/dual/large/README.md#rejoin-the-original-owner-during-live-repair).
+From the repository root, run the transcript checks on the resulting
+stage, then exercise the capture budget in the guest's BusyBox shell.
+
+```sh
+dual=test/guest/quorum-growth/vm/dual
+bash "$dual/tests/repair-transcripts.sh" "$SCRATCH/live-repair"
+sh "$dual/tests/pool-capture.sh"
+```
+
+On one ARM64 Mac, fresh and strict reopen verified all 12 copies in
+23.027 and 15.538 seconds. The third boot took 18.829 seconds. During
+that phase the host stopped owner 4 after the two client streams each
+received a prefix. The connected routers completed the reads and
+returned the original action during the outage. One 16,777,253-byte
+upload succeeded on owners 5 and 6 with one matching repair ticket.
+Owner 4 returned on its original volume with a different boot ID.
+Both routers then verified the action again. Generation 2 and CONFIG
+revision 10 stayed fixed. The host recorded the outstanding repair at
+11.741 seconds and the completion marker at 15.159 seconds. These
+timestamps include polling and restart coordination.
+
+An earlier attempt exited 153 after repair. The capture shell imposed
+an 8 KiB file limit on a 16 KiB report. The isolated BusyBox fixture
+reproduced the failure and passed after the launcher derived the limit
+from the declared byte budget. The verifier rejected 32 altered
+transcripts. The held reads prove continuity of public responses.
+A router may already have staged the owner payload before the cut.
+Independent hardware and sustained concurrent builds remain open.
 
 ### Recover a large owner volume
 
@@ -855,6 +927,56 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
 
+### Publish a build result during an owner outage
+
+Run the two Linux checks with the locked Cargo inputs and trusted etcd
+and etcdctl 3.7.5 binaries. For the ignored test, allow 768 MiB of private
+scratch in `TMPDIR` and set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL`
+to absolute paths.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --features guest-lab --bin forge-service --test quorum_pool -- \
+  degraded_action degraded_roles catalog::operations::debt
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --features guest-lab --test quorum_pool -- --ignored --test-threads=1 \
+  large_action_proof::
+```
+
+Check strict refusal, one-owner admission and refusal on a second loss.
+The real voter test verifies the immutable receipt and renewed ticket,
+then reads the repaired owner directly. Other cases cover late stream
+failure, different missing owners across groups, growth and rebuild
+fences, changed quota and a lost transaction reply.
+
+The three-voter pool test requires refusal from a strict pool, then
+reopens the same address with the option enabled. With one owner still
+down it verifies an update through the surviving worker, then another
+through a replacement worker, each isolated from its peer. Check the
+original immutable receipt, the new action revisions and a renewed
+ticket under the unchanged placement.
+
+For a full build, follow the [installed large team prerequisites](#installed-large-team)
+including the pinned state mount, using a fresh account. Also leave port
+19007 unused. The script installs the seed, stops owner 2 and starts a
+separate [opted-in router](LARGE_TEAM.md#opt-in-to-action-publication-with-one-owner-unavailable).
+The installed pool stays strict.
+
+```sh
+test/team-cache/large-degraded-action.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
+```
+
+On ARM64 Linux with separate ext4 system and state volumes, Bazel 7.6.1
+published one new action with a 16,777,222-byte artifact and a 22-byte log.
+The artifact ticket was renewed after the CAS receipt and before the
+action. Three fresh output bases produced upload-disabled remote hits
+with matching bytes and no local execution. The first used the original
+pool during the outage. The second ran after repair with only the
+recovered owner serving. The last followed a full service restart with
+unchanged receipt and action inventories and zero debt. This tests one
+host with an orderly owner stop. It does not measure physical device loss
+or the cost of a prolonged outage.
+
 ### Installed large team
 
 Run these on disposable, unprivileged Linux accounts with a working
@@ -879,10 +1001,17 @@ leave at least 3 GiB free for the basic and repair runs or 4 GiB for the
 append run on each filesystem containing the login home or the evidence
 directory. Use matching append-capable sources for the append run.
 
+The replacement and degraded-action drills each require 4 GiB free on each filesystem holding
+the home, state and evidence. First [pin a dedicated data mount](TEAM_CACHE.md#require-an-installed-data-mount)
+on the new account. Leave it mounted throughout the trial. The replacement
+script moves a stopped store aside on the same filesystem and keeps the original
+for comparison. Do not run it on an existing installation.
+
 ```sh
 test/team-cache/large.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
 test/team-cache/large.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT" --repair
 test/team-cache/large-growth.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
+test/team-cache/large-replacement.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
 ```
 
 The drills check exact Bazel outputs, pinned placement and strict reopen.
@@ -890,6 +1019,17 @@ The repair run checks acknowledged data and retirement of repair debt.
 The append run checks migration to newly assigned owners, listener
 continuity and six-owner cold restart. These are separate one-host tests.
 The large installation has no stopped-copy or restore workflow.
+
+The [installed replacement drill](TEAM_CACHE.md#replace-a-lost-installed-large-owner)
+checks rollback before selection and rebuild on a new pin. Stop both
+survivors and require a remote hit with exact outputs through a separate
+router with RAM caching disabled. Then stop the installation, verify
+that all listeners have closed and start the team from source again.
+Require seven new systemd invocations, the committed pins and catalog,
+another exact remote hit and identical receipt and action inventories.
+Compare the saved original store and bootstrap checksums. This passed
+on ARM64 Linux with separate ext4 system and state volumes. It exercises
+loss of one owner directory with the voter state intact.
 
 On ARM64 Linux with a real systemd user manager and ext4, the repair
 and append drills passed in separate guests. After repair the matching

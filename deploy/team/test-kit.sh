@@ -80,6 +80,9 @@ STUB
 cat >"$bin/forge-service" <<'STUB'
 #!/bin/bash
 set -eu
+fixtures=${0%/*}
+trace=$fixtures/replacement.calls
+if [[ -f $trace ]]; then printf '%s\n' "$*" >>"$trace"; fi
 case $1 in
     prepare-member)
         dir=${!#}
@@ -90,14 +93,39 @@ case $1 in
             3:--large) [[ $dir == */large-state/* ]]; index=index.large.v1.redb ;;
             *) exit 1 ;;
         esac
-        case ${dir##*-} in
-            [456]) "${0%/*}/check-lock" "${dir%/*}" existing ;;
-            *) "${0%/*}/check-lock" "${dir%/*}" bootstrap ;;
-        esac
-        [[ $dir != */partial-state/owner-5 && ! -e ${0%/*}/fail-owner-${dir##*-} ]] || exit 1
+        if [[ -f $trace ]]; then
+            [[ /proc/self/fd/9 -ef ${dir%/*} && $(stat -c %a -- "$dir") == 700 &&
+               -z $(ls -A -- "$dir") && -z ${FORGE_MIRROR_ACKS+x} ]]
+            "$fixtures/check-lock" "${dir%/*}" existing
+        else
+            case ${dir##*-} in
+                [456]) "$fixtures/check-lock" "${dir%/*}" existing ;;
+                *) "$fixtures/check-lock" "${dir%/*}" bootstrap ;;
+            esac
+        fi
+        [[ $dir != */partial-state/owner-5 && ! -e $fixtures/fail-owner-${dir##*-} ]] || exit 1
         : >"$dir/payload.v1.seg"
         echo mock-index >"$dir/$index"
-        printf '%064d\n' "${dir##*-}"
+        if [[ -f $trace ]]; then
+            if [[ -e $fixtures/replacement.partial ]]; then
+                printf 'partially written replacement\n' >"$dir/payload.v1.seg"
+                exit 1
+            fi
+            if [[ -f $fixtures/replacement.after-status ]]; then
+                cp "$fixtures/replacement.after-status" "$fixtures/large-status"
+            fi
+            if [[ -f $fixtures/replacement.change-config ]]; then
+                printf 'new bootstrap bytes\n' >>"${dir%/*}/quorum.conf"
+            fi
+            if [[ -f $fixtures/replacement.bad-pin ]]; then
+                printf '%064x\n' 0
+            else
+                printf '%064x\n' "$((240 + ${dir##*-}))"
+                if [[ -f $fixtures/replacement.extra-newline ]]; then printf '\n'; fi
+            fi
+        else
+            printf '%064d\n' "${dir##*-}"
+        fi
         ;;
     quorum-init|quorum-init-large)
         case $1:$2 in
@@ -126,9 +154,13 @@ case $1 in
         ;;
     quorum-status)
         "${0%/*}/check-lock" "${2%/*}" existing
-        [[ -s $2 && $FORGE_MIRROR_ACKS == 2 ]]
+        [[ $# == 2 && -s $2 && $FORGE_MIRROR_ACKS == 2 && -z ${FORGE_LARGE_BLOBS+x} ]]
         if [[ $2 == */large-state/* ]]; then
-            cat "${0%/*}/large-status"
+            if [[ -f $trace ]]; then
+                IFS= read -r -d '' prefix <"$2"
+                [[ $prefix == forge-catalog-config-2L ]]
+            fi
+            cat "$fixtures/large-status"
         else
             echo mock-status
         fi
@@ -203,6 +235,11 @@ refuses 'new state root' bootstrap
     [[ ! -e $root/quorum.conf ]]
 )
 [[ $(run voter 1) == 'strict voter1' ]]
+[[ $(run owner 2) == 'strict owner' ]]
+mv "$root/owner-2" "$tmp/kept-owner-2"
+refuses 'owned mode-0700 directory' owner 2
+[[ ! -e $root/owner-2 && ! -L $root/owner-2 ]]
+mv "$tmp/kept-owner-2" "$root/owner-2"
 [[ $(run owner 2) == 'strict owner' ]]
 refuses 'owned mode-0700 directory' owner 4
 [[ ! -e $root/owner-4 && ! -e $root/extra.claimed ]]
@@ -389,6 +426,245 @@ printf '%s\n' forge-team-cache-extra-v1 >"$root/extra.complete"
 refuses 'additional owner triple is incomplete' owner 4
 cp "$tmp/large-complete" "$root/extra.complete"
 [[ $(run owner 4) == 'strict owner' ]]
+
+# The ordinary fixture above exercises the real missing-mount refusal.
+# Model a successful mount lookup and a listener probe for replacement.
+# Real descriptor identity, marker validation, locks and state I/O still run.
+cat >"$tmp/replacement-env" <<'STUB'
+timeout() {
+    if [[ ${4-} == findmnt ]]; then
+        [[ $# == 11 && $5 == --mountpoint && $6 == "$TEST_REPLACEMENT_MOUNT" &&
+           ${*:7} == '--submounts --noheadings --raw --output ID,OPTIONS' ]] || return 1
+        local mount_id
+        exec 5<"$6" || return 1
+        mount_id=$(awk '$1 == "mnt_id:" { print $2 }' /proc/self/fdinfo/5) || return 1
+        printf '%s rw\n' "$mount_id"
+    elif [[ ${3-} == ss ]]; then
+        local port
+        port=$(cat "$TEST_REPLACEMENT_BIN/replacement.port") || return 1
+        [[ $# == 6 && $4 == -H && $5 == -ltn && $6 == "( sport = :$port )" ]] || return 1
+        printf '%s\n' "$port" >>"$TEST_REPLACEMENT_BIN/replacement.probes"
+        if [[ -f $TEST_REPLACEMENT_BIN/replacement.occupied ]]; then
+            printf 'LISTEN 0 128 127.0.0.1:%s 0.0.0.0:*\n' "$port"
+        fi
+    else
+        command timeout "$@"
+    fi
+}
+
+stat() {
+    if [[ $# == 4 && $1 == -Lc && $2 == %d && $3 == -- && $4 == /proc/self/fd/7 ]]; then
+        [[ /proc/self/fd/7 -ef $TEST_REPLACEMENT_MOUNT ]] || return 1
+        printf '%s\n' simulated-volume-device
+    else
+        command stat "$@"
+    fi
+}
+STUB
+
+(
+    export BASH_ENV=$tmp/replacement-env
+    export TEST_REPLACEMENT_BIN=$bin TEST_REPLACEMENT_MOUNT=$tmp/replacement-volume
+    mkdir -m 700 "$TEST_REPLACEMENT_MOUNT"
+    volume_mark=$TEST_REPLACEMENT_MOUNT/.forge-team-data-volume
+    policy=$bin/.forge-team-data-volume
+    printf '%s\n' 2876102b-56af-4ad5-b35e-27d9d39d968a >"$policy"
+    chmod 600 "$policy"
+    cp -p -- "$policy" "$volume_mark"
+
+    replacement() {
+        local slot=$1
+        shift
+        : >"$bin/replacement.calls"
+        : >"$bin/replacement.probes"
+        printf '%s\n' "$((19100 + slot))" >"$bin/replacement.port"
+        run prepare-replacement "$slot" "$@" >"$tmp/replacement.out" 2>"$tmp/replacement.err"
+    }
+
+    replacement_refused() {
+        local result=0
+        replacement "$@" || result=$?
+        if [[ $result != 1 || -s $tmp/replacement.out || ! -s $tmp/replacement.err ]]; then
+            echo "expected prepare-replacement $1 to refuse without a pin" >&2
+            cat "$tmp/replacement.err" >&2
+            exit 1
+        fi
+    }
+
+    replacement_prepared() {
+        local slot=$1 index=$2
+        if ! replacement "$slot"; then
+            echo "prepare-replacement $slot did not return a provisional pin" >&2
+            cat "$tmp/replacement.err" >&2
+            exit 1
+        fi
+        printf '%064x\n' "$((240 + slot))" | cmp -s - "$tmp/replacement.out"
+        [[ -s $root/owner-$slot/$index && -f $root/owner-$slot/payload.v1.seg ]]
+        printf '%s\n' "$((19100 + slot))" | cmp -s - "$bin/replacement.probes"
+    }
+
+    # Standard replacement stays on the standard constructor and does not
+    # require a large catalog status.
+    root=$TEST_REPLACEMENT_MOUNT/standard-state
+    cp -a -- "$original" "$root"
+    rm "$root/bootstrap.complete"
+    cp "$tmp/kept-marker" "$root/bootstrap.complete"
+    mv "$root/owner-2" "$tmp/retired-standard-2"
+    replacement_prepared 2 index.v1.redb
+    [[ ! -e $root/owner-2/index.large.v1.redb ]]
+    printf '%s\n' 'prepare-member /proc/self/fd/7/standard-state/owner-2' |
+        cmp -s - "$bin/replacement.calls"
+    cmp "$original/quorum.conf" "$root/quorum.conf"
+
+    root=$TEST_REPLACEMENT_MOUNT/large-state
+    cp -a -- "$large_root" "$root"
+    config=$root/quorum.conf
+    printf 'forge-catalog-config-2L\0original-bootstrap\n' >"$config"
+    cp "$config" "$tmp/replacement.config"
+    cp "$root/bootstrap.complete" "$tmp/replacement.bootstrap"
+    cp "$root/extra.complete" "$tmp/replacement.extra"
+    mv "$root/owner-2" "$tmp/retired-large-2"
+    mv "$root/owner-5" "$tmp/retired-large-5"
+    status=$bin/large-status
+    base=$tmp/original-status
+    appended=$tmp/replacement.appended
+    sed -e 's/"generation":1/"generation":2/' -e 's/"revision":11/"revision":14/' \
+        -e 's/\[\[19101,19102,19103\]\]/[[19101,19102,19103],[19104,19105,19106]]/' \
+        "$base" >"$appended"
+    status_call='quorum-status /proc/self/fd/7/large-state/quorum.conf'
+    expected_calls() {
+        printf '%s\n%s\n%s\n' "$status_call" \
+            "prepare-member --large /proc/self/fd/7/large-state/owner-$1" "$status_call"
+    }
+    read_only_replacement() {
+        if grep -qvFx "$status_call" "$bin/replacement.calls"; then
+            echo 'replacement refusal invoked a non-status command' >&2
+            cat "$bin/replacement.calls" >&2
+            exit 1
+        fi
+    }
+    no_new_owner() {
+        [[ ! -e $root/owner-$1 && ! -L $root/owner-$1 ]]
+        read_only_replacement
+    }
+
+    # The second observation may contain live usage changes but the same
+    # active route. Also test that the marker wins over an inherited profile.
+    cp "$base" "$status"
+    sed -e 's/"actions":1/"actions":2/' -e 's/"objects":2/"objects":3/' \
+        -e 's/"repairs":0/"repairs":1/' "$base" >"$bin/replacement.after-status"
+    FORGE_TEAM_PROFILE=standard replacement_prepared 2 index.large.v1.redb
+    [[ ! -e $root/owner-2/index.v1.redb ]]
+    expected_calls 2 | cmp -s - "$bin/replacement.calls"
+    cmp "$config" "$tmp/replacement.config"
+    rm "$bin/replacement.after-status"
+
+    # The local completion marker alone cannot select an uncommitted slot.
+    replacement_refused 5
+    no_new_owner 5
+    cp "$appended" "$status"
+    mv "$root/extra.complete" "$tmp/replacement.kept-extra"
+    replacement_refused 5
+    no_new_owner 5
+    mv "$tmp/replacement.kept-extra" "$root/extra.complete"
+    replacement_prepared 5 index.large.v1.redb
+    expected_calls 5 | cmp -s - "$bin/replacement.calls"
+    cmp "$config" "$tmp/replacement.config"
+    mv "$root/owner-2" "$tmp/replacement.first-candidate"
+    cp "$base" "$status"
+
+    # Refusals before any native create leave the target absent.
+    mv "$volume_mark" "$tmp/replacement.kept-volume"
+    replacement_refused 2
+    no_new_owner 2
+    mv "$tmp/replacement.kept-volume" "$volume_mark"
+    mv "$root/bootstrap.complete" "$tmp/replacement.kept-bootstrap"
+    replacement_refused 2
+    no_new_owner 2
+    mv "$tmp/replacement.kept-bootstrap" "$root/bootstrap.complete"
+    (
+        exec 6<"$root"
+        flock -n 6
+        replacement_refused 2 6<&-
+        no_new_owner 2
+    )
+    : >"$bin/replacement.occupied"
+    replacement_refused 2
+    no_new_owner 2
+    printf '19102\n' | cmp -s - "$bin/replacement.probes"
+    rm "$bin/replacement.occupied"
+    for malformed in truncated wrong-ports wrong-acks pending rebuilding stale-worker; do
+        case $malformed in
+            truncated) printf '{"acks":2,\n' >"$status" ;;
+            wrong-ports) sed 's/19103/19107/' "$base" >"$status" ;;
+            wrong-acks) sed 's/"acks":2/"acks":3/' "$base" >"$status" ;;
+            pending)
+                sed -e 's/"state":"active"/"state":"copying"/' \
+                    -e 's/"destination":null/"destination":[19104,19105,19106]/' "$base" >"$status" ;;
+            rebuilding) sed 's/"state":"active"/"state":"rebuilding"/' "$base" >"$status" ;;
+            stale-worker) sed 's/"worker_revision":null/"worker_revision":12/' "$base" >"$status" ;;
+        esac
+        replacement_refused 2
+        no_new_owner 2
+        printf '%s\n' "$status_call" | cmp -s - "$bin/replacement.calls"
+    done
+    cp "$base" "$status"
+    printf 'wrong profile magic\n' >"$config"
+    replacement_refused 2
+    no_new_owner 2
+    cp "$tmp/replacement.config" "$config"
+
+    # Existing mixed files, failed creation and failed post-checks all
+    # retain the directory for the operator, even on immediate retry.
+    mkdir -m 700 "$root/owner-2"
+    printf 'keep this payload\n' >"$root/owner-2/payload.v1.seg"
+    printf 'keep standard\n' >"$root/owner-2/index.v1.redb"
+    printf 'keep large\n' >"$root/owner-2/index.large.v1.redb"
+    replacement_refused 2
+    printf 'keep this payload\n' | cmp -s - "$root/owner-2/payload.v1.seg"
+    printf 'keep standard\n' | cmp -s - "$root/owner-2/index.v1.redb"
+    printf 'keep large\n' | cmp -s - "$root/owner-2/index.large.v1.redb"
+    read_only_replacement
+    mv "$root/owner-2" "$tmp/replacement.mixed"
+    prepare_call="prepare-member --large /proc/self/fd/7/large-state/owner-2"
+    for failure in partial bad-pin extra-newline route-changed bootstrap-changed; do
+        case $failure in
+            partial|bad-pin|extra-newline) : >"$bin/replacement.$failure" ;;
+            route-changed) sed 's/"revision":11/"revision":12/' "$base" >"$bin/replacement.after-status" ;;
+            bootstrap-changed) : >"$bin/replacement.change-config" ;;
+        esac
+        replacement_refused 2
+        [[ -s $root/owner-2/index.large.v1.redb && -f $root/owner-2/payload.v1.seg &&
+           ! -e $root/owner-2/index.v1.redb ]]
+        printf 'mock-index\n' | cmp -s - "$root/owner-2/index.large.v1.redb"
+        if [[ $failure == partial ]]; then
+            printf 'partially written replacement\n' | cmp -s - "$root/owner-2/payload.v1.seg"
+        fi
+        [[ $(grep -Fxc "$prepare_call" "$bin/replacement.calls") == 1 ]]
+        if grep -qvFx -e "$status_call" -e "$prepare_call" "$bin/replacement.calls"; then
+            echo "unexpected native command during $failure" >&2
+            cat "$bin/replacement.calls" >&2
+            exit 1
+        fi
+        if [[ $failure == route-changed ]]; then
+            expected_calls 2 | cmp -s - "$bin/replacement.calls"
+        fi
+        rm -f -- "$bin/replacement."{partial,bad-pin,extra-newline,after-status,change-config}
+        cp "$base" "$status"
+        cp "$tmp/replacement.config" "$config"
+        replacement_refused 2
+        read_only_replacement
+        printf 'mock-index\n' | cmp -s - "$root/owner-2/index.large.v1.redb"
+        mv "$root/owner-2" "$tmp/replacement.$failure"
+    done
+
+    cmp "$config" "$tmp/replacement.config"
+    cmp "$root/bootstrap.complete" "$tmp/replacement.bootstrap"
+    cmp "$root/extra.complete" "$tmp/replacement.extra"
+    [[ -s $tmp/retired-large-2/index.large.v1.redb && -s $tmp/retired-large-5/index.large.v1.redb ]]
+    rm -- "$policy" "$bin/replacement.calls"
+)
+
 # A planted marker on the ordinary underlying filesystem cannot satisfy
 # the mount check, including direct role starts that skip the installer.
 root=$tmp/unmounted/forge-team-cache
@@ -402,6 +678,13 @@ for action in 'volume-check' bootstrap 'owner 2' 'voter 1' prepare-extra pool su
     refuses 'required data-volume mount is absent or cannot be verified' "${args[@]}"
     [[ ! -e $root ]]
 done
+refuses 'required data-volume mount is absent or cannot be verified' owner 2
+printf -v owner_path '%q' "$root/owner-2"
+printf -v mount_path '%q' "${root%/*}"
+printf -v recheck '%q %q %q volume-check' "$kit" "$root" "$bin"
+grep -Fxq "Owner 2 (forge-team-owner@2.service) expects $owner_path." "$tmp/err"
+grep -Fq "findmnt --mountpoint $mount_path --submounts" "$tmp/err"
+grep -Fq "Recheck with $recheck" "$tmp/err"
 cmp "$policy" "${root%/*}/.forge-team-data-volume"
 rm "$policy"
 refuses 'installed data-volume requirement is missing' bootstrap

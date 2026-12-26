@@ -114,8 +114,8 @@ from the router, the upload task must have observed no response, and the
 router must be able to stop replay between successful scratch reads. The
 other two pinned owners must acknowledge the exact upload, and the
 catalog must atomically record the receipt and repair obligation under
-the admitted placement. Pending placements and action publication keep
-their existing policy. See the [shared-large operator guide](LARGE_TEAM.md#sealed-uploads-with-a-delayed-owner)
+the admitted placement. Pending placements and action publication
+cannot use this upload timeout exception. See the [shared-large operator guide](LARGE_TEAM.md#sealed-uploads-with-a-delayed-owner)
 for the response cutoff and recovery procedure.
 
 The [repair worker](decisions/0021-repair-retry-order.md) remembers one
@@ -137,6 +137,20 @@ debt or omit a replica from a foreground write.
 serving routers expose a bounded counter bank for the locally observed
 committed groups. Scraping never calls owners or voters. Consult
 `quorum-status` for authoritative outstanding debt.
+
+[Preferred reads](QUORUM.md#prefer-reads-near-a-router) project an
+operator-supplied list of nearby identities onto each pinned catalog
+view. A three-bit mask per group breaks ties after transport health.
+The router rebuilds masks for appended and replaced volumes. Ordinary
+reads retain their fallback set. Mutations still use the same required
+owner set. No shared metadata or background probes are added.
+
+Shared large routers can [verify action outputs at the owner](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers).
+The setting stays local to serving processes. A hit still needs published
+receipts, complete verified file proofs and a final placement revision
+check. A router accepts only the enrolled identity and a complete response.
+Actual downloads, action publication, CAS presence checks, copy and repair
+keep their existing streamed verification. No proof is cached across hits.
 
 The [copy worker](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
 can request fresh digest verification on the pinned destination owners.
@@ -359,8 +373,13 @@ two dedicated owner triples and two acknowledgements. Each router has its
 own two-file scratch allowance of 256 MiB. A pool leases separate
 directories for its two workers. A degraded CAS acknowledgement commits
 its receipt and repair ticket together. Repair retires the ticket only
-after verifying all three pinned copies. Action publication still checks
-all three copies of every dependency, and lookup streams verification.
+after verifying all three pinned copies. By default action publication
+checks all three copies of every dependency. A local shared large router
+may [accept a file-only update during one disconnect](decisions/0032-degraded-file-actions.md).
+Both surviving copies must pass full reads for every affected file. The
+repair transaction compares the existing receipt and renews its ticket
+under the same placement before the action transaction can commit.
+Prepared placements, rebuilds and directory closures stay strict.
 The `quorum-init-large` bootstrap records the initial placement. Each
 [online expansion](QUORUM_GROWTH.md#large-quorum-append) can add one
 weighted triple up to eight groups. The catalog stores the current and
@@ -389,6 +408,15 @@ The guest commands explicitly select the large profile. A profile mismatch
 stops the command. This lab wiring does not change the ordinary service
 or enable independent-host deployment.
 
+In the [same-disk repair trial](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
+the host waits for two partial client responses before stopping one
+storage VM. It closes both routes, verifies the repair record from an
+upload to the two survivors and restarts only the stopped guest. The
+Linux guest build exposes the identity loaded on strict reopen. Both
+routes stay closed until that identity matches the original pin and
+the guest reports a fresh boot on the same disk. Rejoin requires no
+placement change. A blank replacement volume follows a different path.
+
 A [large owner rebuild](QUORUM_REPLACE.md#replace-a-large-owner) preserves
 placement weights and the port of the lost volume. The coordinator checks
 the two surviving identities and the empty replacement, then changes
@@ -404,6 +432,11 @@ read counts as coverage without adding to the worker's restored count.
 The worker never replays that upload or retires the routers' repair row.
 See the [volume lifetime decision](decisions/0030-replaceable-data-volumes.md)
 for placement, replacement history and the remaining host-loss gate.
+The [installed procedure](TEAM_CACHE.md#replace-a-lost-installed-large-owner)
+uses the same route change. Preparing an empty directory does not enroll
+its identity. Rollback to the original pin is available only before
+selection. The source launcher waits for current owner invocations on a
+cold large restart and checks the pool against the committed catalog.
 
 With [two acknowledgements](LARGE_REPAIR.md) the local authority can
 accept a write after a locally observed owner disconnect. It durably records

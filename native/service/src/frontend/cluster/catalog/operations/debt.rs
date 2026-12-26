@@ -13,6 +13,15 @@ use hyper::header::HeaderValue;
 
 const PAIRS: usize = (LIMIT - 4) / 2;
 
+#[derive(Clone, Copy)]
+enum Admission {
+    Standard,
+    LargeUpload(i64),
+    // A file publication can refresh or create repair obligations. It
+    // can never grant a missing CAS receipt, even on a conflict retry.
+    LargeAction(i64),
+}
+
 fn carries_debt(epoch: &Epoch) -> bool {
     epoch.routes.has_replacements() || epoch.routes.serial() != 0
 }
@@ -77,8 +86,10 @@ impl Catalog {
         groups: usize,
         items: &[Blob],
     ) -> Result<(), Status> {
-        self.enqueue_repairs_matching(0, None, items, |current| current.ids.len() / 3 == groups)
-            .await
+        self.enqueue_repairs_matching(0, Admission::Standard, items, |current| {
+            current.ids.len() / 3 == groups
+        })
+        .await
     }
 
     /// Use the ordered pins of the view that issued the two owner calls.
@@ -91,7 +102,7 @@ impl Catalog {
         serial: u64,
         items: &[Blob],
     ) -> Result<(), Status> {
-        self.enqueue_repairs_matching(serial, None, items, |current| {
+        self.enqueue_repairs_matching(serial, Admission::Standard, items, |current| {
             matches_admitted_pins(current, admitted)
         })
         .await
@@ -105,7 +116,25 @@ impl Catalog {
         revision: i64,
         items: &[Blob],
     ) -> Result<(), Status> {
-        self.enqueue_repairs_matching(serial, Some(revision), items, |current| {
+        self.enqueue_repairs_matching(serial, Admission::LargeUpload(revision), items, |current| {
+            matches_admitted_pins(current, admitted)
+        })
+        .await
+    }
+
+    pub(in crate::frontend::cluster) async fn renew_action_repairs(
+        &self,
+        admitted: &[HeaderValue],
+        serial: u64,
+        revision: i64,
+        items: &[Blob],
+    ) -> Result<(), Status> {
+        if !self.degraded_actions() || revision <= 0 || items.is_empty() {
+            return Err(Status::failed_precondition(
+                "degraded action publication disabled",
+            ));
+        }
+        self.enqueue_repairs_matching(serial, Admission::LargeAction(revision), items, |current| {
             matches_admitted_pins(current, admitted)
         })
         .await
@@ -114,13 +143,18 @@ impl Catalog {
     async fn enqueue_repairs_matching(
         &self,
         serial: u64,
-        revision: Option<i64>,
+        admission: Admission,
         items: &[Blob],
         matches: impl Fn(&Members) -> bool,
     ) -> Result<(), Status> {
         if !self.base.two_copy || items.len() > crate::ITEMS {
             return Err(Status::failed_precondition("degraded publication disabled"));
         }
+        let revision = match admission {
+            Admission::Standard => None,
+            Admission::LargeUpload(revision) | Admission::LargeAction(revision) => Some(revision),
+        };
+        let action = matches!(admission, Admission::LargeAction(_));
         let items = distinct(items);
         if revision.is_some() && items.is_empty() {
             let snapshot = self.snapshot(&[]).await?;
@@ -145,7 +179,10 @@ impl Catalog {
                 if routes.serial() != serial {
                     return Err(Status::aborted("degraded publication lost turnover epoch"));
                 }
-                if routes.next.is_some() || !matches(&routes.current) {
+                if routes.next.is_some()
+                    || (action && routes.rebuilding().is_some())
+                    || !matches(&routes.current)
+                {
                     return Err(Status::aborted("degraded publication lost placement"));
                 }
                 let (_, count) = counter(&snapshot)?;
@@ -165,6 +202,11 @@ impl Catalog {
                         None => {
                             if ticket.is_some() {
                                 return Err(invalid());
+                            }
+                            if action {
+                                return Err(Status::failed_precondition(
+                                    "missing action output receipt",
+                                ));
                             }
                             writes.push((
                                 i,
@@ -203,10 +245,19 @@ impl Catalog {
                 if next != count {
                     writes.push((0, keys[0].clone(), record::count_bytes(next)));
                 }
-                if page_read
-                    .commit(attempt, Self::mutation(&snapshot, writes, usage))
-                    .await?
-                {
+                let mut mutation = Self::mutation(&snapshot, writes, usage);
+                if action {
+                    // PAIRS reserves two comparisons per dependency. In
+                    // place of a missing-receipt insertion, compare the
+                    // authenticated existing receipt beside its ticket.
+                    for receipt in snapshot.rows[1..].iter().step_by(2) {
+                        let row = receipt.as_ref().ok_or_else(invalid)?;
+                        mutation
+                            .conditions
+                            .push(Compare::revision(&row.key, row.revision));
+                    }
+                }
+                if page_read.commit(attempt, mutation).await? {
                     break;
                 }
                 if attempt + 1 == RETRIES {
@@ -411,3 +462,7 @@ impl Catalog {
 #[cfg(test)]
 #[path = "debt/large_tests.rs"]
 mod large_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "debt/degraded_action_tests.rs"]
+mod degraded_action_tests;

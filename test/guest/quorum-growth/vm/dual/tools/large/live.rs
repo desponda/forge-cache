@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 const WARM: &str = "large-live-warm";
 const HELD: &str = "large-live-held";
 
-fn marked(path: &Path) -> Result<bool> {
+pub(super) fn marked(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(true),
         Ok(_) => Err(invalid("expected an empty regular live-loss marker").into()),

@@ -62,7 +62,7 @@ case "$phase" in
         catalog init init
         complete init 24 4096
         ;;
-    reopen|disk-loss|live-loss)
+    reopen|disk-loss|live-loss|live-repair)
         [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ "$(wc -c <"$receipt")" -le 160 ] ||
             fail 'missing or invalid fresh controller receipt'
         spool_empty "$copy_spool"
@@ -130,6 +130,10 @@ else
     elif [ "$phase" = live-loss ]; then
         . /host/live-loss.sh
         live_loss_controller
+    elif [ "$phase" = live-repair ]; then
+        . /host/debt.sh
+        . /host/live-repair.sh
+        live_repair_controller
     else
         large_probe large-cold "$out/large-committed.bin"
     fi

@@ -5,8 +5,9 @@ extra_phase=
 case "${1:-}" in
     --disk-loss) extra_phase=disk-loss; shift ;;
     --live-loss) extra_phase=live-loss; shift ;;
+    --live-repair) extra_phase=live-repair; shift ;;
 esac
-[ "$#" = 1 ] || { echo 'usage: verify.sh [--disk-loss|--live-loss] STAGED_TRIAL' >&2; exit 2; }
+[ "$#" = 1 ] || { echo 'usage: verify.sh [--disk-loss|--live-loss|--live-repair] STAGED_TRIAL' >&2; exit 2; }
 root=$(cd -- "$1" && pwd -P)
 (cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
 if [ -e "$root/inputs/profile" ] || [ -L "$root/inputs/profile" ]; then
@@ -25,6 +26,26 @@ if [ -e "$root/inputs/profile" ] || [ -L "$root/inputs/profile" ]; then
         done
         (cd "$root" && shasum -a 256 -c live-loss-inputs.sha256 --quiet)
         exec "$root/dual-host" verify-live-loss "$root"
+    fi
+    if [ "$extra_phase" = live-repair ]; then
+        [ -f "$root/live-repair-inputs.sha256" ] && [ ! -L "$root/live-repair-inputs.sha256" ] || exit 2
+        for input in live-repair-plan live-repair.sh repair-relay.sh; do
+            for entry in "inputs/$input" "live-repair/bin/$input"; do
+                [ -f "$root/$entry" ] && [ -s "$root/$entry" ] && [ ! -L "$root/$entry" ] || exit 2
+            done
+            cmp -s "$root/inputs/$input" "$root/live-repair/bin/$input" || exit 2
+            awk -v entry="inputs/$input" '$2 == entry {n++} END {exit n != 1}' "$root/inputs.sha256"
+            awk -v entry="live-repair/bin/$input" '$2 == entry {n++} END {exit n != 1}' "$root/live-repair-inputs.sha256"
+        done
+        printf 'shared-large-live-repair-v1 owner=4\n' | cmp -s - "$root/inputs/live-repair-plan" || exit 2
+        [ -f "$root/live-repair/bin/settings" ] && [ ! -L "$root/live-repair/bin/settings" ] &&
+            printf 'live-repair\n' | cmp -s - "$root/live-repair/bin/settings" || exit 2
+        awk '$2 == "live-repair/bin/settings" {n++} END {exit n != 1}' "$root/live-repair-inputs.sha256"
+        [ -f "$root/live-repair/bin/profile" ] && [ ! -L "$root/live-repair/bin/profile" ] &&
+            cmp -s "$root/inputs/profile" "$root/live-repair/bin/profile" || exit 2
+        (cd "$root" && shasum -a 256 -c live-repair-inputs.sha256 --quiet)
+        "$root/dual-host" verify-large "$root" >/dev/null
+        exec "$root/dual-host" verify-live-repair "$root"
     fi
     if [ "$extra_phase" = disk-loss ]; then
         (cd "$root" && shasum -a 256 -c disk-loss-inputs.sha256 --quiet)

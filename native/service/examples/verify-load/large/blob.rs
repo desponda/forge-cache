@@ -8,9 +8,9 @@ use tonic::{Request, transport::Channel};
 const FRAME: usize = 64 << 10;
 const SEED: u64 = 0xdc73_09cb_168d_31a1;
 const DEADLINE: Duration = Duration::from_secs(30);
-pub(super) type Client = stream::byte_stream_client::ByteStreamClient<Channel>;
+pub(crate) type Client = stream::byte_stream_client::ByteStreamClient<Channel>;
 
-pub(super) struct Blob {
+pub(crate) struct Blob {
     pub digest: api::Digest,
     pub key: [u8; 32],
     size: usize,
@@ -31,7 +31,7 @@ fn frame(offset: usize, size: usize) -> Vec<u8> {
 }
 
 impl Blob {
-    pub(super) fn new(size: usize) -> Self {
+    pub(crate) fn new(size: usize) -> Self {
         let mut hash = Sha256::new();
         for offset in (0..size).step_by(FRAME) {
             hash.update(frame(offset, size));
@@ -51,7 +51,7 @@ impl Blob {
         format!("blobs/{}/{}", self.digest.hash, self.size)
     }
 
-    pub(super) async fn upload(&self, client: &mut Client) -> Result<()> {
+    pub(crate) async fn upload(&self, client: &mut Client) -> Result<()> {
         let size = self.size;
         let name = format!(
             "uploads/00000000-0000-4000-8000-000000000001/{}",
@@ -81,7 +81,15 @@ impl Blob {
         Ok(())
     }
 
-    pub(super) async fn download(&self, client: &mut Client) -> Result<()> {
+    pub(crate) async fn download(&self, client: &mut Client) -> Result<()> {
+        self.read(client, false).await
+    }
+
+    pub(crate) async fn download_strict(&self, client: &mut Client) -> Result<()> {
+        self.read(client, true).await
+    }
+
+    async fn read(&self, client: &mut Client, strict: bool) -> Result<()> {
         let mut request = Request::new(stream::ReadRequest {
             resource_name: self.resource(),
             ..Default::default()
@@ -100,7 +108,10 @@ impl Blob {
                 }
                 hash.update(reply.data);
             }
-            body.trailers().await?;
+            let trailers = body.trailers().await?;
+            if strict {
+                crate::traffic::require_ok(trailers.as_ref())?;
+            }
             if length != self.size || <[u8; 32]>::from(hash.finalize()) != self.key {
                 return Err("download bytes differ from the fixture".into());
             }

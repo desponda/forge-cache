@@ -9,6 +9,7 @@ mod client;
 mod config;
 pub(super) mod growth;
 mod large;
+mod nearby;
 mod operations;
 mod turnover;
 pub(crate) use turnover::run as quorum_turnover;
@@ -64,8 +65,10 @@ pub(super) struct Catalog {
     base: Config,
     listener: u16,
     observer: Option<(u16, Arc<super::metrics::Metrics>)>,
-    // Process-local copy worker policy. Never encoded in the catalog.
+    // Process-local verification policy. Never encoded in the catalog.
     local_verify: bool,
+    allow_degraded_actions: bool,
+    nearby: nearby::Owners,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
 
@@ -78,6 +81,16 @@ pub(in crate::frontend::cluster) struct RepairPage {
 impl Catalog {
     pub(in crate::frontend::cluster) fn large(&self) -> bool {
         self.base.members.large
+    }
+
+    // Large routers may ask an owner to verify action outputs in place.
+    // Never pass this option on to CAS, publication or repair operations.
+    pub(in crate::frontend::cluster) fn large_action_proofs(&self) -> bool {
+        self.large() && self.local_verify
+    }
+
+    pub(super) fn degraded_actions(&self) -> bool {
+        self.allow_degraded_actions && self.base.two_copy && self.large()
     }
 
     // An unmarked two-ack catalog can activate protected retirement while
@@ -100,6 +113,8 @@ impl Catalog {
             listener: 0,
             observer: None,
             local_verify: false,
+            allow_degraded_actions: false,
+            nearby: Default::default(),
             installed: Default::default(),
         })
     }
@@ -177,7 +192,20 @@ enum Role {
 
 struct Policy {
     two_copy: bool,
+    // None distinguishes an ordinary strict router from an explicit
+    // request on a profile that does not support this option.
+    degraded_actions: Option<bool>,
+    serving: bool,
     local_verify: bool,
+    nearby: nearby::Owners,
+}
+
+fn action_acks(value: &std::ffi::OsStr) -> Result<bool, &'static str> {
+    match value.to_str() {
+        Some("2") => Ok(true),
+        Some("3") => Ok(false),
+        _ => Err("FORGE_LARGE_ACTION_ACKS must be 2 or 3"),
+    }
 }
 
 fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
@@ -221,7 +249,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         }
     }
     let local_verify = crate::local_verification()?;
-    // Only standard serving routers use the loopback owner check.
+    // Only local serving routers can opt into large action proofs.
     // Guest copy workers opt in separately for the growth experiment.
     let serving = role == Role::Router;
     #[cfg(feature = "guest-lab")]
@@ -235,20 +263,34 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     {
         return Err("FORGE_LOCAL_VERIFY is unsupported for this quorum role".into());
     }
+    let degraded_actions = std::env::var_os("FORGE_LARGE_ACTION_ACKS")
+        .as_deref()
+        .map(action_acks)
+        .transpose()?;
+    if degraded_actions.is_some() && !serving {
+        return Err("FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool".into());
+    }
+    let nearby = nearby::Owners::parse(std::env::var_os("FORGE_NEAR_OWNER_IDS").as_deref())?;
     Ok(Policy {
+        degraded_actions,
+        nearby,
         two_copy,
+        serving,
         local_verify,
     })
 }
 
 fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     let config = Config::load(path)?;
+    if policy.degraded_actions.is_some() && (!config.members.large || !config.two_copy) {
+        return Err("FORGE_LARGE_ACTION_ACKS requires a shared large catalog".into());
+    }
     if config.two_copy != policy.two_copy {
         return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
     }
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog_profile(config.members.large)?;
-    if config.members.large && policy.local_verify {
+    if config.members.large && policy.local_verify && !policy.serving {
         return Err(
             "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY".into(),
         );
@@ -329,6 +371,8 @@ async fn serve_config(
     // All epoch snapshots inherit this setting, including the successor
     // checked during a live change in placement.
     catalog.local_verify = policy.local_verify;
+    catalog.nearby = policy.nearby;
+    catalog.allow_degraded_actions = policy.degraded_actions.unwrap_or(false);
     let inventory = super::metrics_listener().await?;
     let ram = super::super::ram::Cache::from_env(inventory.is_some())?;
     if let Some(listener) = &inventory {
@@ -383,12 +427,12 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         debt: None,
         tolerate_one: config.two_copy,
         early_fallback: false,
-        local_verify: catalog.local_verify,
+        local_verify: catalog.local_verify && !config.members.large,
         spool: None,
         ram: None,
         proofs: Arc::default(),
         waves: None,
-        rotation: Arc::new(rotation::Rotation::new(peers.len())),
+        rotation: catalog.nearby.rotation(&config.members.ids),
         metrics: catalog.observer.as_ref().map(|(_, bank)| bank.clone()),
         placement: Arc::new(Placement::initial(peers.len())?),
         shards: Arc::new(peers),

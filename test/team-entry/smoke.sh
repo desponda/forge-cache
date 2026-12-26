@@ -486,6 +486,41 @@ cmp "$fixture/owner.original" "$state/owner-1/preserve"
 succeeds stop
 stopped
 
+case_setup enrolled-root-missing
+enroll_volume
+team_profile=large
+succeeds start
+succeeds stop
+stopped
+mv "$state" "$fixture/original-root"
+cp "$fixture/original-root/quorum.conf" "$fixture/config.original"
+cp "$fixture/original-root/owner-1/preserve" "$fixture/owner.original"
+: >"$fixture/events"
+refuses 'installed team state root is missing' start
+grep -qx 'kit:volume-check' "$fixture/events" || fail 'missing root skipped the enrolled mount check'
+no_install_work
+[ ! -e "$state" ] || fail 'missing root was re-created on the enrolled mount'
+cmp "$fixture/config.original" "$fixture/original-root/quorum.conf"
+cmp "$fixture/owner.original" "$fixture/original-root/owner-1/preserve"
+stopped
+mv "$fixture/original-root" "$state"
+succeeds start
+if grep -Eq '^kit:(bootstrap|enroll)$' "$fixture/events"; then fail 'restored root provisioned again'; fi
+cmp "$fixture/config.original" "$state/quorum.conf"
+cmp "$fixture/owner.original" "$state/owner-1/preserve"
+succeeds stop
+team_profile=
+
+case_setup enrolled-state-parent-missing
+succeeds start
+succeeds stop
+stopped
+mv "${state%/*}" "$fixture/original-state-parent"
+: >"$fixture/events"
+refuses 'installed team state root is missing' start
+no_install_work
+[ ! -e "${state%/*}" ] || fail 'missing state parent was re-created'
+
 case_setup mount-observation-live
 enroll_volume
 succeeds start
@@ -511,6 +546,22 @@ done
 succeeds stop
 stopped
 cmp "$fixture/config.original" "$state/quorum.conf"
+
+case_setup status-mount-missing
+enroll_volume
+succeeds start
+succeeds stop
+stopped
+mv "${state%/*}" "$fixture/original-state-parent"
+mode mount-unavailable
+for observation in status summary; do
+    : >"$fixture/events"
+    refuses 'stub data-volume verification failed' "$observation"
+    grep -qx 'kit:volume-check' "$fixture/events" || fail 'observation did not diagnose the mount'
+    if grep -Eq '^kit:(check|summary)$' "$fixture/events"; then fail 'observation invoked the quorum'; fi
+    no_install_work
+    [ ! -e "${state%/*}" ] || fail 'observation re-created the missing mountpoint'
+done
 
 case_setup mount-bootstrap-interrupted
 enroll_volume

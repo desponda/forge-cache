@@ -2,11 +2,15 @@
 #[path = "large_observe.rs"]
 mod large_observe;
 use super::{
-    CAPTURE, LivePool, Result, SPOOL, START, TestRoot, Value, api, assert_released, connect, fs,
-    local_binary, path_identity, pool_command, process, refusal, reserve, service, timeout, triple,
-    voters,
+    CALL, CAPTURE, LivePool, Result, SPOOL, START, TestRoot, Value, api, assert_released, connect,
+    fs, local_binary, path_identity, pool_command, process, refusal, reserve, service, timeout,
+    triple, voters,
 };
-use crate::{Item, pool_wire, rpc, support::Service};
+use crate::{
+    Item, pool_wire, rpc,
+    support::Service,
+    wire::forge::migration::v1::{Entry, content_verifier_client::ContentVerifierClient},
+};
 use sha2::{Digest as _, Sha256};
 use std::{
     fs::File,
@@ -17,6 +21,9 @@ use std::{
     time::Duration,
 };
 
+const VERIFY: &str = "FORGE_LOCAL_VERIFY";
+const STANDARD_PIN: &str = "x-forge-static-replica-v1";
+const LARGE_PIN: &str = "x-forge-large-replica-v1";
 const VOLUME_FILES: [&str; 2] = ["index.large.v1.redb", "payload.v1.seg"];
 
 fn operator(verb: &str, config: &Path) -> Command {
@@ -109,20 +116,65 @@ impl<'a> Unchanged<'a> {
             check_reason(&why) && !why.contains("usage:"),
             "{command:?}: {why}"
         );
-        assert_eq!(cut(self.voter)?, self.cut, "{command:?} changed etcd");
+        self.assert_unchanged(&format!("{command:?}"))?;
+        // The process helpers have individual deadlines. Yield between cases
+        // so they also obey the outer fixture budget.
+        tokio::task::yield_now().await;
+        Ok(())
+    }
+
+    fn assert_unchanged(&self, observed: &str) -> Result<()> {
+        assert_eq!(cut(self.voter)?, self.cut, "{observed} changed etcd");
         assert_eq!(
             json(&mut operator("quorum-status", self.config))?,
             self.baseline,
-            "{command:?} changed status"
+            "{observed} changed status"
         );
         assert_eq!(
             fs::read(self.config)?,
             self.bootstrap,
-            "{command:?} rewrote bootstrap"
+            "{observed} rewrote bootstrap"
         );
-        // The process helpers have individual deadlines. Yield between cases
-        // so they also obey the outer fixture budget.
-        tokio::task::yield_now().await;
+        Ok(())
+    }
+
+    async fn serving_refusals(
+        &self,
+        root: &TestRoot,
+        case: &str,
+        (key, value): (&str, &str),
+        check_reason: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        for verb in ["quorum-router", "quorum-pool"] {
+            let addr = listen_address()?;
+            let scratch = root.store(&format!("{case}-{verb}"))?.canonicalize()?;
+            let identity = path_identity(&scratch);
+            let slots = ["worker-0", "worker-1"].map(|slot| scratch.join(slot));
+            let pool = verb == "quorum-pool";
+            let slot_identities = if pool {
+                for slot in &slots {
+                    fs::create_dir(slot)?;
+                }
+                Some(slots.each_ref().map(|slot| path_identity(slot)))
+            } else {
+                None
+            };
+            let mut command = operator(verb, self.config);
+            command
+                .arg(addr.port().to_string())
+                .env(SPOOL, &scratch)
+                .env(key, value);
+            self.expect(&mut command, &check_reason).await?;
+            TcpListener::bind(addr).expect("rejected startup left a listener");
+            assert_eq!(path_identity(&scratch), identity);
+            assert_eq!(scratch.read_dir()?.count(), if pool { 2 } else { 0 });
+            File::open(&scratch)?
+                .try_lock()
+                .expect("rejected startup left root scratch leased");
+            if let Some(slot_identities) = slot_identities {
+                assert_released(&slots, slot_identities);
+            }
+        }
         Ok(())
     }
 
@@ -149,12 +201,21 @@ fn owner_command(root: &TestRoot, path: &Path, port: u16) -> Command {
     command
 }
 
-async fn pin(owner: &Service) -> Result<String> {
+async fn capabilities(owner: &Service) -> Result<tonic::Response<api::ServerCapabilities>> {
     let channel = connect(owner.ready.address).await?;
-    let reply = api::capabilities_client::CapabilitiesClient::new(channel)
-        .get_capabilities(api::GetCapabilitiesRequest::default())
-        .await?;
-    let values = reply.metadata().get_all("x-forge-large-replica-v1");
+    Ok(timeout(
+        CALL,
+        api::capabilities_client::CapabilitiesClient::new(channel)
+            .max_decoding_message_size(4096)
+            .get_capabilities(api::GetCapabilitiesRequest::default()),
+    )
+    .await??)
+}
+
+async fn pin(owner: &Service) -> Result<String> {
+    let reply = capabilities(owner).await?;
+    assert!(!reply.metadata().contains_key(STANDARD_PIN));
+    let values = reply.metadata().get_all(LARGE_PIN);
     let mut pins = values.iter();
     let pin = pins.next().expect("typed-profile discovery pin").to_str()?;
     assert!(pins.next().is_none());
@@ -165,6 +226,14 @@ async fn pin(owner: &Service) -> Result<String> {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     );
     Ok(pin.to_owned())
+}
+
+fn with_verify_on_reopen(root: &TestRoot, path: &Path, port: u16) -> Command {
+    let mut command = owner_command(root, path, port);
+    command
+        .env("FORGE_REQUIRE_EXISTING_STORE", "1")
+        .env(VERIFY, "1");
+    command
 }
 
 fn listen_address() -> Result<SocketAddrV4> {
@@ -200,9 +269,14 @@ async fn exercise() -> Result<()> {
     let root = TestRoot::new()?;
     let (endpoints, voters) = voters(&root).await;
     let paths: [PathBuf; 6] = std::array::from_fn(|i| root.store(&format!("owner-{i}")).unwrap());
-    let mut owners = paths.each_ref().map(|path| {
-        root.start(owner_command(&root, path, 0), START)
-            .expect("large owner ready")
+    // Only the last enrolled slot omits the verifier. Owners on either
+    // side of a prospective append use the compatible profile.
+    let mut owners: [Service; 6] = std::array::from_fn(|slot| {
+        let mut command = owner_command(&root, &paths[slot], 0);
+        if slot != 2 {
+            command.env(VERIFY, "1");
+        }
+        root.start(command, START).expect("large owner ready")
     });
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let initial = triple([ports[0], ports[1], ports[2]]);
@@ -324,47 +398,48 @@ async fn exercise() -> Result<()> {
         proof.maintenance_refusal(&mut command).await?;
     }
 
-    let other = listen_address()?;
-    let rejected = root.store("rejected-spool")?.canonicalize()?;
-    let rejected_paths = [
-        rejected.clone(),
-        rejected.join("worker-0"),
-        rejected.join("worker-1"),
-    ];
-    for path in &rejected_paths[1..] {
-        fs::create_dir(path)?;
-    }
-    let identities = rejected_paths.each_ref().map(|p| path_identity(p));
-    for verb in ["quorum-router", "quorum-pool"] {
-        for (key, value) in [("FORGE_LOCAL_VERIFY", "1"), ("FORGE_MIRROR_ACKS", "3")] {
-            let mut command = operator(verb, &config);
-            command
-                .arg(other.port().to_string())
-                .env(SPOOL, &rejected)
-                .env(key, value);
-            proof
-                .expect(&mut command, |why| match key {
-                    "FORGE_LOCAL_VERIFY" => why.contains("forge_local_verify"),
-                    _ => why.contains("forge_mirror_acks"),
-                })
-                .await?;
-            TcpListener::bind(other).expect("rejected worker settings left a listener");
-            assert_eq!(
-                rejected_paths.each_ref().map(|p| path_identity(p)),
-                identities
-            );
-            assert_eq!(fs::read_dir(&rejected)?.count(), 2);
-            for path in &rejected_paths[1..] {
-                assert!(path.read_dir()?.next().is_none());
-                File::open(path)?
-                    .try_lock()
-                    .expect("rejected worker left scratch leased");
-            }
-            File::open(&rejected)?
-                .try_lock()
-                .expect("rejected router left root leased");
-        }
-    }
+    proof
+        .serving_refusals(&root, "ack-mismatch", ("FORGE_MIRROR_ACKS", "3"), |why| {
+            why.contains("forge_mirror_acks")
+        })
+        .await?;
+
+    // The last slot advertises its enrolled pin and serves the exact blob.
+    // Only Verify is absent. Startup must inspect the whole roster.
+    let missing_pin = pin(&owners[2]).await?;
+    let reader = connect(owners[2].ready.address).await?;
+    pool_wire::cas(&reader, &item).await?;
+    let mut request = tonic::Request::new(Entry {
+        digest: Sha256::digest([]).to_vec(),
+        size: 0,
+    });
+    request
+        .metadata_mut()
+        .insert(STANDARD_PIN, format!("large-v1.{missing_pin}").parse()?);
+    rpc::expect_code(
+        timeout(CALL, ContentVerifierClient::new(reader).verify(request)).await?,
+        tonic::Code::Unimplemented,
+    )?;
+    proof
+        .serving_refusals(&root, "no-verifier", (VERIFY, "1"), |why| {
+            why.contains("unimplemented")
+        })
+        .await?;
+
+    // Serving opt-in does not enable in-place verification on large copy
+    // commands. Supply valid scratch and an eligible, disjoint target.
+    proof
+        .expect(
+            operator("quorum-grow", &config)
+                .env(VERIFY, "1")
+                .env(SPOOL, &coordinator)
+                .args(["1", "1", &target]),
+            |why| why.contains("forge_local_verify"),
+        )
+        .await?;
+    assert!(coordinator.read_dir()?.next().is_none());
+    File::open(&coordinator)?.try_lock()?;
+
     pool_wire::verify(&channel, &item).await?;
     drop(channel);
     pool.process.stop().await;
@@ -401,9 +476,43 @@ async fn exercise() -> Result<()> {
     assert_eq!(volume_digest(&paths[0])?, volume_before);
     assert_eq!(paths[0].read_dir()?.count(), entries_before);
 
-    let mut strict = owner_command(&root, &paths[0], ports[0]);
-    strict.env("FORGE_REQUIRE_EXISTING_STORE", "1");
-    let resumed = root.start(strict, START)?;
+    // Restore verifier support on the same last-slot volume before isolating
+    // the wrong-profile case. A standard owner can respond at the old address
+    // and offer Verify, but its identity does not authorize a large slot.
+    assert!(owners[2].terminate(START)?.status.success());
+    owners[2] = root.start(with_verify_on_reopen(&root, &paths[2], ports[2]), START)?;
+    assert_eq!(pin(&owners[2]).await?, missing_pin);
+    let wrong_store = root.store("standard-in-large-slot")?;
+    let mut wrong_command = root.owner(&wrong_store, ports[0]);
+    wrong_command.env(VERIFY, "1");
+    let mut wrong = root.start(wrong_command, START)?;
+    let reply = capabilities(&wrong).await?;
+    assert!(reply.metadata().contains_key(STANDARD_PIN));
+    assert!(!reply.metadata().contains_key(LARGE_PIN));
+    proof
+        .serving_refusals(&root, "wrong-profile", (VERIFY, "1"), |why| {
+            why.contains("wrong storage member")
+        })
+        .await?;
+    assert!(wrong.terminate(START)?.status.success());
+    assert_eq!(volume_digest(&paths[0])?, volume_before);
+
+    // With the incompatible process gone, one disconnected slot is allowed.
+    // The remaining pinned owners must still serve the published action.
+    let opted_in_scratch = root.store("opted-in-router")?.canonicalize()?;
+    let mut opted_in = operator("quorum-router", &config);
+    opted_in
+        .arg("0")
+        .env(SPOOL, &opted_in_scratch)
+        .env(VERIFY, "1");
+    let mut router = root.start(opted_in, START)?;
+    pool_wire::verify(&connect(router.ready.address).await?, &item).await?;
+    assert!(router.terminate(START)?.status.success());
+    assert!(opted_in_scratch.read_dir()?.next().is_none());
+    File::open(&opted_in_scratch)?.try_lock()?;
+    proof.assert_unchanged("opted-in reopen with one disconnected owner")?;
+
+    let resumed = root.start(with_verify_on_reopen(&root, &paths[0], ports[0]), START)?;
     assert_eq!(pin(&resumed).await?, old_pin);
     pool_wire::cas(&connect(resumed.ready.address).await?, &item).await?;
     rpc::Client::connect(&resumed)
@@ -411,6 +520,7 @@ async fn exercise() -> Result<()> {
         .verify(&[&orphan], &[])
         .await?;
     owners[0] = resumed;
+
     for mut owner in owners {
         assert!(owner.terminate(START)?.status.success());
     }

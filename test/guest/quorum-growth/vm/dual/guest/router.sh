@@ -18,6 +18,9 @@ if [ "${DUAL_PHASE:-}" = disk-loss ]; then
 elif [ "${DUAL_PHASE:-}" = live-loss ]; then
     . /host/live-loss.sh
     live_loss_relay_start
+elif [ "${DUAL_PHASE:-}" = live-repair ]; then
+    . /host/repair-relay.sh
+    repair_relay_start
 else
     launch relay 65536 /host/relay "$role"
     expect_line relay "^LAB_RELAY_READY role=$role$" 8
@@ -149,6 +152,9 @@ if [ "${DUAL_PHASE:-}" = disk-loss ]; then
     if [ "$slot" = 11 ]; then disk_loss_router; fi
 elif [ "${DUAL_PHASE:-}" = live-loss ]; then
     live_loss_relay_cut
+elif [ "${DUAL_PHASE:-}" = live-repair ]; then
+    repair_relay_cut
+    repair_relay_reopen
 fi
 if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = reopen ]; then probe routed verify 254 10; fi
 bounded_marker stop 282

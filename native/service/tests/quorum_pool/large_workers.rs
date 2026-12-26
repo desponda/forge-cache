@@ -1,4 +1,6 @@
 //! Real shared-large pool with independent worker scratch and one stable listener.
+#[path = "large_action_proof.rs"]
+mod large_action_proof;
 #[path = "large_refusals.rs"]
 mod refusals;
 use super::{

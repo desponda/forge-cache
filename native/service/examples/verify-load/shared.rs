@@ -16,6 +16,8 @@
 #[path = "../quorum-drill/process.rs"]
 mod process;
 
+pub(super) mod large_trial;
+
 use crate::{
     FILE_SEED, LOG_SEED, Result, command,
     local::{self, Server, TrialDir},

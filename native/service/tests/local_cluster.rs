@@ -184,12 +184,14 @@ fn reserve() -> ([TcpListener; 4], [u16; 4]) {
     (listeners, ports)
 }
 
+#[track_caller]
 fn closed(port: u16) {
     check_closed(port, |budget| {
         TcpStream::connect_timeout(&address(port).into(), budget)
     });
 }
 
+#[track_caller]
 fn check_closed(port: u16, mut connect: impl FnMut(Duration) -> io::Result<TcpStream>) {
     let deadline = Instant::now() + RPC;
     let remaining_budget = || {

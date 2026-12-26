@@ -1,6 +1,7 @@
 use super::{
     Authority, Cluster,
     live::{ReplacementWrite, Router},
+    stream::DependencyCheck,
 };
 use crate::{
     Backend,
@@ -153,10 +154,43 @@ impl Cluster {
             catalog.confirm_action_epoch(revision).await?;
             return Ok((revision, outputs, None));
         }
-        // Large two-copy CAS acknowledgements do not relax ActionCache
-        // publication. Require actual reads from all pins, even when the
-        // CAS route would skip a cooling owner. Only a fresh lookup may
-        // use the large owner's compact confirmation.
+        // The only exception to strict large publication is an explicit
+        // file-only policy on a stable layout. Every dependency still
+        // needs an authenticated receipt and fresh calls to all three pins.
+        if publish
+            && profile == OutputProfile::Large
+            && descriptors.is_empty()
+            && route.tolerate_one
+            && !rebuilding
+            && route.destination().is_none()
+            && let Some(catalog) = route.catalog()
+            && catalog.degraded_actions()
+        {
+            let mut omitted = None;
+            for (key, size) in outputs.payloads() {
+                if route
+                    .verify_publication_file(key, size, &mut omitted)
+                    .await?
+                {
+                    pending.push((key, size));
+                }
+            }
+            if !pending.is_empty() {
+                catalog
+                    .renew_action_repairs(
+                        &route.admitted_pins()?,
+                        route.receipt_serial(),
+                        revision,
+                        &pending,
+                    )
+                    .await?;
+            }
+            // The action transaction compares the same CONFIG, including
+            // for a duplicate result. No lost renewal reply is retried.
+            return Ok((revision, outputs, None));
+        }
+        // Growth, recovery and directory closures retain strict proof.
+        // Only a fresh lookup may use the owner's compact confirmation.
         let strict;
         let verifier = if publish && route.tolerate_one && profile == OutputProfile::Large {
             strict = Self {
@@ -201,6 +235,11 @@ impl Cluster {
         } else {
             None
         };
+        let check = if publish {
+            DependencyCheck::Publish
+        } else {
+            DependencyCheck::ActionHit
+        };
         let verify = async {
             for (key, size) in edges() {
                 if let Some(replacement) = &replacement
@@ -213,7 +252,7 @@ impl Cluster {
                 // The initial Tree fetch already checked unaffected
                 // descriptors. Payloads still need their own owner proof.
                 if !outputs.is_descriptor((key, size))
-                    && verifier.verify_dependency(key, size, publish).await?
+                    && verifier.verify_dependency(key, size, check).await?
                 {
                     pending.push((key, size));
                 }

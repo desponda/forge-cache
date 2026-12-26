@@ -1,6 +1,7 @@
 //! A destination failure can only fall back to the source if it rules out
 //! publication first. Even a handler already holding a retired route must
 //! honor the original decision.
+use super::super::stream::DependencyCheck;
 use super::{Cluster, Frontend};
 use forge_service::store::{ReplacementIntent, ReplacementPhase, ReplacementRecord, Store};
 use std::{
@@ -81,7 +82,7 @@ impl ReplacementWrite {
         match self
             .bridge
             .target
-            .verify_dependency(key, size, true)
+            .verify_dependency(key, size, DependencyCheck::Publish)
             .await?
         {
             false => Ok(()),

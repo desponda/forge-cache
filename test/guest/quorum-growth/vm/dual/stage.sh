@@ -6,13 +6,14 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 vm=$here/..
 growth=$vm/..
 fail() { echo "dual stage: $*" >&2; exit 1; }
-profile= disk_loss= live_loss=
+profile= disk_loss= live_loss= live_repair=
 case "${1:-}" in
+    --large-live-repair) profile=shared-large-append-v1; live_repair=1; shift ;;
     --large-live-loss) profile=shared-large-append-v1; live_loss=1; shift ;;
     --large-disk-loss) profile=shared-large-append-v1; disk_loss=1; shift ;;
     --large) profile=shared-large-append-v1; shift ;;
 esac
-[ "$#" = 6 ] || fail 'usage: stage.sh [--large|--large-disk-loss|--large-live-loss] NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
+[ "$#" = 6 ] || fail 'usage: stage.sh [--large|--large-disk-loss|--large-live-loss|--large-live-repair] NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
 state=$1 stock=$2 boot=$3 etcd=$4 templates=$5 tools=$6
 [ ! -e "$state" ] && [ ! -L "$state" ] || fail 'trial already exists'
 bytes() { stat -f '%z' "$1"; }
@@ -123,6 +124,12 @@ if [ -n "$live_loss" ]; then
     printf 'shared-large-live-loss-v1 owner=4\n' >"$state/inputs/live-loss-plan"
     chmod 0444 "$state/inputs/live-loss-plan"
 fi
+if [ -n "$live_repair" ]; then
+    mkdir -p "$state/live-repair/bin"
+    install -m 0444 "$here/large/live-repair.sh" "$here/large/repair-relay.sh" "$state/inputs/"
+    printf 'shared-large-live-repair-v1 owner=4\n' >"$state/inputs/live-repair-plan"
+    chmod 0444 "$state/inputs/live-repair-plan"
+fi
 chmod 0444 "$state/inputs/"{owner,voter}.sh
 for tool in forge-service quorum-growth-probe etcd etcdctl client relay; do
     path=$state/inputs/$tool
@@ -144,8 +151,15 @@ done
 phases=(fresh reopen)
 if [ -n "$disk_loss" ]; then phases+=(disk-loss); fi
 if [ -n "$live_loss" ]; then phases+=(live-loss); fi
+if [ -n "$live_repair" ]; then phases+=(live-repair); fi
 for phase in "${phases[@]}"; do
-    for item in "$state/inputs/"*; do ln -- "$item" "$state/$phase/bin/"; done
+    for item in "$state/inputs/"*; do
+        case "$phase:${item##*/}" in
+            live-repair:*) ;;
+            *:live-repair-plan|*:live-repair.sh|*:repair-relay.sh) continue ;;
+        esac
+        ln -- "$item" "$state/$phase/bin/"
+    done
     printf '%s\n' "$phase" >"$state/$phase/bin/settings"
     if [ -z "$profile" ]; then : >"$state/$phase/bin/outage-mode"; fi
 done
@@ -155,5 +169,6 @@ done
     shasum -a 256 -- fresh/bin/* reopen/bin/* >phase-inputs.sha256
     if [ -n "$disk_loss" ]; then shasum -a 256 -- disk-loss/bin/* >disk-loss-inputs.sha256; fi
     if [ -n "$live_loss" ]; then shasum -a 256 -- live-loss/bin/* >live-loss-inputs.sha256; fi
+    if [ -n "$live_repair" ]; then shasum -a 256 -- live-repair/bin/* >live-repair-inputs.sha256; fi
 )
 printf 'staged %s source=%s\n' "$state" "$revision"

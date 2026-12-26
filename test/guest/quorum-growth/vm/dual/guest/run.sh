@@ -3,18 +3,25 @@ set -eu
 umask 077
 export LC_ALL=C PATH=/bin:/sbin:/usr/bin:/sbin TMPDIR=/run
 fail() { printf 'DUAL_FAIL slot=%s %s\n' "${id:-?}" "$*" >&2; exit 1; }
-id= groups=
+id= groups= owner4_rejoin=
 IFS= read -r cmdline </proc/cmdline
 for word in $cmdline; do
     case "$word" in
         forgeid=[1-9]|forgeid=1[012]) [ -z "$id" ] || fail 'duplicate slot'; id=${word#*=};;
         forgegroups=4) [ -z "$groups" ] || fail 'duplicate topology'; groups=4;;
+        forgeowner4rejoin=1) [ -z "$owner4_rejoin" ] || fail 'duplicate owner rejoin selector'; owner4_rejoin=1;;
+        forgeowner4rejoin=*) fail 'invalid owner rejoin selector';;
         forgeid=*|forgegroups=*) fail 'invalid topology';;
     esac
 done
 [ -n "$id" ] && [ "$groups" = 4 ] || fail 'missing private topology'
 phase=$(cat /host/settings)
-case "$phase" in fresh|reopen|disk-loss|live-loss) ;; *) fail 'unexpected phase';; esac
+case "$phase" in fresh|reopen|disk-loss|live-loss|live-repair) ;; *) fail 'unexpected phase';; esac
+case "$owner4_rejoin:$phase:$id" in
+    :*) ;;
+    1:live-repair:5) ;;
+    *) fail 'owner rejoin selector is valid only on slot 5 in live-repair';;
+esac
 read -r boot </proc/sys/kernel/random/boot_id
 mkdir -p /run /data
 awk '$2=="/host" && $3=="virtiofs" && $4 ~ /(^|,)ro(,|$)/ {n++}
@@ -45,6 +52,29 @@ elif [ "$phase" = live-loss ]; then
         printf 'shared-large-live-loss-v1 owner=4\n' | cmp -s - /host/live-loss-plan ||
         fail 'invalid live-loss selector'
     role_phase=reopen
+elif [ "$phase" = live-repair ]; then
+    [ "$DUAL_PROFILE" = shared-large-append-v1 ] &&
+        [ -f /host/live-repair-plan ] && [ ! -L /host/live-repair-plan ] &&
+        printf 'shared-large-live-repair-v1 owner=4\n' | cmp -s - /host/live-repair-plan ||
+        fail 'invalid live-repair selector'
+    if [ "$owner4_rejoin" = 1 ]; then
+        for marker in owner4-cut owner4-routes-closed; do
+            [ -f "/host/$marker" ] && [ ! -L "/host/$marker" ] && [ ! -s "/host/$marker" ] ||
+                fail "missing owner rejoin fence $marker"
+        done
+        for marker in owner4-rejoined owner4-routes-ready owner4-repair-complete; do
+            [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] ||
+                fail "stale owner rejoin marker $marker"
+        done
+    else
+        for marker in owner4-cut owner4-routes-closed owner4-rejoined owner4-routes-ready owner4-repair-complete; do
+            [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] ||
+                fail "stale live-repair marker $marker"
+        done
+    fi
+    role_phase=reopen
+    unset DUAL_OWNER4_REJOIN
+    if [ "$owner4_rejoin" = 1 ]; then export DUAL_OWNER4_REJOIN=1; fi
 fi
 DUAL_PHASE=$phase
 export DUAL_PHASE
