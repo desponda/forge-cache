@@ -155,6 +155,42 @@ fn wire_matches(phase: &large::Phase, bytes: u64, calls: usize, compact: bool) -
     Ok(sent > 0 && large::lookup_matches(received, bytes, calls, compact))
 }
 
+fn peer_wire_matches(
+    counts: [(u64, u64, u64); 3],
+    selected: [u64; 3],
+    bytes: u64,
+    compact: bool,
+) -> bool {
+    // Unselected peers may still exchange HTTP/2 control traffic. A selected
+    // peer must have carried both directions and, for streaming, its share
+    // of the logical payload. The existing aggregate bound caps overhead.
+    counts
+        .into_iter()
+        .zip(selected)
+        .all(|((_, sent, received), work)| {
+            work == 0 || {
+                let minimum = if compact {
+                    Some(1)
+                } else {
+                    bytes.checked_mul(work)
+                };
+                sent > 0 && minimum.is_some_and(|minimum| received >= minimum)
+            }
+        })
+}
+
+fn measured_wire_matches(
+    phase: &large::Phase,
+    selected: [u64; 3],
+    bytes: u64,
+    calls: usize,
+    compact: bool,
+) -> Result<bool> {
+    let counts = phase.counts.ok_or("missing per-owner TCP counters")?;
+    Ok(wire_matches(phase, bytes, calls, compact)?
+        && peer_wire_matches(counts, selected, bytes, compact))
+}
+
 async fn measure_calls(
     rig: &mut Rig<'_>,
     calls: usize,
@@ -315,7 +351,8 @@ pub(crate) async fn run(binary: &Path, tools: &Tools, bytes: usize, quick: bool)
         .map_err(|error| format!("arm {arm} lookup: {error}"))?;
         let after_lookup = mirror::scrape(metrics).await?;
         let lookup_delta = after_lookup.since(before_lookup)?;
-        let lookup_ok = wire_matches(&lookup, bytes, calls, compact)?;
+        let lookup_ok =
+            measured_wire_matches(&lookup, lookup_delta.selected, bytes, calls, compact)?;
         let lookup_counters_ok = lookup_delta.exact(calls as u64);
         println!(
             "{}",
@@ -339,7 +376,8 @@ pub(crate) async fn run(binary: &Path, tools: &Tools, bytes: usize, quick: bool)
         .map_err(|error| format!("arm {arm} download: {error}"))?;
         let download_delta = mirror::scrape(metrics).await?.since(after_lookup)?;
         let download_counters_ok = download_delta.exact(calls as u64);
-        let download_ok = wire_matches(&download, bytes, calls, false)?;
+        let download_ok =
+            measured_wire_matches(&download, download_delta.selected, bytes, calls, false)?;
         println!(
             "{}",
             json!({
@@ -407,6 +445,34 @@ pub(crate) async fn run(binary: &Path, tools: &Tools, bytes: usize, quick: bool)
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn streaming_requires_payload_bytes_from_each_selected_owner() {
+        let bytes = 16_777_217;
+        let selected = [1, 0, 2];
+        let matched = [(0, 110, bytes), (0, 0, 27), (0, 246, 2 * bytes)];
+        assert!(peer_wire_matches(matched, selected, bytes, false));
+
+        let wrong_peer = [matched[2], matched[1], matched[0]];
+        let [_, received] = large::totals(wrong_peer);
+        assert!(large::lookup_matches(received, bytes, 3, false));
+        assert!(!peer_wire_matches(wrong_peer, selected, bytes, false));
+    }
+
+    #[test]
+    fn compact_owner_requires_both_directions_but_unselected_control_is_allowed() {
+        let bytes = 16_777_217;
+        let selected = [0, 2, 1];
+        let matched = [(0, 0, 27), (0, 220, 152), (0, 110, 76)];
+        assert!(peer_wire_matches(matched, selected, bytes, true));
+
+        for missing_direction in [(0, 0, 76), (0, 110, 0)] {
+            let wrong_peer = [matched[0], matched[1], missing_direction];
+            let [sent, received] = large::totals(wrong_peer);
+            assert!(sent > 0 && large::lookup_matches(received, bytes, 3, true));
+            assert!(!peer_wire_matches(wrong_peer, selected, bytes, true));
+        }
+    }
 
     #[test]
     fn placement_cut_requires_same_pinned_endpoints_counts_and_revision() {

@@ -7,7 +7,7 @@ use std::net::SocketAddrV4;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Counts {
     attempts: [u64; 3],
-    selected: [u64; 3],
+    pub(super) selected: [u64; 3],
 }
 
 pub(super) async fn scrape(address: SocketAddrV4) -> Result<Counts> {

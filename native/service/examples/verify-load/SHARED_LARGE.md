@@ -1,41 +1,62 @@
 # Shared large action lookup cost
 
-Build this private example patch atop the service revision that supports
-`FORGE_LOCAL_VERIFY=1` on shared large routers. Both arms must use the
-same service executable. Use a disposable Linux guest with `lo` as its
-only interface, working procfs including `/proc/self/auxv`, trusted local
-etcd and etcdctl 3.7.5, and an existing absolute `TMPDIR` on disposable
-Linux scratch that supports anonymous spool files. Allow 1.5 GiB of
-guest scratch for the 16 MiB + 1 case, including three voter WALs. Keep
-the same vCPU and memory allocation when repeating runs. Use the stock
-build without guest topology overrides. The example supervises three
-voters, three owners and at most one router at a time. It uses only
-loopback and reaps its children. Startup, RPCs and the whole run have
-20-second voter, 30-second payload RPC and 420-second run budgets
-respectively. Allow extra time for supervised cleanup if imposing an
-external deadline.
+Run from a clean checkout containing the shared large router support for
+`FORGE_LOCAL_VERIFY=1`. Both arms use the same `forge-service` binary.
+Use a disposable Linux guest with only `lo`, working procfs including
+`/proc/self/auxv`, local etcd and etcdctl 3.7.5, and an existing absolute
+`TMPDIR` on scratch that supports anonymous spool files. Allow 1.5 GiB
+of guest scratch for the 16 MiB + 1 case, including three voter WALs.
+Match vCPU and memory allocations across runs. Build without guest
+topology overrides.
 
-From the candidate checkout, after applying the private commit, build
-with an already populated Cargo cache. Set `ETCD`, `ETCDCTL`, and
-`TMPDIR` to the trusted absolute guest-local paths first.
+The driver supervises three voters, three owners and one router at a time
+using only loopback. It has a 20-second voter startup limit, a 30-second
+payload RPC limit and a cooperative 420-second run budget. Synchronous
+store reopen, filesystem operations and process reaping can outlast
+that budget. Use an outer watchdog. The command below uses GNU
+`timeout` to send TERM to the process group at 450 seconds and KILL
+15 seconds later. Retain an independent guest power-off deadline if
+the guest kernel itself can stall. On a minimal guest without GNU
+`timeout`, use the disposable guest launcher to enforce that deadline
+and retain the guest command's exit status.
+
+Build offline with an already populated Cargo cache. Set `ETCD` and
+`ETCDCTL` to trusted absolute paths in the guest and `RESULT_ROOT` to
+an existing directory whose files will survive guest shutdown.
 
 ```sh
-CARGO_BUILD_JOBS=1 cargo build --locked --offline --release \
-  --manifest-path native/service/Cargo.toml --bin forge-service --example verify-load
-release="$PWD/native/service/target/release"
-test -x "$release/examples/verify-load" && test -x "$release/forge-service"
-export TMPDIR
-"$release/examples/verify-load" "$release/forge-service" \
-  --shared-large 16777217 "$ETCD" "$ETCDCTL" --isolated-loopback \
-  >shared-large-abba.jsonl 2>shared-large-abba.stderr
+(
+  set -eu
+  : "${ETCD:?set ETCD to the guest-local etcd executable}"
+  : "${ETCDCTL:?set ETCDCTL to the guest-local etcdctl executable}"
+  : "${TMPDIR:?set TMPDIR to disposable guest scratch}"
+  : "${RESULT_ROOT:?set RESULT_ROOT to a retained output directory}"
+  export TMPDIR
+  CARGO_BUILD_JOBS=1 cargo build --locked --offline --release \
+    --manifest-path native/service/Cargo.toml --bin forge-service --example verify-load
+  release="${RELEASE_DIR:-$PWD/native/service/target/release}"
+  test -x "$release/examples/verify-load"
+  test -x "$release/forge-service"
+  out=$(mktemp -d "$RESULT_ROOT/shared-large-abba.XXXXXX")
+  printf 'Trial output %s\n' "$out"
+  git rev-parse HEAD >"$out/source-revision"
+  status=0
+  timeout -k 15s 450s "$release/examples/verify-load" "$release/forge-service" \
+    --shared-large 16777217 "$ETCD" "$ETCDCTL" --isolated-loopback \
+    >"$out/report.jsonl" 2>"$out/stderr.log" || status=$?
+  printf '%s\n' "$status" >"$out/exit-status"
+  exit "$status"
+)
 ```
 
-Use the actual release path if the build has an explicit target directory
-or target triple. Add `--quick` for a separate one-call smoke transcript.
-Preserve stderr, the exact candidate Git SHA, binary identities and exit
-status alongside each transcript. On the pre-feature stock binary the
-first opt-in arm must fail closed at startup. Keep that negative transcript
-separate from any measurements.
+Set `RELEASE_DIR` to the actual build output directory when using
+an explicit target directory or cross-compiling. For a separately
+staged guest, carry the recorded clean source revision and the matching
+binary hashes with the executables. Repeat the run in a fresh guest
+with a new output directory. Add `--quick` for a separate one-call
+smoke run. Keep failed and partial transcripts with their exit status
+and stderr. A pre-feature router that otherwise supports the fixture is
+expected to refuse the first opt-in arm at startup.
 
 The fixture seeds one deterministic SHA-256 blob, transfers it to all
 three enrolled owners, and publishes an action whose only output refers
@@ -63,7 +84,9 @@ elapsed times includes both operations and excludes setup, warm-ups,
 counter settling between phases and authority probes. The ByteStream
 phase is the streamed negative control. Retain its timings even if
 they regress. With eight calls per phase, raw times are more informative
-than a nominal p99.
+than a nominal p99. Repeated ABBA runs have the same outer and inner
+positions for each setting. Treat timing and CPU results as fixed-order
+observations. A mirrored order would be needed to test position effects.
 
 The three dedicated owner TCP relays count bytes accepted by destination
 sockets separately in each direction. Per-owner attribution and
@@ -71,13 +94,16 @@ phase totals include gRPC/HTTP2 framing and control bytes such as window
 updates. They exclude TCP headers, retransmits, client-to-router traffic,
 voter traffic and physical I/O. The stream screen requires each seed
 owner to transfer one fixture payload for publication. For timed
-streaming lookup and download, the total must cover one fixture payload
-per completed request, with up to 128 KiB of overhead each. The compact
-phase must produce some return traffic within its overhead budget alone.
+streaming lookup and download, each selected owner must send at least
+one fixture payload per item selected from that owner. Total traffic may
+include up to 128 KiB of overhead per call. Each selected owner must
+show traffic in both directions, including in the compact lookup phase.
+The compact phase keeps its aggregate return-traffic ceiling of 128 KiB
+per call. Unselected owners may still exchange HTTP/2 control traffic.
 The router's existing mirror metrics independently count attempted
 reads and selections of successful verified results. The harness scrapes its
 owned loopback listener outside both timed phases, excluding warm-up
-and startup probes. In each phase, it requires matching per-peer counts
+and startup probes. The warm-up still checks aggregate wire traffic. In each phase, it requires matching per-peer counts
 of attempts and selections and exactly one selection per completed
 client call in aggregate. The action has one dependency and no other
 clients run. The metric has no RPC-method label and does not live at the
