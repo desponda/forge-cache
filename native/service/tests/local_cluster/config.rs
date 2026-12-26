@@ -95,14 +95,20 @@ async fn unsupported_role_settings_and_bad_inventory_refuse_before_store_creatio
         (
             "ram",
             "FORGE_FRONTEND_RAM_BYTES",
-            "4096",
-            "unsupported by local-cluster",
+            "268435457",
+            "must be between 0 and 268435456",
         ),
         (
             "admission",
             "FORGE_FRONTEND_RAM_ADMISSION",
-            "second-hit",
-            "unsupported by local-cluster",
+            "third-hit",
+            "must be first-hit or second-hit",
+        ),
+        (
+            "coalescing",
+            "FORGE_FRONTEND_RAM_COALESCE",
+            "true",
+            "must be 0 or 1",
         ),
         (
             "role",
