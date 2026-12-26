@@ -209,7 +209,7 @@ to find file leaves.
 This option does not change CAS downloads: they still stream and verify
 the requested payload bytes. Action publication, append, growth and
 replacement keep their existing full-byte verification paths. Repair also
-keeps the full-byte path unless the separate candidate below is enabled.
+keeps the full-byte path unless the repair option below is enabled.
 Presence, RAM and the startup probe are never used as payload proof.
 The [paired action replay](../native/service/examples/verify-load/SHARED_LARGE.md)
 measures the impact on lookup and download traffic separately.
@@ -228,17 +228,17 @@ open its bootstrap with a standard-profile or older binary.
 `FORGE_LARGE_REPAIR_VERIFY=1` is a default-off setting for the
 ordinary durable ticket repair worker in shared-large two-ack routers and
 pools. Use it only with a matching build, `FORGE_MIRROR_ACKS=2`, and
-`FORGE_LOCAL_VERIFY=1` on the serving process and every enrolled large owner;
-owner verification must already be enabled. It does not apply to guest
+`FORGE_LOCAL_VERIFY=1` on the serving process and every enrolled large owner. It does not apply to guest
 dispatch, local authority, objects at or below 16 MiB, publication, append,
-growth, replacement, or rebuild. The implementation and acceptance evidence
-are pending; do not use a build that lacks this setting.
+growth, replacement, or rebuild. The [single-host trial](LARGE_REPAIR_COST.md#measured-transfer)
+checked one returning owner. Qualify mixed versions and sustained traffic
+on your own devices before a wider rollout.
 
 First confirm every enrolled owner runs with `FORGE_LOCAL_VERIFY=1` and
 install the compatible build on each router or pool. Enable the repair flag
-on one serving process at a time; an unset process keeps full-stream checks.
+on one serving process at a time. An unset process keeps full-stream checks.
 
-For one router, retain its existing spool path and other settings:
+Retain the existing spool path and other settings on a single router.
 
 ```sh
 env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
@@ -265,7 +265,7 @@ same durable ticket fences completion in either mode.
 The source is still fetched as a complete ByteStream into sealed scratch and
 fully verified before use. Only the other-owner checks and the destination's
 post-write proof become owner-local checks. The destination still receives
-the complete replay, appends and syncs it, then rereads and verifies the
+the complete replay, commits it durably, then rereads and verifies the
 stored object locally before the ticket can retire. A malformed, mismatched,
 or ambiguous owner proof blocks retirement and leaves the durable obligation
 for retry. A busy owner defers large tickets in its group for the rest of
