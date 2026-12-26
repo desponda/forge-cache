@@ -80,9 +80,9 @@ refuse() {
     local expected_error=$1 status=0
     shift
     unchanged_run "$@" || status=$?
-    if [[ $status != 1 || -s $tmp/out || -e $bin/executed ]] ||
-        ! grep -Fq -- "$expected_error" "$tmp/err"; then
-        printf 'expected bounded refusal for %s, got exit %s\n' "$*" "$status" >&2
+    if [[ $status != 1 || -s $tmp/out || ! -s $tmp/err || -e $bin/executed ]] ||
+        { [[ -n $expected_error ]] && ! grep -Fq -- "$expected_error" "$tmp/err"; }; then
+        printf 'expected bounded refusal for %s, got exit %s\n' "${refusal_case:-$*}" "$status" >&2
         cat "$tmp/err" >&2
         exit 1
     fi
@@ -96,7 +96,9 @@ make_state() {
     fi
     mkdir -m 700 -p "$dir/owner-2" "$dir/voter-1/member/"{snap,wal}
     printf '%s\n' "$complete" >"$dir/bootstrap.complete"
-    # Positive fixtures model the local header and file pair only.
+    # Config::encode writes 205 bytes for one group: 24 magic, 16 cluster
+    # ID and generation, 30 voters, 1 group count, 102 owners, 32 checksum.
+    # The zero-filled body here exercises only the local header and length.
     { printf 'forge-catalog-config-%s\0' "$magic"; head -c 181 /dev/zero; } >"$dir/quorum.conf"
     printf '%s index\n' "$label" >"$dir/owner-2/$index"
     printf '%s bytes\n' "$label" >"$dir/owner-2/payload.v1.seg"
@@ -254,7 +256,7 @@ rm -- "$config"
 refuse 'missing original quorum.conf' volume-check 2
 : >"$config"
 refuse 'missing original quorum.conf' volume-check 2
-printf 'forge-catalog-config-2a\0' >"$config"
+{ printf 'forge-catalog-config-2a\0'; head -c 180 /dev/zero; } >"$config"
 refuse 'quorum.conf header differs from the installed two-ack profile' volume-check 2
 { printf 'forge-catalog-config-2L\0'; head -c 181 /dev/zero; } >"$config"
 refuse 'quorum.conf header differs from the installed two-ack profile' volume-check 2
@@ -290,7 +292,30 @@ pair_checks() {
     pass_owner 2 "$profile"
 }
 
+native_artifact_checks() {
+    local profile=$1 dir=$root/owner-2
+    local name path refusal_case
+    # Match Store::open_mode's legacy set and the third StoreFormat index.
+    # Plant one pathname at a time beside the valid pair. A dangling
+    # symlink must be rejected even though a normal existence test misses it.
+    pass_owner 2 "$profile"
+    for name in index.db payload.seg forge.db forge.db-wal forge.db-shm forge.db-journal index.mapping.v1.redb; do
+        path=$dir/$name
+        refusal_case="$profile owner with regular $name"
+        printf 'conflicting store artifact\n' >"$path"
+        refuse '' volume-check 2
+        rm -- "$path"
+
+        refusal_case="$profile owner with dangling $name"
+        ln -s -- "$tmp/missing-index" "$path"
+        refuse '' volume-check 2
+        rm -- "$path"
+    done
+    pass_owner 2 "$profile"
+}
+
 pair_checks standard index.v1.redb index.large.v1.redb
+native_artifact_checks standard
 printf 'wrong policy\n' >"$root/owner-2.reuse-gaps"
 refuse 'invalid gap reuse marker' volume-check 2
 printf 'forge-team-reuse-gaps-v1\n' >"$root/owner-2.reuse-gaps"
@@ -300,6 +325,7 @@ rm -- "$root/owner-2.reuse-gaps"
 rm -- "$root/owner-2/index.v1.redb"
 make_state "$root" scratch large
 pair_checks large index.large.v1.redb index.v1.redb
+native_artifact_checks large
 printf 'forge-team-reuse-gaps-v1\n' >"$root/owner-2.reuse-gaps"
 refuse 'gap reuse is unsupported on large team owners' volume-check 2
 rm -- "$root/owner-2.reuse-gaps"

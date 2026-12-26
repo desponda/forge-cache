@@ -24,7 +24,13 @@ Use a persistent volume for that root and follow the kit's
 The interlock checks a single enrolled filesystem and refuses nested mounts.
 For separately mounted disposable payload disks, keep voter and bootstrap
 paths on persistent storage and use independently managed owner paths. See
-the [volume qualification plan](decisions/0030-replaceable-data-volumes.md#qualification-boundary).
+the [standard direct quorum setup](QUORUM.md#start-a-disposable-cluster),
+the [large direct setup](LARGE_TEAM.md#start-a-fresh-roster), and the
+[volume qualification plan](decisions/0030-replaceable-data-volumes.md#qualification-boundary).
+The installed kit does not split owner disks from voter data. Its optional
+`volume-check SLOT` preflight checks one owner inside the shared root. It
+does not make an instance-store root durable or add recovery from losing
+that root.
 
 ## Check the mount before every reopen
 
@@ -57,6 +63,13 @@ Use the matching dedicated large flags on a
 [large owner reopen](LARGE_OBJECTS.md#recover-a-stopped-owner).
 Strict open checks existing store state and identity. Confirm the actual
 mount independently, then verify the active pin and known bytes.
+
+For the installed team kit, use its slot-specific
+[pre-reopen check](TEAM_CACHE.md#check-an-installed-owner-before-reopen).
+It requires the enrolled mount interlock and checks local files and the
+profile header. It does not verify the catalog's active pin or placement,
+the full configuration checksum, or payload bytes. Follow it with the
+normal strict team start and status checks.
 
 ## Decide whether to reopen or replace
 

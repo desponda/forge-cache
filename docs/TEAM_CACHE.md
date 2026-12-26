@@ -198,6 +198,55 @@ Stop the team before planned unmounts or storage changes. Reattach the
 original volume before retrying. A byte-for-byte clone can retain these
 identities, so keep any clone fenced from the original team.
 
+### Check an installed owner before reopen
+
+The no-slot `volume-check` above remains a mount and marker check for first
+installation. It can succeed before the state root or owner stores exist.
+Both forms require the enrolled mount interlock and matching markers. The
+helper does not create them.
+After restoring an enrolled volume, use the optional owner slot to check
+one installed owner before reopening the team. Stop the team first and
+confirm the mount is the intended writable filesystem.
+
+```sh
+state="$HOME/.local/state"
+root="$state/forge-team-cache"
+bin="$HOME/.local/bin"
+kit="$HOME/.local/libexec/forge-team-cache"
+slot=2
+
+./team-cache stop
+findmnt --mountpoint "$state" --submounts -o TARGET,SOURCE,FSTYPE,OPTIONS
+"$kit" "$root" "$bin" volume-check "$slot"
+```
+
+Use a slot from 1 through 6 and repeat for each owner you need to preflight.
+The check requires the installed state and bootstrap marker. It verifies
+the selected owner's local directory and profile-specific index and payload
+files, the installed profile markers, readability, and the catalog file's
+size and profile header. For slots 4 through 6 it also requires the
+completed extra-triple marker.
+
+This is a local layout check, not a store audit or a live catalog check. It
+does not verify an owner's pinned identity, the full `quorum.conf` checksum,
+payload contents, or active placement. A successful check is not proof that
+the owner can reopen. Reopen through the installed strict roles, then check
+the team and known bytes before resuming clients.
+
+```sh
+./team-cache start && ./team-cache status
+```
+
+Use the [workspace hit check](#attach-and-verify-a-workspace) to confirm a
+known result and its materialized bytes through the client endpoint.
+
+The installed kit still keeps voters and owners under the same state root.
+Use persistent storage for that root. A separate replaceable owner disk
+needs independently managed owners and stable voter directories outside
+the owner disks. The slot check does not configure or qualify that layout.
+See [replaceable owner storage](EPHEMERAL_STORAGE.md) for its recovery
+limits.
+
 ## Install the large profile
 
 Use a fresh installation on a trusted Linux host with the prerequisites
