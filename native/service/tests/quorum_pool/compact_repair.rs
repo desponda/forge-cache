@@ -4,9 +4,9 @@
 use super::super::{
     CALL, CAPTURE, Result, SIZE, SPOOL, START, TestRoot, fs, process, service, timeout, triple,
 };
-use super::{format, protocol, voters};
+use super::cut::Cut;
+use super::{protocol, voters};
 use crate::support::Service;
-use cut::Cut;
 use protocol::{Blob, client, connect, owner_pin, read, status, write};
 use serde_json::{Value, json};
 use std::{
@@ -22,10 +22,6 @@ use tokio::{
     time::sleep,
 };
 use voters::Voters;
-
-#[path = "../quorum_large_loss/cut.rs"]
-#[allow(dead_code)]
-mod cut;
 
 #[path = "compact_pool.rs"]
 mod compact_pool;

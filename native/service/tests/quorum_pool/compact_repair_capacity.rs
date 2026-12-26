@@ -1,10 +1,8 @@
 //! A live owner at its configured payload quota refuses compact repair.
 //! No raw devices or filesystem exhaustion are needed.
-use super::{
-    CAPTURE, LOST, Result, START, TestRoot, catalog, crash, format, process, protocol, voters,
-};
+use super::cut::Cut;
+use super::{CAPTURE, LOST, Result, START, TestRoot, catalog, crash, process, protocol, voters};
 use crate::{support::Service, triple};
-use cut::Cut;
 use protocol::{Blob, client, connect, owner_pin, read, status, write, write_result};
 use serde_json::{Value, json};
 use std::{fs, net::SocketAddrV4, path::Path, process::Command, time::Duration};
@@ -15,10 +13,6 @@ use tokio::{
 };
 use tonic::Code;
 use voters::Voters;
-
-#[path = "../quorum_large_loss/cut.rs"]
-#[allow(dead_code)]
-mod cut;
 
 const FULL: usize = 1 << 20;
 const ROOM: usize = 64 << 20;

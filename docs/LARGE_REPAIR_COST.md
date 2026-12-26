@@ -97,7 +97,7 @@ workers with separate scratch directories. The capacity test brings
 back the original owner at its byte limit. All three members can answer
 even while the ticket remains open. Check free space and the repair
 count together. Another group accepts a healthy write while the first
-group waits. Restoring space on the original volume lets repair finish.
+group waits. Raising the quota on the original volume lets repair finish.
 Both tests verify the contents after the owners reopen.
 
 ## Run and record separate windows
