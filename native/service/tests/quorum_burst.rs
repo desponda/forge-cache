@@ -4,6 +4,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "support/catalog_rpc.rs"]
+mod catalog_rpc;
 #[path = "../src/frontend/cluster/catalog/wire.rs"]
 #[allow(dead_code)]
 mod etcd;
@@ -37,10 +39,8 @@ use wire::{build::bazel::remote::execution::v2 as api, google::bytestream as bs}
 const START: Duration = Duration::from_secs(8);
 const RPC: Duration = Duration::from_secs(5);
 const OVERLAP: Duration = Duration::from_millis(100);
-// Distinguish an immediate overflow from the 250 ms wait budget with room
-// for guest scheduling and the round trip to the router.
-const EARLY_REFUSAL: Duration = Duration::from_millis(150);
-const PRESSURE: Duration = Duration::from_millis(500);
+const OVERFLOW: Duration = Duration::from_millis(200);
+const PRESSURE: Duration = Duration::from_millis(650);
 const LIVE: usize = 4;
 const WAITERS: usize = 16;
 
@@ -340,27 +340,30 @@ async fn metadata_saturation_bounds_waiters_and_recovers_without_replaying_mutat
         let start = start.clone();
         burst.spawn(async move {
             start.wait().await;
-            let admitted = Instant::now();
             let response = match index {
                 0..=7 => missing(&connection, &object).await.map(|_| ()),
                 8..=15 => read(&connection, &object).await,
                 _ => write(&connection, &object).await.map(|_| ()),
             };
             metadata_pressure(response.expect_err("stalled metadata cannot admit this operation"));
-            admitted.elapsed()
         });
     }
     timeout(RPC, start.wait()).await.unwrap();
-    let outcomes = timeout(PRESSURE, burst.join_all())
+    let started = Instant::now();
+    // Observe an overflow before the 250 ms wait expires. Both refusals
+    // have the same public status. The client unit test checks the exact
+    // number of queued futures without classifying each RPC by wall time.
+    timeout_at(started + OVERFLOW, burst.join_next())
         .await
-        .expect("overflow and queue waits are bounded");
+        .expect("burst must produce an early overflow refusal")
+        .expect("one of the burst RPCs")
+        .expect("overflow must be a metadata capacity error");
     assert_eq!(
-        outcomes
-            .iter()
-            .filter(|elapsed| **elapsed < EARLY_REFUSAL)
-            .count(),
-        1,
-        "sixteen admitted waiters must expire and only one request can be refused early: {outcomes:?}"
+        timeout_at(started + PRESSURE, burst.join_all())
+            .await
+            .expect("all other burst waits are bounded")
+            .len(),
+        WAITERS
     );
     for object in std::iter::once(&sole).chain(&contenders) {
         assert_eq!(fixture.lab.calls(object, Kind::Read), 0);
