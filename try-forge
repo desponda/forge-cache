@@ -176,12 +176,12 @@ case $mode in
         fi
         require_cache_root
         {
-            printf 'try-forge: %s ' "$mode"
+            printf 'try-forge --%s ' "$mode"
             shell_word "$cache_root"
             printf '\nTwo acknowledgements with repair, 32 MiB second-hit RAM cache.\n'
-            printf 'After the service readiness line, run: bazel build //... --remote_cache=grpc://127.0.0.1:19092\n'
+            printf 'Wait for the service readiness line. Then run this in your workspace.\n  bazel build //... --remote_cache=grpc://127.0.0.1:19092\n'
             printf 'For the dashboard, open http://HOST:PORT from the readiness line’s inventory=HOST:PORT field.\n'
-            printf 'Press Ctrl-C to stop. Resume with: '
+            printf 'Press Ctrl-C to stop. To resume, run\n  '
             shell_word "$launcher"
             printf ' --resume-cache '
             shell_word "$cache_root"

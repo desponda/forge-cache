@@ -202,7 +202,7 @@ cmp "$root/expected" "$checkout/cargo.args"
 no_bazel_tools="$root/no-bazel-tools"
 mkdir "$no_bazel_tools"
 for name in uname cargo rustc; do ln -s "$tools/$name" "$no_bazel_tools/$name"; done
-for name in realpath sed mkdir cp chmod env stat find grep cmp cat rm sleep; do
+for name in realpath sed mkdir cp chmod env stat find grep cmp cat rm sleep ln; do
     command_path=$(command -v "$name")
     ln -s "$command_path" "$no_bazel_tools/$name"
 done
@@ -226,9 +226,10 @@ check_cache_launch() {
     cmp "$root/expected" "$root/cache.stdout"
     grep -Fq -- "--$mode-cache" "$root/cache.stderr"
     grep -Fq "$cache" "$root/cache.stderr"
-    grep -Fq 'FORGE_MIRROR_ACKS=2' "$root/cache.stderr"
-    grep -Fq 'FORGE_FRONTEND_RAM_BYTES=33554432' "$root/cache.stderr"
-    grep -Fq 'FORGE_FRONTEND_RAM_ADMISSION=second-hit' "$root/cache.stderr"
+    # The environment comparison above pins every native setting. Also
+    # verify that the launcher explains the same policy in plain language.
+    grep -Fq 'Two acknowledgements with repair, 32 MiB second-hit RAM cache.' "$root/cache.stderr"
+    grep -Fq 'Wait for the service readiness line.' "$root/cache.stderr"
     grep -Fq -- '--remote_cache=grpc://127.0.0.1:19092' "$root/cache.stderr"
     grep -Eiq 'dashboard|inventory' "$root/cache.stderr"
     grep -Eiq 'Ctrl[-+]?C' "$root/cache.stderr"
