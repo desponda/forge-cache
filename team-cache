@@ -134,7 +134,9 @@ current_ready() {
     local unit=$1 address=$2 id lines
     id=$(invocation "$unit") || return 1
     [[ $id =~ ^[0-9a-f]{32}$ && $id != 00000000000000000000000000000000 ]] || return 1
-    lines=$(timeout --kill-after=1s 2s journalctl --user -u "$unit" "_SYSTEMD_INVOCATION_ID=$id" --no-pager -n 30 -o cat) || return 1
+    # Filter by the exact readiness record before limiting output. Other
+    # journal messages can outnumber a fixed tail during a long uptime.
+    lines=$(timeout --kill-after=1s 2s journalctl --user -u "$unit" "_SYSTEMD_INVOCATION_ID=$id" "MESSAGE=$address" --no-pager -n 1 -o cat) || return 1
     [[ $'\n'$lines$'\n' == *$'\n'"$address"$'\n'* ]] || return 1
     timeout --kill-after=1s 2s systemctl --user is-active --quiet "$unit" || return 1
     [[ $(invocation "$unit") == "$id" ]] || return 1
@@ -236,11 +238,16 @@ if [[ $action != start ]]; then
         stop_team "${unit_names[@]}"
     else
         check_state
-        control is-active "$pool" >&2 || {
-            run_kit check
-            die 'team pool is inactive'
-        }
-        run_kit check
+        need journalctl
+        # The kit checks owners and voters directly, even when the client
+        # endpoint has disappeared. Keep that diagnostic output in all cases.
+        id=$(current_ready "$pool" '127.0.0.1:19000') || id=
+        result=0
+        run_kit check || result=$?
+        [[ -n $id ]] || die 'team pool is inactive or lacks current readiness'
+        [[ $(current_ready "$pool" '127.0.0.1:19000') == "$id" ]] ||
+            die 'pool invocation or readiness changed during the status check'
+        exit "$result"
     fi
     exit
 fi

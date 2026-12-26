@@ -241,6 +241,7 @@ kit() {
             [ -s "$state/quorum.conf" ] && [ -f "$fixture/active-backend" ] || return 1
             [ "$mode" != health-fails ] || return 1
             if [ "$mode" = invocation-changes ]; then : >"$fixture/invocation-changed"; fi
+            if [ "$mode" = exits-during-check ]; then rm "$fixture/active-pool"; fi
             printf '%s\n' 'mock team status, health and capacity'
             ;;
         *) unexpected "$3" ;;
@@ -286,6 +287,10 @@ case $tool in
                 esac
                 ;;
             *' -u forge-team-pool.service '*)
+                case " $* " in
+                    *' MESSAGE=127.0.0.1:19000 '*) : ;;
+                    *) unexpected "missing pool readiness record filter: $*" ;;
+                esac
                 case " $* " in
                     *" _SYSTEMD_INVOCATION_ID=$(pool_invocation) "*)
                         pool_readiness || exit 1 ;;

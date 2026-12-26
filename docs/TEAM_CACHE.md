@@ -47,7 +47,11 @@ journalctl --user -u forge-team-pool.service -n 30
 ./team-cache stop
 ```
 
-`status` shows pool activity and probes status, owner health and capacity.
+`status` probes the catalog, owner health and capacity. It requires the
+same active pool invocation and its startup readiness record before and
+after those probes. It still shows backend diagnostics if the pool exits.
+A missing journal record can cause a failed check. This check cannot
+guarantee that the next client request will succeed.
 `stop` requests a coordinated stop and waits for the pool, voters and all
 owner units, including any expanded triple, to become inactive. It returns
 an error for failed units or if it cannot confirm clean shutdown within its

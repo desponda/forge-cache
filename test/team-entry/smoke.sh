@@ -320,6 +320,20 @@ if grep -Fxq 'grpc://127.0.0.1:19000' "$fixture/stdout"; then fail 'status annou
 succeeds stop
 stopped
 
+case_setup status-race
+succeeds start
+prior=$(mutations)
+for failure in invocation-changes unready exits-during-check; do
+    mode "$failure"
+    refuses 'invocation|readiness|inactive' status
+    grep -Fxq 'mock team status, health and capacity' "$fixture/stdout" ||
+        fail "status lost backend diagnostics during $failure"
+    [ "$(mutations)" = "$prior" ] || fail "status mutated the installation during $failure"
+done
+mode normal
+succeeds stop
+stopped
+
 case_setup health-fails
 mode health-fails
 refuses 'health|capacity|check' start
