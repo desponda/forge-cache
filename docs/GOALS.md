@@ -49,7 +49,10 @@ also covers replacement of an original or appended slot. The Linux
 loopback tests interrupted a rebuild, resumed it under a new claim and
 rejected the original disk after replacing its identity. One process died
 after an action hit. Both delayed downloads completed with that volume
-offline and the catalog stayed unchanged through those reads. A separate
+offline and the catalog stayed unchanged through those reads.
+[Concurrent repair trials](VERIFICATION.md#recover-a-large-owner-volume)
+also cover a rebuild arriving while both large upload slots are busy.
+A separate
 [guest disk replacement](../test/guest/quorum-growth/vm/dual/large/README.md#replace-a-missing-disk-after-cold-restart)
 verified nine surviving copies before enrollment and all twelve after
 rebuild. The outage began with the original guest shut down. Next run the

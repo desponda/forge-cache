@@ -5,8 +5,8 @@ use crate::frontend::{
     cluster::stream::{blob_name, check_peer, payload_peer_timeout, replay_fetch, replay_upload},
     spool_lease::SpoolLease,
 };
-use forge_service::store::LARGE_OBJECT_LIMIT;
-use std::sync::Arc;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::OwnedSemaphorePermit,
     time::{Instant, timeout_at},
@@ -50,8 +50,8 @@ pub(super) async fn copy(
         ids[member] = id;
     }
 
-    // At most three initial probes plus two writes and two readbacks.
-    // Every wire attempt also keeps its existing size-based deadline.
+    // Three initial probes, at most two writes and one verification
+    // budget per write. Contention never extends these budgets.
     let peer_budget = payload_peer_timeout(size);
     let until = Instant::now() + 7 * peer_budget;
     let deadline = || until.min(Instant::now() + peer_budget);
@@ -99,10 +99,29 @@ pub(super) async fn copy(
             }
             let peer = &peers[member];
             let channel = peer.dispatch(peer.upload_slot()?)?;
-            replay_upload::send(channel, &name, spool.clone(), transfer.clone(), deadline())
-                .await?;
-            check_peer(peer, key, size, false).await?;
-            restored += 1;
+            match replay_upload::send(channel, &name, spool.clone(), transfer.clone(), deadline())
+                .await
+            {
+                Ok(()) => {
+                    check_peer(peer, key, size, false).await?;
+                    restored += 1;
+                }
+                Err(error)
+                    if size > OBJECT_LIMIT as u64
+                        && error.code() == Code::ResourceExhausted
+                        && error.message() == crate::bytestream::STAGING_BUSY =>
+                {
+                    // Both routers may already be repairing the same digest.
+                    // A refusal earns no credit. Only a fresh complete read
+                    // from this exact pin can substitute for our own copy.
+                    timeout_at(deadline(), verify_concurrent_copy(peer, key, size, error))
+                        .await
+                        .map_err(|_| {
+                            Status::deadline_exceeded("concurrent repair verification timed out")
+                        })??;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok::<_, Status>(restored)
     })
@@ -112,6 +131,23 @@ pub(super) async fn copy(
         return Err(expired());
     }
     Ok(restored)
+}
+
+async fn verify_concurrent_copy(
+    peer: &Frontend,
+    key: [u8; 32],
+    size: u64,
+    refused: Status,
+) -> Result<(), Status> {
+    // Six probes at most, sharing the normal eight-second readback.
+    // Repeat only clean absence. Never replay the write or trust presence.
+    for delay in [100, 200, 400, 800, 1600, 3200] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        if !exact_miss(check_peer(peer, key, size, false).await)? {
+            return Ok(());
+        }
+    }
+    Err(refused)
 }
 
 fn exact_miss(result: Result<(), Status>) -> Result<bool, Status> {
