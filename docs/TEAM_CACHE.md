@@ -67,8 +67,10 @@ team_cache() {
 ```
 
 If bootstrap or enrollment fails, preserve the original state root and
-inspect the unit journals. The entry point refuses a root with a missing
-bootstrap marker or catalog file. For a completed bootstrap with no
+inspect the unit journals. After a failed or interrupted fresh start, the
+entry point stops and checks the units it requested. It reports cleanup
+failures separately from the startup error. The entry point refuses a root
+with a missing bootstrap marker or catalog file. For a completed bootstrap with no
 `quorum.conf`, verify the original voter and owner units, ports and
 volumes before attempting the explicit `team_cache enroll` operation.
 An ambiguous enrollment or incomplete catalog file calls for diagnosis
