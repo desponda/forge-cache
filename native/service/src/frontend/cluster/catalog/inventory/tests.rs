@@ -51,20 +51,25 @@ fn row(key: Vec<u8>, value: Vec<u8>) -> Entry {
 fn receipt_validates_exact_key_and_namespace() {
     let fingerprint = [8; 32];
     let key = record::object_key([0xab; 32], 16);
-    let entry = row(key.clone(), record::seal(&key, &fingerprint));
+    let revision = 9_007_199_254_740_993;
+    let entry = Entry {
+        created: revision,
+        revision,
+        ..row(key.clone(), record::seal(&key, &fingerprint))
+    };
     assert_eq!(
         summarize(Kind::Receipts, &entry, 1, &fingerprint)
             .unwrap()
             .2,
-        json!({"sha256":"ab".repeat(32), "size":"16"})
+        json!({"sha256":"ab".repeat(32), "size":"16", "mod_revision":"9007199254740993"})
     );
     assert!(summarize(Kind::Receipts, &entry, 1, &[7; 32]).is_err());
-    assert!(summarize(Kind::Receipts, &entry, 5, &fingerprint).is_err());
+    assert!(summarize(Kind::Receipts, &entry, revision, &fingerprint).is_err());
     assert!(
         summarize(
             Kind::Receipts,
             &Entry {
-                revision: 6,
+                revision: revision + 1,
                 ..entry
             },
             1,
@@ -105,7 +110,7 @@ fn action_summaries_bind_tree_closure_without_exposing_action_bytes() {
     assert_eq!(
         summary,
         json!({
-            "sha256":"a0".repeat(32),"size":"0",
+            "sha256":"a0".repeat(32),"size":"0","mod_revision":"5",
             "result_bytes": action.len().to_string(), "charged_bytes": payload.len().to_string(),
             "record_bytes": entry.value.len().to_string(),
             "dependency_count": 2, "dependency_bytes": "50",

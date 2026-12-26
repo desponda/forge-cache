@@ -200,8 +200,11 @@ fn summarize(kind: Kind, row: &Entry, origin: i64, fingerprint: &Key) -> Result<
         return Err(damaged().into());
     }
 
-    let mut summary =
-        json!({"sha256":format!("{:x}", Output::<Sha256>::from(key)), "size":size.to_string()});
+    let mut summary = json!({
+        "sha256": format!("{:x}", Output::<Sha256>::from(key)),
+        "size": size.to_string(),
+        "mod_revision": row.revision.to_string(),
+    });
     match kind {
         Kind::Receipts => {
             if row.version != 1

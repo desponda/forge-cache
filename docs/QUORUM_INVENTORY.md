@@ -29,8 +29,13 @@ started scans can have different revisions.
 | `remaining`, `next_cursor` | Rows left after this page and opaque continuation or null |
 
 Every entry includes the lowercase SHA-256 digest in `sha256` and its
-exact decimal `size` in bytes. The receipt list excludes the implicit
-empty CAS object. Action keys describe the input action digest and size.
+exact decimal `size` in bytes. Its `mod_revision` is the etcd modification
+revision of that row at the scan's cut, encoded as an exact decimal string.
+It can differ between rows even when the top-level `revision` (cut) and
+`placement_revision` (CONFIG fence) stay the same.
+
+The receipt list excludes the implicit empty CAS object. Action keys
+describe the input action digest and size.
 Action rows report decimal `result_bytes` for the ActionResult protobuf,
 `charged_bytes` for the encoded payload counted by catalog quota, and
 `record_bytes` for the full sealed value including its version and checksum.
@@ -44,6 +49,13 @@ The command verifies row counts, catalog record checksums and action closure
 metadata. It does not read the physical replicas or re-expand Tree blobs. A
 complete inventory can inform a reclamation review. Use a separate replica
 and dependency audit before any mutation.
+
+For a conditional retirement with `quorum-retire-action`, pass the selected
+action row's `sha256`, `size`, and `mod_revision` as the hash, size, and
+revision arguments. An inventory continuation can still show the old
+revision after replacement. A concurrent replacement makes that old
+revision fail the retirement comparison. Reopen inventory with `-` and
+review the replacement before deciding whether to retire it.
 
 ## Failure handling
 
@@ -75,5 +87,5 @@ CARGO_BUILD_JOBS=1 cargo test --offline --locked \
 ```
 
 The process fixture uses loopback catalog voters and checks historical
-paging after the latest revision advances, action summaries, and refusal
-after compaction or a changed placement fence.
+paging across an action replacement, two different row revisions at one
+cut, and refusal after compaction or a changed placement fence.

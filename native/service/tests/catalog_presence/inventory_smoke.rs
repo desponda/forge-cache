@@ -109,7 +109,7 @@ impl Endpoint for InventoryVoter {
             }]));
             let count = if stage == 0 { 2_u64 } else { 3 };
             let action_count = 2_u64;
-            let action_bytes = 4_u64;
+            let action_bytes = if stage == 0 { 4_u64 } else { 5 };
             let usage: Vec<_> = [count, action_count, action_bytes]
                 .into_iter()
                 .flat_map(u64::to_be_bytes)
@@ -131,10 +131,7 @@ impl Endpoint for InventoryVoter {
             .range
             .unwrap();
         assert_eq!(request.order, 0, "inventory must avoid a server-side sort");
-        assert_eq!(
-            request.revision, 10,
-            "continuation must stay on the old cut"
-        );
+        assert!((10..=revision).contains(&request.revision));
         if stage == 2 {
             return Err(Status::out_of_range(
                 "etcdserver: mvcc: required revision has been compacted",
@@ -151,18 +148,39 @@ impl Endpoint for InventoryVoter {
         };
         assert!((1..=maximum).contains(&request.limit));
         let fingerprint = Sha256::digest(self.config.as_slice());
-        let mut rows: Vec<_> = [0x11, 0x22]
-            .into_iter()
+        let keys: &[u8] = if receipt && request.revision == 11 {
+            &[0x11, 0x22, 0x33]
+        } else {
+            &[0x11, 0x22]
+        };
+        let mut rows: Vec<_> = keys
+            .iter()
+            .copied()
             .filter_map(|byte| {
                 let mut key = prefix.to_vec();
                 key.extend([byte; 32]);
                 key.extend(8_u64.to_be_bytes());
-                let payload = if receipt {
-                    &fingerprint[..]
-                } else {
-                    b"\x20\x01"
+                if key < request.key {
+                    return None;
+                }
+                let created = match byte {
+                    0x11 => 6,
+                    0x22 => 8,
+                    _ => 11,
                 };
-                (key >= request.key).then(|| row(&key, payload, 6))
+                if receipt {
+                    Some(row(&key, &fingerprint, created))
+                } else if byte == 0x22 && request.revision == 11 {
+                    // A replacement of the same exact action key. The old
+                    // value remains visible to a reader pinned to cut 10.
+                    Some(Row {
+                        created,
+                        version: 2,
+                        ..row(&key, b"\x20\x80\x01", 11)
+                    })
+                } else {
+                    Some(row(&key, b"\x20\x01", created))
+                }
             })
             .collect();
         let count = rows.len() as i64;
@@ -251,18 +269,38 @@ async fn quorum_inventory_stays_on_its_cut_and_refuses_stale_history() {
     assert_eq!(first["placement_revision"], 1);
     assert_eq!(first["remaining"], 1);
     assert_eq!(first["entries"][0]["sha256"], "11".repeat(32));
+    assert_eq!(first["entries"][0]["mod_revision"], "6");
     let cursor = first["next_cursor"].as_str().unwrap();
     let actions = read("actions", "2", "-");
     assert_eq!(actions["entries"].as_array().unwrap().len(), 2);
     assert_eq!(actions["entries"][0]["record_bytes"], "35");
     assert_eq!(actions["entries"][0]["dependency_count"], 0);
+    assert_eq!(actions["entries"][0]["mod_revision"], "6");
+    assert_eq!(actions["entries"][1]["mod_revision"], "8");
     assert!(actions["next_cursor"].is_null());
+    let first_action = read("actions", "1", "-");
+    assert_eq!(first_action["entries"][0], actions["entries"][0]);
+    let action_cursor = first_action["next_cursor"].as_str().unwrap();
 
     stage.store(1, SeqCst);
     let last = read("receipts", "64", cursor);
     assert_eq!(last["revision"], 10);
     assert_eq!(last["entries"][0]["sha256"], "22".repeat(32));
+    assert_eq!(last["entries"][0]["mod_revision"], "8");
     assert!(last["next_cursor"].is_null());
+    let old_action = read("actions", "2", action_cursor);
+    assert_eq!(old_action["revision"], 10);
+    assert_eq!(old_action["entries"][0], actions["entries"][1]);
+    assert!(old_action["next_cursor"].is_null());
+    let latest_actions = read("actions", "2", "-");
+    assert_eq!(latest_actions["revision"], 11);
+    assert_eq!(latest_actions["placement_revision"], 1);
+    assert_eq!(latest_actions["entries"][0], actions["entries"][0]);
+    let latest = &latest_actions["entries"][1];
+    assert_eq!(latest["sha256"], old_action["entries"][0]["sha256"]);
+    assert_eq!(latest["size"], old_action["entries"][0]["size"]);
+    assert_eq!(latest["mod_revision"], "11");
+    assert_eq!(latest["result_bytes"], "3");
     for (kind, mode, reason) in [
         ("actions", 1, "invalid quorum-inventory cursor"),
         ("receipts", 2, "inventory revision compacted"),
