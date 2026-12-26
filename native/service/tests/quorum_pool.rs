@@ -42,6 +42,10 @@ mod turnover;
 mod turnover_actions;
 #[path = "quorum_pool/turnover_capacity.rs"]
 mod turnover_capacity;
+#[path = "quorum_pool/turnover_growth.rs"]
+mod turnover_growth;
+#[path = "quorum_pool/turnover_ram.rs"]
+mod turnover_ram;
 
 #[allow(dead_code, clippy::doc_lazy_continuation)]
 mod wire {

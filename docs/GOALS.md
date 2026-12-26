@@ -50,10 +50,14 @@ publish the refused result. The original receipt and three copies stayed
 intact. [After an append](QUORUM_RECLAIM.md), verified historical
 copies can be removed one owner at a time. A capped standard owner
 [reused an interior gap](VERIFICATION.md#recover-space-after-team-growth)
-for a missing replica without extending the segment. Next, retire
-unreferenced receipts while protecting in-flight writes, action
-dependencies, replacement and repair. The shared catalog still has
-a hard receipt limit.
+for a missing replica without extending the segment.
+[Receipt retirement](QUORUM_TURNOVER.md) recovered two slots at
+65,536 live receipts. A [second trial](VERIFICATION.md#retirement-at-both-catalog-limits)
+kept unrelated reads and uploads moving while withdrawing an orphan
+at 16,384 actions. These caps remain. A five-second scan per cohort
+is expensive for routine eviction. Next measure repeated turnover
+under sustained pressure and reduce scan work without exposing partial
+results or losing delayed uploads.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader

@@ -141,6 +141,15 @@ compares the selected revision, current placement and usage together.
 Removing an action releases its quota in the same transaction. Receipt
 coverage, owner copies and outstanding repair obligations stay unchanged.
 
+[Receipt retirement](decisions/0027-receipt-retirement.md) is a separate,
+opt-in v3 catalog transition. Its serial changes independently of placement.
+A durable mark blocks new references to a bounded set of exact receipts
+while an operator scans every committed action closure at one cut.
+Withdrawal and accounting commit together. Reads still require an
+authorizing receipt, even when an owner or router retains the payload.
+An optional offline owner sweep fences delayed acknowledgements before
+removing unreferenced local manifests. There is no automatic eviction.
+
 ## Reopening a volume
 
 When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.

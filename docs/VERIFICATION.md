@@ -95,6 +95,48 @@ bootstrap, matching installed binary and six post-replacement pins.
 These small trials exercise the protocol and leave sustained availability
 and throughput on independent disks open.
 
+## Retirement at both catalog limits
+
+Run the [small retirement and sweep drills](QUORUM_TURNOVER.md#verification)
+first. For these tests use trusted absolute paths in
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to etcd and etcdctl 3.7.5.
+Use an isolated Linux TMPDIR with at least 1 GiB available. Run these
+sequentially, with up to ten minutes for the action trial.
+
+The first command checks that retirement blocks stale reads on the same
+warm router, including through batch and range requests. It also checks
+that marking and preparing growth exclude one another, then exercises a
+live append and writes to the new cohort. Both passed on Linux with real
+voters. The last two commands fill the catalogs separately.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --test-threads=1 turnover_growth:: turnover_ram::
+FORGE_TEST_TURNOVER_CAPACITY=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_capacity::receipt_turnover_releases_capacity_to_second_router --nocapture
+FORGE_TEST_TURNOVER_ACTIONS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_actions::full_action_catalog_retires_one_orphan --nocapture
+```
+
+Two separate ARM64 Linux guest runs used a debug service, three real
+voters, three owner processes, two independent routers and memory-backed
+scratch on one host.
+
+| Limit | What the test observed |
+| --- | --- |
+| 65,536 receipts | A full scan selected 16 candidates in 1.05 s. Retiring two let the second router admit precisely two more. The next distinct write was refused. After reopening one router and all owners, the protected action and new blobs remained readable and the withdrawn keys missed. Direct owner reads still found the old bytes. |
+| 16,384 actions | At 1,146,880 charged bytes, selection found one orphan in 5.12 s. The action count blocked a further admission. The operator could not retire a referenced blob. The successful retirement scanned for 5.08 s. All 21 reads and 21 writes succeeded, 20 of each during retirement. The final cut accounted for all 21 new receipts and the original protected output was present on every owner. |
+
+The voter oracle reads the full action count through a one-key JSON
+range, then checks usage at the returned revision. The first attempt
+used a count-only option incompatible with JSON in this etcdctl version.
+The scan timings are individual observations at low foreground load.
+They do not establish a sustained eviction rate, durability under power
+loss or latency on independent hosts. Test the separate
+[64 MiB action byte limit](#shared-catalog-at-the-action-limit) as well.
+
 ## Shared catalog at the action limit
 
 Run the [inventory checks](QUORUM_INVENTORY.md) and the

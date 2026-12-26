@@ -254,6 +254,17 @@ Measure segment length, reusable extents and allocated filesystem blocks
 separately. Verify that fragmented space or a full catalog leads to
 bounded refusal and never silent eviction.
 
+For [shared receipt retirement](QUORUM_TURNOVER.md), exercise both
+catalog limits and the largest permitted action payloads. Keep unrelated
+uploads and verified hits running throughout. Record selection time, scan
+work, aborts, missed deadlines, maintenance bytes and the number of
+slots actually reusable per second. Repeat with voter compaction, a
+failed writer, stale acknowledgements, a full repair queue and an owner
+outage during sweep. Protect the dependencies of every surviving result.
+A successful logical retirement alone gives no disk-space guarantee.
+Keep automatic eviction disabled until the policy also protects clients
+holding previously accepted results, including delayed downloads.
+
 ## Maintenance acceptance
 
 Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original reclamation cursor after a report failure. Measure lock occupancy, [index allocation through close and reopen](ALLOCATION_LOAD.md) and [volume headroom](SIZING.md) on representative storage. Short tmpfs runs cannot establish persistent volume cost or durability. Schedule independent scrub passes to detect payload damage that a membership probe cannot see.

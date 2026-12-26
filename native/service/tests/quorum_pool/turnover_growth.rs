@@ -86,12 +86,10 @@ impl Operator<'_> {
         assert!(inventory["next_cursor"].is_null());
         let rows = inventory["entries"].as_array().unwrap();
         assert_eq!(rows.len(), count);
+        let expected_size = blob.digest.size_bytes.to_string();
         let row = rows
             .iter()
-            .find(|row| {
-                row["sha256"] == blob.digest.hash
-                    && row["size"] == blob.digest.size_bytes.to_string()
-            })
+            .find(|row| row["sha256"] == blob.digest.hash && row["size"] == expected_size)
             .expect("exact receipt in inventory");
         let created = row["mod_revision"].as_str().unwrap().parse()?;
         assert!(created > 0 && created <= revision(&inventory));

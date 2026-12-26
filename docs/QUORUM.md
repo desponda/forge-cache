@@ -177,7 +177,8 @@ use the actual listener. Qualify host failover separately.
   Account separately for etcd history, log files, snapshots, indexes and
   physical bytes left by incomplete writes. The operator can
   [retire one action revision](QUORUM_ACTION_RETIRE.md) to recover action
-  quota. Blob receipts and owner storage still require capacity headroom.
+  quota. For two acknowledgements, [v3 turnover](QUORUM_TURNOVER.md)
+  can free receipt quota. Continue to budget owner and voter disk space.
 * A CAS batch allows up to 4,096 items and a 3 MiB declared payload budget.
   Check each returned item. A ByteStream upload covers one object up to
   16 MiB in at most 16,384 messages. The router verifies the length, digest,
@@ -290,6 +291,13 @@ The [reclaim procedure](QUORUM_RECLAIM.md) verifies the new copies and
 removes historical manifests from one stopped source. The catalog and
 routers stay online. It preserves published receipts, so this helps
 owner quotas only. A full catalog still refuses new receipts.
+
+To recover catalog slots, follow the separate [turnover procedure](QUORUM_TURNOVER.md).
+It requires upgrading all roles before activating v3. The operator
+selects up to 16 exact unreferenced receipts, fences concurrent publication,
+checks for live dependencies and withdraws the cohort in one transaction.
+A stopped owner sweep is optional. Keep the original membership bootstrap
+and use a v3-capable binary on every subsequent start.
 
 ## Placement during online growth
 
