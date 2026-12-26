@@ -2,16 +2,16 @@
 //! types come from the checked-in etcd schema. The ledger admits the exact
 //! snapshot and publication transactions used by this test.
 use super::{Blob, LIVE, RPC, TestRoot, etcd::*};
+use crate::catalog_rpc::{CLUSTER, Endpoint, Unary, VOTERS, configuration, seal};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
-    convert::Infallible,
     fs,
     net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     net::TcpListener,
@@ -20,17 +20,11 @@ use tokio::{
     time::timeout,
 };
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{
-    Request, Response, Status,
-    body::Body,
-    codegen::{BoxFuture, Service, http},
-    server::{Grpc, NamedService, UnaryService},
-    transport::Server,
-};
-use tonic_prost::ProstCodec;
+use tonic::{Status, transport::Server};
 
-const CLUSTER: u64 = 71;
-const VOTERS: [u64; 3] = [91, 92, 93];
+// The fake must release stalled handlers even if the test is cancelled.
+// This is longer than the client's 1.8 second voter attempt.
+const HOLD_LIMIT: Duration = Duration::from_secs(2);
 const CONFIG: &[u8] = b"/forge/v1/config";
 const USAGE: &[u8] = b"/forge/v1/usage";
 pub(super) const OBJECT: &[u8] = b"/forge/v1/b/";
@@ -55,17 +49,6 @@ impl Hold {
     pub(super) fn reject(self) {
         self.release.send(false).expect("voter still waiting");
     }
-}
-
-fn seal(key: &[u8], payload: &[u8]) -> Vec<u8> {
-    let checksum = Sha256::new()
-        .chain_update(b"forge-catalog-record\0\x01")
-        .chain_update((key.len() as u64).to_be_bytes())
-        .chain_update(key)
-        .chain_update((payload.len() as u64).to_be_bytes())
-        .chain_update(payload)
-        .finalize();
-    [&[1], &checksum[..], payload].concat()
 }
 
 fn usage(blobs: u64) -> Vec<u8> {
@@ -209,100 +192,68 @@ struct State {
 }
 
 #[derive(Clone)]
-struct Endpoint<const KV: bool>(u64, Arc<State>);
+struct Membership(u64, Arc<State>);
 
-impl<const KV: bool> NamedService for Endpoint<KV> {
-    const NAME: &'static str = if KV {
-        "etcdserverpb.KV"
-    } else {
-        "etcdserverpb.Cluster"
-    };
-}
+#[tonic::async_trait]
+impl Endpoint for Membership {
+    type Input = MemberList;
+    type Output = Members;
+    const SERVICE: &'static str = "etcdserverpb.Cluster";
+    const PATH: &'static str = "/etcdserverpb.Cluster/MemberList";
 
-impl UnaryService<MemberList> for Endpoint<false> {
-    type Response = Members;
-    type Future = BoxFuture<Response<Members>, Status>;
-
-    fn call(&mut self, request: Request<MemberList>) -> Self::Future {
-        assert!(request.into_inner().linearizable);
-        let reply = Members {
+    async fn reply(&self, request: MemberList) -> Result<Members, Status> {
+        assert!(request.linearizable);
+        Ok(Members {
             header: Some(self.1.ledger.lock().unwrap().header(self.0)),
             members: VOTERS.map(|id| Member { id, learner: false }).into(),
-        };
-        Box::pin(async move { Ok(Response::new(reply)) })
+        })
     }
 }
 
-impl UnaryService<Txn> for Endpoint<true> {
-    type Response = TxnReply;
-    type Future = BoxFuture<Response<TxnReply>, Status>;
+#[derive(Clone)]
+struct Catalog(u64, Arc<State>);
 
-    fn call(&mut self, request: Request<Txn>) -> Self::Future {
-        let (id, state) = (self.0, self.1.clone());
-        let request = request.into_inner();
-        Box::pin(async move {
-            if let Some((key, kind)) = request
-                .ops
-                .iter()
-                .filter_map(key_of)
-                .find(|(key, _)| key.starts_with(OBJECT))
-            {
-                let key = key.to_vec();
-                *state
-                    .ledger
-                    .lock()
-                    .unwrap()
-                    .seen
-                    .entry((key.clone(), kind))
-                    .or_default() += 1;
-                if state.gates.get(&key) == Some(&kind) {
-                    let (release, next) = oneshot::channel();
-                    state
-                        .entered
-                        .try_send(Hold { key, kind, release })
-                        .map_err(|_| Status::internal("unexpected burst of held voter calls"))?;
-                    if next.await != Ok(true) {
+#[tonic::async_trait]
+impl Endpoint for Catalog {
+    type Input = Txn;
+    type Output = TxnReply;
+    const SERVICE: &'static str = "etcdserverpb.KV";
+    const PATH: &'static str = "/etcdserverpb.KV/Txn";
+
+    async fn reply(&self, request: Txn) -> Result<TxnReply, Status> {
+        let state = &self.1;
+        if let Some((key, kind)) = request
+            .ops
+            .iter()
+            .filter_map(key_of)
+            .find(|(key, _)| key.starts_with(OBJECT))
+        {
+            let key = key.to_vec();
+            *state
+                .ledger
+                .lock()
+                .unwrap()
+                .seen
+                .entry((key.clone(), kind))
+                .or_default() += 1;
+            if state.gates.get(&key) == Some(&kind) {
+                let (release, next) = oneshot::channel();
+                state
+                    .entered
+                    .try_send(Hold { key, kind, release })
+                    .map_err(|_| Status::internal("unexpected burst of held voter calls"))?;
+                match timeout(HOLD_LIMIT, next).await {
+                    Ok(Ok(true)) => {}
+                    Ok(_) => {
                         return Err(Status::unavailable(
                             "fixture withheld metadata acknowledgement",
                         ));
                     }
+                    Err(_) => return Err(Status::deadline_exceeded("fixture voter gate expired")),
                 }
             }
-            let reply = state.ledger.lock().unwrap().transact(id, request);
-            Ok(Response::new(reply))
-        })
-    }
-}
-
-impl<const KV: bool> Service<http::Request<Body>> for Endpoint<KV> {
-    type Response = http::Response<Body>;
-    type Error = Infallible;
-    type Future = BoxFuture<Self::Response, Self::Error>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        let (id, state) = (self.0, self.1.clone());
-        Box::pin(async move {
-            let response = match (KV, request.uri().path()) {
-                (true, "/etcdserverpb.KV/Txn") => {
-                    Grpc::new(ProstCodec::<TxnReply, Txn>::default())
-                        .max_decoding_message_size(4096)
-                        .unary(Endpoint::<true>(id, state), request)
-                        .await
-                }
-                (false, "/etcdserverpb.Cluster/MemberList") => {
-                    Grpc::new(ProstCodec::<Members, MemberList>::default())
-                        .max_decoding_message_size(128)
-                        .unary(Endpoint::<false>(id, state), request)
-                        .await
-                }
-                _ => Status::unimplemented("unexpected voter RPC").into_http(),
-            };
-            Ok(response)
-        })
+        }
+        Ok(state.ledger.lock().unwrap().transact(self.0, request))
     }
 }
 
@@ -319,22 +270,17 @@ impl Lab {
         owners: [(u16, [u8; 32]); 3],
         gates: Vec<(Vec<u8>, Kind)>,
     ) -> Self {
-        let mut config = b"forge-catalog-config-v1\0".to_vec();
-        config.extend(CLUSTER.to_le_bytes());
-        config.extend(1u64.to_le_bytes());
         let mut listeners = Vec::new();
-        for voter in VOTERS {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            config.extend(voter.to_le_bytes());
-            config.extend(listener.local_addr().unwrap().port().to_le_bytes());
-            listeners.push(listener);
+        for _ in VOTERS {
+            listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
         }
-        config.push(1);
-        for (port, pin) in owners {
-            config.extend(port.to_le_bytes());
-            config.extend(pin);
-        }
-        config.extend(Sha256::digest(&config));
+        let voter_ports =
+            std::array::from_fn(|index| listeners[index].local_addr().unwrap().port());
+        let config = configuration(
+            voter_ports,
+            owners.map(|(port, _)| port),
+            owners.map(|(_, pin)| pin),
+        );
         let path = root.path().join("burst.conf");
         fs::write(&path, &config).unwrap();
 
@@ -355,8 +301,8 @@ impl Lab {
             let state = state.clone();
             tasks.spawn(async move {
                 Server::builder()
-                    .add_service(Endpoint::<false>(id, state.clone()))
-                    .add_service(Endpoint::<true>(id, state))
+                    .add_service(Unary(Membership(id, state.clone())))
+                    .add_service(Unary(Catalog(id, state)))
                     .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
                     .unwrap();
