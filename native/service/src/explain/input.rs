@@ -7,8 +7,7 @@ use std::{
     path::Path,
 };
 
-#[path = "json.rs"]
-mod json;
+use crate::json_fields;
 
 const FILE_LIMIT: u64 = 32 << 20;
 const RECORD_BYTES: usize = 1 << 20;
@@ -302,7 +301,7 @@ pub(super) fn parse_selected(mut text: &str, selection: Selection<'_>) -> Result
             }
         })?;
         let (record, rest) = text.split_at(stream.byte_offset());
-        json::unique(record).map_err(|err| format!("record {}: {err}", log.records))?;
+        json_fields::unique(record).map_err(|err| format!("record {}: {err}", log.records))?;
         text = rest;
         let cacheable = row["cacheable"].as_bool();
         let runner = runner(&row);

@@ -5,6 +5,10 @@ specified interval. Report both numbers. For replicated writes, count the
 input once and show each owner's device delta and the total separately.
 Include router devices in the total if measuring the whole cluster.
 
+Enter those totals as `device_written` and `logical_ingest` in a
+[cache cost report](CACHE_COST.md). Record missing counters as unknown
+if other devices in the chosen scope are unmeasured.
+
 ## A reproducible cold fill
 
 Use an empty standard owner listening on port 19000 on an isolated Linux
