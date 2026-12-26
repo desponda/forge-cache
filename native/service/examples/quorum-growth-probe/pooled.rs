@@ -170,7 +170,9 @@ pub(super) async fn respawn(parent: u32, log: &Path, continuous: bool) -> Result
             {
                 return Err(failure("continuity operations exceeded the single-worker gap").into());
             }
-            if retry[1].max(write[0]) >= retry[2].min(write[2]) {
+            // Include connection setup, but never count post-ACK readback
+            // as time when the write could still be in flight.
+            if retry[1].max(write[0]) >= retry[2].min(write[1]) {
                 return Err(failure("read retry and duplicate write did not overlap").into());
             }
             Ok::<_, Box<dyn std::error::Error>>((

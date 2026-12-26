@@ -58,7 +58,7 @@ pub(super) fn check(line: &str, respawn: &Value) -> Result<Value> {
             && during[2] <= end
             && start <= retry[0]
             && retry[2] <= end
-            && retry[1].max(during[0]) < retry[2].min(during[2]),
+            && retry[1].max(during[0]) < retry[2].min(during[1]),
         "continuity activity did not fit the observed worker fault and recovery windows",
     )?;
     require(
@@ -110,6 +110,12 @@ mod tests {
             ("transport", json!("permission-denied")),
             ("read_retry_us", json!([26, 30, 68])),
             ("read_retry_us", json!([26, 27, 28])),
+            // The readback ran concurrently, but the write itself was
+            // already acknowledged before the retry started.
+            (
+                "writes_us",
+                json!([[1, 8, 15], [28, 29, 60], [85, 105, 126]]),
+            ),
             ("write_refusals", json!(1)),
             ("writes_verified", json!(2)),
             (

@@ -64,7 +64,7 @@ across boots.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo run --locked --offline \
-  --manifest-path native/service/Cargo.toml --example quorum-guests -- pooled-outage "$ROOT"
+  --manifest-path native/Cargo.toml --no-default-features --example quorum-guests -- pooled-outage "$ROOT"
 ```
 
 ## Observed paired run
@@ -124,7 +124,7 @@ are microseconds on the one probe clock.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo run --locked --offline \
-  --manifest-path native/service/Cargo.toml --example quorum-guests -- pooled-continuity "$ROOT"
+  --manifest-path native/Cargo.toml --no-default-features --example quorum-guests -- pooled-continuity "$ROOT"
 ```
 
 ### Observed continuity run
@@ -170,18 +170,19 @@ readiness. All three writes were accepted on their first attempt.
 | Retry start to verified whole read | 1,400 µs | `read_retry_us[2] - read_retry_us[1]` |
 | Signal return to verified whole read | 23,357 µs | `read_retry_us[2] - kill_us` |
 | Single-worker sample | 10,010 µs | `gap_end_us - gap_start_us` |
-| Retry and write sample overlap | 1,346 µs | Earlier completion minus later start of the two client operations |
+| Retry and write sample overlap | 1,346 µs | `min(read_retry_us[2], writes_us[1][1]) - max(read_retry_us[1], writes_us[1][0])` |
 | Signal return to observed replacement readiness | 362,792 µs | `replacement_ready_us - kill_us` |
 
 Timestamps come from the probe's monotonic clock. `kill_us` is
 recorded after the signal syscall returns. The first retry timestamp
 marks when the client observes the failure after the first survivor
 roster check. The retry interval starts before connecting and ends
-after exact bytes and stream completion
-have been checked. The three `writes_us` tuples record each write
+after exact bytes and stream completion have been checked. The three `writes_us` tuples record each write
 sample's start before connecting, acknowledgment, and completion of its
-separate readback. The overlap uses the middle write tuple and the
-retry's start and completion. Child roster checks bracket the
+separate readback. Count the write only through acknowledgment. Both
+intervals include connection setup. This measures overlapping client
+operations and does not determine when the server handled each RPC.
+Child roster checks bracket the
 single-worker sample. The replacement timestamp marks observation of
 the readiness receipt and includes polling delay.
 
