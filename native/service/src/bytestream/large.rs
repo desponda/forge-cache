@@ -17,7 +17,7 @@ use tonic::{Response, Status, codegen::BoxStream};
 
 pub(super) fn scratch_error(error: io::Error) -> Status {
     match error.kind() {
-        io::ErrorKind::WouldBlock => Status::resource_exhausted("upload staging busy"),
+        io::ErrorKind::WouldBlock => Status::resource_exhausted(super::STAGING_BUSY),
         _ => storage_error(error),
     }
 }
