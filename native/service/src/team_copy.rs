@@ -1114,6 +1114,73 @@ mod tests {
     }
 
     #[test]
+    fn stopped_copy_refuses_large_layouts_and_standard_marker_substitution() {
+        const LARGE_BOOTSTRAP: &[u8] = b"forge-team-cache-large-v1\n";
+        const LARGE_EXTRA: &[u8] = b"forge-team-cache-large-extra-v1\n";
+
+        for expanded in [false, true] {
+            let temp = Temp::new();
+            let root = temp.path().join("source");
+            let archive = temp.path().join("archive");
+            let restored = temp.path().join("restored");
+            fixture(&root, expanded);
+
+            let bootstrap = root.join("bootstrap.complete");
+            fs::write(&bootstrap, LARGE_BOOTSTRAP).unwrap();
+            let extra = root.join("extra.complete");
+            if expanded {
+                fs::write(&extra, LARGE_EXTRA).unwrap();
+            }
+            let owners = if expanded { 6 } else { 3 };
+            for slot in 1..=owners {
+                let owner = root.join(format!("owner-{slot}"));
+                fs::rename(owner.join("index.v1.redb"), owner.join("index.large.v1.redb"))
+                    .unwrap();
+            }
+            let owner = root.join(format!("owner-{owners}"));
+            let payload = owner.join("payload.v1.seg");
+            let index = owner.join("index.large.v1.redb");
+            let payload_inode = fs::metadata(&payload).unwrap().ino();
+            let index_inode = fs::metadata(&index).unwrap().ino();
+
+            let scratch = root.join("router-scratch");
+            dir(&scratch);
+            dir(&scratch.join("worker-0"));
+            dir(&scratch.join("worker-1"));
+            let check_refused = |diagnostic: &str| {
+                for result in [
+                    capture(&root, &archive),
+                    verify(&root, [0; 32]),
+                    restore(&root, [0; 32], &restored),
+                ] {
+                    let error = result.err().expect("large layout must be refused");
+                    assert!(error.to_string().contains(diagnostic), "{error}");
+                }
+                assert!(!archive.try_exists().unwrap());
+                assert!(!restored.try_exists().unwrap());
+                assert_eq!(fs::metadata(&payload).unwrap().ino(), payload_inode);
+                assert_eq!(fs::metadata(&index).unwrap().ino(), index_inode);
+                assert_eq!(fs::read(&payload).unwrap().as_slice(), b"payload\0bytes");
+                assert_eq!(fs::read(&index).unwrap().as_slice(), b"index\0bytes");
+            };
+            check_refused("unknown top-level entry");
+            assert!(scratch.join("worker-0").is_dir());
+            assert!(scratch.join("worker-1").is_dir());
+
+            // Strip only fixture-owned paths to independently exercise the
+            // marker and index guards. No analogous operator path is supported.
+            fs::remove_dir_all(&scratch).unwrap();
+            check_refused("bootstrap marker contents are invalid");
+            fs::write(&bootstrap, BOOTSTRAP_VALUE).unwrap();
+            if expanded {
+                check_refused("extra completion marker contents are invalid");
+                fs::write(&extra, EXTRA_VALUE).unwrap();
+            }
+            check_refused("required state file is missing");
+        }
+    }
+
+    #[test]
     fn refuses_links_nonprivate_files_and_excess_depth() {
         let temp = Temp::new();
         let root = temp.path().join("source");

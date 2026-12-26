@@ -11,7 +11,8 @@ The [large-object guide](LARGE_CLUSTER.md) defines the 128 MiB file,
 ## Start a fresh roster
 
 From the checkout root, build the service. Use the same executable for all
-roles. This guide does not install systemd units or a service wrapper.
+roles. For a managed user service, follow the
+[installed large profile](TEAM_CACHE.md#install-the-large-profile).
 
 ```sh
 cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service

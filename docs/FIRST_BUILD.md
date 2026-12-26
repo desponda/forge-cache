@@ -151,13 +151,19 @@ private. If strict reopen refuses the root, preserve it and follow the
 
 ## Move to the team cache
 
-When you need a shared catalog and one listener for both workers, start
-with fresh state and an owner triple. Use the [team installer](TEAM_CACHE.md#start-from-source)
-on the trusted Linux host, then [seed and verify your workspace](TEAM_CACHE.md#attach-and-verify-a-workspace)
-at `grpc://127.0.0.1:19000`. Keep your original cache until the new
-endpoint passes the warm check. Use [team inventory](QUORUM_INVENTORY.md)
-for catalog receipts and `./team-cache summary` for headroom before
-[adding the second triple](TEAM_CACHE.md#add-three-owners-without-stopping-the-pool).
+For one listener backed by two workers and a shared catalog, provision
+fresh state on the trusted Linux host. Start the
+[standard team](TEAM_CACHE.md#start-from-source) for files through 16 MiB,
+or [install the large profile](TEAM_CACHE.md#install-the-large-profile)
+for files through 128 MiB. Both serve `grpc://127.0.0.1:19000`. Keep your
+original cache until a fresh build records a warm hit at the new endpoint.
+Use the [standard workspace check](TEAM_CACHE.md#attach-and-verify-a-workspace)
+or the [large strict-restart check](#verify-an-installed-large-team-cache).
+
+Use [team inventory](QUORUM_INVENTORY.md) for catalog receipts and
+`./team-cache summary` for headroom before appending a
+[standard triple](TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
+or a [large triple](TEAM_CACHE.md#append-a-large-owner-triple).
 
 ## Try Kiln
 
@@ -224,6 +230,68 @@ stored objects. A successful run removes the scratch tree. To retain
 execution logs and verify them later, use the
 [workspace fixture](../test/team-workspace/README.md) on a disposable
 team service.
+
+## Verify an installed large team cache
+
+[Install the large team profile](TEAM_CACHE.md#install-the-large-profile)
+from a fresh service account using the systemd user kit. Wait for `grpc://127.0.0.1:19000` and a
+successful status check. In your Bazel workspace, choose a target that
+builds with RC files disabled and has one recorded action producing a
+regular file over 16 MiB and at most 128 MiB. Use its path within the
+configured `bazel-bin` directory.
+
+```sh
+target='//path/to:target'
+output_rel='path/to/output'
+service="$HOME/.local/bin/forge-service"
+bazel_bin=${BAZEL:-bazel}
+umask 077
+check=$(mktemp -d) && check=$(cd "$check" && pwd -P) || exit 1
+
+build_check() (
+  phase=$1
+  shift
+  if [ -e "$check/$phase" ] || [ -L "$check/$phase" ]; then
+    printf 'Output base already exists for %s\n' "$phase" >&2
+    exit 1
+  fi
+  phase_bazel() {
+    "$bazel_bin" --ignore_all_rc_files --batch --output_user_root="$check/$phase-user" \
+      --output_base="$check/$phase" "$@"
+  }
+  phase_bazel build --remote_cache=grpc://127.0.0.1:19000 \
+    --disk_cache= --remote_executor= --remote_instance_name= \
+    --noremote_cache_compression --noexperimental_remote_cache_async \
+    --remote_download_outputs=all --execution_log_json_file="$check/$phase.json" \
+    "$@" -- "$target" || exit 1
+  output_dir=$(phase_bazel info bazel-bin) || exit 1
+  output=$(realpath -- "$output_dir/$output_rel") || exit 1
+  case $output in "$check/$phase/"*) ;; *) exit 1 ;; esac
+  [ -f "$output" ] || exit 1
+  size=$(stat -c %s -- "$output") || exit 1
+  [ "$size" -gt 16777216 ] && [ "$size" -le 134217728 ] || exit 1
+  digest=$(sha256sum <"$output") || exit 1
+  printf '%s %s\n' "${digest%% *}" "$size" >"$check/$phase.digest"
+)
+build_check cold --noremote_accept_cached --remote_upload_local_results
+```
+
+After the cold build succeeds, quiesce client writes and follow the
+[full stop and strict restart](TEAM_CACHE.md#install-the-large-profile).
+In the workspace shell, use a new output base with uploads disabled.
+
+```sh
+build_check reopened --remote_accept_cached --noremote_upload_local_results &&
+  cmp "$check/cold.digest" "$check/reopened.digest" &&
+  read -r hash size <"$check/reopened.digest" &&
+  "$service" explain "$check/cold.json" "$check/reopened.json" &&
+  "$service" explain --output "$hash" "$size" "$check/cold.json" "$check/reopened.json"
+```
+
+Require exactly one recorded action in each log, with one local execution
+on the cold build and one remote hit after reopen. The digest-selected
+report must match the producer across both logs and show
+`"output_changed":false`. This ties the hit to the selected file.
 
 ## Cache a project with large file outputs
 

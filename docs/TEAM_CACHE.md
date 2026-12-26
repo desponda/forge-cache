@@ -4,8 +4,8 @@
 
 Bazel uses one address, `grpc://127.0.0.1:19000`. If a router worker
 restarts, clients can reconnect to the other worker at that address.
-Three storage processes hold file copies. Three etcd processes keep both
-workers in agreement about build results and file locations.
+Three storage owners hold the first group of file copies. Three etcd
+voters maintain the shared catalog of build results and file locations.
 [See what keeps working during a restart](CHOOSE_A_CACHE.md#do-i-need-etcd).
 
 Use this kit on a trusted, isolated Linux host. Every port,
@@ -20,12 +20,15 @@ executable etcd and etcdctl **3.7.5** in `~/.local/bin`. Keep the current
 user's journal available for the pool and owner readiness checks. The kit
 uses the [two-copy write policy](QUORUM.md#enroll-a-two-copy-catalog)
 with one initial owner triple, one optional append, standard 16 MiB
-objects and a 3 MiB batch limit.
+objects and a 3 MiB batch limit by default. The optional
+[installed large profile](#install-the-large-profile) begins with three
+dedicated large owners on the same ports.
 
 ## Start from source
 
-Use a persistent filesystem and check the intended mount and
-[space and memory budget](#budget-and-qualify) first. From the checkout:
+For a standard team, use a persistent filesystem and check the
+[space and memory budget](#budget-and-qualify) first. For files over 16 MiB,
+use the [large profile](#install-the-large-profile). From the checkout:
 
 ```sh
 ./team-cache start
@@ -35,13 +38,16 @@ The command checks the local prerequisites, builds the locked native
 service, and installs matching files in `~/.local/bin`, `~/.local/libexec`
 and `~/.config/systemd/user`. It refuses mismatched files, overridden
 units and occupied initial ports. Cargo can fetch its locked dependencies.
-Use `CARGO_NET_OFFLINE=true ./team-cache start` with a populated cache.
-Progress for prerequisite checks, the release build and endpoint checks
-goes to stderr. Provide the Rust toolchain and etcd binaries before starting.
+Use `CARGO_NET_OFFLINE=true ./team-cache start` with the locked sources
+and Rust toolchain already cached. An absolute `CARGO_TARGET_DIR` lets
+each start reuse the same native release artifacts. Keep that directory,
+checkout and build settings fixed across a strict restart. The installer
+compares the built binary and kit with the installed files before opening
+preserved state. Progress goes to stderr.
 
 On first use, the kit prepares owner identities, bootstraps three voters,
 starts the backend, enrolls the original pins and starts the pool. The
-first successful invocation prints `grpc://127.0.0.1:19000` after the pool
+start command prints only `grpc://127.0.0.1:19000` to stdout after the pool
 and catalog checks pass. Subsequent starts reuse the matching files and
 strictly reopen the preserved volumes. Keep the
 `~/.local/state/forge-team-cache` directory and its `quorum.conf` intact.
@@ -116,6 +122,150 @@ are ready. View it for the current start with
 application path with a real workspace. The `check` commands probe
 metadata and owners directly. They do not send a request through the pool.
 
+## Require an installed data mount
+
+This single-host kit places all voters and owners under one state root.
+Use a **persistent** data volume here. Removing that volume would also
+remove the metadata needed to rebuild. For a replaceable payload disk,
+use independently hosted voters and owners as described in the
+[volume qualification plan](decisions/0030-replaceable-data-volumes.md).
+The mount check below guards the kit's state directory. It cannot protect
+an entire cache from losing the machine.
+
+For a new standard or large installation on a dedicated volume, mount the
+intended writable filesystem at the canonical `$HOME/.local/state` before
+the first start. Keep `$HOME/.local/bin` outside that filesystem. This
+option applies to all owner and voter slots, including an extra triple.
+It requires a separate filesystem from the mount's parent and no nested
+mounts within the data volume. The interlock uses util-linux `findmnt`
+and Linux procfs. Validate the actual backing volume with the
+[volume recovery procedure](VOLUME_RECOVERY.md) before recording it.
+
+The operator records one identity in two private files. With the
+prerequisite tools already staged in `$HOME/.local/bin`, run from Bash
+after verifying the mount. Use the same existing files on restart.
+
+```sh
+state="$HOME/.local/state"
+bin="$HOME/.local/bin"
+findmnt --mountpoint "$state" --submounts -o TARGET,SOURCE,FSTYPE,OPTIONS
+# Confirm the intended separate volume is mounted directly here and writable.
+test ! -e "$state/forge-team-cache" && test ! -L "$state/forge-team-cache" || exit 1
+id=$(cat /proc/sys/kernel/random/uuid) || exit 1
+(
+  umask 077
+  set -o noclobber
+  printf '%s\n' "$id" >"$bin/.forge-team-data-volume" &&
+    sync -f "$bin" &&
+    printf '%s\n' "$id" >"$state/.forge-team-data-volume" &&
+    sync -f "$state"
+) || exit 1
+deploy/team/forge-team-cache "$state/forge-team-cache" "$bin" volume-check || exit 1
+```
+
+The first file is the persistent opt-in. Writing it first makes an
+interrupted setup refuse startup until the matching volume marker is
+present. Preserve either existing marker and investigate an interrupted
+setup instead of generating a new identity. The installer and service
+roles never create these files or format a device.
+
+The source installer checks the mount before building and again before
+publishing the kit or starting units. Either marker triggers that check,
+so an interrupted setup with only one marker refuses startup. If store
+provisioning was interrupted, restore the enrolled mount and follow the
+[bootstrap and enrollment instructions](#start-from-source).
+Each direct kit role start also requires an exact writable mount and the
+matching volume marker. Owner and voter paths use the pinned mount
+descriptor, and strict reopen still requires their existing files. The
+catalog continues to enforce the original owner and voter identities.
+Keep both markers outside the copied state tree in your recovery records.
+A missing volume, foreign volume marker or lost store is a refusal.
+Stop the team before planned unmounts or storage changes. Reattach the
+original volume before retrying. A byte-for-byte clone can retain these
+identities, so keep any clone fenced from the original team.
+
+## Install the large profile
+
+Use a fresh installation on a trusted Linux host with the prerequisites
+above. This installs a large shared catalog. The foreground
+[local large cache](FIRST_BUILD.md#cache-a-project-with-large-file-outputs)
+uses its own local authority and a separate command. The installer uses
+the canonical login home, the same user-unit
+names and the same state root as the standard kit. The two profiles cannot
+share those paths. Keep any existing installation intact. The owner and
+router filesystems must support anonymous `O_TMPFILE` scratch and read-only
+reopen through `/proc/self/fd`. Use a kernel and filesystem that support
+the pool's no-symlink scratch directory checks.
+
+From the checkout, with the locked Cargo dependencies cached:
+
+```sh
+FORGE_TEAM_PROFILE=large CARGO_NET_OFFLINE=true ./team-cache start
+./team-cache status
+./team-cache summary
+```
+
+Expect `grpc://127.0.0.1:19000` after both pool workers report ready. In
+status require generation 1, three healthy pinned owners on
+19101–19103, two acknowledgements and zero repairs before the first build.
+Use the [first-build check](FIRST_BUILD.md#verify-an-installed-large-team-cache)
+to confirm that a workspace can fetch the exact output through the pool.
+
+`FORGE_TEAM_PROFILE` selects provisioning on the first start. After that,
+`bootstrap.complete` records `forge-team-cache-large-v1`. The installer
+prepares `payload.v1.seg` and `index.large.v1.redb` in each owner directory
+and starts each owner in strict mode. The pool uses the dedicated
+`router-scratch/worker-0` and `router-scratch/worker-1` directories under
+the state root. Each is private and reserved for that worker slot. Keep
+the whole root on its original mount. Retain empty scratch directories
+and their layout across restarts. The Rust pool checks slot identity
+and exclusive lease ownership while its supervisor is running.
+
+For a full restart, quiesce client writes and require a clean stop:
+
+```sh
+./team-cache stop &&
+  CARGO_NET_OFFLINE=true ./team-cache start &&
+  ./team-cache status
+```
+
+The restart reads the saved profile and reuses the original voters,
+bootstrap and owner files without enrollment. A conflicting profile,
+missing large owner file or missing or linked scratch directory is cause
+to stop and inspect the original state. Use the same binaries and unit
+files. The large marker records the provisioned profile before enrollment.
+Keep standard data in its original installation. A fresh installation
+requires an absent state directory.
+
+The installed large pool leaves frontend payload RAM caching unset.
+Budget up to 256 MiB of scratch per router worker and per owner, for
+1,280 MiB with three owners or 2,048 MiB with six.
+These caps are file reservations. Leave separate space for the owner
+quotas, indexes, voter WAL and snapshots, and filesystem headroom.
+The standard unit definitions also supply the memory and task ceilings
+for this profile. In the large catalog, ByteStream files are capped at
+128 MiB, batches at 3 MiB aggregate, and an action at 192 MiB of
+distinct dependency payloads. The catalog permits 65,536 CAS receipts,
+16,384 actions, 64 MiB of encoded action data and 4,096 repair tickets.
+Two durable owner commits plus a repair ticket can acknowledge a CAS
+write during a single owner outage. Action publication requires three
+verified dependency copies.
+
+Use the [large append procedure](#append-a-large-owner-triple) with
+append-capable binaries. Large installations have no supported
+`team-copy` backup or restore workflow, and gap reuse is unavailable.
+Use strict reopen when the original disk returns. Preserve and diagnose
+any incomplete root after a cancelled bootstrap before retrying. For
+separately managed routers, see the [direct large quorum setup](LARGE_TEAM.md).
+Both profiles remain subject to the [production gates](PRODUCTION.md#evidence-required-before-release).
+
+For an isolated acceptance run, use a separate disposable unprivileged
+Linux account with a working user manager, matching offline Cargo
+inputs, trusted Bazel 7.6.1 and the matching `quorum-audit` example.
+Run the [installed large acceptance drills](VERIFICATION.md#installed-large-team)
+to check strict reopen, repair, and live append with real builds. Each
+run provisions a fresh installation and keeps its evidence and stores.
+
 ## Attach and verify a workspace
 
 Follow the [team acceptance rehearsal](TEAM_ACCEPTANCE.md) for verified Bazel
@@ -142,6 +292,9 @@ during a cache outage. Save the hit counts and diagnostics. Keep the
 the check passes. This kit keeps directory-action publication disabled.
 
 ## Add three owners without stopping the pool
+
+Use this procedure with the standard profile. For dedicated large
+owners, follow [the large append procedure](#append-a-large-owner-triple).
 
 This kit permits one explicit append. The new members use
 `owner-4` through `owner-6` on ports **19104–19106**. The existing
@@ -218,7 +371,80 @@ original owner at a time. Keep the current owners available. Check the
 manifest count and the physical segment length separately. A shared
 chunk can stay live after a historical manifest is gone.
 
+## Append a large owner triple
+
+Install matching append-capable binaries before beginning this
+procedure. Keep the pool running throughout the append. The kit manages
+one extra triple, on ports 19104–19106. Before provisioning,
+confirm the original group is healthy, the catalog is active at generation
+1 with zero repair tickets, and the mount has room for three more owner
+stores and their scratch. The catalog's receipt and action limits stay fixed.
+Run one placement operation at a time.
+
+```sh
+team_cache prepare-extra &&
+  systemctl --user enable --now forge-team-extra.target
+```
+
+`prepare-extra` reads the pinned voter catalog before creating a claim.
+It requires the original active two-ack triple with no pending destination.
+The three extra ports must be free and their units should still be stopped.
+Enabling the extra target starts the prepared stores in strict mode.
+
+Save the three ordered `slot=… port=… pin=…` lines from provisioning.
+Before growing, confirm current unit readiness and compare the large
+Capabilities pins on all three ports with that receipt. A completed
+large provision uses the `forge-team-cache-large-extra-v1` marker.
+Keep the extra target enabled for restart after activation. Before cold
+pool startup, the installer waits for its enabled extra owners.
+
+If provisioning is interrupted, inspect the original root and use
+`quorum-status` with the original CONFIG and `FORGE_MIRROR_ACKS=2` to
+establish the catalog state. Retry `prepare-extra` only after a preflight
+refusal with no claim, completion marker or destination stores, and an
+unchanged active original placement. Preserve any existing claim and
+files. An incomplete provision has no automatic resume. Leave its units
+stopped. If the catalog has already prepared or activated the extra
+ports, recover their original pinned volumes even when the paths are
+missing. If the completion marker survived but the receipt was lost,
+establish the original pins independently before submitting `quorum-grow`.
+
+With the original bootstrap and a new private canonical scratch directory
+separate from the pool, owner and voter paths, run the catalog operation.
+Budget one additional 128 MiB coordinator scratch file. Start here only
+after verifying all six pinned endpoints.
+
+```sh
+CONFIG="$HOME/.local/state/forge-team-cache/quorum.conf"
+SERVICE="$HOME/.local/bin/forge-service"
+# Set GROW_SPOOL to the absolute path of a dedicated empty directory.
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="${GROW_SPOOL:?set GROW_SPOOL}" \
+  "$SERVICE" quorum-grow "$CONFIG" 1 1 19104,19105,19106
+team_cache check
+```
+
+Require active generation 2 with six ordered pins, the same client endpoint,
+zero repairs and no destination. Verify moved bytes at the assigned owners
+and a real routed hit. Then check the same result after a deliberate
+`./team-cache stop` and matching `./team-cache start`. Keep all three added
+volumes, their enablement, and the bootstrap. If enablement was removed
+after activation, restore it with `systemctl --user enable --now
+forge-team-extra.target` before retrying startup.
+
+If the grow command fails, inspect status before taking another action.
+Stop and reap the prior worker before inspecting a pending attempt.
+With a matching prepare and a null worker revision, repeat the original
+`quorum-grow`. With a recorded worker revision, use it and the original
+coordinator scratch setting for `quorum-resume`. An abort uses the exact
+prepared CONFIG revision.
+Only disable or stop the extra target after confirming the original route
+is active with no pending destination. Preserve copied data in either case.
+Follow the [large quorum growth recovery controls](QUORUM_GROWTH.md#destination-loss-and-rollback).
+
 ## Enable gap reuse on one stopped owner
+
+Use this procedure with the standard profile.
 
 On an installation of this checkout, enable [interior gap reuse](QUORUM_RECLAIM.md#use-interior-space)
 per installed CAS owner. The marker is absent by default. The helper
@@ -295,8 +521,8 @@ store is verified.
 
 For a planned service change, follow the [upgrade and rollback guide](TEAM_UPGRADE.md).
 Check which placement formats the previous build can open before you
-replace a member. To save the entire installation, [capture and verify
-a stopped copy](TEAM_RESTORE.md). Restore to a fresh directory and
+replace a member. For a standard installation, [capture and verify a
+stopped copy](TEAM_RESTORE.md). Restore to a fresh directory and
 validate the original pins, pending repairs and a known build before
 resuming traffic. A restore discards acknowledgements newer than the cut.
 
@@ -328,7 +554,7 @@ quorum repair ticket. A second loss, invalid pin, full store or
 exhausted repair ledger can refuse writes. Preserve the original
 state after a refusal. See [quorum repair and limits](QUORUM.md#publication-and-limits).
 
-For a permanently lost volume, use the [team replacement procedure](QUORUM_REPLACE.md)
+For a permanently lost standard owner volume, use the [team replacement procedure](QUORUM_REPLACE.md)
 only after checking both surviving members, the current generation,
 the lost pin and the remaining replacement slots. Keep the original
 bootstrap and voters. A newly installed owner at the same port needs a
@@ -340,10 +566,10 @@ compatible binaries for every route reader going forward.
 The units cap the pool and its two workers together at 1,536 MiB, each
 owner at 512 MiB and each voter at 768 MiB where the user memory
 controller is available. The ceilings total 5,376 MiB with three owners and 6,912 MiB with six.
-Start with an 8 GiB lab host for the initial profile and allow at least
-10 GiB for the expanded profile. Measure RSS and page cache under the
+Start with 8 GiB of RAM for the initial lab and allow at least
+10 GiB of RAM for the expanded profile. Measure RSS and page cache under the
 intended load.
-The pool's **32 MiB per worker** second-hit RAM cache accounts for
+The standard pool's **32 MiB per worker** second-hit RAM cache accounts for
 resident payload only. Transport, metadata, allocator overhead and
 file cache need separate headroom. An aggregate cgroup OOM can interrupt
 the whole endpoint.
@@ -357,9 +583,10 @@ etcd alarms. Catalog receipt and action limits can refuse writes before
 owners reach their byte quotas. Plan capacity using both tiers.
 
 Run `bash deploy/team/test-kit.sh` on Linux for offline command and
-refusal checks with local stubs. It does not start systemd or open any
-sockets. The user-unit syntax check above and the workspace exercise
-qualify different parts of the setup.
+refusal checks with local stubs. Run `bash deploy/team/test-large-extra-start.sh`
+as an unprivileged Linux user to check cold-start ordering with a stub user
+manager. These tests start no real services. The user-unit syntax check
+above and the workspace exercise qualify different parts of the setup.
 
 A disposable ARM64 Linux guest ran bootstrap and the role commands as
 an unprivileged user with etcd 3.7.5. After enrollment and after individual

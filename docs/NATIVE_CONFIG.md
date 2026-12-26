@@ -273,9 +273,35 @@ on one stopped standard owner with `quorum-reclaim`. Both modes require
 an active two-copy catalog, a matching pin and source access. Verify the
 current group directly and return the source before stopping a peer.
 
+## Installed team profile selection
+
+`FORGE_TEAM_PROFILE` is read by the Bash source installer and the kit's
+first bootstrap. It is outside the Rust environment inventory below.
+Unset or empty at the installer means standard for a fresh installation,
+or read the recorded profile when reopening. The explicit values are
+`standard` and `large`. On an existing installation, `start`, `status`
+and `summary` refuse a valid value that differs from the recorded profile.
+`stop` remains available with either valid value or no setting, including
+after incomplete provisioning. See the
+[installed launch and restart procedure](TEAM_CACHE.md#install-the-large-profile).
+
+The large kit starts owners with `FORGE_LARGE_BLOBS=1`,
+`FORGE_LARGE_INVENTORY=1` and `FORGE_REQUIRE_EXISTING_STORE=1`. It uses
+`quorum-init-large` at enrollment, then sets `FORGE_MIRROR_ACKS=2` and
+`FORGE_CLUSTER_SPOOL_DIR` for the pool. The kit supplies these settings
+per role from a clean environment. Keep them out of the provisioning
+environment.
+
+The Linux provisioning command `prepare-member --large DIR` requires
+all `FORGE_*` settings unset. Give it an existing empty private directory
+owned by the service user, with a real final path component. It writes
+the dedicated large pair and prints the 64-digit lowercase member pin.
+It rejects any existing or partial pair. Strict owner startup reopens
+the prepared store. The standard `prepare-member DIR` form is unchanged.
+
 ## Offline team copies
 
-The [copy procedure](TEAM_RESTORE.md) uses the installed Linux team
+The [copy procedure](TEAM_RESTORE.md) uses the standard installed Linux team
 profile on stopped volumes. Capture, verification and restore inspect
 the files directly without launching a role. Paths are absolute.
 Preserve the returned digest outside the copied tree.

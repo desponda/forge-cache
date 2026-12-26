@@ -7,6 +7,11 @@ uses a user service manager to supervise the roles and a local command
 lock to serialize installation and shutdown. It preserves the original
 catalog bootstrap on restart and checks the active pool invocation before
 reporting readiness. The installer leaves the request path once started.
+With the [opt-in data mount](TEAM_CACHE.md#require-an-installed-data-mount),
+startup validates the mount before and after compilation. The installed
+owner and voter commands each verify and pin the mount before opening
+their original files. This check also runs when the user manager starts
+a unit directly.
 
 Each role started by the current helper holds a shared lock on the
 bootstrap marker until exit. The [stopped copy](TEAM_RESTORE.md)

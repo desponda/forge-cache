@@ -10,8 +10,9 @@ share a physical failure domain.
 | --- | --- | --- |
 | See a real cache hit | Run [`./try-forge`](FIRST_BUILD.md#try-kiln). | A disposable six-action Bazel project. The trial cleans up after itself. |
 | Speed up repeated local builds | Run [`./try-forge --new-cache DIR`](FIRST_BUILD.md#use-a-persistent-cache) from the checkout. | A foreground router, three owner processes, two write acknowledgements and repair. Choose an absent directory and preserve it between sessions. |
-| Cache output files larger than 16 MiB | Run [`./try-forge --new-large-cache DIR SPOOL`](FIRST_BUILD.md#cache-a-project-with-large-file-outputs). | Files through 128 MiB, a separate scratch directory and three verified copies of every output to publish an action. |
-| Try the shared catalog and grow it | Follow the [team setup](TEAM_CACHE.md#start-from-source) and run `./team-cache start`. | A single endpoint with two workers. The systemd user kit manages three etcd processes for the catalog and three storage processes for the files. Rehearse a live append before onboarding a workload. |
+| Cache large files locally | Run [`./try-forge --new-large-cache DIR SPOOL`](FIRST_BUILD.md#cache-a-project-with-large-file-outputs). | Files through 128 MiB, a local action authority and a separate scratch directory. |
+| Share a standard cache | Run [`./team-cache start`](TEAM_CACHE.md#start-from-source). | Files through 16 MiB. The systemd user kit starts two workers, three etcd voters and three storage owners. |
+| Share large files | Start a fresh [large team](TEAM_CACHE.md#install-the-large-profile) with `FORGE_TEAM_PROFILE=large ./team-cache start`. | Files through 128 MiB. Use dedicated large owners and worker scratch. Both team profiles can append a second storage triple. |
 | Use a single storage process | Start a [single store](README.md#rust-service). | The cache becomes unavailable when that store goes offline. |
 
 ## Do I need etcd?

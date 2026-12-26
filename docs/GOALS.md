@@ -49,7 +49,10 @@ rejected the original disk after replacing its identity. One process died
 after an action hit. Both delayed downloads completed with that volume
 offline and the catalog stayed unchanged through those reads. Next run the
 [replaceable disk trial](decisions/0030-replaceable-data-volumes.md)
-under sustained traffic on independent hosts.
+under sustained traffic on independent hosts. Rehearse the
+[installed repair and append drills](VERIFICATION.md#installed-large-team)
+under a real Linux user manager and verify that a missing required mount
+stops provisioning before it can touch the underlying filesystem.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.

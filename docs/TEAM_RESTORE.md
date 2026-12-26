@@ -1,8 +1,9 @@
 # Copy and restore a stopped team cache
 
 Use the Linux `team-copy` command for a coordinated, offline copy of
-one complete [team installation](TEAM_CACHE.md). For a normal restart
-with intact volumes, use `./team-cache stop` and `./team-cache start`.
+one complete [standard team installation](TEAM_CACHE.md). The installed
+large profile has no supported backup or restore command. For a normal
+restart with intact volumes, use `./team-cache stop` and `./team-cache start`.
 For a single lost volume while the others are serving, use
 [member replacement](QUORUM_REPLACE.md). Restoring the entire team
 rewinds every role to the chosen recovery point. Writes acknowledged
