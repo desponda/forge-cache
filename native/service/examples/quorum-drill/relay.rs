@@ -54,16 +54,29 @@ pub(super) struct Relay {
     worker: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Forward,
+    MidRead,
+    CountBytesNoDelay,
+}
+
 impl Relay {
     pub(super) fn start(primary: u16, standby: u16) -> io::Result<Self> {
-        Self::start_mode(primary, standby, false)
+        Self::start_mode(primary, standby, Mode::Forward)
     }
 
     pub(super) fn start_mid_read(primary: u16, standby: u16) -> io::Result<Self> {
-        Self::start_mode(primary, standby, true)
+        Self::start_mode(primary, standby, Mode::MidRead)
     }
 
-    fn start_mode(primary: u16, standby: u16, mid_read: bool) -> io::Result<Self> {
+    /// Same relay and copy buffers, with Nagle disabled on both relay legs.
+    #[allow(dead_code)] // Used by the verify-load example which also imports this module.
+    pub(super) fn start_nodelay(primary: u16, standby: u16) -> io::Result<Self> {
+        Self::start_mode(primary, standby, Mode::CountBytesNoDelay)
+    }
+
+    fn start_mode(primary: u16, standby: u16, mode: Mode) -> io::Result<Self> {
         if primary == 0 || standby == 0 || primary == standby {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -97,14 +110,8 @@ impl Relay {
                     match TcpListener::from_std(listener) {
                         Ok(listener) => {
                             if ready.send(Ok(())).is_ok() {
-                                serve(
-                                    listener,
-                                    [primary, standby],
-                                    changes,
-                                    worker_counts,
-                                    mid_read,
-                                )
-                                .await;
+                                serve(listener, [primary, standby], changes, worker_counts, mode)
+                                    .await;
                             }
                         }
                         Err(error) => {
@@ -202,7 +209,7 @@ async fn serve(
     ports: [u16; 2],
     mut changes: control::Receiver<Command>,
     counts: Arc<[Counts; 2]>,
-    mid_read: bool,
+    mode: Mode,
 ) {
     let mut selected = 0;
     let mut tunnels = JoinSet::new();
@@ -235,7 +242,7 @@ async fn serve(
                     // across a switch or starting another upstream connect.
                     continue;
                 }
-                if mid_read && selected == 0 {
+                if matches!(mode, Mode::MidRead) && selected == 0 {
                     // Keep this slot reserved until cut or shutdown, even if A
                     // closes early. A second socket cannot reuse the prefix.
                     if primary.is_none() {
@@ -246,7 +253,7 @@ async fn serve(
                 let router = selected;
                 let counts = counts.clone();
                 tunnels.spawn(async move {
-                    let _ = tunnel(client, ports[router], &counts[router]).await;
+                    let _ = tunnel(client, ports[router], &counts[router], mode).await;
                 });
             }
         }
@@ -294,8 +301,12 @@ impl CappedTunnel {
     }
 }
 
-async fn tunnel(mut client: TcpStream, port: u16, counts: &Counts) -> io::Result<()> {
+async fn tunnel(mut client: TcpStream, port: u16, counts: &Counts, mode: Mode) -> io::Result<()> {
     let mut router = connect_router(port, counts).await?;
+    if matches!(mode, Mode::CountBytesNoDelay) {
+        client.set_nodelay(true)?;
+        router.set_nodelay(true)?;
+    }
     pump(&mut client, &mut router, counts, None).await
 }
 

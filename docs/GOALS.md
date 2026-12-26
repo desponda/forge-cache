@@ -12,8 +12,11 @@ The [large-file launcher](FIRST_BUILD.md#cache-a-project-with-large-file-outputs
 served a Bazel action with a 128 MiB file and a 31-byte companion after
 clean restart on one host. [Verify both outputs](VERIFICATION.md#persistent-large-files)
 on fresh output bases. This profile still uses a single action authority.
-Next measure the extra disk and network work of a hit followed by a full
-download, including the cost of a second read during repair.
+In a [paired trial](VERIFY_LOAD.md#large-action-lookup), checking files at
+their owners reduced owner-to-router traffic for three lookups from
+403 MB to 274 bytes. A download still fetched a full copy. Next isolate
+the 21-second upload cost and measure device reads during concurrent
+lookups, downloads and repair on separate hosts.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.

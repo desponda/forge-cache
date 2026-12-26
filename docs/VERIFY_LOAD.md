@@ -49,6 +49,60 @@ On ARM64 Linux 7.3.9, four vCPUs, tmpfs, Rust 1.101.0, run the default command w
 
 The traffic reduction did not remove payload reads. Owner CPU increased by about 56% in each phase. Zero ticks reflects sampling resolution. Worst observed publication latency rose from 176.42 to 206.12 ms. Keep the mode opt-in and test saturated owners with unrelated reads before changing defaults.
 
+## Large action lookup
+
+Compare two ways of checking a file on the explicit large authority.
+Use `verify-load-large-v2` to count bytes and `verify-load-large-direct-v1`
+to measure elapsed time without a counting relay.
+Run on an idle Linux guest with procfs, a disposable filesystem supporting
+`O_TMPFILE` and read-only reopen via `/proc/self/fd`, and at least 1.25 GiB
+free under `TMPDIR` for the full 128 MiB case. Keep Cargo build space
+separate. Run one instance at a time with the same release binary in both
+arms.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
+  --manifest-path native/service/Cargo.toml --bin forge-service --example verify-load
+release=native/service/target/release
+"$release/examples/verify-load" "$release/forge-service" \
+  --large 16777253 --quick > verify-large-16m.jsonl
+"$release/examples/verify-load" "$release/forge-service" \
+  --large 134217728 > verify-large-128m.jsonl
+"$release/examples/verify-load" "$release/forge-service" \
+  --large 134217728 --no-tcp-proxy > verify-large-direct.jsonl
+```
+
+The baseline leaves `FORGE_LOCAL_VERIFY` unset. The paired arm sets it on
+all three dedicated owners and the explicit large authority. Each arm
+uses fresh volumes, three acknowledgements, one deterministic file and
+one serial client. The default alternates arm order across two pairs
+with three lookups per arm. `--quick` runs one pair and one lookup.
+The client generates and hashes one frame at a time. The arm checks
+the exact action result and downloaded digest, then opens all three
+stopped owners strictly and verifies the file again. The whole arm is
+bounded to 140 seconds, and the run to 600 seconds.
+
+Each phase has its own interval for ByteStream upload, action update,
+action lookup, and ByteStream download. In the counted workload, per-owner TCP relays set `TCP_NODELAY` on both
+legs and count
+bytes in both directions, including HTTP/2 and gRPC framing. They
+exclude client traffic and TCP/IP-layer overhead. The lookup screen
+requires one streamed file's bytes per completed baseline lookup and
+only bounded control traffic in the opt-in arm. Publication still sends
+the full file from every owner, and download still sends a complete
+owner copy. Relays can affect latency. In the direct workload, the router connects
+to the same owners in the same order without relays. Directional counts
+are absent. Optional `--isolated-loopback` counters are available only
+for the counted workload and include all loopback traffic. Use the flag
+only when loopback is the sole interface. CPU, process I/O and RSS remain
+separate. This test covers a healthy serial client on one host.
+
+To test overlapping replica writes, append `--parallel-owners` to either
+128 MiB command. This requests `FORGE_CLUSTER_PARALLEL=1` on the router
+and records a separate workload version. The router can still fall back to
+serial dispatch if its bounded wave is busy. All three acknowledgements
+and all three strict reopens are still required.
+
 ## Shared catalog
 
 Use `verify-load-shared-v1` to decide whether to enable

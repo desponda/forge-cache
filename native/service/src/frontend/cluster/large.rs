@@ -11,7 +11,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(super) fn configure(
     root: &Path,
     edge_repair: bool,
-    local_verify: bool,
     early_fallback: bool,
     inherited: Option<File>,
 ) -> Result<Option<SpoolLease>> {
@@ -21,7 +20,7 @@ pub(super) fn configure(
     if early_fallback {
         return Err("large cluster does not support FORGE_CLUSTER_READ_FALLBACK".into());
     }
-    if edge_repair || local_verify {
+    if edge_repair {
         return Err("large cluster requires local repair and streaming verification".into());
     }
     let path = Path::new(&path);

@@ -1,22 +1,41 @@
 //! Pinned owner confirmation of freshly verified CAS content.
+//!
+//! A dedicated owner with `FORGE_LARGE_BLOBS=1` and `FORGE_LOCAL_VERIFY=1`
+//! accepts the existing Verify RPC only with its profile-bound replica pin.
+//! Successful replies contain the requested digest and size, never blob bytes.
 use crate::{
-    Backend, Cache, incoming, parse_hash, storage_error,
+    Backend, Cache,
+    bytestream::{AbortQueued, transfer},
+    incoming, parse_hash, storage_error,
     wire::forge::migration::v1::{Entry, content_verifier_server::ContentVerifier},
 };
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use hyper::header::HeaderValue;
-use std::io::ErrorKind;
+use std::{io::ErrorKind, sync::RwLock};
+use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 pub(crate) struct Verifier {
     cache: Cache,
     identity: HeaderValue,
+    large_pin: Option<HeaderValue>,
 }
 
 impl Verifier {
     pub(crate) fn new(cache: Cache, identity: HeaderValue) -> Self {
-        Self { cache, identity }
+        Self {
+            cache,
+            identity,
+            large_pin: None,
+        }
+    }
+
+    pub(crate) fn new_large(cache: Cache, identity: HeaderValue) -> Self {
+        Self {
+            large_pin: Some(incoming::large_member_pin(&identity)),
+            ..Self::new(cache, identity)
+        }
     }
 }
 
@@ -28,7 +47,8 @@ impl ContentVerifier for Verifier {
         let pin = pins
             .next()
             .ok_or_else(|| Status::failed_precondition("expected a pinned verification request"))?;
-        if pin.as_encoded_bytes() != self.identity.as_bytes() || pins.next().is_some() {
+        let expected_pin = self.large_pin.as_ref().unwrap_or(&self.identity);
+        if pin.as_encoded_bytes() != expected_pin.as_bytes() || pins.next().is_some() {
             return Err(Status::unavailable(crate::incoming::WRONG_MEMBER));
         }
         let invalid_identity =
@@ -42,42 +62,91 @@ impl ContentVerifier for Verifier {
             .as_slice()
             .try_into()
             .map_err(|_| Status::invalid_argument("expected SHA-256 digest"))?;
-        if entry.size > OBJECT_LIMIT as u64 {
+        let large = self.large_pin.is_some();
+        let limit = if large {
+            LARGE_OBJECT_LIMIT
+        } else {
+            OBJECT_LIMIT
+        };
+        if entry.size > limit as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
 
-        // Cache::run holds the worker slot until the blocking verification
-        // completes, including after the client drops the response future.
-        let mut response = self
-            .cache
-            .run(move |db| {
-                let db = db
-                    .read()
-                    .map_err(|_| Status::internal("store unavailable"))?;
-                let Backend::Standard(store) = &*db else {
-                    return Err(Status::failed_precondition(
-                        "verification requires a standard owner",
-                    ));
-                };
-                if store.member_id().map_err(storage_error)? != Some(member) {
-                    return Err(invalid_identity());
+        let verify = move |db: &RwLock<Backend>, caller: Option<&oneshot::Sender<()>>| {
+            let db = db
+                .read()
+                .map_err(|_| Status::internal("store unavailable"))?;
+            let live = || caller.is_none_or(|caller| !caller.is_closed());
+            let abandoned = || Status::cancelled("owner verification abandoned");
+            if !live() {
+                return Err(abandoned());
+            }
+            let Backend::Standard(store) = &*db else {
+                return Err(Status::failed_precondition(
+                    "verification requires a standard owner",
+                ));
+            };
+            if store.member_id().map_err(storage_error)? != Some(member) {
+                return Err(invalid_identity());
+            }
+            if large && store.object_limit() != LARGE_OBJECT_LIMIT {
+                return Err(Status::failed_precondition(
+                    "verification requires a large owner",
+                ));
+            }
+            let found = if entry.size > OBJECT_LIMIT as u64 {
+                // Even an empty range authenticates the complete committed
+                // object. Drop the verified reader without replaying it.
+                store
+                    .large_read_while(key, entry.size, 0..0, live)
+                    .map(|reader| reader.is_some())
+            } else {
+                store.verify(key, entry.size)
+            };
+            if !live() {
+                return Err(abandoned());
+            }
+            let found = found.map_err(|error| {
+                if error.kind() == ErrorKind::UnexpectedEof {
+                    Status::data_loss("corrupt blob")
+                } else {
+                    storage_error(error)
                 }
-                let found = store.verify(key, entry.size).map_err(|error| {
-                    if error.kind() == ErrorKind::UnexpectedEof {
-                        Status::data_loss("corrupt blob")
-                    } else {
-                        storage_error(error)
-                    }
-                })?;
-                if !found {
-                    return Err(Status::not_found("missing blob"));
-                }
-                Ok(entry)
-            })
-            .await?;
+            })?;
+            if !found {
+                return Err(Status::not_found("missing blob"));
+            }
+            Ok(entry)
+        };
+        let mut response = if large {
+            run_large(&self.cache, move |db, caller| verify(db, Some(caller))).await?
+        } else {
+            self.cache.run(move |db| verify(db, None)).await?
+        };
         response.metadata_mut().insert(incoming::REPLICA, pin);
         Ok(response)
     }
+}
+
+async fn run_large(
+    cache: &Cache,
+    verify: impl FnOnce(&RwLock<Backend>, &oneshot::Sender<()>) -> Result<Entry, Status>
+    + Send
+    + 'static,
+) -> Result<Response<Entry>, Status> {
+    let permit = transfer(&cache.transfers, &cache.transfer_waiters).await?;
+    let (caller, interest) = oneshot::channel();
+    let mut worker = AbortQueued(cache.start_work(move |db| {
+        let _permit = permit;
+        verify(db, &caller)
+    })?);
+    // Close the worker's interest signal before aborting its queued task.
+    // A running job cooperatively stops and remains charged until it exits.
+    let _interest = interest;
+    (&mut worker.0)
+        .await
+        .map_err(|_| Status::internal("storage worker failed"))?
+        .map(Response::new)
 }
 
 #[cfg(test)]
@@ -199,6 +268,123 @@ mod tests {
             message.len()
         );
         Ok((Entry::decode(message).unwrap(), parts.headers))
+    }
+
+    #[test]
+    fn cancelled_queued_large_proof_recovers_transfer_and_storage_slots() {
+        let dir = Dir::new();
+        let mut store = Store::open_large(&dir.0, 64 << 20, 8, 2048, false).unwrap();
+        let identity = incoming::member_header(&store.ensure_member_id().unwrap());
+        let pin = incoming::large_member_pin(&identity);
+        let service = Verifier::new_large(Cache::new(store), identity);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let cache = &service.cache;
+        let store_lock = cache.store.write().unwrap();
+        let transfers = cache.transfers.available_permits() as u32;
+        let slots = cache.slots.available_permits() as u32;
+        let recovered = runtime.block_on(async {
+            let (started, ready) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+            });
+            timeout(WAIT, ready).await.unwrap().unwrap();
+
+            let mut call = Box::pin(service.verify(pinned(
+                Entry {
+                    digest: vec![1; 32],
+                    size: OBJECT_LIMIT as u64 + 1,
+                },
+                &pin,
+            )));
+            poll_fn(|cx| {
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(cache.transfers.available_permits() as u32, transfers - 1);
+            assert_eq!(cache.slots.available_permits() as u32, slots - 1);
+            drop(call);
+            release.send(()).unwrap();
+            timeout(WAIT, blocker).await.unwrap().unwrap();
+
+            // An uncancelled worker cannot finish while this writer holds the lock.
+            timeout(WAIT, async {
+                let _transfers = cache.transfers.acquire_many(transfers).await.unwrap();
+                let _slots = cache.slots.acquire_many(slots).await.unwrap();
+            })
+            .await
+            .is_ok()
+        });
+        drop(store_lock);
+        assert!(recovered, "cancelled proof waited for the store lock");
+    }
+
+    #[tokio::test]
+    async fn abandoned_running_large_proof_holds_both_permits_until_it_exits() {
+        let dir = Dir::new();
+        let cache = Cache::new(open(&dir));
+        let transfers = cache.transfers.available_permits();
+        let slots = cache.slots.available_permits();
+        let waiters = cache.transfer_waiters.available_permits();
+        let other_transfers = cache
+            .transfers
+            .try_acquire_many((transfers - 1) as u32)
+            .unwrap();
+        let (started, ready) = oneshot::channel();
+        let (check, observe) = std::sync::mpsc::channel();
+        let (closed, cancelled) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut running = Box::pin(run_large(&cache, move |_, caller| {
+            started.send(()).unwrap();
+            observe.recv_timeout(WAIT).unwrap();
+            closed.send(caller.is_closed()).unwrap();
+            gate.recv_timeout(WAIT).unwrap();
+            Err(Status::cancelled("test worker"))
+        }));
+        poll_fn(|cx| {
+            assert!(running.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        timeout(WAIT, ready).await.unwrap().unwrap();
+
+        let mut waiting = Box::pin(run_large(&cache, |_, _| {
+            panic!("proof dispatched without a transfer permit")
+        }));
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(cache.transfer_waiters.available_permits(), waiters - 1);
+        assert_eq!(cache.slots.available_permits(), slots - 1);
+        drop(waiting);
+        assert_eq!(cache.transfer_waiters.available_permits(), waiters);
+
+        drop(running);
+        check.send(()).unwrap();
+        assert!(timeout(WAIT, cancelled).await.unwrap().unwrap());
+        assert_eq!(cache.transfers.available_permits(), 0);
+        assert_eq!(cache.slots.available_permits(), slots - 1);
+
+        release.send(()).unwrap();
+        drop(other_transfers);
+        timeout(WAIT, async {
+            let _transfers = cache
+                .transfers
+                .acquire_many(transfers as u32)
+                .await
+                .unwrap();
+            let _slots = cache.slots.acquire_many(slots as u32).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

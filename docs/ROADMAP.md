@@ -86,7 +86,11 @@ working set larger than RAM, and writes during repair and growth.
 The standard profile has a 16 MiB object limit and the current placement
 table supports at most eight groups. The [large profile](LARGE_CLUSTER.md)
 has different resource and recovery limits. Its [Bazel trial](VERIFICATION.md#persistent-large-files)
-checks a 128 MiB file before and after a clean restart. The [shared catalog](QUORUM.md)
+checks a 128 MiB file before and after a clean restart. An optional
+[owner check](VERIFY_LOAD.md#large-action-lookup) avoids transferring
+file contents during action lookup. Measure the extra owner reads when
+clients download those same files and when repair competes for capacity.
+The [shared catalog](QUORUM.md)
 is a separate deployment. Qualify one combined deployment before claiming
 these capabilities together. A petabyte of unique live payload remains a
 design target. Neither a byte projection nor a process count proves it.

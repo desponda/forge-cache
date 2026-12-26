@@ -34,6 +34,28 @@ could both initialize new stores against a single scratch directory.
 The router checks the directory identity and probes the filesystem.
 Only the router allocates active scratch on that lease.
 
+## Verifying a file without transferring it
+
+A client often checks an action before deciding which outputs to download.
+Streaming a maximum-size file just to decide whether a lookup can succeed
+consumes 128 MiB of owner-to-router bandwidth. A presence query would miss
+changes to the stored bytes. Reusing an old proof would also hide corruption.
+
+An explicit large authority can instead [ask an owner to verify the file](../LARGE_ROUTER.md#opt-in-to-action-dependency-verification).
+The pinned owner checks the full committed object and returns the digest
+and size. The router checks the complete reply. Directory descriptors
+still need decoding at the authority. Each unique file, including a leaf
+of a directory, needs a fresh proof. Running work retains its transfer
+and storage capacity through cancellation. A client download still
+requires a separate verified read.
+
+This setting is off by default. Enable the dedicated owners first.
+Publication, repair and membership changes retain their streamed checks.
+A new placement or append fails if an owner cannot prove support. Strict
+reopen keeps the existing allowance for one disconnected endpoint at
+capability discovery. Every responding endpoint must pass the verifier
+probe. Disable the authority option before rolling back owners.
+
 ## Recovery and downgrade
 
 Keep the original owner volumes, ports and profile on restart.

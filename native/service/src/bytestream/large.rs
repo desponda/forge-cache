@@ -22,7 +22,7 @@ pub(super) fn scratch_error(error: io::Error) -> Status {
     }
 }
 
-struct AbortQueued<T>(JoinHandle<T>);
+pub(crate) struct AbortQueued<T>(pub(crate) JoinHandle<T>);
 
 impl<T> Drop for AbortQueued<T> {
     fn drop(&mut self) {

@@ -283,7 +283,15 @@ External supervisors still own any additional triples.
 
 The 128 MiB limit applies to ByteStream and to individual output files
 in [large authority action results](decisions/0028-large-action-files.md).
-The authority streams dependency checks. A result can reference 192 MiB
+Publication streams all required copies. By default a lookup also streams
+one readable copy of each dependency. With [owner verification](LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
+enabled on the dedicated owners and authority, a lookup asks a pinned
+owner to read and authenticate each file in place. The response contains
+the digest and size. Tree descriptors still cross the network for decoding.
+This saves transfer and a second hash at the router. It retains the cost
+of a full read at the owner and requires a separate read for a download.
+
+A result can reference 192 MiB
 of distinct dependencies with a 64 MiB sublimit for distinct log blobs.
 Batch calls retain the 3 MiB aggregate limit. Direct owners and standard
 authorities keep the original 64 MiB dependency budget. Edges and
