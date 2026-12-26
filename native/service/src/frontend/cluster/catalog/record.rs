@@ -29,20 +29,21 @@ enum Format {
     // The original reader refuses this row before an old router can replace it.
     TreeAction = 2,
 }
-const HEADER_LEN: usize = 1 + 32;
+pub(super) const HEADER_LEN: usize = 1 + 32;
 const ACCOUNTING_LEN: usize = 3 * size_of::<u64>();
 
 pub(super) const OBJECT_PREFIX: &[u8] = b"/forge/v1/b/";
+pub(super) const ACTION_PREFIX: &[u8] = b"/forge/v1/a/";
 
 pub(super) fn object_key(key: Key, size: u64) -> Vec<u8> {
     digest_key(OBJECT_PREFIX, key, size)
 }
 
 pub(super) fn action_key(key: Key, size: u64) -> Vec<u8> {
-    digest_key(b"/forge/v1/a/", key, size)
+    digest_key(ACTION_PREFIX, key, size)
 }
 
-fn digest_key(prefix: &[u8], key: Key, size: u64) -> Vec<u8> {
+pub(super) fn digest_key(prefix: &[u8], key: Key, size: u64) -> Vec<u8> {
     let mut result = Vec::with_capacity(prefix.len() + key.len() + size_of::<u64>());
     result.extend_from_slice(prefix);
     result.extend_from_slice(&key);
@@ -213,6 +214,22 @@ impl Usage {
                 MAX_ACTION_BYTES,
                 "catalog action byte quota",
             )?,
+            ..self
+        })
+    }
+
+    pub(super) fn retire_action(self, size: u64) -> Result<Self, Status> {
+        self.validate()?;
+        let invalid = || Status::data_loss("inconsistent existing catalog action size");
+        let actions = self.actions.checked_sub(1).ok_or_else(invalid)?;
+        let action_bytes = self
+            .action_bytes
+            .checked_sub(size)
+            .filter(|&bytes| size <= MAX_PAYLOAD as u64 && bytes <= actions * MAX_PAYLOAD as u64)
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            actions,
+            action_bytes,
             ..self
         })
     }

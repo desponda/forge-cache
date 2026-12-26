@@ -10,16 +10,21 @@
 mod catalog;
 #[path = "quorum_pool/child.rs"]
 mod child;
+#[path = "quorum_pool/wire.rs"]
+mod pool_wire;
 #[path = "../examples/forge-verify/process.rs"]
 #[allow(dead_code)]
 mod process;
+#[path = "quorum_pool/retire_action.rs"]
+mod retire_action;
+#[path = "../examples/forge-verify/operator/rpc.rs"]
+#[allow(dead_code)]
+mod rpc;
 #[allow(dead_code)]
 mod support;
-#[path = "quorum_pool/wire.rs"]
-mod wire;
 
 #[allow(dead_code, clippy::doc_lazy_continuation)]
-mod wire_proto {
+mod wire {
     tonic::include_proto!("api");
 }
 
@@ -28,6 +33,7 @@ mod codec {
 }
 
 use child::{Managed, Process, until};
+use pool_wire::{Item, connect, verify};
 use rustix::process::Signal;
 use std::{
     collections::BTreeSet,
@@ -37,8 +43,7 @@ use std::{
     time::Duration,
 };
 use support::TestRoot;
-use wire::{Item, connect, verify};
-use wire_proto::build::bazel::remote::execution::v2 as api;
+use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const START: Duration = Duration::from_secs(15);
@@ -157,37 +162,101 @@ impl LivePool {
         child::workers(self.process.pid(), &self.socket)
     }
 
-    async fn loss(&self, victim: u32, survivor: u32) -> Process {
+    fn assert_survivor(&self, survivor: &Process) {
+        assert!(
+            survivor
+                .holds_listener(self.process.pid(), &self.socket)
+                .unwrap(),
+            "original survivor {} stopped holding the listener: {:?}",
+            survivor.pid,
+            self.process.output()
+        );
+    }
+
+    async fn loss(&self, victim: &Process, survivor: &Process) -> Process {
         let parent = Process::open(self.process.pid()).unwrap();
         parent.send(Signal::STOP);
         until(CALL, "paused pool supervisor", || {
             child::stopped(parent.pid).then_some(())
         })
         .await;
-        assert_eq!(self.workers(), BTreeSet::from([victim, survivor]));
-        Process::open(victim).unwrap().send(Signal::KILL);
+        assert_eq!(self.workers(), BTreeSet::from([victim.pid, survivor.pid]));
+        self.assert_survivor(survivor);
+        assert!(victim.holds_listener(parent.pid, &self.socket).unwrap());
+        victim.send(Signal::KILL);
         until(CALL, "killed worker to stop serving", || {
-            child::exited(victim).then_some(())
+            (child::exited(victim.pid) && victim.has_exited().unwrap()).then_some(())
         })
         .await;
-        assert_eq!(self.workers(), BTreeSet::from([survivor]));
+        self.assert_survivor(survivor);
+        // The stopped supervisor has not reaped the victim. The pidfd
+        // must already distinguish it from its still-serving sibling.
+        assert!(victim.has_exited().unwrap());
+        assert!(!victim.holds_listener(parent.pid, &self.socket).unwrap());
+        assert_eq!(self.workers(), BTreeSet::from([survivor.pid]));
         parent
     }
 
-    async fn replacement(&self, victim: u32, survivor: u32) -> u32 {
+    async fn replacement(&self, victim: &Process, survivor: &Process) -> Process {
+        let mut reported_omission = false;
         until(START, "a new worker on the same listener", || {
             self.process.alive();
             let pids = self.workers();
-            let replacements: Vec<_> = pids
-                .iter()
-                .copied()
-                .filter(|&pid| pid != survivor)
-                .collect();
-            assert!(pids.contains(&survivor), "unaffected worker was replaced");
-            (child::missing(victim) && replacements.len() == 1).then(|| replacements[0])
+            self.assert_survivor(survivor);
+            if !pids.contains(&survivor.pid) && !reported_omission {
+                eprintln!(
+                    "worker census {pids:?} omitted live listener holder {}",
+                    survivor.pid
+                );
+                reported_omission = true;
+            }
+            // The kernel child list can omit a sibling when another child is
+            // reaped during enumeration. Require a full census before accepting
+            // the replacement, and independently reject any real survivor loss.
+            let pid = replacement_in(&pids, victim.pid, survivor.pid)?;
+            if !child::missing(victim.pid) {
+                return None;
+            }
+            let new = match Process::open(pid) {
+                Ok(process) => process,
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+                {
+                    return None;
+                }
+                Err(error) => panic!("opening replacement {pid}: {error}"),
+            };
+            new.holds_listener(self.process.pid(), &self.socket)
+                .unwrap()
+                .then_some(new)
         })
         .await
     }
+}
+
+fn replacement_in(pids: &BTreeSet<u32>, victim: u32, survivor: u32) -> Option<u32> {
+    assert!(pids.len() <= 2, "unexpected listener holders: {pids:?}");
+    if pids.len() != 2 || !pids.contains(&survivor) || pids.contains(&victim) {
+        return None;
+    }
+    pids.iter().copied().find(|&pid| pid != survivor)
+}
+
+#[test]
+fn replacement_requires_a_complete_worker_census() {
+    let (victim, survivor, replacement) = (10, 11, 12);
+    for incomplete in [
+        BTreeSet::new(),
+        BTreeSet::from([replacement]),
+        BTreeSet::from([victim, survivor]),
+        BTreeSet::from([replacement, 13]),
+    ] {
+        assert_eq!(replacement_in(&incomplete, victim, survivor), None);
+    }
+    assert_eq!(
+        replacement_in(&BTreeSet::from([survivor, replacement]), victim, survivor),
+        Some(replacement)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -214,57 +283,57 @@ async fn exercise() -> Result<()> {
 
     let pool = LivePool::start(root.path(), &catalog.config, addr).await;
     let start: Vec<_> = pool.workers().into_iter().collect();
-    let (first, second) = (start[0], start[1]);
+    let (first, second) = (Process::open(start[0])?, Process::open(start[1])?);
     let [warm, midway, final_item] = [0, 1, 2].map(Item::new);
     {
         let client = connect(addr).await?;
-        wire::seed(&client, &warm).await?;
+        pool_wire::seed(&client, &warm).await?;
         verify(&client, &warm).await?;
         verify(&client, &warm).await?;
     }
 
-    let parent = pool.loss(first, second).await;
+    let parent = pool.loss(&first, &second).await;
     let established = connect(pool.addr).await?;
     verify(&established, &warm).await?;
-    wire::seed(&established, &midway).await?;
+    pool_wire::seed(&established, &midway).await?;
     verify(&established, &midway).await?;
     assert!(child::stopped(parent.pid));
-    assert_eq!(pool.workers(), BTreeSet::from([second]));
+    assert_eq!(pool.workers(), BTreeSet::from([second.pid]));
     parent.send(Signal::CONT);
-    let first_replacement = pool.replacement(first, second).await;
+    let first_replacement = pool.replacement(&first, &second).await;
     // The inherited descriptor alone cannot prove a worker is serving yet.
     // Give the replacement one verified RPC with the old survivor stopped.
-    let survivor = Process::open(second)?;
+    let survivor = &second;
     survivor.send(Signal::STOP);
     until(CALL, "old survivor paused", || {
-        child::stopped(second).then_some(())
+        child::stopped(second.pid).then_some(())
     })
     .await;
     verify(&connect(pool.addr).await?, &midway).await?;
     survivor.send(Signal::CONT);
 
-    let parent = pool.loss(second, first_replacement).await;
+    let parent = pool.loss(&second, &first_replacement).await;
     {
-        wire::verify_after_disconnect(&established, &midway).await?;
+        pool_wire::verify_after_disconnect(&established, &midway).await?;
         let client = connect(addr).await?;
         for item in [&warm, &midway] {
             verify(&client, item).await?;
         }
-        wire::seed(&client, &final_item).await?;
+        pool_wire::seed(&client, &final_item).await?;
         verify(&client, &final_item).await?;
     }
     parent.send(Signal::CONT);
-    let second_replacement = pool.replacement(second, first_replacement).await;
+    let second_replacement = pool.replacement(&second, &first_replacement).await;
     for owner in &catalog.owners {
         let direct = connect(owner.ready.address).await?;
         for item in [&warm, &midway, &final_item] {
-            wire::cas(&direct, item).await?;
+            pool_wire::cas(&direct, item).await?;
         }
     }
 
     // Keep a healthy worker as a witness while a respawn is refused.
     let original = catalog::perturb(&catalog.config);
-    let parent = pool.loss(second_replacement, first_replacement).await;
+    let parent = pool.loss(&second_replacement, &first_replacement).await;
     let witness = connect(pool.addr).await?;
     verify(&witness, &final_item).await?;
     parent.send(Signal::CONT);
@@ -278,7 +347,8 @@ async fn exercise() -> Result<()> {
                     .iter()
                     .any(|word| text.contains(word))
         });
-        (rejected && pool.workers() == BTreeSet::from([first_replacement])).then_some(())
+        pool.assert_survivor(&first_replacement);
+        (rejected && pool.workers() == BTreeSet::from([first_replacement.pid])).then_some(())
     })
     .await;
     verify(&witness, &midway).await?;
@@ -286,9 +356,9 @@ async fn exercise() -> Result<()> {
     catalog::replace(&catalog.config, &original);
 
     let recovered = pool
-        .replacement(second_replacement, first_replacement)
+        .replacement(&second_replacement, &first_replacement)
         .await;
-    let live = [first_replacement, recovered];
+    let live = [first_replacement.pid, recovered.pid];
     drop(witness);
     pool.process.stop().await;
     assert_eq!(pool.process.output().0, format!("{addr}\n"));

@@ -1,3 +1,4 @@
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, pidfd_open,
     pidfd_send_signal, waitid,
@@ -146,6 +147,22 @@ impl Process {
 
     pub(super) fn send(&self, signal: Signal) {
         pidfd_send_signal(&self.fd, signal).unwrap();
+    }
+
+    pub(super) fn holds_listener(&self, parent: u32, socket: &Path) -> io::Result<bool> {
+        if !matches!(stat(self.pid), Ok((state, ppid)) if !matches!(state, b'Z' | b'X') && ppid == parent)
+            || !holds_socket(self.pid, socket)
+        {
+            return Ok(false);
+        }
+        // The original process may have exited during the numeric /proc reads.
+        // Its pidfd stays readable after exit, even before reaping or PID reuse.
+        Ok(!self.has_exited()?)
+    }
+
+    pub(super) fn has_exited(&self) -> io::Result<bool> {
+        let mut descriptors = [PollFd::new(&self.fd, PollFlags::IN)];
+        Ok(poll(&mut descriptors, Some(&Timespec::default()))? != 0)
     }
 }
 

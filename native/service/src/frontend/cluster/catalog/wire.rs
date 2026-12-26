@@ -2,8 +2,8 @@
 //! linearizable membership APIs. Field numbers follow etcd v3.7.5
 //! https://github.com/etcd-io/etcd/tree/v3.7.5/api/{etcdserverpb,mvccpb}.
 //! Exact-key operations use the default range fields. Receipt paging adds a
-//! bounded key range. Deletes encode only the key. No leases, serializable
-//! reads, historical reads or recursive messages.
+//! bounded key range. Only operator inventory requests a historical cut.
+//! Deletes encode only the key. No leases, serializable reads or recursive messages.
 use prost::{Message, Oneof};
 
 #[derive(Clone, Message)]
@@ -64,6 +64,8 @@ pub(super) struct Range {
     pub end: Vec<u8>,
     #[prost(int64, tag = "3")]
     pub limit: i64,
+    #[prost(int64, tag = "4")]
+    pub revision: i64,
     #[prost(int32, tag = "5")]
     pub order: i32,
 }

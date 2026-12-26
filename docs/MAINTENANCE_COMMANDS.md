@@ -17,6 +17,9 @@ service=native/service/target/release/forge-service
 "$service" quorum-router "$CONFIG" "$PORT"
 FORGE_MIRROR_ACKS=2 "$service" quorum-pool "$CONFIG" "$PORT"
 "$service" quorum-capacity "$CONFIG"
+"$service" quorum-inventory "$CONFIG" receipts 64 -
+"$service" quorum-inventory "$CONFIG" actions 16 -
+"$service" quorum-retire-action "$CONFIG" "$HASH" "$SIZE" "$ACTION_REVISION"
 "$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
 "$service" plan-growth "$ACTION_DIR" 2
 "$service" estimate-growth "$ACTION_DIR" 2 0 32 start
@@ -133,6 +136,8 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-pool", "usage": "quorum-pool CONFIG PORT", "prefix": ["quorum-pool"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/quorum_pool.rs", "text": "service(\"quorum-pool\")" }] },
     { "id": "quorum-status", "usage": "quorum-status CONFIG", "prefix": ["quorum-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-status \"$config\"" }] },
     { "id": "quorum-capacity", "usage": "quorum-capacity CONFIG", "prefix": ["quorum-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/catalog_presence/capacity_smoke.rs", "text": ".arg(\"quorum-capacity\")" }] },
+    { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
+    { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },
     { "id": "quorum-prepare", "usage": "quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-prepare"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-prepare \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-grow", "usage": "quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-grow"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/run.sh", "text": "quorum-grow \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-abort", "usage": "quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION", "prefix": ["quorum-abort"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-abort \"$config\" 1 1 \"$target_triple\"" }] },

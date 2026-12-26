@@ -16,6 +16,7 @@ use tonic::{Code, Status, client::Grpc, codegen::http::uri::PathAndQuery, transp
 use tonic_prost::ProstCodec;
 
 mod page;
+pub(super) use page::{Collection, Page};
 
 const TXN: &str = "/etcdserverpb.KV/Txn";
 const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
@@ -25,7 +26,10 @@ const WAIT: Duration = Duration::from_millis(250);
 const MAX_WAITERS: usize = 16;
 const MAX_QUEUED_TXN: usize = MAX_WIRE + (32 << 10);
 pub(super) const LIMIT: usize = 64;
-use super::record::DEBT_PREFIX;
+use super::{
+    CONFIG,
+    record::{self, DEBT_PREFIX, USAGE_KEY, Usage},
+};
 
 pub(super) struct Client {
     channels: [Channel; 3],
@@ -34,6 +38,13 @@ pub(super) struct Client {
     waiters: Semaphore,
     cluster: u64,
     voters: [u64; 3],
+}
+
+#[derive(Clone, Copy)]
+enum TransactionMode {
+    Read,
+    Write,
+    HistoricalInventory,
 }
 
 fn invalid() -> Status {
@@ -91,7 +102,12 @@ fn channel(port: u16) -> Channel {
         .connect_lazy()
 }
 
-async fn call<I, O>(endpoint: &Channel, path: &'static str, input: I) -> Result<O, Status>
+async fn call<I, O>(
+    endpoint: &Channel,
+    path: &'static str,
+    input: I,
+    historical: bool,
+) -> Result<O, Status>
 where
     I: Message + Send + Sync + 'static,
     O: Message + Default + Send + Sync + 'static,
@@ -136,6 +152,12 @@ where
         }
         .await
         .map_err(|e| match e.code() {
+            Code::OutOfRange
+                if historical
+                    && e.message() == "etcdserver: mvcc: required revision has been compacted" =>
+            {
+                Status::out_of_range("inventory revision compacted; restart with -")
+            }
             Code::ResourceExhausted => Status::resource_exhausted("metadata capacity exhausted"),
             Code::DataLoss | Code::InvalidArgument | Code::OutOfRange | Code::Unimplemented => {
                 invalid()
@@ -182,7 +204,13 @@ impl Client {
         let mut cluster = None;
         let mut voters = [0; 3];
         for (i, port) in ports.into_iter().enumerate() {
-            let reply = call(&channel(port), MEMBERS, MemberList { linearizable: true }).await?;
+            let reply = call(
+                &channel(port),
+                MEMBERS,
+                MemberList { linearizable: true },
+                false,
+            )
+            .await?;
             let (id, member, ids) = membership(reply)?;
             if cluster
                 .replace((id, ids))
@@ -204,6 +232,7 @@ impl Client {
                 &self.channels[index],
                 MEMBERS,
                 MemberList { linearizable: true },
+                false,
             )
             .await;
             if result
@@ -225,12 +254,21 @@ impl Client {
     }
 
     pub async fn transact(&self, request: Txn) -> Result<Option<Vec<Option<Entry>>>, Status> {
+        self.transact_with_revision(request)
+            .await
+            .map(|(_, rows)| rows)
+    }
+
+    pub(super) async fn transact_with_revision(
+        &self,
+        request: Txn,
+    ) -> Result<(i64, Option<Vec<Option<Entry>>>), Status> {
         if request.ops.is_empty()
             || request.ops.len() > LIMIT + 2
             || request.conditions.len() > LIMIT + 3
             || request.ops.iter().any(|op| match &op.op {
                 Some(RequestOp::Get(get)) => {
-                    !get.end.is_empty() || get.limit != 0 || get.order != 0
+                    !get.end.is_empty() || get.limit != 0 || get.order != 0 || get.revision != 0
                 }
                 Some(RequestOp::Delete(delete)) => {
                     !valid_debt_key(&delete.key)
@@ -244,14 +282,47 @@ impl Client {
         {
             return Err(Status::internal("invalid metadata transaction shape"));
         }
-        let read = request
+        let mode = if request
             .ops
             .iter()
-            .all(|op| matches!(op.op, Some(RequestOp::Get(_))));
-        self.send(&request, read, |voter, reply| {
-            validate(self.cluster, voter, &request, reply)
+            .all(|op| matches!(op.op, Some(RequestOp::Get(_))))
+        {
+            TransactionMode::Read
+        } else {
+            TransactionMode::Write
+        };
+        self.send(&request, mode, |voter, reply| {
+            let revision = reply.header.as_ref().map_or(0, |header| header.revision);
+            validate(self.cluster, voter, &request, reply).map(|rows| (revision, rows))
         })
         .await
+    }
+
+    /// The generic transaction interface accepts deletes only for repair
+    /// tickets. This operator path can delete exactly one typed action key
+    /// together with its accounting, with no retry at the transport layer.
+    pub(super) async fn retire_action(
+        &self,
+        (config, config_revision): (&[u8], i64),
+        (digest, size, action_revision): (record::Key, u64, i64),
+        (usage, usage_revision): (Usage, i64),
+    ) -> Result<bool, Status> {
+        let key = record::action_key(digest, size);
+        let request = Txn {
+            conditions: vec![
+                Compare::value(CONFIG, config),
+                Compare::revision(CONFIG, config_revision),
+                Compare::revision(USAGE_KEY, usage_revision),
+                Compare::revision(&key, action_revision),
+            ],
+            ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), usage.encode())],
+        };
+        Ok(self
+            .send(&request, TransactionMode::Write, |voter, reply| {
+                validate(self.cluster, voter, &request, reply)
+            })
+            .await?
+            .is_some())
     }
 
     /// Read one receipt page under the current CONFIG modification revision.
@@ -263,7 +334,7 @@ impl Client {
     ) -> Result<(Vec<Entry>, bool), Status> {
         let mut request = page::request(revision, cursor, page::Collection::Receipts)?;
         request.conditions.push(worker);
-        self.send(&request, true, |voter, reply| {
+        self.send(&request, TransactionMode::Read, |voter, reply| {
             page::validate(
                 self.cluster,
                 voter,
@@ -283,23 +354,36 @@ impl Client {
     ) -> Result<(Vec<Entry>, bool), Status> {
         let collection = page::Collection::Repairs;
         let request = page::request(revision, cursor, collection)?;
-        self.send(&request, true, |voter, reply| {
+        self.send(&request, TransactionMode::Read, |voter, reply| {
             page::validate(self.cluster, voter, revision, cursor, reply, collection)
         })
+        .await
+    }
+
+    pub(super) async fn inventory_page(&self, page: Page<'_>) -> Result<(Vec<Entry>, u64), Status> {
+        let request = page.request()?;
+        self.send(
+            &request,
+            TransactionMode::HistoricalInventory,
+            |voter, reply| page.validate(self.cluster, voter, reply),
+        )
         .await
     }
 
     async fn send<T>(
         &self,
         request: &Txn,
-        read: bool,
+        mode: TransactionMode,
         validate: impl Fn(u64, TxnReply) -> Result<T, Status>,
     ) -> Result<T, Status> {
         let _slot = self.admit(request).await?;
         let start = self.active.load(Ordering::Relaxed);
+        let read = !matches!(mode, TransactionMode::Write);
+        let historical = matches!(mode, TransactionMode::HistoricalInventory);
         for offset in 0..if read { 3 } else { 1 } {
             let i = (start + offset) % 3;
-            let result = call::<_, TxnReply>(&self.channels[i], TXN, request.clone()).await;
+            let result =
+                call::<_, TxnReply>(&self.channels[i], TXN, request.clone(), historical).await;
             if read
                 && result
                     .as_ref()
