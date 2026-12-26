@@ -98,7 +98,7 @@ cleanup() {
 live_log() {
     case "$1" in
         router-pool) [ "${growth_pool_spool:-0}" = 0 ] ;;
-        relay) [ "${growth_live_relay:-0}" = 1 ] ;;
+        relay|large-live-stream) [ "${growth_live_relay:-0}" = 1 ] ;;
         *) return 1 ;;
     esac
 }
@@ -131,8 +131,10 @@ launch() {
     if live_log "$launch_name"; then
         # The supervisor writes best-effort, nonblocking diagnostics. A
         # pipe can lose a worker-ready line before the capture reader
-        # drains it. Relay route witnesses must also be visible while it
-        # runs. Only use file limits for roles that write no data here.
+        # drains it. The held client and relay need their first receipts
+        # visible before the host can release them. The bounded pipe's
+        # reader can buffer those lines until EOF. Only use file limits
+        # for roles that write no other data here.
         (
             if [ "$launch_name" = relay ]; then ulimit -f 128; else ulimit -f 16; fi
             exec env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@"
