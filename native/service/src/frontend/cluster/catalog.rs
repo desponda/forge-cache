@@ -26,6 +26,20 @@ use wire::{Compare, Op, Txn};
 
 const CONFIG: &[u8] = b"/forge/v1/config";
 
+pub(crate) async fn retire_action(
+    file: &str,
+    key: record::Key,
+    size: u64,
+    revision: i64,
+) -> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+
+    let catalog = growth::open(file, Role::Operator).await?;
+    catalog.retire_action_at(key, size, revision).await?;
+    writeln!(io::stdout().lock(), "retired action revision={revision}")?;
+    Ok(())
+}
+
 pub(super) struct Catalog {
     client: Client,
     config: Vec<u8>,

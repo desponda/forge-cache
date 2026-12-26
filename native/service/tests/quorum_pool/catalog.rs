@@ -12,6 +12,7 @@ use support::{Service, TestRoot};
 pub(super) struct Catalog {
     pub(super) config: PathBuf,
     pub(super) owners: Vec<Service>,
+    pub(super) endpoints: [u16; 3],
     voters: Vec<Managed>,
 }
 
@@ -133,6 +134,7 @@ impl Catalog {
         Self {
             config,
             owners,
+            endpoints,
             voters,
         }
     }

@@ -4,10 +4,11 @@ use super::{
 };
 use std::{fs, path::Path, process::Command};
 
-const OPERATORS: [&str; 7] = [
+const OPERATORS: [&str; 8] = [
     "quorum-status",
     "quorum-health",
     "quorum-capacity",
+    "quorum-retire-action",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
@@ -19,11 +20,49 @@ const GROWTH: [&str; 4] = [
     "quorum-abort",
     "quorum-resume",
 ];
+const ACTION_HASH: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 
 fn invoke(verb: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge-service"));
     cmd.env_clear().arg(verb).args(args);
     cmd
+}
+
+#[test]
+fn retire_action_validates_digest_size_and_revision_before_config_access() {
+    let root = TestRoot::new().unwrap();
+    for (hash, size, revision, diagnostic) in [
+        ("invalid", "2", "42", "invalid sha-256 digest"),
+        (
+            ACTION_HASH,
+            "-1",
+            "42",
+            "expected a nonnegative action digest size",
+        ),
+        (
+            ACTION_HASH,
+            "9223372036854775808",
+            "42",
+            "expected a nonnegative action digest size",
+        ),
+        (ACTION_HASH, "2", "0", "expected a positive action revision"),
+        (
+            ACTION_HASH,
+            "2",
+            "9223372036854775808",
+            "expected a positive action revision",
+        ),
+    ] {
+        refuse(
+            &root,
+            invoke(
+                "quorum-retire-action",
+                &["absent.conf", hash, size, revision],
+            ),
+            &[diagnostic],
+        );
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 fn growth(verb: &str, config: &Path, tail: [&str; 4]) -> Command {
@@ -44,10 +83,11 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
     // Make that directory real and empty so a fallback is observable even
     // when the service fails before announcing readiness.
     let stores = OPERATORS.map(|verb| root.store(verb).unwrap());
-    let tails: [&[&str]; 7] = [
+    let tails: [&[&str]; 8] = [
         &["absent.conf"],
         &["absent.conf"],
         &["absent.conf"],
+        &["absent.conf", ACTION_HASH, "2", "42"],
         &["absent.conf", "1", "1", "19101,19102,19103"],
         &["absent.conf", "1", "1", "19101,19102,19103"],
         &["absent.conf", "1", "1", "19101,19102,19103", "42"],
