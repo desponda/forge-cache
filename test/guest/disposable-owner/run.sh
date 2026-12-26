@@ -26,6 +26,7 @@ source "$suite/volumes.sh"
 source "$suite/volume-controls.sh"
 source "$suite/workspace.sh"
 source "$suite/ledger.sh"
+source "$suite/copy.sh"
 
 run=$(mktemp -d -- "$stable/forge-disposable.XXXXXXXX")
 printf 'Evidence directory: %s\n' "$run"
@@ -43,14 +44,9 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 quorum() {
-    local verb=$1 seconds=25
-    local -a options=()
+    local verb=$1
     shift
-    if [[ $verb == quorum-replace ]]; then
-        seconds=150
-        options=(FORGE_CLUSTER_SPOOL_DIR="$run/coordinator")
-    fi
-    timeout -k 2s "$seconds" "${clean[@]}" FORGE_MIRROR_ACKS=2 "${options[@]}" \
+    timeout -k 2s 25 "${clean[@]}" FORGE_MIRROR_ACKS=2 \
         "$forge" "$verb" "$config" "$@"
 }
 
@@ -168,7 +164,7 @@ replace_owner() {
     prepare 4 "$spare_root"
     owner 2 spare "$spare_root"
     mkdir -m 700 -- "$run/coordinator"
-    quorum quorum-replace 1 19102 "${pins[2]}" "${pins[4]}" >"$run/rebuild.out" 2>"$run/rebuild.err"
+    run_copy
     totals=$(grep -oE '"size":"[0-9]+"' "$run/published.receipts.rows" |
         cut -d '"' -f 4 | awk '{bytes += $1} END {printf "%d %.0f\n", NR, bytes}')
     read -r count bytes <<<"$totals"
@@ -193,7 +189,7 @@ replace_owner() {
 
 stop_team() {
     local actor
-    for actor in router1 router2 owner2 "$@" voter1 voter2 voter3; do
+    for actor in router1 router2 owner2 voter1 voter2 voter3; do
         actor_stop "$actor"
     done
 }
@@ -237,6 +233,7 @@ actor_stop owner1
 actor_stop owner3
 build spare-warm 19001 warmup 1
 build spare-fresh 19000 fresh 1
+build spare-during 19001 overlap 1
 actors_prove
 prove_absent
 stop_team
@@ -251,11 +248,17 @@ build cold-hit 19001 fresh 1
 ledger_recovered cold
 check_capacity cold "${pins[4]}"
 cat "$run/cold.status"
-stop_team owner1 owner3
+# A final read with both survivors stopped exercises the strictly reopened
+# replacement, including the action published after the rebuild began.
+actor_stop owner1
+actor_stop owner3
+build cold-during 19000 overlap 1
+build cold-large 19001 fresh 1
+stop_team
 volumes_prove replaced
 prove_absent
 for dir in "$run/coordinator" "$run"/router-{1,2}-{initial,cold}; do
     entry=$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit)
     [[ -z $entry ]] || die "scratch survived shutdown: $dir"
 done
-printf 'FORGE_DISPOSABLE_OWNER_PASS generation=2 builds=7 hits=5 repairs=0\n'
+printf 'FORGE_DISPOSABLE_OWNER_PASS generation=2 builds=12 hits=9 repairs=0\n'

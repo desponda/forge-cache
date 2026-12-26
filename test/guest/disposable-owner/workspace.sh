@@ -13,7 +13,9 @@ genrule(
     outs = ["artifact.bin"],
     cmd = "(if grep -qx fresh $(location variant); then head -c 16777216 /dev/zero; fi) > $@ && " +
           "cat $(location variant) >> $@ && " +
-          "printf 'forge-degraded-log-v1\n' && printf 'forge-degraded-log-v1\n' >&2",
+          "if grep -qx overlap $(location variant); then " +
+          "printf 'forge-overlap-log-v1\n' && printf 'forge-overlap-log-v1\n' >&2; " +
+          "else printf 'forge-degraded-log-v1\n' && printf 'forge-degraded-log-v1\n' >&2; fi",
 )
 BUILD
     ) || die 'could not stage the Bazel fixture rules'
@@ -22,15 +24,17 @@ BUILD
 workspace_build() (
     [[ $# == 4 ]] || die 'workspace_build requires PHASE PORT VARIANT HIT'
     local phase=$1 port=$2 variant=$3 hit=$4
-    local reference base output bin hash size warn=0 suffix
+    local reference base output bin hash size endpoint warn=0 suffix
     local log_limit=$((1024 * 1024)) report_limit=$((64 * 1024))
     local -a remote
     [[ $phase =~ ^[a-z][a-z0-9-]{0,47}$ && ( $port == 19000 || $port == 19001 ) ]] ||
         die 'expected a canonical Bazel phase and router port 19000 or 19001'
+    endpoint=grpc://127.0.0.1:$port
     case $variant in
         warmup) reference=warmup; size=7 ;;
         fresh) reference=published; size=16777222 ;;
-        *) die 'expected warmup or fresh Bazel input' ;;
+        overlap) reference=during; size=8 ;;
+        *) die 'expected warmup, fresh, or overlap Bazel input' ;;
     esac
     case $hit in
         0)
@@ -38,7 +42,7 @@ workspace_build() (
             remote=(--noremote_accept_cached --remote_upload_local_results)
             ;;
         1)
-            [[ $phase != warmup && $phase != published && -f $run/$reference.json &&
+            [[ $phase != warmup && $phase != published && $phase != during && -f $run/$reference.json &&
                ! -L $run/$reference.json && -s $run/$reference.json &&
                $(stat -c %s -- "$run/$reference.json") -le $log_limit &&
                -f $run/$reference.explain && ! -L $run/$reference.explain &&
@@ -47,6 +51,17 @@ workspace_build() (
             ;;
         *) die 'expected Bazel hit count 0 or 1' ;;
     esac
+    if [[ $variant == overlap ]]; then
+        [[ ! -e $run/$phase.bazel-endpoint && ! -L $run/$phase.bazel-endpoint ]] ||
+            die "Bazel endpoint evidence already exists for $phase"
+        if ((hit)); then
+            [[ -f $run/during.bazel-endpoint && ! -L $run/during.bazel-endpoint ]] &&
+                cmp -s "$run/during.bazel-endpoint" <(printf 'grpc://127.0.0.1:19001\n') ||
+                die 'overlap hit requires the recorded strict-router seed'
+        else
+            [[ $port == 19001 ]] || die 'overlap publication requires strict router port 19001'
+        fi
+    fi
     base=$run/$phase.bazel-base
     [[ ! -e $base && ! -L $base ]] || die "Bazel output base already exists for $phase"
     for suffix in log json explain hashes bin-path; do
@@ -62,7 +77,7 @@ workspace_build() (
             TMPDIR="$run/bazel-tmp" "$bazel" --ignore_all_rc_files --batch \
             --host_jvm_args=-Xmx512m --output_user_root="$run/bazel-user" --output_base="$base" \
             build --noenable_bzlmod --repository_disable_download --jobs=1 --noshow_progress --color=no \
-            --remote_cache="grpc://127.0.0.1:$port" --remote_executor= --disk_cache= --remote_instance_name= \
+            --remote_cache="$endpoint" --remote_executor= --disk_cache= --remote_instance_name= \
             "${remote[@]}" --noremote_cache_compression --noremote_local_fallback \
             --noexperimental_remote_cache_async --remote_download_outputs=all \
             --execution_log_json_file="$run/$phase.json" //:fixture
@@ -83,11 +98,11 @@ workspace_build() (
        $(stat -c %s -- "$bin/artifact.bin") == "$size" ]] ||
         die "$phase has an unexpected artifact path or length"
     hash=$(cd -- "$bin" && sha256sum -- artifact.bin) || die "$phase cannot hash the artifact"
-    if [[ $variant == warmup ]]; then
-        cmp -s "$bin/artifact.bin" <(printf 'warmup\n') || die "$phase has wrong warmup bytes"
-    else
+    if [[ $variant == fresh ]]; then
         [[ $hash == 'd311f2e9cf93e8a39968d5cff44cc2ddb7b8f71a673e3286e7e943cca1fb8206  artifact.bin' ]] ||
             die "$phase has wrong fresh artifact bytes"
+    else
+        cmp -s "$bin/artifact.bin" <(printf '%s\n' "$variant") || die "$phase has wrong $variant bytes"
     fi
     printf '%s\n' "$hash" >"$run/$phase.hashes" &&
         printf '%s\n' "$output" >"$run/$phase.bin-path" || die "$phase cannot save the artifact evidence"
@@ -103,8 +118,11 @@ workspace_build() (
        $(grep '^After outcomes |' "$run/$phase.explain") == \
        "After outcomes | remote hits: $hit | disk hits: 0 | local executions: $((1 - hit)) | remote executions: 0 | unknown outcomes: 0" ]] ||
         die "$phase has incorrect Bazel action coverage or outcomes"
-    if ((hit)); then
+    if ((hit)) || [[ $variant == overlap ]]; then
         [[ $(grep '^Action identities matched:' "$run/$phase.explain") == 'Action identities matched: 1' ]] ||
             die "$phase lacks exactly one matched action identity from $reference"
+    fi
+    if [[ $variant == overlap ]]; then
+        printf '%s\n' "$endpoint" >"$run/$phase.bazel-endpoint" || die "$phase cannot save the endpoint evidence"
     fi
 )

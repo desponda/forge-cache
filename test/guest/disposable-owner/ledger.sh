@@ -5,13 +5,17 @@ source "$checkout/test/guest/quorum-growth/debt.sh"
 
 ledger_status_fields() {
     local line natural='(0|[1-9][0-9]{0,14})' positive='([1-9][0-9]{0,14})'
-    local expected
+    local state=${3:-active} expected worker=null
     (( $(wc -l <"$1") == 1 )) || die "invalid status line count in $1"
     line=$(cat -- "$1")
     expected='^\{"aborts":0,"acks":2,"actions":'$positive',"destination":null,"generation":'$2
-    expected+=',"groups":\[\[19101,19102,19103\]\],"objects":'$positive',"repairs":'$natural
-    expected+=',"revision":'$positive',"state":"active","weight":null,"worker_revision":null\}$'
-    [[ $line =~ $expected ]] || die "unexpected active generation-$2 status in $1"
+    expected+=',"groups":\[\[19101,19102,19103\]\],"objects":'$positive
+    if [[ $state == rebuilding ]]; then
+        expected+=',"rebuilding_slot":1'
+        worker="(null|$positive)"
+    fi
+    expected+=',"repairs":'$natural',"revision":'$positive',"state":"'$state'","weight":null,"worker_revision":'$worker'\}$'
+    [[ $line =~ $expected ]] || die "unexpected $state generation-$2 status in $1"
     printf '%s %s %s %s\n' "${BASH_REMATCH[4]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
 }
 
@@ -95,20 +99,30 @@ ledger_range() (
         --endpoints="$endpoints" --dial-timeout=2s --command-timeout=5s --write-out=json get "$@"
 )
 
+ledger_inventories() {
+    local phase=$1 generation=$2 placement=$3 objects=$4 actions=$5 attempts=${6:-1}
+    local attempt kind wanted
+    ((objects <= 32 && actions <= 32)) || die "oversized $phase inventory"
+    for ((attempt = 0; attempt < attempts; attempt++)); do
+        for kind in receipts actions; do
+            wanted=$actions
+            if [[ $kind == receipts ]]; then wanted=$objects; fi
+            quorum quorum-inventory "$kind" 32 - >"$run/$phase.$kind" || die "could not read $phase $kind"
+            ledger_inventory_rows "$run/$phase.$kind" "$kind" "$generation" "$placement" "$wanted" |
+                sort >"$run/$phase.$kind.rows" || die "invalid $phase $kind inventory"
+        done
+        if cmp -s "$run/$phase.receipts.cut" "$run/$phase.actions.cut"; then return 0; fi
+    done
+    die "metadata moved across $phase inventories"
+}
+
 ledger_snapshot() {
-    local phase=$1 generation=$2 values placement objects actions repairs cut kind wanted row
+    local phase=$1 generation=$2 values placement objects actions repairs cut row
     quorum quorum-status >"$run/$phase.status" || die "could not read $phase status"
     values=$(ledger_status_fields "$run/$phase.status" "$generation") || die "invalid $phase status"
     read -r placement objects actions repairs <<<"$values"
-    ((objects <= 32 && actions <= 32 && repairs < 32)) || die "oversized $phase ledger"
-    for kind in receipts actions; do
-        wanted=$actions
-        if [[ $kind == receipts ]]; then wanted=$objects; fi
-        quorum quorum-inventory "$kind" 32 - >"$run/$phase.$kind" || die "could not read $phase $kind"
-        ledger_inventory_rows "$run/$phase.$kind" "$kind" "$generation" "$placement" "$wanted" |
-            sort >"$run/$phase.$kind.rows" || die "invalid $phase $kind inventory"
-    done
-    cmp -s "$run/$phase.receipts.cut" "$run/$phase.actions.cut" || die "metadata moved across $phase inventories"
+    ((repairs < 32)) || die "oversized $phase debt ledger"
+    ledger_inventories "$phase" "$generation" "$placement" "$objects" "$actions"
     IFS= read -r cut <"$run/$phase.receipts.cut" || die "missing $phase revision"
     ledger_range /forge/v1/d --prefix --consistency=l --limit=32 --rev="$cut" >"$run/$phase.debt" &&
         debt_range_rows "$run/$phase.debt" 32 >"$run/$phase.debt.rows" || die "invalid $phase debt range"
@@ -231,17 +245,62 @@ ledger_outage() (
     fi
 )
 
+ledger_during() (
+    local artifact=74b046e31108564c7de6d058c16cedcef941bfc0635a0f1655ec369725e2461a
+    local log=edbf6d853be1ec60a828426e4bb146822ad5247d820538b0125abb1c66ebcee1
+    local closure=823cf66cb47e0d5230af972cfb2ec56d90aabe88bc67128cea1c5ab71711d61d
+    local values placement objects actions kind action action_hash action_size action_revision
+    local artifact_row log_row artifact_revision log_revision row digest size auxiliaries=0 action_blob=0
+    cmp -s "$config" "$run/warmup.bootstrap" || die 'bootstrap changed during rebuild'
+    values=$(ledger_status_fields "$run/during-end.status" 2 rebuilding) || die 'invalid rebuild end status'
+    read -r placement objects actions _ <<<"$values"
+    # The repair counter can move while the rebuild runs. Bind both inventories
+    # to the rebuild placement and to one common cut without sampling tickets.
+    ledger_inventories during 2 "$placement" "$objects" "$actions" 2
+
+    for kind in receipts actions; do
+        comm -23 "$run/published.$kind.rows" "$run/during.$kind.rows" >"$run/during.removed.$kind"
+        [[ ! -s $run/during.removed.$kind ]] || die "published $kind changed during rebuild"
+        comm -13 "$run/published.$kind.rows" "$run/during.$kind.rows" >"$run/during.new.$kind"
+    done
+    (( $(wc -l <"$run/during.new.actions") == 1 )) || die 'expected one new action during rebuild'
+    action=$(cat "$run/during.new.actions")
+    action_hash=$(ledger_field "$action" sha256)
+    action_size=$(ledger_field "$action" size)
+    action_revision=$(ledger_field "$action" mod_revision)
+    [[ $(ledger_field "$action" dependency_count) == 2 &&
+        $(ledger_field "$action" dependency_bytes) == 29 &&
+        $(ledger_field "$action" closure_sha256) == "$closure" ]] || die 'action closure differs during rebuild'
+    artifact_row=$(ledger_receipt "$artifact" "$run/during.new.receipts" 8) || die 'missing overlap artifact receipt'
+    log_row=$(ledger_receipt "$log" "$run/during.new.receipts" 21) || die 'missing overlap log receipt'
+    artifact_revision=$(ledger_field "$artifact_row" mod_revision)
+    log_revision=$(ledger_field "$log_row" mod_revision)
+    ((placement < artifact_revision && artifact_revision < action_revision &&
+        placement < log_revision && log_revision < action_revision)) ||
+        die 'overlap receipts must precede their action in the rebuild placement'
+
+    while IFS= read -r row; do
+        digest=$(ledger_field "$row" sha256)
+        size=$(ledger_field "$row" size)
+        case "$digest:$size" in "$artifact:8"|"$log:21") continue ;; esac
+        ((size <= 4096)) || die 'unexpected rebuild auxiliary blob size'
+        auxiliaries=$((auxiliaries + 1))
+        if [[ $digest == "$action_hash" && $size == "$action_size" ]]; then action_blob=1; fi
+    done <"$run/during.new.receipts"
+    ((auxiliaries <= 2 && (auxiliaries == 0 || action_blob == 1))) || die 'unexpected rebuild auxiliary receipts'
+)
+
 ledger_recovered() (
     local phase=$1 kind old_revision new_revision values
     case $phase in recovered|cold) ;; *) die "invalid recovery ledger phase $phase" ;; esac
     cmp -s "$config" "$run/warmup.bootstrap" || die 'bootstrap changed during recovery'
     ledger_snapshot "$phase" 2
     for kind in receipts actions; do
-        cmp -s "$run/$phase.$kind.rows" "$run/published.$kind.rows" || die "recovery changed $kind rows"
+        cmp -s "$run/$phase.$kind.rows" "$run/during.$kind.rows" || die "recovery changed $kind rows"
     done
     ledger_zero_debt "$phase"
     if [[ $phase == recovered ]]; then
-        values=$(ledger_status_fields "$run/published.status" 1) || die 'invalid published status'
+        values=$(ledger_status_fields "$run/during-end.status" 2 rebuilding) || die 'invalid rebuild end status'
         read -r old_revision _ <<<"$values"
         values=$(ledger_status_fields "$run/recovered.status" 2) || die 'invalid recovered status'
         read -r new_revision _ <<<"$values"
