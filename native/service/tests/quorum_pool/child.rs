@@ -282,22 +282,54 @@ fn holds_socket(pid: u32, socket: &Path) -> bool {
 
 pub(super) fn listener(port: u16) -> PathBuf {
     let addr = format!("0100007F:{port:04X}");
-    let mut entries = Vec::new();
-    File::open("/proc/net/tcp")
-        .unwrap()
-        .take(256 * 1024)
-        .read_to_end(&mut entries)
-        .unwrap();
-    assert!(entries.len() < 256 * 1024, "TCP scan exceeds fixture bound");
-    let table = String::from_utf8(entries).unwrap();
-    let mut inodes = table.lines().filter_map(|line| {
-        let columns = line.split_ascii_whitespace().take(10).collect::<Vec<_>>();
-        (columns.len() == 10 && columns[1] == addr && columns[3] == "0A").then(|| columns[9])
-    });
-    let inode = inodes.next().expect("expected stable loopback listener");
-    assert!(
-        inodes.next().is_none(),
-        "expected one socket, not a reuse-port pool"
+    let table = io::BufReader::new(File::open("/proc/net/tcp").unwrap());
+    fixture_listener(table, &addr).expect("expected a unique pool listener")
+}
+
+// Repeated real-voter fixtures leave many closed connections in TIME_WAIT.
+// Keep a single bounded row and still require uniqueness through EOF.
+fn fixture_listener(mut table: impl io::BufRead, addr: &str) -> io::Result<PathBuf> {
+    use io::BufRead;
+    let mut line = String::new();
+    let mut found = None;
+    for _ in 0..65_536 {
+        line.clear();
+        if table.by_ref().take(1024).read_line(&mut line)? == 0 {
+            return found.ok_or_else(|| io::Error::other("missing fixture listener"));
+        }
+        if !line.ends_with('\n') {
+            return Err(io::Error::other("incomplete fixture socket row"));
+        }
+        let mut fields = line.split_ascii_whitespace();
+        if fields.nth(1) == Some(addr) && fields.nth(1) == Some("0A") {
+            let id = fields
+                .nth(5)
+                .ok_or_else(|| io::Error::other("missing socket inode"))?;
+            if found.is_some() {
+                return Err(io::Error::other("multiple fixture listeners"));
+            }
+            found = Some(PathBuf::from(format!("socket:[{id}]")));
+        }
+    }
+    Err(io::Error::other("fixture socket table exceeds row limit"))
+}
+
+#[test]
+fn listener_witness_still_checks_the_last_row_after_many_connections() {
+    let address = "0100007F:1234";
+    let row = "0: 0100007F:1234 0 0A 0 0 0 0 0 765\n";
+    let closed = row.replace(" 0A ", " 06 ");
+    let mut table = closed.repeat(9000);
+    assert!(table.len() > 256 * 1024);
+    table.push_str(row);
+    assert_eq!(
+        fixture_listener(table.as_bytes(), address).unwrap(),
+        PathBuf::from("socket:[765]")
     );
-    PathBuf::from(format!("socket:[{inode}]"))
+    table.push_str(row);
+    assert!(fixture_listener(table.as_bytes(), address).is_err());
+    assert!(fixture_listener(row.trim_end().as_bytes(), address).is_err());
+    assert!(fixture_listener(closed.as_bytes(), address).is_err());
+    let oversized = format!("{row}{}\n", "x".repeat(1024));
+    assert!(fixture_listener(oversized.as_bytes(), address).is_err());
 }
