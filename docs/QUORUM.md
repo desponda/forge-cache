@@ -29,8 +29,9 @@ owner triples and private scratch per router. It supports ByteStream
 objects up to 128 MiB and action closures up to 192 MiB. Large action
 publication requires three verified copies per dependency. Use
 [the large-file expansion procedure](QUORUM_GROWTH.md#large-quorum-append)
-to add storage. Owner replacement, reclaim, turnover and sweep remain
-unavailable in that profile. The procedures below apply to standard owners.
+to add storage. Use [large owner recovery](QUORUM_REPLACE.md#replace-a-large-owner)
+for a lost volume. Reclaim, turnover and sweep remain unavailable in
+that profile. The procedures below apply to standard owners.
 
 ## Choose one authority
 

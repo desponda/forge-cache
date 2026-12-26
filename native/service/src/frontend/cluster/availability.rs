@@ -177,6 +177,15 @@ impl Cluster {
         items: Vec<Item>,
         replacement: Option<Arc<ReplacementWrite>>,
     ) -> Result<(), Status> {
+        self.record_mutation_at(items, replacement, 0).await
+    }
+
+    pub(super) async fn record_mutation_at(
+        &self,
+        items: Vec<Item>,
+        replacement: Option<Arc<ReplacementWrite>>,
+        revision: i64,
+    ) -> Result<(), Status> {
         if items.len() > crate::ITEMS {
             return Err(Status::resource_exhausted("too many degraded dependencies"));
         }
@@ -194,9 +203,20 @@ impl Cluster {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            return catalog
-                .enqueue_repairs_from(&pins, self.receipt_serial(), &items)
-                .await;
+            return if catalog.large() {
+                if revision <= 0 {
+                    return Err(Status::failed_precondition(
+                        "degraded large publication requires its CONFIG revision",
+                    ));
+                }
+                catalog
+                    .enqueue_repairs_from_at(&pins, self.receipt_serial(), revision, &items)
+                    .await
+            } else {
+                catalog
+                    .enqueue_repairs_from(&pins, self.receipt_serial(), &items)
+                    .await
+            };
         }
         if let Some(endpoint) = &self.debt {
             endpoint

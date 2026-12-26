@@ -42,7 +42,13 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
     let ports = health::checked_ports(&members, &base)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate(&ports)?;
-    let readings = probe_groups(&ports, &members.ids, health::owner_profile(members.large)).await?;
+    let readings = probe_groups(
+        &ports,
+        &members.ids,
+        health::owner_profile(members.large),
+        Probe::Observation,
+    )
+    .await?;
     drop(guard);
 
     let mut complete = true;
@@ -65,17 +71,63 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Probe {
+    Observation,
+    Recovery,
+}
+
+impl Probe {
+    // An active repair can briefly hold the store lock when a replacement
+    // coordinator resumes. Retry only the refused owner, on the original
+    // channel with the same pin. Observations still report pressure immediately.
+    async fn read<F: Future<Output = Reading>>(
+        self,
+        deadline: Instant,
+        mut request: impl FnMut() -> F,
+    ) -> Reading {
+        let delays: &[u64] = match self {
+            Self::Observation => &[],
+            Self::Recovery => &[10, 40, 160, 320],
+        };
+        let mut delays = delays.iter();
+        loop {
+            if Instant::now() >= deadline {
+                return Err("timeout");
+            }
+            let result = request().await;
+            if !matches!(result, Err("busy")) {
+                return result;
+            }
+            let Some(&delay) = delays.next() else {
+                return result;
+            };
+            let retry = Instant::now() + std::time::Duration::from_millis(delay);
+            if retry >= deadline {
+                return result;
+            }
+            tokio::time::sleep_until(retry).await;
+        }
+    }
+}
+
 /// Callers validate the placement and its ordered identities before probing.
 pub(super) async fn probe_groups(
     ports: &[Ports],
     identities: &[[u8; 32]],
     profile: Profile,
+    purpose: Probe,
 ) -> Result<Vec<[Reading; 3]>, Box<dyn Error>> {
     let deadline = Instant::now() + health::PROBE_LIMIT;
     let mut pending = JoinSet::new();
     for (&port, &identity) in ports.iter().flatten().zip(identities) {
         let endpoint = health::endpoint(Ipv4Addr::LOCALHOST, port)?;
-        pending.spawn(async move { (port, probe(endpoint, identity, profile, deadline).await) });
+        pending.spawn(async move {
+            (
+                port,
+                probe(endpoint, identity, profile, deadline, purpose).await,
+            )
+        });
     }
     let mut readings = HashMap::with_capacity(identities.len());
     while let Some(joined) = pending.join_next().await {
@@ -93,10 +145,16 @@ async fn probe(
     identity: [u8; 32],
     profile: Profile,
     deadline: Instant,
+    purpose: Probe,
 ) -> Reading {
     timeout_at(deadline, async {
         let channel = endpoint.connect().await.map_err(|_| "transport_error")?;
-        request_capacity(channel, &health::owner_pin(&identity, profile), profile).await
+        let pin = health::owner_pin(&identity, profile);
+        purpose
+            .read(deadline, || {
+                request_capacity(channel.clone(), &pin, profile)
+            })
+            .await
     })
     .await
     .unwrap_or(Err("timeout"))

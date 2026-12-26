@@ -147,7 +147,8 @@ impl Lineage {
             self.changes
                 .partition_point(|change| change.generation <= earlier.generation),
         );
-        earlier.generation <= current.generation
+        earlier.large == current.large
+            && earlier.generation <= current.generation
             && earlier.generation == 1 + (past.len() + earlier.added.len()) as u64
             && current.added.starts_with(&earlier.added)
             && current.ids.get(..earlier.ids.len()).is_some_and(|prefix| {

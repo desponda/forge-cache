@@ -6,7 +6,7 @@ use crate::{
     },
     bytestream::FRAME,
     cas_dir::Dir,
-    frontend::cluster::connect_owner,
+    frontend::cluster::{connect_owner, members::confirmed_large_pin_mismatch},
     incoming::{AdmissionLayer, large_member_pin, member_header},
     wire::google::bytestream::{
         QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
@@ -47,6 +47,7 @@ fn digest() -> [u8; 32] {
 enum Fault {
     None,
     Offline,
+    BadCapabilities,
     BadTrailer,
     BadReadback,
 }
@@ -72,7 +73,10 @@ impl Capabilities for Arc<Owner> {
         caps.cache_capabilities
             .as_mut()
             .unwrap()
-            .max_cas_blob_size_bytes = LARGE_OBJECT_LIMIT as i64;
+            .max_cas_blob_size_bytes = match self.fault {
+            Fault::BadCapabilities => OBJECT_LIMIT as i64,
+            _ => LARGE_OBJECT_LIMIT as i64,
+        };
         Ok(Response::new(caps))
     }
 }
@@ -199,7 +203,7 @@ impl Lab {
         let permit = super::super::background_permit(slots).unwrap();
         let result = timeout(
             Duration::from_secs(30),
-            copy_verified(
+            copy_catalog(
                 &self.peers,
                 self.key,
                 SIZE as u64,
@@ -243,11 +247,12 @@ async fn large_repair_proves_a_missing_first_owner_and_checks_the_new_copy() {
 
 #[tokio::test]
 async fn large_repair_does_not_write_after_a_failed_probe_or_partial_read() {
-    for fault in [Fault::Offline, Fault::BadTrailer] {
+    for fault in [Fault::Offline, Fault::BadCapabilities, Fault::BadTrailer] {
         let lab = Lab::start([(false, Fault::None), (true, Fault::None), (true, fault)]).await;
         let failure = lab.copy(0).await.expect_err("repair must refuse");
         assert_eq!(failure.member, 2);
         assert_eq!(lab.writes(), [0, 0, 0]);
+        assert!(!confirmed_large_pin_mismatch(&failure.status));
         match fault {
             Fault::Offline => {
                 assert_eq!(failure.status.code(), Code::Unavailable);
@@ -257,10 +262,16 @@ async fn large_repair_does_not_write_after_a_failed_probe_or_partial_read() {
                         .all(|owner| owner.reads.load(Relaxed) == 0)
                 );
             }
-            Fault::BadTrailer => assert_eq!(failure.status.code(), Code::DataLoss),
+            Fault::BadCapabilities | Fault::BadTrailer => {
+                assert_eq!(failure.status.code(), Code::DataLoss);
+            }
             _ => unreachable!(),
         }
     }
+}
+
+#[tokio::test]
+async fn stale_owner_wire_refusal_blocks_large_and_buffered_repair_without_a_write() {
     let mut lab = Lab::start([
         (false, Fault::None),
         (true, Fault::None),
@@ -270,11 +281,29 @@ async fn large_repair_does_not_write_after_a_failed_probe_or_partial_read() {
     lab.peers[2].replica = Some(large_member_pin(&member_header(&[99; 32])));
     let failure = lab.copy(0).await.expect_err("wrong pin must refuse");
     assert_eq!(failure.member, 2);
-    assert_eq!(lab.writes(), [0, 0, 0]);
+    // This error came from the real admission layer before dispatch, not
+    // from a successful Capabilities response advertising a different pin.
     assert!(
-        lab.owners
-            .iter()
-            .all(|owner| owner.reads.load(Relaxed) == 0)
+        confirmed_large_pin_mismatch(&failure.status),
+        "stale large repair did not recognize wire refusal: {}",
+        failure.status
+    );
+    let permit = super::super::background_permit(&lab.peers[0].transfers).unwrap();
+    let small = timeout(
+        Duration::from_secs(3),
+        copy_catalog(&lab.peers, lab.key, 97, permit, &lab.lease, 2),
+    )
+    .await
+    .expect("buffered repair deadline")
+    .expect_err("buffered repair must also refuse the stale pin");
+    assert_eq!(small.member, 2);
+    assert!(confirmed_large_pin_mismatch(&small.status));
+    assert_eq!(small.status.code(), Code::Unavailable);
+    assert_eq!(small.status.message(), crate::incoming::WRONG_MEMBER);
+    assert_eq!(lab.writes(), [0, 0, 0]);
+    assert_eq!(
+        lab.owners.each_ref().map(|owner| owner.reads.load(Relaxed)),
+        [0, 0, 0]
     );
 }
 

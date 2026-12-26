@@ -21,7 +21,7 @@ mod restore;
 mod route;
 pub(super) use control::serve;
 pub(crate) use control::{grow_live, replace_live};
-pub(super) use copy::stage_output;
+pub(super) use copy::{restage_output, stage_output};
 pub(super) use route::{Route, Router};
 
 use super::{

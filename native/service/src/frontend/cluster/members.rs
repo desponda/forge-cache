@@ -113,6 +113,20 @@ async fn require_large_member(peer: &mut Frontend) -> std::result::Result<(), to
 
 // Revalidate a live destination without replacing its typed request pin.
 pub(super) async fn check_large_pin(peer: &Frontend) -> std::result::Result<(), tonic::Status> {
+    let (pin, response) = pinned_large_capabilities(peer).await?;
+    verify_large_member(pin, &response).map_err(tonic::Status::data_loss)
+}
+
+pub(super) async fn check_large_repair_pin(
+    peer: &Frontend,
+) -> std::result::Result<(), tonic::Status> {
+    let (pin, response) = pinned_large_capabilities(peer).await?;
+    large_member_status(pin, &response)
+}
+
+async fn pinned_large_capabilities(
+    peer: &Frontend,
+) -> std::result::Result<(&HeaderValue, tonic::Response<api::ServerCapabilities>), tonic::Status> {
     let pin = peer
         .replica
         .as_ref()
@@ -120,7 +134,75 @@ pub(super) async fn check_large_pin(peer: &Frontend) -> std::result::Result<(), 
     let response = tokio::time::timeout(Duration::from_secs(3), large_capabilities(peer))
         .await
         .map_err(|_| tonic::Status::deadline_exceeded("owner capabilities timed out"))??;
-    verify_large_member(pin, &response).map_err(tonic::Status::data_loss)
+    Ok((pin, response))
+}
+
+#[derive(Debug)]
+struct ConfirmedLargePinMismatch;
+
+impl std::fmt::Display for ConfirmedLargePinMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("large owner identity mismatch")
+    }
+}
+
+impl Error for ConfirmedLargePinMismatch {}
+
+pub(super) fn confirmed_large_pin_mismatch(status: &tonic::Status) -> bool {
+    status
+        .source()
+        .is_some_and(|source| source.is::<ConfirmedLargePinMismatch>())
+}
+
+pub(super) fn large_member_status(
+    pin: &HeaderValue,
+    response: &tonic::Response<api::ServerCapabilities>,
+) -> std::result::Result<(), tonic::Status> {
+    verify_large_member(pin, response).map_err(|message| {
+        let mut status = tonic::Status::data_loss(message);
+        mark_different_member(pin, response, &mut status);
+        status
+    })
+}
+
+fn mark_different_member(
+    pin: &HeaderValue,
+    response: &tonic::Response<api::ServerCapabilities>,
+    error: &mut tonic::Status,
+) {
+    let Some(identity) = response
+        .metadata()
+        .get(incoming::LARGE_REPLICA)
+        .and_then(|raw| raw.to_str().ok())
+        .and_then(|text| crate::parse_hash(text).ok())
+        .filter(|id| *id != [0; 32])
+    else {
+        return;
+    };
+    let advertised = incoming::large_member_pin(&incoming::member_header(&identity));
+    if advertised != pin && verify_large_member(&advertised, response).is_ok() {
+        // Keep this evidence local. The refusal and its status code survive.
+        error.set_source(std::sync::Arc::new(ConfirmedLargePinMismatch));
+    }
+}
+
+// Admission rejects a stale typed pin before dispatch, including on the
+// capabilities RPC itself. Only an independent discovery response can turn
+// that refusal into a group-wide scheduling hint. It never installs a pin.
+pub(super) async fn confirm_repair_refusal(peer: &Frontend, error: &mut tonic::Status) {
+    if error.code() != tonic::Code::Unavailable || error.message() != incoming::WRONG_MEMBER {
+        return;
+    }
+    let Some(pin) = &peer.replica else { return };
+    let discovery = Frontend {
+        replica: None,
+        ..peer.clone()
+    };
+    if let Ok(Ok(response)) =
+        tokio::time::timeout(Duration::from_secs(3), large_capabilities(&discovery)).await
+    {
+        mark_different_member(pin, &response, error);
+    }
 }
 
 async fn large_capabilities(
@@ -286,13 +368,16 @@ impl Members {
         Ok(history)
     }
 
-    fn validated_ports(&self, base: &[Ports]) -> Result<Vec<Ports>> {
+    fn validated_ports(&self, base: &[Ports], replacements: usize) -> Result<Vec<Ports>> {
         let ports = self.ports(base)?;
         let mut unique = HashSet::new();
-        // Large authorities have no member-replacement operation. Each
-        // generation after enrollment must correspond to exactly one append.
+        // Only catalog envelopes supply a nonzero replacement count and
+        // validate the corresponding pin lineage. Local large files remain
+        // append-only.
         if self.generation <= self.added.len() as u64
-            || (self.large && self.generation != 1 + self.added.len() as u64)
+            || (self.large
+                && self.generation.checked_sub(replacements as u64)
+                    != Some(1 + self.added.len() as u64))
             || self.ids.len() != ports.len() * 3
             || self
                 .ids
@@ -307,7 +392,15 @@ impl Members {
     // Keep the original file name so older binaries see and reject a grown
     // cluster. With no appends, emit the exact original v1 wire format.
     pub(super) fn encode(&self, base: &[Ports]) -> Result<Vec<u8>> {
-        self.validated_ports(base)?;
+        self.encode_with_replacements(base, 0)
+    }
+
+    pub(super) fn encode_with_replacements(
+        &self,
+        base: &[Ports],
+        replacements: usize,
+    ) -> Result<Vec<u8>> {
+        self.validated_ports(base, replacements)?;
         let grown = !self.added.is_empty();
         let mut buf = if grown { GROWN } else { MAGIC }.to_vec();
         buf.extend(self.generation.to_le_bytes());
@@ -347,6 +440,15 @@ impl Members {
     }
 
     pub(super) fn decode_profile(bytes: &[u8], base: &[Ports], large: bool) -> Result<Self> {
+        Self::decode_with_replacements(bytes, base, large, 0)
+    }
+
+    pub(super) fn decode_with_replacements(
+        bytes: &[u8],
+        base: &[Ports],
+        large: bool,
+        replacements: usize,
+    ) -> Result<Self> {
         if bytes.len() > MAX_BYTES || bytes.len() < MAGIC.len() + 8 + 32 {
             return Err("invalid membership length".into());
         }
@@ -381,7 +483,7 @@ impl Members {
             generation,
             added,
         };
-        if members.encode(base)? != bytes {
+        if members.encode_with_replacements(base, replacements)? != bytes {
             return Err("invalid membership checksum or placement".into());
         }
         Ok(members)
@@ -437,7 +539,7 @@ impl Members {
         base: &[Ports],
         masked: Option<(usize, usize)>,
     ) -> Result<Vec<[Frontend; 3]>> {
-        let mut peers = connect_masked(self.validated_ports(base)?, masked)?;
+        let mut peers = connect_masked(self.validated_ports(base, 0)?, masked)?;
         for (peer, id) in peers.iter_mut().flatten().zip(&self.ids) {
             peer.replica = Some(incoming::member_header(id));
         }
@@ -544,6 +646,127 @@ pub(crate) async fn enroll(dir: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::cas_dir::Dir;
+
+    #[tokio::test]
+    async fn repair_discovery_requires_a_complete_different_large_identity() {
+        use http_body_util::{BodyExt, Limited, StreamBody};
+        use hyper::{
+            body::{Frame, Incoming},
+            server::conn::http2,
+            service::service_fn,
+        };
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use prost::Message as _;
+        use std::{
+            convert::Infallible,
+            net::Ipv4Addr,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering::Relaxed},
+            },
+        };
+        use tokio::net::TcpListener;
+        use tonic::{Code, Status, body::Body};
+
+        let expected_id = [1; 32];
+        let different_id = [2; 32];
+        let expected = incoming::large_member_pin(&incoming::member_header(&expected_id));
+        let limit = LARGE_OBJECT_LIMIT as i64;
+
+        // The final case is a control for the wire fixture. The same reply
+        // that is rejected with absent or failed trailers gives evidence
+        // when it has a complete successful terminal status.
+        for (name, id, max_bytes, terminal, mismatch) in [
+            ("current pin", expected_id, limit, Some("0"), false),
+            (
+                "wrong size limit",
+                different_id,
+                limit - 1,
+                Some("0"),
+                false,
+            ),
+            ("missing terminal status", different_id, limit, None, false),
+            (
+                "unsuccessful terminal status",
+                different_id,
+                limit,
+                Some("14"),
+                false,
+            ),
+            (
+                "complete different pin",
+                different_id,
+                limit,
+                Some("0"),
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let answered = seen.clone();
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(move |request: hyper::Request<Incoming>| {
+                            let answered = answered.clone();
+                            async move {
+                                assert_eq!(
+                                    request.uri().path(),
+                                    "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
+                                );
+                                assert!(!request.headers().contains_key(incoming::REPLICA));
+                                let request = Limited::new(request.into_body(), 64)
+                                    .collect()
+                                    .await
+                                    .unwrap()
+                                    .to_bytes();
+                                assert_eq!(&request[..], &[0; 5]); // One empty GetCapabilities request.
+                                answered.fetch_add(1, Relaxed);
+                                let caps = large_capabilities(Some(max_bytes))
+                                    .into_inner()
+                                    .encode_to_vec();
+                                let mut frame = vec![0];
+                                frame.extend((caps.len() as u32).to_be_bytes());
+                                frame.extend(caps);
+                                let mut frames =
+                                    vec![Ok::<_, Infallible>(Frame::data(frame.into()))];
+                                if let Some(status) = terminal {
+                                    let mut trailers = hyper::HeaderMap::new();
+                                    trailers
+                                        .insert("grpc-status", HeaderValue::from_static(status));
+                                    frames.push(Ok(Frame::trailers(trailers)));
+                                }
+                                let response = hyper::Response::builder()
+                                    .header("content-type", "application/grpc")
+                                    .header(incoming::LARGE_REPLICA, incoming::member_header(&id))
+                                    .body(Body::new(StreamBody::new(tokio_stream::iter(frames))))
+                                    .unwrap();
+                                Ok::<_, Infallible>(response)
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let mut peer = Frontend::new(super::super::connect_owner(port).unwrap(), false);
+            peer.replica = Some(expected.clone());
+            let mut refusal = Status::unavailable(incoming::WRONG_MEMBER);
+            confirm_repair_refusal(&peer, &mut refusal).await;
+            assert_eq!(seen.load(Relaxed), 1, "{name}");
+            assert_eq!(
+                confirmed_large_pin_mismatch(&refusal),
+                mismatch,
+                "{name}: {refusal}"
+            );
+            assert_eq!(refusal.code(), Code::Unavailable, "{name}");
+            assert_eq!(refusal.message(), incoming::WRONG_MEMBER, "{name}");
+            assert_eq!(peer.replica.as_ref(), Some(&expected), "{name}");
+        }
+    }
 
     const BASE: [Ports; 1] = [[9101, 9102, 9103]];
     const EXPANDED: [Ports; 2] = [BASE[0], [9201, 9202, 9203]];

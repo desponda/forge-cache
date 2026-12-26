@@ -1,13 +1,13 @@
 //! Exactly one copy command may claim a prepared placement. The worker
 //! record is overwritten in place. Its etcd revision fences every subsequent
 //! page and cutover. Taking over a stopped process requires its exact revision.
-use super::{Catalog, CopyGoal, Coverage, Epoch, Key, Result, damaged};
+use super::{Catalog, CopyGoal, Coverage, Epoch, Key, Result, damaged, rebuild_large};
 use crate::frontend::cluster::catalog::{
     CONFIG, record,
     wire::{Compare, Entry, Op, Txn},
 };
 use crate::{
-    frontend::cluster::{Cluster, live, repair},
+    frontend::cluster::{Cluster, live, members::check_large_pin, repair},
     incoming::{large_member_pin, member_header},
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
@@ -202,9 +202,22 @@ fn matches_large_pins<'a>(
         .map(|id| Some(large_member_pin(&member_header(id)))))
 }
 
-/// Verify the installed copy views against the authenticated pending epoch
-/// before accepting a large receipt page. Standard workers retain their
-/// existing routing and verification behavior.
+fn pinned_large_view(catalog: &Catalog, view: &Cluster, expected: &[Key]) -> bool {
+    view.catalog()
+        .is_some_and(|owner| std::ptr::eq(owner, catalog))
+        && view.spool.is_some()
+        && !view.local_verify
+        && !view.early_fallback
+        && matches_large_pins(
+            view.shards
+                .iter()
+                .flatten()
+                .map(|peer| peer.replica.as_ref()),
+            expected,
+        )
+}
+
+/// Check the streaming views against the authenticated epoch before scanning.
 pub(super) fn validate_scan_profile(
     catalog: &Catalog,
     epoch: &Epoch,
@@ -214,39 +227,31 @@ pub(super) fn validate_scan_profile(
     if !catalog.large() {
         return Ok(());
     }
-    let (CopyGoal::Append(target), Some(next)) = (goal, &epoch.routes.next) else {
-        return Err("large catalog copying requires a prepared append".into());
-    };
     let base = &epoch.routes.current;
-    if !base.large
-        || !next.large
-        || target.shards.len() != current.shards.len() + 1
-        || !next.ids.starts_with(&base.ids)
-    {
-        return Err("large catalog copy views do not describe the same append".into());
+    if !base.large || !pinned_large_view(catalog, current, &base.ids) {
+        return Err("large catalog copying requires pinned streaming views and scratch".into());
     }
-    for (view, expected) in [(current, &base.ids), (*target, &next.ids)] {
-        if !view
-            .catalog()
-            .is_some_and(|owner| std::ptr::eq(owner, catalog))
-            || view.spool.is_none()
-            || view.tolerate_one
-            || view.local_verify
-            || view.early_fallback
-            || !matches_large_pins(
-                view.shards
-                    .iter()
-                    .flatten()
-                    .map(|peer| peer.replica.as_ref()),
-                expected,
-            )
+    match (goal, &epoch.routes.next) {
+        (CopyGoal::Append(target), Some(next))
+            if next.large
+                && target.shards.len() == current.shards.len() + 1
+                && next.ids.starts_with(&base.ids)
+                && !current.tolerate_one
+                && !target.tolerate_one
+                && pinned_large_view(catalog, target, &next.ids) =>
         {
-            return Err(
-                "large catalog copying requires strict pinned streaming views and scratch".into(),
-            );
+            Ok(())
         }
+        (CopyGoal::Rebuild(slot), None)
+            if epoch.routes.rebuilding() == Some(*slot)
+                && *slot < base.ids.len()
+                && current.tolerate_one
+                && current.destination().is_none() =>
+        {
+            Ok(())
+        }
+        _ => Err("large catalog copying does not match the prepared append or rebuild".into()),
     }
-    Ok(())
 }
 
 /// Stop an old page from feeding a long chain of writes after cancellation.
@@ -299,9 +304,32 @@ impl CopyWindow {
         goal: &CopyGoal<'_>,
         (key, size): (Key, u64),
     ) -> Result<()> {
-        self.admit(catalog, epoch, worker, size).await?;
+        // Large recovery checks the exact claim after transfer admission
+        // and capabilities, so it does not need the window's earlier check.
+        if !catalog.large() || matches!(goal, CopyGoal::Append(_)) {
+            self.admit(catalog, epoch, worker, size).await?;
+        }
         match goal {
             CopyGoal::Append(target) => live::stage_output(current, target, key, size).await?,
+            CopyGoal::Rebuild(slot) if catalog.large() => {
+                let peers = &current.shards[*slot / 3];
+                let spool = current
+                    .spool
+                    .as_ref()
+                    .ok_or("missing large rebuild scratch")?;
+                let permit = current.stream_permit().await?;
+                tokio::try_join!(
+                    check_large_pin(&peers[0]),
+                    check_large_pin(&peers[1]),
+                    check_large_pin(&peers[2]),
+                )?;
+                // The pacer, admission and capability reads may all yield
+                // to a takeover. Check both worker and CONFIG before copying.
+                if catalog.worker_revision(epoch).await? != Some(worker.0) {
+                    return Err("worker claim changed during large rebuild".into());
+                }
+                rebuild_large::copy(peers, *slot % 3, key, size, permit, spool).await?;
+            }
             CopyGoal::Rebuild(slot) => {
                 // Start with a survivor. Check every replica before writing,
                 // then verify each restored copy, as in the standard worker.

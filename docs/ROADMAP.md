@@ -33,6 +33,31 @@ stop reconstruction mid-copy and resume against the published placement.
 | Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | [Ten guests](../test/guest/quorum-growth/vm/POOL.md) covered a worker failure. [Twelve guests](../test/guest/quorum-growth/vm/dual/README.md) covered router guest loss, a client retry, online expansion, repair and cold reopen. Repeat under load and on separate machines. |
 | Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Retiring an action](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Shared catalogs still stop at 65,536 receipts or 16,384 actions. [After growth](QUORUM_RECLAIM.md), a full owner reused an interior gap for a repair. [Manual receipt retirement](VERIFICATION.md#retirement-at-both-catalog-limits) recovered quota at the cap. [Pressure planning and refill tests](VERIFICATION.md#receipt-pressure-and-owner-reuse) now cover limited repeated turnover. Continuous reclamation, the full action scan and the metadata limits remain open. |
 
+## What determines the next candidate
+
+1. **Finish a build through disk loss.** Remove a
+   [replaceable data volume](QUORUM_REPLACE.md#when-a-local-disk-disappears)
+   after a hit. Verify deferred downloads, bound failure time under pressure
+   and rebuild online. Repeat across independent hosts with repair bandwidth
+   constrained and no immediately available spare.
+2. **Keep results usable through turnover.** Define a bounded interval from
+   a successful lookup through a client's output fetch. Exercise an action
+   overwrite, retirement, restart and a delayed download from another
+   router. Preserve zero persistent recency updates on hits.
+3. **Scale the catalog.** Measure conflicting updates across unrelated groups.
+   Partition quota accounting without oversubscription, lost repair work or
+   unbounded scans. Reconcile usage after interrupted transfers and reopen.
+4. **Make adoption reversible.** Warm a separate cache on representative
+   builds, leave the original intact, compare output digests using clean
+   clients and demonstrate rollback. Qualify interoperability with an
+   existing execution service separately from cache-only reuse.
+
+Use successful builds as the unit of comparison. Include an optimized
+chunking baseline, measured recomputation, storage wear, replica traffic and
+recovery overhead in the [cost trial](decisions/0030-replaceable-data-volumes.md#compare-equal-service-levels).
+Test clustered chunk sharing and alternate copy counts separately. A lower
+acknowledgement threshold still targets three stored copies.
+
 Each delivery has an implementation owner and a separate verifier. Bring
 the command, failure cases, documentation and reproducible evidence through
 review together. An open branch or a local experiment leaves the relevant
@@ -103,5 +128,7 @@ trials verify large action outputs, strict reopen and repair. A
 [Bazel build](VERIFICATION.md#shared-fixed-roster-large-catalog) reused both
 files with one owner down. Qualify sustained contention, interrupted
 transfers and independent host loss for this profile.
-Qualify owner replacement and space recovery for large files before
-promotion. A petabyte of unique live payload remains a design target.
+For a returning volume, use [strict reopen](LARGE_TEAM.md#strict-restart-and-rollback).
+For a permanently lost one, [rebuild the missing copy](QUORUM_REPLACE.md#replace-a-large-owner)
+from the two survivors. Test that procedure under sustained load and
+qualify space recovery for large files before promotion. A petabyte of unique live payload remains a design target.

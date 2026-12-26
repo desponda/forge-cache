@@ -26,6 +26,44 @@ fn sample() -> CapacityResponse {
     }
 }
 
+#[tokio::test]
+async fn only_recovery_retries_busy_inventory_within_its_original_deadline() {
+    use std::future::ready;
+    for (purpose, refusal, busy_count, expected) in [
+        (Probe::Observation, "busy", 1, 1),
+        (Probe::Recovery, "busy", 2, 3),
+        (Probe::Recovery, "busy", 9, 5),
+        (Probe::Recovery, "identity_mismatch", 1, 1),
+        (Probe::Recovery, "invalid_response", 1, 1),
+        (Probe::Recovery, "transport_error", 1, 1),
+        (Probe::Recovery, "timeout", 1, 1),
+    ] {
+        let mut attempts = 0;
+        let result = purpose
+            .read(Instant::now() + health::PROBE_LIMIT, || {
+                attempts += 1;
+                ready(if attempts <= busy_count {
+                    Err(refusal)
+                } else {
+                    Ok(sample())
+                })
+            })
+            .await;
+        assert_eq!(attempts, expected);
+        if expected > busy_count {
+            assert_eq!(result.unwrap(), sample());
+        } else {
+            assert_eq!(result.unwrap_err(), refusal);
+        }
+    }
+    let expired = Probe::Recovery
+        .read(Instant::now(), || -> std::future::Ready<Reading> {
+            panic!("late probe")
+        })
+        .await;
+    assert_eq!(expired.unwrap_err(), "timeout");
+}
+
 #[test]
 fn validates_all_quota_arithmetic_and_rejects_inconsistent_samples() {
     assert!(valid(&sample()));

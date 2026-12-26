@@ -1,6 +1,8 @@
 //! A single page and one paced copy at a time on the normal path. When
 //! one group stalls, allow one other group to use spare transfer capacity.
-use super::super::{catalog::RepairPage, placement::MAX_GROUPS};
+use super::super::{
+    catalog::RepairPage, members::confirmed_large_pin_mismatch, placement::MAX_GROUPS,
+};
 use super::{Cluster, Item, order_page, repair, transient};
 use crate::frontend::{cluster::stream::replay_fetch, spool_lease::SpoolLease};
 use forge_service::store::OBJECT_LIMIT;
@@ -13,6 +15,7 @@ use tonic::Status;
 
 const STALL: Duration = Duration::from_millis(100);
 const BACKOFF: Duration = Duration::from_millis(100);
+const PIN_BACKOFF: Duration = Duration::from_secs(5);
 const CAPACITY_RETRY: Duration = Duration::from_millis(100);
 type CopyResult = Result<usize, repair::CopyFailure>;
 
@@ -27,6 +30,7 @@ struct Worker<'a> {
     retry_at: [Instant; MAX_GROUPS],
     retry_first: [usize; MAX_GROUPS],
     deferred: [bool; MAX_GROUPS],
+    pin_cooldown: PinCooldown,
     completed: Vec<Item>,
     finished: u64,
     warned: bool,
@@ -41,11 +45,43 @@ impl<'a> Worker<'a> {
             retry_at: [Instant::now(); MAX_GROUPS],
             retry_first: [0; MAX_GROUPS],
             deferred: [false; MAX_GROUPS],
+            pin_cooldown: PinCooldown::default(),
             completed: Vec::new(),
             finished: 0,
             warned: false,
             last_warning: None,
         }
+    }
+}
+
+// An authenticated-profile reply from the wrong store blocks this group's
+// repairs until a paced recheck. The delay is local and tied to one CONFIG.
+#[derive(Clone, Copy, Default)]
+struct PinCooldown {
+    revision: i64,
+    until: [Option<Instant>; MAX_GROUPS],
+}
+
+impl PinCooldown {
+    fn install(&mut self, revision: i64) {
+        if revision != self.revision {
+            *self = Self {
+                revision,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn blocked(&self, group: usize, now: Instant) -> bool {
+        self.until[group].is_some_and(|until| now < until)
+    }
+
+    fn on_failure(&mut self, group: usize, error: &Status, now: Instant) -> bool {
+        if self.revision == 0 || !confirmed_large_pin_mismatch(error) {
+            return false;
+        }
+        self.until[group] = Some(now + PIN_BACKOFF);
+        true
     }
 }
 
@@ -84,6 +120,7 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
     let mut retry_at = [Instant::now(); MAX_GROUPS];
     let mut retry_first = [0; MAX_GROUPS];
     let mut warned = false;
+    let mut pin_cooldown = PinCooldown::default();
     loop {
         if scan.after.is_none() || scan.retry {
             sleep(Duration::from_secs(1)).await;
@@ -117,6 +154,10 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
         }
         let mut page: Vec<_> = batch.tickets.keys().copied().collect();
         let mut worker = Worker::new(&route, Retirement::Catalog(&batch));
+        if catalog.large() {
+            pin_cooldown.install(revision);
+        }
+        worker.pin_cooldown = pin_cooldown;
         worker.last_warning = last_warning;
         worker.retry_at = retry_at;
         worker.retry_first = retry_first;
@@ -125,6 +166,7 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
             retry_at[route.shard(key)]
         });
         worker.process(page).await;
+        pin_cooldown = worker.pin_cooldown;
         retry_at = worker.retry_at;
         retry_first = worker.retry_first;
         warned = worker.warned;
@@ -196,6 +238,9 @@ async fn copy(
 ) -> CopyResult {
     let peers = &cluster.shards[group];
     match lease {
+        Some(lease) if cluster.catalog().is_some_and(|catalog| catalog.large()) => {
+            repair::copy_large_catalog(peers, key, size, permit, lease, first).await
+        }
         Some(lease) if size > OBJECT_LIMIT as u64 => {
             repair::copy_large_verified(peers, key, size, permit, lease, first).await
         }
@@ -245,7 +290,7 @@ impl<'a> Worker<'a> {
         while !page.is_empty() {
             let item @ (key, size) = page.remove(0);
             let group = cluster.shard(&key);
-            if self.deferred[group] {
+            if self.deferred[group] || self.pin_cooldown.blocked(group, Instant::now()) {
                 continue;
             }
             if self.retry_at[group] > Instant::now() {
@@ -297,7 +342,11 @@ impl<'a> Worker<'a> {
             .filter(|(_, size)| *size <= helper_size)
             .map(|(key, _)| cluster.shard(key))
             .find(|&g| {
-                g != primary_group && !self.deferred[g] && self.retry_at[g] <= Instant::now()
+                let now = Instant::now();
+                g != primary_group
+                    && !self.deferred[g]
+                    && !self.pin_cooldown.blocked(g, now)
+                    && self.retry_at[g] <= now
             })
         else {
             self.observe(primary_group, primary_item, primary.await);
@@ -416,7 +465,9 @@ impl<'a> Worker<'a> {
             );
             self.last_warning = Some(now);
         }
-        if transient(&error) && !replay_fetch::is_local_failure(&error) {
+        if self.pin_cooldown.on_failure(group, &error, now) {
+            self.deferred[group] = true;
+        } else if transient(&error) && !replay_fetch::is_local_failure(&error) {
             // Probe the failed slot first on the next attempt. This avoids
             // downloading healthy copies on every sweep of a long outage.
             // A successful repair still checks every original pin.

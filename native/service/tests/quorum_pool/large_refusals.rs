@@ -126,9 +126,16 @@ impl<'a> Unchanged<'a> {
         Ok(())
     }
 
+    async fn scratch_required(&self, command: &mut Command) -> Result<()> {
+        self.expect(command, |why| {
+            why.contains("copy workers require forge_cluster_spool_dir")
+        })
+        .await
+    }
+
     async fn maintenance_refusal(&self, command: &mut Command) -> Result<()> {
         self.expect(command, |why| {
-            why.contains("large catalogs support append and inspection only")
+            why.contains("large catalogs support append, owner recovery and inspection only")
         })
         .await
     }
@@ -261,11 +268,7 @@ async fn exercise() -> Result<()> {
         if verb == "quorum-resume" {
             command.arg(&rev);
         }
-        proof
-            .expect(&mut command, |why| {
-                why.contains("copy workers require forge_cluster_spool_dir")
-            })
-            .await?;
+        proof.scratch_required(&mut command).await?;
     }
     proof
         .expect(
@@ -291,7 +294,7 @@ async fn exercise() -> Result<()> {
     assert!(coordinator.read_dir()?.next().is_none());
     File::open(&coordinator)?.try_lock()?;
     proof
-        .maintenance_refusal(operator("quorum-replace", &config).args([
+        .scratch_required(operator("quorum-replace", &config).args([
             "1",
             &old_port,
             &old_pin,
@@ -299,7 +302,7 @@ async fn exercise() -> Result<()> {
         ]))
         .await?;
     proof
-        .maintenance_refusal(operator("quorum-rebuild", &config).args([
+        .scratch_required(operator("quorum-rebuild", &config).args([
             "1",
             &old_port,
             &candidate_pin,

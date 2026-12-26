@@ -144,10 +144,11 @@ open its bootstrap with a standard-profile or older binary.
 - Interrupted RPCs may need a client reconnect or retry. A large read can
   try another pinned owner within its deadline, but completion of an
   in-flight RPC is not guaranteed.
-- Use the procedure below to add three storage nodes at a time.
-  Replacement, rebuild, reclaim, turnover and sweep remain unsupported.
-  Keep owner profiles uniform and leave retention,
-  owner tracking, prefill and edge roles disabled.
+- Use the procedure below to add storage in groups of three.
+- Use the [large replacement and rebuild procedure](QUORUM_REPLACE.md#replace-a-large-owner)
+  only with compatible readers and a large recovery coordinator. Reclaim,
+  turnover and sweep are unsupported. Do not mix standard and large owners
+  or use retention, owner tracking, prefill or edges.
 - Keep `FORGE_LOCAL_VERIFY` unset. Scratch does not replace owner pins,
   receipt checks, three-copy action publication, or streaming verification
   and repair.
@@ -161,6 +162,6 @@ with matching append-capable readers and coordinators. Keep the original
 bootstrap and voter state and give the coordinator a scratch directory
 separate from the serving routers. The append procedure changes placement
 while preserving the old volumes. Check status after an interruption
-before choosing to resume or abort. If you lose a volume, the
-[standard owner replacement guide](QUORUM_REPLACE.md) does not apply.
-Restore the original pinned volume or start a new cache.
+before choosing to resume or abort. Finish or cancel any pending append
+before starting a replacement. Reopen the original volume in strict mode
+when it is still available.

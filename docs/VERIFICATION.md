@@ -411,6 +411,23 @@ checks the still-active router remains usable. These tests exercise one-host
 loopback voters and owners. They do not establish behavior across independent
 hosts or sustained capacity and throughput.
 
+### Recover a large owner volume
+
+Run [the real-voter replacement checks](QUORUM_REPLACE.md#exercise-original-and-appended-slots)
+for both an original and an appended owner. Confirm that each test runs
+and that it rejects the retired volume. The copy worker and the routers
+need distinct scratch directories. These are Linux loopback checks.
+
+The focused worker test uses six local owner stores and a test catalog.
+It holds 65 repair records for a mismatched owner across two scan pages.
+All 65 must remain pending, the retired disk must receive no writes and
+the other group must complete its repair. Run from the repository root.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service wrong_pin_skips_next_page_before_pacing_and_healthy_group_retires
+```
+
 ### Stop a storage owner between lookup and download
 
 Repeat the [shared large-file test in deferred mode](../test/try-forge/large-team/README.md#deferred-download-after-an-action-hit).

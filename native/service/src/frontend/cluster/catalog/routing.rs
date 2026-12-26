@@ -238,24 +238,7 @@ impl Views {
     }
 }
 
-// An upload may have been admitted on either side of prepare. Even
-// when that route allowed two copies, restaging must prove all three
-// destination copies. Never create an implicit repair obligation here.
-async fn restage(
-    source: &Cluster,
-    target: &Cluster,
-    key: [u8; 32],
-    size: u64,
-) -> Result<(), Status> {
-    if source.spool.is_none() || source.shard(&key) == target.shard(&key) {
-        return super::super::live::stage_output(source, target, key, size).await;
-    }
-    let mut strict_source = source.clone();
-    let mut strict_target = target.clone();
-    strict_source.tolerate_one = false;
-    strict_target.tolerate_one = false;
-    super::super::live::stage_output(&strict_source, &strict_target, key, size).await
-}
+use super::super::live::restage_output as restage;
 
 impl Cluster {
     /// A ByteStream body has released its transfer permit by publication.
