@@ -329,9 +329,17 @@ async fn verify_at_owner(
                 Status::unavailable("owner unavailable")
             }
         })?;
+        let mut request = Request::new(request);
+        if let Some(deadline) = disposable_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Status::deadline_exceeded("owner timed out"));
+            }
+            request.set_timeout(remaining);
+        }
         let reply = client
             .server_streaming(
-                Request::new(request),
+                request,
                 hyper::http::uri::PathAndQuery::from_static(
                     "/forge.migration.v1.ContentVerifier/Verify",
                 ),
@@ -367,9 +375,15 @@ async fn verify_at_owner(
         }
         Ok(Response::new(()))
     };
-    let deadline = disposable_deadline
-        .unwrap_or_else(|| Instant::now() + payload_peer_timeout(plan.size as u64));
-    let outcome = forward_until(check, deadline).await;
+    let outcome = if let Some(deadline) = disposable_deadline {
+        crate::frontend::owner_response(super::disposable::proof_until(deadline, check).await)
+    } else {
+        forward_until(
+            check,
+            Instant::now() + payload_peer_timeout(plan.size as u64),
+        )
+        .await
+    };
     if disposable
         && !received_headers.load(Ordering::Relaxed)
         && outcome

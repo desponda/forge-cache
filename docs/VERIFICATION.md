@@ -29,6 +29,8 @@ at least 128 MiB free and a readable loopback TX counter.
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --test disposable_edge_verify --test disposable_edge_verify_cli --test disposable_edges \
   --test disposable_local_receipt --test disposable_local_proof --example quorum-probe
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service -- proof_rejects_a_ready_receipt verify_completion_tests
 cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
   --bin forge-service --example quorum-probe
 bin=$PWD/native/service/target/release
@@ -43,7 +45,10 @@ with a fresh client connection. Each sample requires all 32 exact action
 results and zero client blob downloads. A separate direct read checks
 all 96 original payloads and the same owner pin afterward. The fixture
 also tests a missing dependency, an unavailable verifier, malformed
-receipts and a reset after success headers.
+receipts and a reset after success headers. The service tests check the
+forwarded timeout and pause the clock while a proof is pending. When the
+timer and the reply are both ready, neither a hit nor a miss may survive
+the deadline.
 
 Two fresh Linux ARM64 guests on one machine ran `639be7be`. The four
 windows in each row ran left to right. Values are aggregate loopback

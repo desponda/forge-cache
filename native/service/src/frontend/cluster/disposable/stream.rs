@@ -78,14 +78,10 @@ async fn read_verified_until(
     plan: &Plan,
     deadline: Instant,
 ) -> Result<Vec<u8>, Status> {
-    if Instant::now() >= deadline {
-        return Err(Status::deadline_exceeded("owner timed out"));
-    }
-    // The strict opener validates the pin and HTTP/gRPC opening evidence.
-    // Only absence at that boundary may select the alternate.
-    let mut body =
-        replay_fetch::open_disposable(peer, plan.key, plan.size as u64, deadline).await?;
-    timeout_at(deadline, async {
+    super::proof_until(deadline, async {
+        // Only absence at the strict opener may select another owner.
+        let mut body =
+            replay_fetch::open_disposable(peer, plan.key, plan.size as u64, deadline).await?;
         let mut bytes = Vec::with_capacity(plan.retain.len());
         // Once the owner accepted the read, a late miss contradicts that
         // evidence even if the response carried no data frames.
@@ -98,7 +94,6 @@ async fn read_verified_until(
         Ok(bytes)
     })
     .await
-    .map_err(|_| Status::deadline_exceeded("owner timed out"))?
 }
 
 // Protobuf slices can outlive their source stream. Keep the reservation

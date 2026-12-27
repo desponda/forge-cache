@@ -17,7 +17,7 @@ use crate::{
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use std::{future::Future, sync::Arc};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status};
 
 impl Routes {
@@ -59,7 +59,7 @@ impl Disposable {
         local_verify: bool,
     ) -> Result<Option<Closure>, Status> {
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        timeout_at(deadline, async {
+        super::proof_until(deadline, async {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
             let routes = self.routes();
@@ -87,7 +87,6 @@ impl Disposable {
             }))
         })
         .await
-        .map_err(|_| Status::deadline_exceeded("disposable action proof timed out"))?
     }
 }
 

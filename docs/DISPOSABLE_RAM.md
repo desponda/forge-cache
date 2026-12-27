@@ -46,7 +46,11 @@ read counts. This healthy-owner hot-set trial does not measure outage
 behavior, cold-cache savings, mixed writes, sustained load or independent
 machines. Preserve the printed evidence directory for review.
 
-## Results
+## Historical results with immediate admission
+
+These measurements predate [bounded public read admission](READ_PRESSURE.md).
+The current standard frontends can wait up to 50 ms before decoding a read.
+Compare capacity refusals and latency under the same policy.
 
 Four Linux arm64 guests on one physical host ran release binaries from
 `bc2bccf5`. Runs r3 and r4 used the router with a local action index.

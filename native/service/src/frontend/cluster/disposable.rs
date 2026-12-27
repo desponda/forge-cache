@@ -41,6 +41,25 @@ struct Disposable {
     handoff: Option<handoff::Handoff>,
 }
 
+pub(super) async fn proof_until<T>(
+    deadline: tokio::time::Instant,
+    check: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    let expired = || Status::deadline_exceeded("owner timed out");
+    if tokio::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let result = tokio::time::timeout_at(deadline, check)
+        .await
+        .map_err(|_| expired())?;
+    // timeout_at polls the inner future first. A late receipt must not
+    // authorize a hit, nor may late absence select a historical owner.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    result
+}
+
 impl Disposable {
     fn admission(&self) -> incoming::AdmissionLayer {
         // A large edge always owns a spool. Keep its transfer limits and

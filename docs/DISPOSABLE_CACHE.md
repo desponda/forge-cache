@@ -255,9 +255,11 @@ large owners for [large layouts](DISPOSABLE_LARGE.md). Use the same flag
 on `disposable-router`, `disposable-edge` or `disposable-live-edge`.
 For live growth, also enable it on every new owner before preparation.
 On a confirmed opening miss the edge checks only the key’s enrolled
-historical homes, once each, under one deadline. A retired pin cannot
-contribute to a fresh proof. Unsupported verification, identity errors
-and failed terminal status stop the lookup.
+historical homes, once each, under one deadline. The edge forwards the
+remaining time to each verifier. It discards a reply at or after the
+deadline, even if a receipt or a miss arrived while the edge was busy.
+A retired pin cannot contribute to a fresh proof. Unsupported verification,
+identity errors and failed terminal status stop the lookup.
 Keep the action stores unchanged. For a local authority, run the following in
 separate terminals after preparing the stores and initializing the authority.
 

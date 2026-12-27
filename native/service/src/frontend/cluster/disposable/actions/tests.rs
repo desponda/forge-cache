@@ -17,6 +17,32 @@ use tokio::net::TcpListener;
 use tokio_stream::{iter, wrappers::TcpListenerStream};
 use tonic::{Streaming, codegen::BoxStream, transport::Server};
 
+#[tokio::test(start_paused = true)]
+async fn proof_rejects_a_ready_receipt_or_miss_at_the_deadline() {
+    use tokio::{
+        sync::oneshot,
+        time::{Duration, advance},
+    };
+
+    // Poll once while pending. The reply and timer are both ready on
+    // the next poll, as when a busy worker resumes after the deadline.
+    for reply in [Ok(()), Err(Status::not_found("absent"))] {
+        let delay = Duration::from_secs(1);
+        let (send, recv) = oneshot::channel();
+        let proof =
+            super::super::proof_until(Instant::now() + delay, async { recv.await.unwrap() });
+        tokio::pin!(proof);
+        tokio::select! {
+            biased;
+            _ = &mut proof => panic!("completed before owner reply"),
+            () = ready(()) => {}
+        }
+        send.send(reply).unwrap();
+        advance(delay).await;
+        assert_eq!(proof.await.unwrap_err().code(), Code::DeadlineExceeded);
+    }
+}
+
 fn edge(bytes: &[u8]) -> Edge {
     (Sha256::digest(bytes).into(), bytes.len() as u64)
 }
