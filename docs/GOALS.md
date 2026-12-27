@@ -36,6 +36,15 @@ can coordinate using a fixed roster and one report per group. Measure
 skew, the extra probes on old data, and recovery after losing a control
 disk on separate hardware. Both placements must remain provisioned.
 
+[Rolling replacement](OWNER_ROTATION.md) keeps the edges running after
+a permanent CAS loss. A local Bazel build with uploads enabled reused
+one action and reran one during a hard stop. After one refill the other
+edge hit twice. In two [seven-guest trials](VERIFICATION.md#replace-a-live-one-copy-slot)
+both edges hit the surviving two actions and missed only the other two.
+A fresh store received the missing objects. Verify the same behavior
+with independent physical hosts, simultaneous builds and no spare disk.
+Measure the rebuild cost and effect of an outage after a reported hit.
+
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier
 limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)

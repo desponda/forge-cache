@@ -75,6 +75,11 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 - **Try a migration on one target.** [Rehearse a rollback](docs/CACHE_MIGRATION.md)
   between two local cache endpoints. Verify the same Bazel actions and
   output bytes with fresh clients before switching a team.
+- **Replace a disk without restarting the cache.** With
+  [rolling one-copy storage](docs/OWNER_ROTATION.md), keep both frontends
+  serving while replacing a lost disk. In a
+  [Bazel trial](docs/VERIFICATION.md#replace-a-live-one-copy-slot) only
+  the action missing an output ran again.
 - **Compare cost per successful build.** Turn two measurement windows
   into a [standalone report](docs/CACHE_COST.md) with measured writes,
   failed attempts and separate estimates for avoided compute.

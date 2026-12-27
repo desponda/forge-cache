@@ -330,6 +330,18 @@ digest has one alternate read destination. Requests capture pinned routes
 in RAM and never open the state directory. Both views share admission
 limits. The action map and its pinned stores stay fixed.
 
+A [rolling fleet](decisions/0048-rolling-cas.md) can replace one fenced
+CAS slot at a time before or after that append. Each group keeps one
+bounded roster with its parent digest and phase. The lowest enrolled
+root selects the next roster. No data is copied. Prepared frontends
+read the replacement in both placement maps and refuse writes to the
+changing slot. After all groups have adopted this view, activation can
+enable writes one group at a time. Once the first upload frame identifies
+a blocked slot the edge refuses the write before allocating the body.
+It checks the slot again at dispatch. When a dependency check completes,
+the edge checks that its possible sources still have the same pins.
+This does not protect the time between a hit and the client's downloads.
+
 ## Static cluster mode
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks

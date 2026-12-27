@@ -118,6 +118,12 @@ service=native/service/target/release/forge-service
 "$service" disposable-live-id "$LAYOUT_FILE" "$FLEET_ROOT"
 ```
 
+The [rolling procedure](OWNER_ROTATION.md) uses a separate initializer
+and fresh durable roots. It supports replacing a single fenced CAS slot
+and one capacity append. Keep the prior active reports until every group
+has adopted the same successor. The procedure shows both commands in
+order and covers loss of a selected replacement.
+
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
 foreground with `FORGE_MIRROR_ACKS=2` and a nonzero port. A surviving router
