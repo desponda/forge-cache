@@ -31,6 +31,12 @@ service=native/service/target/release/forge-service
 FORGE_DIRECTORY_OUTPUTS=1 "$service" disposable-edge "$LAYOUT_FILE" 0
 "$service" disposable-edge-capacity "$LAYOUT_FILE"
 "$service" disposable-edge-capacity "$LAYOUT_FILE" --require-writable
+"$service" disposable-live-init "$LAYOUT_FILE" "$LIVE_ROOT"
+"$service" disposable-live-edge "$LAYOUT_FILE" "$LIVE_ROOT" "$PORT"
+"$service" disposable-live-prepare "$LAYOUT_FILE" "$LIVE_ROOT" "$NEW_PORT=$NEW_PIN"
+"$service" disposable-live-status "$LAYOUT_FILE" "$LIVE_ROOT"
+"$service" disposable-live-activate "$LAYOUT_FILE" "$LIVE_ROOT" "$STAGE_SHA256"
+"$service" disposable-live-capacity "$LAYOUT_FILE" "$LIVE_ROOT" --require-writable
 "$service" team-copy capture "$ROOT" "$COPY"
 "$service" team-copy verify "$COPY" "$EXPECTED"
 "$service" team-copy restore "$COPY" "$EXPECTED" "$NEW_ROOT"
@@ -82,6 +88,11 @@ pinned CAS owners while edges can keep serving. Start those owners with
 command. The `forge-disposable-capacity-v1` report covers CAS owners only.
 With `--require-writable`, the command prints the report before exiting
 nonzero if any CAS owner cannot be sampled or reports a write fence.
+
+Follow the [live disposable CAS procedure](DISPOSABLE_GROWTH.md) for the
+order of commands and the shared local Linux state directory. Use the
+exact stage digest returned by prepare to activate. The live capacity
+command reports the current write owners.
 
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
@@ -325,6 +336,12 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "disposable-actions", "usage": "disposable-actions FILE PORT ACTION_DIR", "prefix": ["disposable-actions"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-edge", "usage": "disposable-edge FILE PORT", "prefix": ["disposable-edge"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-edge-capacity", "usage": "disposable-edge-capacity FILE [--require-writable]", "prefix": ["disposable-edge-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-live-init", "usage": "disposable-live-init FILE ROOT", "prefix": ["disposable-live-init"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-edge", "usage": "disposable-live-edge FILE ROOT PORT", "prefix": ["disposable-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-prepare", "usage": "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "prefix": ["disposable-live-prepare"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-activate", "usage": "disposable-live-activate FILE ROOT STAGE_SHA256", "prefix": ["disposable-live-activate"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-status", "usage": "disposable-live-status FILE ROOT", "prefix": ["disposable-live-status"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-capacity", "usage": "disposable-live-capacity FILE ROOT [--require-writable]", "prefix": ["disposable-live-capacity"], "minArgs": 3, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "cluster-capacity", "usage": "cluster-capacity ACTION_DIR", "prefix": ["cluster-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/support/capacity_report.rs", "text": ".arg(\"cluster-capacity\")" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/repair_contracts/cli.rs", "text": ".arg(\"repair-status\")" }] },

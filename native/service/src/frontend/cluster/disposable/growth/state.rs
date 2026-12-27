@@ -2,10 +2,7 @@
 
 use super::{Layout, Phase, Result, decode, parse_seal, seal};
 use rustix::{
-    fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, fstat, mkdirat, open, openat,
-        renameat_with, statat,
-    },
+    fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, open, openat, statat},
     io::Errno,
 };
 use std::{
@@ -198,13 +195,7 @@ impl State {
         file.write_all(bytes)?;
         file.sync_all()?;
         self.check()?;
-        renameat_with(
-            &self.directory,
-            pending,
-            &self.directory,
-            name,
-            RenameFlags::NOREPLACE,
-        )?;
+        commit_name(&self.directory, pending, name)?;
         self.directory.sync_all()?;
         self.check()
     }
@@ -259,6 +250,18 @@ impl State {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn commit_name(directory: &File, pending: &str, name: &str) -> Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    renameat_with(directory, pending, directory, name, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn commit_name(_: &File, _: &str, _: &str) -> Result<()> {
+    Err("disposable live growth requires Linux".into())
+}
+
 fn parent(path: &Path) -> Result<(File, &OsStr)> {
     let name = path
         .file_name()
@@ -277,5 +280,5 @@ fn parent(path: &Path) -> Result<(File, &OsStr)> {
     Ok((File::from(open(parent, DIR, Mode::empty())?), name))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

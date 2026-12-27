@@ -4,10 +4,16 @@
 
 #[path = "disposable_edges/growth.rs"]
 mod growth;
+#[path = "disposable_edges/growth_adoption.rs"]
+mod growth_adoption;
+#[path = "disposable_edges/growth_capacity.rs"]
+mod growth_capacity;
 #[path = "disposable_edges/growth_cli.rs"]
 mod growth_cli;
 #[path = "disposable_edges/growth_failure.rs"]
 mod growth_failure;
+#[path = "disposable_edges/growth_inflight.rs"]
+mod growth_inflight;
 #[path = "disposable_edges/growth_stream.rs"]
 mod growth_stream;
 #[allow(dead_code, unsafe_code)]
@@ -75,12 +81,19 @@ fn member_list(ports: [u16; 2], pins: &[String; 2]) -> String {
 }
 
 fn owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
+    start_owner(root, dir, port, false)
+}
+
+fn start_owner(root: &TestRoot, dir: &Path, port: u16, inventory: bool) -> Service {
     let mut command = root.owner(dir, port);
     command
         .env_clear()
         .env("TOKIO_WORKER_THREADS", "2")
         .env("FORGE_REQUIRE_EXISTING_STORE", "1")
         .env("FORGE_PREFILL_SOURCE", "1");
+    if inventory {
+        command.env("FORGE_INVENTORY_PORT", "0");
+    }
     let service = root.start(command, START).expect("strict CAS owner");
     assert_eq!(service.ready.address.port(), port);
     service

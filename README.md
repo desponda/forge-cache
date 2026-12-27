@@ -84,7 +84,7 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 | Start here | What runs | When to use it |
 | --- | --- | --- |
 | [Single disk](docs/README.md#rust-service) · [Helm](deploy/helm/forge-cache/README.md) | One server and one volume | Keep the setup small when a cache outage is acceptable. |
-| [Disposable shards](docs/DISPOSABLE_CACHE.md) | One local router and one copy of each cached blob, distributed over 1, 2, 4 or 8 owners | Save space on rebuildable files through 16 MiB. A missing disk can force a local rebuild. |
+| [Disposable shards](docs/DISPOSABLE_CACHE.md) | One write destination per blob across up to eight stores. [Add capacity once](docs/DISPOSABLE_GROWTH.md) with live frontends on a single Linux host. | Save space on rebuildable files through 16 MiB. A missing disk can force a local rebuild. |
 | [Persistent local cache](docs/FIRST_BUILD.md#use-a-persistent-cache) | One router, a local action store and three managed owners | Reuse builds and rehearse an owner restart on one Linux host. |
 | [Standard team cache](docs/TEAM_CACHE.md#start-from-source) | One endpoint, two router workers, three etcd voters and an initial storage triple | Share files through 16 MiB. Rehearse repair, [backup and restore](docs/TEAM_RESTORE.md), and [upgrades](docs/TEAM_UPGRADE.md) with the systemd user kit. |
 | [Local cache for large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated large owners and separate scratch | Cache files through 128 MiB. The [Bazel trial](docs/VERIFICATION.md#persistent-large-files) checked a 128 MiB output and its 31-byte companion after a clean restart. |

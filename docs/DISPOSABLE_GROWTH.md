@@ -28,15 +28,18 @@ umask 077
 "$FORGE" disposable-live-init "$MAP" "$ROOT"
 ```
 
-Start the CAS and action owners as in the setup guide. In separate shells,
-start every edge with the live command, using the same `MAP` and `ROOT`.
+Start the CAS and action owners as in the setup guide. In the shell where
+you initialized the state, start both edges. Keep the same shell open for
+the remaining commands.
 Do not leave a static `disposable-edge` process serving this layout.
 The port announcement is not proof of an active placement. Check lifecycle
 state with `disposable-live-status`.
 
 ```sh
-"$FORGE" disposable-live-edge "$MAP" "$ROOT" 19000
-"$FORGE" disposable-live-edge "$MAP" "$ROOT" 19001
+"$FORGE" disposable-live-edge "$MAP" "$ROOT" 19000 &
+EDGE_A=$!
+"$FORGE" disposable-live-edge "$MAP" "$ROOT" 19001 &
+EDGE_B=$!
 ```
 
 Before adding a store, inspect the state and record the current map identity.
@@ -60,8 +63,13 @@ NEW_PIN=$("$FORGE" prepare-member "$NEW_DIR")
 FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
   "$FORGE" "$NEW_DIR" "$NEW_PORT" > "$ROOT.owner.log" 2>&1 &
 NEW_PID=$!
-# Wait for the new listener to announce its port before continuing.
-head -1 "$ROOT.owner.log"
+# Check the announced endpoint before staging. Stop if the owner exits.
+for n in $(seq 1 100); do
+  kill -0 "$NEW_PID"
+  if grep -Fxq "127.0.0.1:$NEW_PORT" "$ROOT.owner.log"; then break; fi
+  sleep 0.1
+done
+grep -Fx "127.0.0.1:$NEW_PORT" "$ROOT.owner.log"
 ```
 
 With the new owner running, stage its port and pin. To add more than one
@@ -142,3 +150,14 @@ remove the base copies, provision a second copy, or promise a performance
 improvement. Keep the old volumes because moved objects can still be read
 from the base fallback. Use the working local build path if an owner or
 edge is unavailable.
+
+When finished, stop the two edges and the added owner before closing this shell.
+Stop the original stores separately. Preserve all their directories for reopen.
+
+```sh
+kill -TERM "$EDGE_A" "$EDGE_B"
+wait "$EDGE_A"
+wait "$EDGE_B"
+kill -TERM "$NEW_PID"
+wait "$NEW_PID"
+```
