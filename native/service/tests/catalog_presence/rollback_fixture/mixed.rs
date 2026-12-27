@@ -85,18 +85,14 @@ fn source_lengths(fixture: &Fixture) -> [u64; 3] {
 async fn require_pending_after_refusal(refusal: Refusal) {
     let mut fixture = Fixture::start().await;
     let original = fixture.owners[3].as_ref().unwrap();
-    let address = original.ready.address;
     let id = sha2::digest::Output::<Sha256>::from(pin(original).await);
-    let pending = fixture.prepare();
+    let (pending, [listener]) = fixture.prepare_gated([0]).await;
     assert_eq!(pending["acks"], 2);
     assert_eq!(pending["objects"], 1);
     assert_eq!(pending["aborts"], 0);
     let before = source_lengths(&fixture);
 
     fixture.stop_target(0);
-    let listener = TcpListener::bind(address)
-        .await
-        .expect("bind scripted first destination owner on the enrolled port");
     let observed = Arc::new(AtomicUsize::new(0));
     let script = Target {
         pin: format!("{id:x}").parse().unwrap(),

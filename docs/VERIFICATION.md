@@ -1339,6 +1339,21 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --example quorum-drill --example quorum-probe
 ```
 
+For a focused Linux check run the prepared-destination fixtures together.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence rollback_fixture:: -- --test-threads=5
+```
+
+A scripted destination keeps its original listening socket while the
+real owner stops. Enroll through that socket, check the enrolled pin and
+hold the health reply across an abort. The command must fail with an
+empty report when the revision changes. Also require the raw reset and
+mixed refusal cases to reach the pinned request on the same socket. A
+failed attempt to bind an enrolled port is a fixture failure and gives
+no evidence about rollback.
+
 Use the [catalog checks and recovery commands](QUORUM.md#reproduce) for
 the fixed three-voter profile. CI runs the in-process transaction fixtures,
 real router and owner tests, guest configuration refusals, evidence readers
