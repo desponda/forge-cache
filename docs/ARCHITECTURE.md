@@ -58,10 +58,18 @@ Metadata read pages and publication pages are individually consistent.
 [Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
 ambiguous commits and usage accounting. For concurrent CAS batch writes,
 [one router can commit several sets of receipts together](decisions/0029-batch-publication.md).
+At most three [active batch writers](decisions/0038-router-write-admission.md)
+per router share the four outbound body slots with other unary calls.
 Every request retains its own quota decision and proof of owner writes.
-A batch with a missing owner publishes its repair obligations separately.
-During an
-[online append](decisions/0019-online-catalog-growth.md) the original
+When full, a router can group up to eight queued, distinct fresh
+singletons of at most 4 KiB on one initial triple. It obtains one
+complete response per responding owner. A stalled pre-dispatch placement
+check releases each expired caller while keeping a later caller eligible.
+After owner replies, each group waits up to 250 ms for an exclusive
+turn in the local publication queue. Each admitted degraded item gets
+its own repair obligation in the same transaction as its receipt.
+
+During an [online append](decisions/0019-online-catalog-growth.md) the original
 bootstrap remains unchanged. A prepared route requires moving uploads to
 reach the next triple first and the current triple second. A worker verifies
 the receipts through a fixed count and revision, then conditionally commits

@@ -65,6 +65,10 @@ pub(super) struct Catalog {
     client: Client,
     // Process-local, never carries payloads or durable metadata across revisions.
     publications: operations::gather::Gather,
+    // Admit a bounded number of complete batch write sequences per router.
+    // Every outbound body still reserves its own transport permit.
+    pub(super) batch_writers: Arc<tokio::sync::Semaphore>,
+    pub(super) singletons: super::cas::singletons::Queue,
     config: Vec<u8>,
     fingerprint: [u8; 32],
     base: Config,
@@ -109,6 +113,11 @@ impl Catalog {
         self.base.two_copy || self.large()
     }
 
+    #[cfg(test)]
+    pub(super) fn queued_singletons(&self) -> usize {
+        self.singletons.len()
+    }
+
     fn new(config: &Config) -> io::Result<Self> {
         let client = Client::pinned(config.endpoints, config.cluster_id, config.member_ids);
         let base = config.clone();
@@ -117,6 +126,8 @@ impl Catalog {
         Ok(Self {
             client,
             publications: Default::default(),
+            batch_writers: Arc::new(tokio::sync::Semaphore::new(3)),
+            singletons: Default::default(),
             config,
             fingerprint,
             base,

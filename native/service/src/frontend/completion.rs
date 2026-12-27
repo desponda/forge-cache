@@ -137,7 +137,8 @@ where
     B: Send + Sync + 'static,
     C: tonic::codec::Codec<Encode = A, Decode = B>,
 {
-    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(limit);
+    let mut client =
+        tonic::client::Grpc::new(channel.map_response(receipt)).max_decoding_message_size(limit);
     client
         .ready()
         .await
@@ -183,7 +184,8 @@ pub(super) async fn write_observed(
             })
         })
     });
-    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(128);
+    let mut client =
+        tonic::client::Grpc::new(channel.map_response(receipt)).max_decoding_message_size(128);
     client
         .ready()
         .await
