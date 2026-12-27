@@ -24,7 +24,7 @@ uses a separate command and format.
 - Install a binary that supports sparse large volumes before sweeping.
   The first actual removal persists the new owner format on that volume
   while keeping its original member pin. This is a one-way format change.
-  Keep the existing large-owner settings and quotas. Do not use standard
+  Keep the existing large-owner settings and quotas for the sweep and restart. Do not use standard
   gap-reuse flags, recreate the volume, or roll the owner back to a binary
   that lacks the new format.
 
@@ -110,12 +110,26 @@ directly and representative live action outputs through a router. For a
 swept pair that remains unpublished, confirm local absence on the swept owner.
 A later valid publication may restore it through normal repair or a new upload.
 
-Sparse serving reopen audits the live index, manifests, chunk boundaries
-and ownership before allowing reuse. It reconstructs one largest
-inward-aligned 4 KiB gap and uses only whole blocks separate from live data.
-An eligible large upload can reuse the gap before appending. Its payload
-writes and sync precede manifest publication. Reads neither allocate from
-the gap nor rewrite the segment.
+Sparse serving reopen verifies live chunk bytes, canonical manifests and
+reference coverage before allowing reuse. It refuses overlapping or
+out-of-bounds extents and more than 262,144 live manifest parts. Repeated
+chunk references count as separate parts. Any lower configured part limit
+still applies.
+
+Reopen remembers the single largest gap after rounding its start up and
+its end down to 4 KiB boundaries. This reserves every block that contains
+any live data, even when a neighboring extent was removed. Only new
+uploads over 16 MiB and through 128 MiB can use the gap. They try it before
+appending and write only missing chunks. The writes and payload sync
+precede manifest publication. A read lease pins the existing segment
+locations and makes the gap unavailable while held. Reads leave the payload
+allocation unchanged.
+
+The sum of free bytes across all gaps cannot determine admission. If the
+eligible gap cannot fit the missing chunks in whole blocks, the upload
+needs sufficient append headroom. If neither placement fits, the owner
+refuses the write. Object and part limits and filesystem space checks
+continue to apply.
 
 Track catalog slots, segment length, allocated filesystem blocks and
 successful refill separately. Interior space can remain allocated, and
@@ -123,3 +137,19 @@ fragmentation or alignment can prevent reuse for a particular upload.
 Record owner downtime, audit and reopen duration, foreground refusals and
 repair lag with the result. This manual sweep provides no automatic
 eviction or guarantee of physical disk relief. [Production gates](PRODUCTION.md#space-pressure-and-diagnostics)
+
+## Verification
+
+After integrating the sweep and sparse admission, run the focused Linux
+store fixtures from the checkout root:
+
+```sh
+cargo test --offline --locked -j1 --manifest-path native/service/Cargo.toml \
+  --lib large_retirement
+```
+
+The fixtures exercise shared chunks, exclusive locks, wrong-pin and
+wrong-size refusal, retry, strict reopen, and refill at a fixed segment
+length. They also check that corruption in a surviving extent blocks
+sparse reopen. CLI fencing, interruption on persistent storage, and device
+write cost require separate evidence.

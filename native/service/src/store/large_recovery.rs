@@ -11,7 +11,7 @@ use std::io::{self, Error};
 
 const MIN_CHUNK: usize = 16 << 10;
 const MAX_CHUNK: usize = 256 << 10;
-const MAX_SPARSE_PARTS: u64 = 262_144;
+use super::large_retire::MAX_PARTS as MAX_SPARSE_PARTS;
 
 struct IndexedChunk {
     location: Location,

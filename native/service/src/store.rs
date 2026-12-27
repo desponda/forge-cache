@@ -112,6 +112,11 @@ mod large_open;
 mod large_put;
 mod large_read;
 mod large_recovery;
+mod large_retire;
+pub use large_retire::LargeRetirement;
+#[cfg(test)]
+#[path = "store/tests/large_retirement.rs"]
+mod large_retirement;
 mod member;
 mod placement;
 mod presence;
@@ -123,6 +128,21 @@ mod register_mapping;
 mod repair_presence;
 mod retention;
 mod retention_metrics;
+#[cfg(test)]
+#[path = "store/tests/retirement_cuts.rs"]
+mod retirement_cuts;
+#[cfg(test)]
+#[path = "store/tests/retirement_model.rs"]
+mod retirement_model;
+#[cfg(test)]
+#[path = "store/tests/sparse_bounds.rs"]
+mod sparse_bounds;
+#[cfg(test)]
+#[path = "store/tests/sparse_faults.rs"]
+mod sparse_faults;
+#[cfg(test)]
+#[path = "store/tests/sparse_stream.rs"]
+mod sparse_stream;
 #[cfg(test)]
 #[path = "store/tests/tree_marker.rs"]
 mod tree_marker;
@@ -161,6 +181,9 @@ impl StoreFormat {
 enum OpenMode {
     CreateOrOpen,
     Existing,
+    Retiring {
+        expected: Key,
+    },
     #[cfg(target_os = "linux")]
     Pinned {
         files: [File; 2],
@@ -220,6 +243,8 @@ pub struct Store {
     min_free_bytes: u64,
     inventory_files: inventory::InventoryFiles,
     indexed_bytes: Option<u64>,
+    // Some, including an empty range, means the sparse format is durable.
+    large_gap: Option<std::ops::Range<u64>>,
     owners: Option<Box<Owners>>,
     gap_reuse: bool,
     #[cfg(test)]
@@ -263,7 +288,7 @@ impl Store {
         &mut self,
         operation: impl FnOnce(&mut Self) -> io::Result<T>,
     ) -> io::Result<T> {
-        if self.gap_reuse {
+        if self.gap_reuse || self.large_gap.is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "gap reuse allows only CAS admission",
@@ -509,6 +534,7 @@ impl Store {
         };
         let mut builder = Database::builder();
         builder.set_cache_size(16 << 20);
+        let mut large_gap = None;
         let (payload, db) = match create {
             true => {
                 // All formats claim and sync the same segment before creating
@@ -561,6 +587,14 @@ impl Store {
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
                 let member = member::read_for(&tx, format)?;
+                if let OpenMode::Retiring { expected } = &mode
+                    && member != Some(*expected)
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "large owner identity changed before retirement",
+                    ));
+                }
                 #[cfg(target_os = "linux")]
                 if let OpenMode::Pinned {
                     expected_large_member: Some(expected),
@@ -620,8 +654,12 @@ impl Store {
                 if end > payload.len() || chunks > parts || objects > parts {
                     return Err(corrupt());
                 }
-                if format == StoreFormat::Large && payload.len() > end {
-                    large_recovery::recover(&mut payload, &tx, parts, end)?;
+                if format == StoreFormat::Large && !matches!(mode, OpenMode::Retiring { .. }) {
+                    if member::sparse_large(&tx)?.is_some() {
+                        large_gap = Some(large_retire::reopen(&mut payload, &tx, parts, end)?);
+                    } else if payload.len() > end {
+                        large_recovery::recover(&mut payload, &tx, parts, end)?;
+                    }
                 }
                 (payload, db)
             }
@@ -637,7 +675,12 @@ impl Store {
             payload,
             max_bytes,
             max_objects,
-            max_parts,
+            max_parts: if large_gap.is_some() {
+                max_parts.min(large_retire::MAX_PARTS)
+            } else {
+                max_parts
+            },
+            large_gap,
             min_free_bytes: 0,
             inventory_files: inventory::InventoryFiles {
                 segment: seg,
