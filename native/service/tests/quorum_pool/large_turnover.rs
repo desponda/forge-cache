@@ -1,9 +1,8 @@
 //! Disposable shared-large receipt withdrawal with real voters and routers.
-#[path = "../quorum_large_loss/voters.rs"]
-mod voters;
+use crate::large_voters as voters;
 
 use super::{
-    CAPTURE, Result, START, TestRoot, api, child, process, refusal, rpc, service, triple,
+    CAPTURE, Result, START, TestRoot, api, process, refusal, rpc, service, triple,
     wire::google::bytestream as bs,
 };
 use api::{ActionResult, Digest, action_cache_client::ActionCacheClient};

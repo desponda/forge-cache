@@ -1,7 +1,6 @@
 //! A real buffered Write admitted before protection cannot reuse its old
 //! three-owner proof after the catalog switches receipt lifecycle.
-#[path = "../replace_recovery/gate.rs"]
-mod gate;
+use crate::owner_gate as gate;
 
 use super::{
     CALL, CAPTURE, RPC, Result, SPOOL, START, TestRoot, Value, bs, connect, fs, process, reserve,

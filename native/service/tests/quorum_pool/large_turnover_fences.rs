@@ -1,6 +1,4 @@
-//! Register inside large_workers.rs with
-//! `#[path = "large_turnover_fences.rs"] mod large_turnover_fences;` so the
-//! test can reuse its real voters and bounded verified large ByteStream calls.
+//! Validate profile, membership, lifecycle and transaction fences with live voters.
 //! Only refusal paths invoke retire. The timed grace/second scan belongs to
 //! the protected retirement drill.
 
@@ -83,8 +81,9 @@ fn inventory(config: &Path, state: &Value, expected: usize) -> Vec<Value> {
 }
 
 fn row<'a>(rows: &'a [Value], digest: &api::Digest) -> &'a Value {
+    let expected_size = digest.size_bytes.to_string();
     rows.iter()
-        .find(|row| row["sha256"] == digest.hash && row["size"] == digest.size_bytes.to_string())
+        .find(|row| row["sha256"] == digest.hash && row["size"] == expected_size)
         .expect("exact immutable receipt")
 }
 
