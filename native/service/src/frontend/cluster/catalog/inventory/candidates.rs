@@ -2,6 +2,8 @@
 use super::super::{
     super::{Ports, placement::MAX_GROUPS},
     client::{CANDIDATE_RECEIPT_LIMIT, CandidateReceiptPage, ReceiptBucket},
+    credits::Credits,
+    ledger::LANES,
 };
 use super::{
     Catalog, Collection, Entry, Kind, LIMIT, Output, Page, Result, Role, Snapshot, Status,
@@ -277,6 +279,7 @@ async fn observe(file: &str, limit: usize, plan: bool, large: bool) -> Result<St
     }
 
     let mut receipts = Receipts(Vec::with_capacity(snapshot.usage.blobs as usize));
+    let mut census = snapshot.credits.as_deref().map(receipt_census);
     scan_receipts(
         snapshot.usage.blobs,
         async |bucket, cursor| {
@@ -291,12 +294,11 @@ async fn observe(file: &str, limit: usize, plan: bool, large: bool) -> Result<St
                 .await
         },
         |row| {
-            receipts.0.push(Receipt::authenticate(
-                row,
-                epoch.origin,
-                &catalog.fingerprint,
-                profile,
-            )?);
+            let receipt = Receipt::authenticate(row, epoch.origin, &catalog.fingerprint, profile)?;
+            if let Some(observe) = &mut census {
+                observe(&receipt)?;
+            }
+            receipts.0.push(receipt);
             Ok(())
         },
     )
@@ -349,6 +351,19 @@ fn repair_pair(
         return Err(damaged());
     }
     Ok(pair)
+}
+
+fn receipt_census(
+    credits: &Credits,
+) -> impl FnMut(&Receipt) -> std::result::Result<(), Status> + '_ {
+    let mut seen = [0; LANES];
+    // The walk reconciles the total against the sum of the lane counts.
+    // With each lane capped by its own count, that proves equality in every
+    // lane. The authenticated receipt's creation and modification agree.
+    move |receipt| {
+        credits.observe_receipt(&mut seen, &receipt.pair.0, receipt.created)?;
+        Ok(())
+    }
 }
 
 async fn scan_receipts(
@@ -500,6 +515,93 @@ mod tests {
         Entry {
             key: fixture_key(bucket, index),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn striped_receipt_walk_refuses_balanced_lane_drift_and_stale_credit() {
+        use super::super::super::ledger::{Slots, encode_actions, key};
+
+        let fingerprint = [0xd0; 32];
+        let digest = [3; 32];
+        let rows = || {
+            (1..=2)
+                .map(|size| {
+                    let key = record::object_key(digest, size);
+                    let revision = 9 + size as i64;
+                    Entry {
+                        value: record::seal(&key, &fingerprint),
+                        key,
+                        created: revision,
+                        revision,
+                        version: 1,
+                        lease: 0,
+                    }
+                })
+                .collect()
+        };
+        let account = Entry {
+            key: record::USAGE_KEY.to_vec(),
+            value: encode_actions(record::Usage::default()),
+            created: 1,
+            revision: 1,
+            version: 1,
+            lease: 0,
+        };
+
+        for (lane_three, lane_four, lane_revision, valid) in
+            [(2, 0, 11, true), (1, 1, 11, false), (2, 0, 10, false)]
+        {
+            let mut lanes = (0..LANES)
+                .map(|lane| {
+                    let mut slots = Slots::initial();
+                    slots.used = match lane {
+                        3 => lane_three,
+                        4 => lane_four,
+                        _ => 0,
+                    };
+                    let revision = if lane == 3 {
+                        lane_revision
+                    } else if slots.used == 0 {
+                        1
+                    } else {
+                        11
+                    };
+                    Some(Entry {
+                        key: key(lane),
+                        value: slots.encode(lane),
+                        created: 1,
+                        revision,
+                        version: if revision == 1 { 1 } else { 2 },
+                        lease: 0,
+                    })
+                })
+                .collect();
+            let (usage, credits) = Credits::decode(&mut lanes, &account, true).unwrap();
+            assert_eq!(usage.blobs, 2);
+
+            let mut census = receipt_census(&credits);
+            let result = scan_receipts(
+                usage.blobs,
+                async |_, cursor: Option<&[u8]>| {
+                    assert!(cursor.is_none());
+                    Ok((rows(), 2))
+                },
+                |row| {
+                    let receipt =
+                        Receipt::authenticate(row, 1, &fingerprint, OutputProfile::Standard)?;
+                    census(&receipt)
+                },
+            )
+            .await;
+            if valid {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<Status>().unwrap().code(),
+                    Code::DataLoss
+                );
+            }
         }
     }
 

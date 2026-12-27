@@ -9,6 +9,7 @@ fn fixture(groups: usize) -> Config {
             .map(|index| [22001, 22002, 22003].map(|port| port + 3 * index as u16))
             .collect(),
         two_copy: false,
+        striped: false,
         members: Members {
             large: false,
             ids: (1..=groups * 3).map(|index| [index as u8; 32]).collect(),

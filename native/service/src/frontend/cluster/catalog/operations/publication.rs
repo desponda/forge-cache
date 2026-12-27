@@ -65,7 +65,15 @@ impl<'a> PageRead<'a> {
                 .await
                 .map(|reply| reply.is_some());
         }
-        self.conflict = self.catalog.client.commit_receipts(txn, self.keys).await?;
+        let mut expanded;
+        let keys = if self.catalog.base.striped {
+            expanded = self.keys.to_vec();
+            expanded.extend(super::credits::reads());
+            &expanded[..]
+        } else {
+            self.keys
+        };
+        self.conflict = self.catalog.client.commit_receipts(txn, keys).await?;
         Ok(self.conflict.is_none())
     }
 }
@@ -126,7 +134,7 @@ impl Catalog {
             // Only a definite compare failure can repeat the snapshot.
             if writes.is_empty()
                 || page_read
-                    .commit(attempt, Self::mutation(&snapshot, writes, usage))
+                    .commit(attempt, Self::mutation(&snapshot, writes, usage)?)
                     .await?
             {
                 return Ok(results);
