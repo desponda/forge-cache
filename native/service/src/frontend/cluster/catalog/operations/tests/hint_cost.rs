@@ -226,11 +226,13 @@ async fn repeat_file_action_hit_saves_one_read_only_transaction_and_reproves_out
             .expect("bounded action lookup")
         };
 
-        let before = fixture.ledger().calls;
+        let observations = || {
+            let ledger = fixture.ledger();
+            (ledger.calls.reads, ledger.calls.writes)
+        };
+        let (reads, writes) = observations();
         assert_eq!(lookup().await.unwrap_err().code(), Code::NotFound);
-        let after = fixture.ledger().calls;
-        assert_eq!(after.reads, before.reads + 1, "cold missing action");
-        assert_eq!(after.writes, before.writes);
+        assert_eq!(observations(), (reads + 1, writes), "cold missing action");
         assert_eq!(owner.proof_count(), 0);
         fixture
             .catalog
