@@ -120,7 +120,9 @@ usage are not reclaimed, so it is not a remedy for receipt or volume pressure.
 For shared-large receipt slots, [protected withdrawal](LARGE_RECEIPT_PRESSURE.md)
 covers a two-ack catalog after an explicit one-way upgrade. Each cohort
 waits at least 60 seconds before a full action scan. It returns receipt
-quota only. The standard owner sweep is unavailable for this format.
+quota only. When a dedicated large owner is also short on space, the
+[large owner sweep](LARGE_VOLUME_REUSE.md) requires stopping that owner.
+A successful interior refill may leave filesystem allocation unchanged.
 
 ## Verification
 

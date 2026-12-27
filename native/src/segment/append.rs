@@ -1,19 +1,26 @@
-use super::Segment;
 #[cfg(test)]
 use super::append_fault;
+use super::{Segment, WriteFence};
 use crate::MAX;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::fs::FileExt;
 
 const MAX_TRANSACTION_BYTES: u64 = 128 << 20;
 const MAX_GROUP_BYTES: u64 = 4 << 20;
+const GAP_ALIGNMENT: u64 = 4096;
 
-/// Sequential writes inside a single segment append. A window publishes
-/// neither offsets nor a durable result until its enclosing append succeeds.
+enum Target {
+    Append,
+    Gap,
+}
+
+/// Sequential writes inside a single segment transaction. A window publishes
+/// neither offsets nor a durable result until its enclosing transaction succeeds.
 pub struct AppendWindow<'a> {
     segment: &'a mut Segment,
     next: u64,
     end: u64,
+    target: Target,
     failed: bool,
 }
 
@@ -64,6 +71,34 @@ impl Segment {
         self.append_checked(total, fill)
     }
 
+    /// Write exactly `total` bytes (1 byte to 128 MiB) into a freed region
+    /// without changing the segment length. The exclusive index owner must
+    /// prove all touched 4 KiB blocks are durably free and unreachable by
+    /// old read handles, verify chunk digests, and publish only after success.
+    /// After the first write attempt, failure or unwind requires reopening.
+    pub fn reuse_transaction(
+        &mut self,
+        start: u64,
+        total: u64,
+        fill: impl FnOnce(&mut AppendWindow<'_>) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        self.ensure_writable()?;
+        if !start.is_multiple_of(GAP_ALIGNMENT) || !(1..=MAX_TRANSACTION_BYTES).contains(&total) {
+            return Err(invalid("invalid gap transaction offset or length"));
+        }
+        start
+            .checked_add(total.next_multiple_of(GAP_ALIGNMENT))
+            .filter(|&end| end <= self.end && end <= i64::MAX as u64)
+            .ok_or_else(|| invalid("gap transaction exceeds complete segment blocks"))?;
+        if self.file.metadata()?.len() != self.end {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "inconsistent segment length",
+            ));
+        }
+        self.write_transaction(start, start + total, Target::Gap, fill)
+    }
+
     fn append_checked(
         &mut self,
         total: u64,
@@ -74,10 +109,21 @@ impl Segment {
             .checked_add(total)
             .filter(|&n| n <= self.max_bytes && n <= i64::MAX as u64)
             .ok_or_else(|| Error::new(ErrorKind::StorageFull, "segment capacity exceeded"))?;
+        self.write_transaction(start, end, Target::Append, fill)
+    }
+
+    fn write_transaction(
+        &mut self,
+        start: u64,
+        end: u64,
+        target: Target,
+        fill: impl FnOnce(&mut AppendWindow<'_>) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let mut window = AppendWindow {
             segment: self,
             next: start,
             end,
+            target,
             failed: false,
         };
         fill(&mut window)?;
@@ -92,7 +138,7 @@ impl Segment {
         self.file.sync_data()?;
         #[cfg(test)]
         append_fault::check(append_fault::Point::AfterSync)?;
-        self.fenced_prefix = None;
+        self.fence = None;
         Ok(start)
     }
 }
@@ -115,11 +161,21 @@ impl AppendWindow<'_> {
     }
 
     fn write_validated(&mut self, chunks: &[&[u8]]) -> io::Result<()> {
-        // Reserve the full transaction before the first attempted write.
-        // Leave this fence in place through unwind, write, and sync errors.
-        if self.segment.fenced_prefix.is_none() {
-            self.segment.fenced_prefix = Some(self.next);
-            self.segment.end = self.end;
+        // Install the fence before the first write and keep it through unwind,
+        // write, and sync errors. Only appends reserve additional file length.
+        if self.segment.fence.is_none() {
+            match self.target {
+                Target::Append => {
+                    self.segment.fence = Some(WriteFence::Prefix(self.next));
+                    self.segment.end = self.end;
+                }
+                Target::Gap => {
+                    self.segment.fence = Some(WriteFence::Gap {
+                        start: self.next,
+                        end: self.end.next_multiple_of(GAP_ALIGNMENT),
+                    });
+                }
+            }
         }
         for data in chunks {
             #[cfg(test)]
@@ -135,6 +191,215 @@ impl AppendWindow<'_> {
 mod tests {
     use super::*;
     use crate::segment::{cas_dir::Dir, location};
+
+    const BLOCK: usize = GAP_ALIGNMENT as usize;
+
+    #[test]
+    fn reuse_transaction_writes_multiple_groups_without_changing_eof_or_neighbors() {
+        let dir = Dir::new();
+        let path = dir.0.join("segment");
+        let start = GAP_ALIGNMENT;
+        let mut expected = vec![0xcf; 3 * BLOCK + 5];
+        expected[..BLOCK].fill(0x21);
+        expected[3 * BLOCK..].copy_from_slice(b"right");
+        let end = expected.len() as u64;
+        let mut segment = Segment::create(&path, end).unwrap();
+        segment.append(&expected).unwrap();
+        let old = segment.committed_reader(start).unwrap();
+
+        let page = [0x42; BLOCK];
+        let offset = segment
+            .reuse_transaction(start, start + 4, |window| {
+                window.write_group(&[&page, b"xy"])?;
+                window.write_group(&[b"zz"])
+            })
+            .unwrap();
+        assert_eq!(offset, start);
+        assert_eq!(segment.len(), end);
+        assert_eq!(
+            old.read(&location(0, &expected[..BLOCK])).unwrap(),
+            &expected[..BLOCK]
+        );
+        assert!(old.read(&location(start, &page)).is_err());
+        drop(old);
+        segment.validate_for_maintenance().unwrap();
+        drop(segment);
+
+        let segment = Segment::open(&path, end).unwrap();
+        assert_eq!(segment.len(), end);
+        assert_eq!(segment.read(&location(start, &page)).unwrap(), page);
+        assert_eq!(
+            segment.read(&location(2 * start, b"xyzz")).unwrap(),
+            b"xyzz"
+        );
+        expected[BLOCK..2 * BLOCK].copy_from_slice(&page);
+        expected[2 * BLOCK..2 * BLOCK + 4].copy_from_slice(b"xyzz");
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn reuse_transaction_rejects_invalid_ranges_and_groups_before_writing() {
+        let dir = Dir::new();
+        let path = dir.0.join("segment");
+        let original = vec![0x21; BLOCK + 1];
+        let mut segment = Segment::create(&path, MAX_TRANSACTION_BYTES).unwrap();
+        segment.append(&original).unwrap();
+        for (start, total) in [
+            (1, 1),
+            (0, 0),
+            (0, MAX_TRANSACTION_BYTES + 1),
+            (0, GAP_ALIGNMENT + 1),
+            (GAP_ALIGNMENT, 1),
+            (u64::MAX - (GAP_ALIGNMENT - 1), 1),
+        ] {
+            let error = segment
+                .reuse_transaction(start, total, |_| panic!("invalid preflight ran fill"))
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+        let result = segment.reuse_transaction(0, 2, |window| {
+            assert_eq!(
+                window.write_group(&[b"too long"]).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert!(window.write_group(&[b"ok"]).is_err());
+            Ok(())
+        });
+        assert!(result.is_err());
+        segment.validate_for_maintenance().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // An unexpected external length change cannot make this write extend EOF.
+        segment.file.set_len(1).unwrap();
+        let error = segment
+            .reuse_transaction(0, 1, |_| panic!("inconsistent length ran fill"))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(segment.file.metadata().unwrap().len(), 1);
+    }
+
+    fn assert_gap_fenced(segment: &mut Segment, end: u64) {
+        assert_eq!(segment.len(), end);
+        assert_eq!(segment.file.metadata().unwrap().len(), end);
+        assert!(segment.ensure_writable().is_err());
+        assert!(segment.reader().is_err());
+        assert!(segment.committed_reader(1).is_err());
+        assert_eq!(
+            segment
+                .reuse_transaction(GAP_ALIGNMENT, 1, |_| panic!("fenced reuse ran fill"))
+                .unwrap_err()
+                .to_string(),
+            "segment requires recovery"
+        );
+    }
+
+    #[test]
+    fn failed_gap_allows_only_disjoint_verified_locations() {
+        let dir = Dir::new();
+        let end = 3 * GAP_ALIGNMENT;
+        let mut segment = Segment::create(&dir.0.join("segment"), end).unwrap();
+        segment.append(&vec![0x21; end as usize]).unwrap();
+        segment
+            .reuse_transaction(GAP_ALIGNMENT, 4, |window| {
+                window.write_group(&[b"abc"])?;
+                Err(Error::other("replay stopped"))
+            })
+            .unwrap_err();
+        assert_gap_fenced(&mut segment, end);
+        assert!(segment.indexed_reader(end + 1).is_err());
+        let reader = segment.indexed_reader(end).unwrap();
+        let left = location(GAP_ALIGNMENT - 1, b"!");
+        let right = location(2 * GAP_ALIGNMENT, b"!");
+        assert_eq!(reader.read(&left).unwrap(), b"!");
+        assert_eq!(reader.read(&right).unwrap(), b"!");
+        for loc in [
+            location(GAP_ALIGNMENT - 1, b"!a"),
+            location(GAP_ALIGNMENT, b"abc"),
+            location(2 * GAP_ALIGNMENT - 1, b"!!"),
+        ] {
+            // These digests match the actual bytes, including the untouched
+            // padding in the last reserved block. None is publishable.
+            assert!(reader.read(&loc).is_err());
+            #[cfg(feature = "reference")]
+            assert!(reader.read_committed(&loc).is_err());
+        }
+        assert!(reader.read(&location(end, b"!")).is_err());
+        assert!(
+            segment
+                .indexed_reader(GAP_ALIGNMENT)
+                .unwrap()
+                .read(&right)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reuse_transaction_fences_first_or_later_write_and_sync_failures() {
+        use append_fault::Point::{AfterSync, BeforeSync, WriteAt};
+        let dir = Dir::new();
+        let start = GAP_ALIGNMENT;
+        for (index, (point, written)) in [
+            (WriteAt(start), &b""[..]),
+            (WriteAt(start + 2), &b"ab"[..]),
+            (BeforeSync, &b"abcd"[..]),
+            (AfterSync, &b"abcd"[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.0.join(index.to_string());
+            let mut expected = vec![0x21; 3 * BLOCK];
+            let end = expected.len() as u64;
+            let mut segment = Segment::create(&path, end).unwrap();
+            segment.append(&expected).unwrap();
+            let error = append_fault::at(point, || {
+                segment.reuse_transaction(start, 4, |window| {
+                    window.write_group(&[b"ab"])?;
+                    window.write_group(&[b"cd"])
+                })
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "injected append I/O error");
+            assert_gap_fenced(&mut segment, end);
+            drop(segment);
+
+            let reopened = Segment::open(&path, end).unwrap();
+            assert_eq!(reopened.len(), end);
+            expected[BLOCK..BLOCK + written.len()].copy_from_slice(written);
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn reuse_transaction_fences_incomplete_fill_and_unwind() {
+        struct Interrupted;
+        let dir = Dir::new();
+        let start = GAP_ALIGNMENT;
+        for unwind in [false, true] {
+            let path = dir.0.join(unwind.to_string());
+            let mut expected = vec![0x21; 3 * BLOCK];
+            let end = expected.len() as u64;
+            let mut segment = Segment::create(&path, end).unwrap();
+            segment.append(&expected).unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                segment.reuse_transaction(start, 3, |window| {
+                    window.write_group(&[b"xy"])?;
+                    if unwind {
+                        std::panic::panic_any(Interrupted);
+                    }
+                    Ok(())
+                })
+            }));
+            if unwind {
+                assert!(result.is_err_and(|payload| payload.is::<Interrupted>()));
+            } else {
+                assert_eq!(result.unwrap().unwrap_err().kind(), ErrorKind::InvalidInput);
+            }
+            assert_gap_fenced(&mut segment, end);
+            expected[BLOCK..BLOCK + 2].copy_from_slice(b"xy");
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn append_transaction_spans_groups_and_keeps_offsets_after_reopen() {
