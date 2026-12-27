@@ -314,6 +314,7 @@ async fn exercise(fault: Fault) {
         endpoints,
         groups: vec![[a, b, absent.local_addr().unwrap().port()]],
         two_copy: true,
+        striped: false,
         members: Members {
             large: true,
             ids: vec![[1; 32], [2; 32], [3; 32]],

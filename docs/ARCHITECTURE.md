@@ -413,6 +413,15 @@ After a per-item capacity refusal, a [retaining store](REFILL_COST.md) can reuse
 
 A [cluster router](decisions/0007-sharded-mirrors.md) can instead distribute immutable CAS traffic across up to eight groups of three local owners. A [64 KiB placement table](decisions/0008-weighted-growth.md) selects one group per digest. An append moves only partitions assigned to the incoming triple. Optional [live prefill](VERIFICATION.md#live-prefill) copies verified blobs before the router stops. Offline reconciliation still checks the entire source union and every destination payload. By default the router requires three write acknowledgements. On a trusted single host, `FORGE_MIRROR_ACKS=2` opts into two healthy write acknowledgements while tolerating one unavailable owner per shard. Before a degraded immutable write succeeds, the router persists a missing-replica repair obligation. A background worker retries until all copies are checked. Rotation distributes verified reads. The router and its local action authority remain single points of failure. The router can return any verified copy on reads. Its local action directory holds the placement map and mutable action results. Cross-shard publication verifies each dependency according to the [replication policy](decisions/0009-rolling-restarts.md). Replicas run without retention. Restart with the same directories and ports. Standard owners persist a random identity in their index. The router pins the identities in a checksummed generation and addresses each RPC to a specific store. Offline replacement copies both survivors into a fresh store and publishes a new generation under the placement lock. See [failure and repair checks](VERIFICATION.md#sharded-mirrors).
 
+## Independent receipt accounting
+
+An optional [fresh catalog](decisions/0036-striped-receipts.md) divides
+the 65,536 receipt credits into eight transferable limits. The exact
+rows used by a publication replace its global usage compare. The status
+command exposes lane counts and revisions. A complete snapshot still
+reads all eight counters, including on point lookups. The standard
+single-counter format remains the default.
+
 ## Publication and reads
 
 For [directory results](DIRECTORY_OUTPUTS.md) the publisher authenticates

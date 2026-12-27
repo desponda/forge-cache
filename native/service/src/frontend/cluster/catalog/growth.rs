@@ -34,7 +34,7 @@ fn damaged() -> Status {
     Status::data_loss("invalid catalog migration coverage")
 }
 
-/// Count immutable rows as of one usage revision. The range reads can
+/// Count immutable rows at one accounting snapshot. The range reads can
 /// follow the live head without holding back etcd compaction. Later writes
 /// may sort on either side of the cursor and cannot replace a missing row.
 pub(super) struct Coverage {
@@ -312,6 +312,9 @@ fn status_report(
         "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
         "worker_revision":worker,"repairs":pending_repairs,"acks":if base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
     });
+    if let Some(credits) = &snapshot.credits {
+        report["receipt_lanes"] = credits.report();
+    }
     if routes.serial() != 0 {
         report["receipt_serial"] = serde_json::json!(routes.serial());
         report["marked_receipts"] = serde_json::Value::Array(routes.marked().iter().map(|&(digest,size,created)| {
@@ -522,9 +525,16 @@ async fn scan(
 ) -> Result<(Coverage, u64, u64)> {
     let epoch = &barrier.epoch;
     worker::validate_scan_profile(catalog, epoch, current, &goal)?;
+    // On a striped catalog the action counter can predate every
+    // receipt. The linearizable cut covers all eight lane counters.
+    let mut seen = [0; super::ledger::LANES];
     let mut coverage = Coverage::new(
         epoch.origin,
-        barrier.revision,
+        if barrier.credits.is_some() {
+            barrier.cut
+        } else {
+            barrier.revision
+        },
         barrier.usage.blobs,
         catalog.fingerprint,
     );
@@ -541,6 +551,9 @@ async fn scan(
             let Some((key, size)) = coverage.observe_catalog(&row, catalog)? else {
                 continue;
             };
+            if let Some(credits) = &barrier.credits {
+                credits.observe_receipt(&mut seen, &key, row.revision)?;
+            }
             let group = current.shard(&key);
             match goal {
                 CopyGoal::Append(target) if group == target.shard(&key) => continue,
@@ -595,6 +608,7 @@ mod tests {
 
     fn catalog(two_copy: bool) -> Catalog {
         Catalog::new(&Config {
+            striped: false,
             cluster_id: 10,
             member_ids: [1, 2, 3],
             endpoints: [19201, 19202, 19203],
@@ -648,6 +662,7 @@ mod tests {
             let revision = if serial == 0 { 1 } else { 12 };
             let fresh = Catalog::new(&catalog.base).unwrap();
             let snapshot = Snapshot {
+                credits: None,
                 usage: record::Usage {
                     blobs: 4,
                     actions: 1,

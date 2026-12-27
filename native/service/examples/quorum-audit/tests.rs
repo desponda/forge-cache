@@ -351,3 +351,6 @@ fn decoder_rejects_noncanonical_padding_and_bounds() {
     }
     assert!(format::base64("Zm9v", 2).is_err());
 }
+
+#[path = "striped_tests.rs"]
+mod striped_tests;
