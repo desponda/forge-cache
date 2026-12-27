@@ -1,5 +1,27 @@
 # Architecture
 
+## Receipt queries for hot actions
+
+A shared catalog remembers up to sixteen distinct nonempty file
+dependencies per successful file-only lookup in a local, direct-mapped
+table with 512 slots. Each entry holds the action key, the observed
+action revision and a slice of receipt keys. At most 8,192 output keys
+occupy the table. A lookup already in flight can keep its own reference
+to one slice after replacement. A busy slot is a miss. No counter or
+recency write reaches a voter.
+
+On a repeat, the router requests those receipts with the current action
+at one linearizable cut. It compares revisions and the exact decoded
+dependency set before using the receipt rows. Missing or corrupt matching
+rows fail the hit. A changed action drops the stale hint and runs the
+usual receipt checks on its new closure. A cold query, a directory
+closure and an oversized set also take the ordinary path. An action
+update never uses the hint to publish. Even a warm lookup rechecks
+receipt seals, usage, retirement marks and owner bytes, with the same
+placement fences as the cold path. See [verification](VERIFICATION.md#receipt-queries-for-repeated-actions).
+
+## Owner storage and measurement
+
 A protected shared-large catalog can [sweep one stopped owner](LARGE_VOLUME_REUSE.md)
 after receipt retirement. An exclusive audit establishes last references
 under a catalog barrier. The durable index loses those references before
