@@ -247,24 +247,25 @@ pub(super) async fn check_peer(
     Ok(())
 }
 
-pub(super) async fn check_disposable_pair(
-    primary: &Frontend,
-    alternate: Option<&Frontend>,
+pub(super) async fn check_disposable_sources<'a>(
+    primary: &'a Frontend,
+    alternatives: impl IntoIterator<Item = &'a Frontend>,
     (key, size): crate::action_record::Edge,
     request_deadline: Instant,
 ) -> Result<(), Status> {
-    let deadline = request_deadline.min(Instant::now() + PEER_TIMEOUT);
+    let deadline = request_deadline.min(Instant::now() + payload_peer_timeout(size));
     let plan = Plan::verify_only(key, size, true);
-    match (
-        verify_at_owner(primary, &plan, Some(deadline)).await,
-        alternate,
-    ) {
-        (Err(error), Some(peer)) if error.code() == Code::NotFound => {
-            verify_at_owner(peer, &plan, Some(deadline)).await
+    // The roster yields only actual homes, at most one attempt per slot.
+    // Every attempt spends the remainder of the same dependency budget.
+    for peer in std::iter::once(primary).chain(alternatives) {
+        match verify_at_owner(peer, &plan, Some(deadline)).await {
+            Err(error) if error.code() == Code::NotFound => continue,
+            result => return result.map(|_| ()),
         }
-        (result, _) => result,
     }
-    .map(|_| ())
+    Err(Status::not_found(
+        "blob missing from disposable CAS placement",
+    ))
 }
 
 // The trusted owner performs a fresh whole-object verification. A compact
@@ -425,7 +426,11 @@ pub(super) async fn open_replica(
     peer: &Frontend,
     plan: &Plan,
 ) -> Result<Streaming<ReadResponse>, Status> {
-    let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
+    // A successful trailer cannot turn a gateway error into a verified read.
+    use tower::ServiceExt as _;
+    let channel = peer
+        .request_channel(&peer.read_bodies, "owner read queue full")?
+        .map_response(completion::receipt);
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
     let input = client
         .read(ReadRequest {
@@ -1353,7 +1358,7 @@ impl ByteStream for Cluster {
         let ((key, name, bytes), permit) = if let Some(lease) = &self.spool {
             use crate::bytestream::{RouterUpload, router_upload};
             let mut permit = Some(permit);
-            let input = router_upload(request.into_inner(), lease, &mut permit).await?;
+            let input = router_upload(request.into_inner(), lease, &mut permit, |_| Ok(())).await?;
             let permit = permit.ok_or_else(|| Status::internal("missing upload slot"))?;
             match input {
                 RouterUpload::Buffered(key, name, bytes) => ((key, name, bytes), permit),

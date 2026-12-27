@@ -18,9 +18,20 @@ build. Two frontends start with separate, bound control roots. A build
 seeds two actions and a second build verifies both remote hits. The
 trial stops one CAS owner, checks that the healthy action still hits
 and the affected one runs locally, then activates a fresh pinned
-replacement and refills it. Both actions must hit through both frontends
-after the frontends reopen their original roots. Each build checks the
-exact output bytes and local or remote execution counts.
+replacement and refills it.
+
+The same two frontends then grow the cluster from two to three stores.
+A third action uploads two outputs at that point. After adding the
+fourth store, the trial restarts every service with its original state.
+Both frontends must still serve the original actions and the third
+action, whose outputs now map to a different store. None of the final
+builds may upload a replacement. Each of the 15 builds checks output
+bytes and remote hits or local executions.
+
+The [one-copy growth procedure](OWNER_ROTATION.md#add-capacity) covers
+the upgrade before a second addition. These builds run between changes.
+For continuous probes during replacement use the
+[separate traffic fixture](../test/disposable-cache/README.md#rolling-replacement-with-foreground-traffic).
 
 Look for `FORGE_DISPOSABLE_ROLLING_PASS` after the trial stops its
 listeners. Its evidence directory holds placement reports, process

@@ -315,6 +315,19 @@ and ByteStream downloads. A new action lookup always checks storage, even
 when the file is already held. Each distinct batch miss goes to storage once
 per request. A range miss verifies the full object and retains the requested
 slice. The permit follows the returned bytes.
+
+One-copy routers and edges can also use a
+[process-local recency cache](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+Only verified public CAS reads can populate it. Downloads consult the
+action window before the recency cache or owner. The two budgets remain
+independent. Neither store participates in presence, upload status,
+mutations, or fresh action proofs. ByteStream permits follow the last
+slice and recency-backed batch hits copy each distinct item once. Both
+options default off and verified bytes can outlive their owner.
+A cold coalesced live read captures one routing view for its entire
+proof. Its sharing key includes every eligible pinned source in order,
+so changing even the oldest eligible pin prevents sharing a pending fill.
+
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and fixed shard assignment.
 
@@ -335,7 +348,7 @@ stored record and closure. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
 [Live disposable edges](decisions/0044-edge-growth.md) support one
-CAS append on a standard layout. Two local file locks coordinate edges
+CAS append on a standard or large layout. Two local file locks coordinate edges
 using the same directory. In a [fleet](DISPOSABLE_FLEET.md) the operator
 transfers placement reports between two to eight independent directories. Every
 member must have adopted dual reads before any switches its writes.
@@ -344,28 +357,40 @@ digest has one alternate read destination. Each RPC captures one pinned
 route snapshot in RAM without opening the state directory. Both views
 share admission limits. The action map and its pinned stores stay fixed.
 
-The fixed-roster [large one-copy layout](decisions/0045-disposable-large.md)
-binds its profile into the map and the action shard bindings. Live growth
-commands refuse this profile. Each edge leases a private spool bounded to
-two files and 256 MiB. Each RPC uses one route snapshot with one typed
-owner pin per digest. The edge verifies a ByteStream upload before
-forwarding it and checks the complete owner reply and terminal status
+The [large one-copy layout](decisions/0045-disposable-large.md) binds its
+profile into the map and action shard bindings. A [live append](DISPOSABLE_LARGE.md#add-capacity-while-serving)
+uses the original map digest to select the same profile on every new
+owner. Prepare and activation require each added owner to pass both a
+capability check and a writable inventory check. Each edge leases a private spool bounded to
+two files and 256 MiB. A moved digest has at most two typed owner pins
+in its read snapshot. An opening miss permits one alternate read within
+the same transfer budget and deadline. The edge seals a ByteStream
+upload before choosing its single write destination. It checks the
+complete owner reply and terminal status
 before serving a range. File proofs stream and discard payload bytes.
 Directory proofs keep a bounded Tree to expand the closure. A confirmed
 absence or opening disconnect can yield a miss. Wrong pins, integrity
 failures and errors after positive response evidence remain errors.
 An action hit leaves the following download exposed to owner loss.
 
-A [rolling fleet](decisions/0048-rolling-cas.md) can replace one fenced
-CAS slot at a time before or after that append. Each group keeps one
+A [rolling fleet](decisions/0048-rolling-cas.md) on a standard or large layout supports
+[repeated additions](decisions/0052-repeated-growth.md) up to eight CAS
+owners. Each digest still has a single write destination. An extra
+64 KiB per expanded routing view records all eligible read slots across
+successive additions. A lookup tries the primary first. Eligible misses
+can continue to earlier homes under the original deadline. A root can
+also replace one fenced slot at a time. Each group keeps one
 bounded roster with its parent digest and phase. The lowest enrolled
 root selects the next roster. No data is copied. Prepared frontends
-read the replacement in both placement maps and refuse writes to the
+read the replacement in every historical placement and refuse writes to the
 changing slot. After all groups have adopted this view, activation can
 enable writes one group at a time. Once the first upload frame identifies
 a blocked slot the edge refuses the write before allocating the body.
-It checks the slot again at dispatch. When a dependency check completes,
-the edge checks that its possible sources still have the same pins.
+It checks the slot again at dispatch, after verifying the buffered or
+spooled upload. Large rosters keep the typed owner pin on all read routes
+and require writable large inventory on each candidate. When a dependency
+check completes, the edge checks that its possible sources still have the
+same pins.
 This does not protect the time between a hit and the client's downloads.
 
 The [cluster trial](TRY_ROLLING.md) observes the change from outside

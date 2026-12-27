@@ -101,6 +101,30 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## One-copy RAM reads
+
+Run the [fixed router and edge comparison](DISPOSABLE_RAM.md#paired-hot-read-trial)
+with two independent stores. Retain all cells and verify owner counters
+separately during warm-up and measurement.
+
+Exercise verified full, range and batch reads before and after stopping
+the owner. Check that the other edge starts cold, a digest at the wrong
+size misses, duplicate batch positions count once for second-hit admission,
+and incomplete replies never become resident. Cancel the first reader of
+a shared fetch and retain a response slice after dropping the stream.
+After expansion, fill from the previous owner and repeat after losing it.
+Hold a miss from the original owner across activation. A new read after
+an acknowledged upload must get the added owner's bytes, even while the
+old miss remains pending. Only coalesce requests for the same owner pair
+in the same order. On a large edge, verify a small object and require
+a miss on a file larger than 16 MiB even with a 32 MiB RAM budget.
+
+```sh
+cd native/service
+cargo test --locked --offline --bin forge-service -- disposable::
+cargo test --locked --offline --test disposable_router --test disposable_edges -- hot_reads hot_owner_loss hot_growth hot_large hot_phase
+```
+
 ## Download after a hit
 
 The following commands use an isolated unprivileged Linux account,
@@ -143,6 +167,11 @@ to check an old-only payload after live expansion. Stop its only owner
 after the lookup. A fresh connection to the same process can still
 read the file. Another edge misses and a new action lookup misses.
 The default profile has no download guarantee after a hit.
+The same filter includes a combined-cache arm that checks eligible whole
+reads after owner loss. Fresh action proofs must still miss. The unit
+tests check independent pressure and held sidecar slices. The
+`disposable_edges rolling_hot` filter checks that both features together
+still require a fresh copy at the replacement pin for a new action hit.
 
 ## Grow live disposable edges
 
@@ -198,6 +227,56 @@ frontends activated, each returned all five actions. A second boot
 reopened the same seven disks and repeated all ten lookups and the
 direct owner checks. This measured functional behavior with synthetic
 requests. It did not measure throughput or loss of a control disk.
+
+## Successive online additions
+
+The [rolling trial](TRY_ROLLING.md) ran 15 Bazel 7.6.1 builds on one
+ARM64 Linux guest. It replaced the lost slot and added two stores in
+separate activations. Both frontends served the original actions after
+each addition. A new action first cached at three stores hit through the
+opposite frontend. With four stores, all owners and both frontends were
+restarted. Each frontend returned three remote hits in two builds with
+uploads off. The trial checks file bytes and execution counts. It does
+not measure request latency during adoption or prove multi-host recovery.
+
+From the checkout on Linux, run the independent protocol and allocation
+checks using the standard service toolchain.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::disposable::
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_fleet_reaches_eight_and_reopens_every_cohort -- --ignored
+```
+
+Two active frontends in an ARM64 Linux guest expanded the same one-copy
+fleet from one to two, then four, then five storage processes. The
+[fixture](../native/service/tests/disposable_edges/rolling_expand.rs)
+selects digests that move at every step. It verifies old and new bytes
+during staggered adoption, holds a read across activation, replaces the
+first added slot and checks surviving results after reopening both
+frontends. The action that lost its sole historical copy returned a miss
+before and after reopen. Refilling CAS at the current destination made
+the original action record usable again. An independent test reopens a prepared second addition,
+rejects stale proposals and refuses a nonempty candidate and a ninth
+slot. The first implementation rejected the second prepare.
+
+The opt-in eight-owner test passed in 8.70 seconds in one ARM64 Linux
+guest. Two active frontends served eight tiny CAS cohorts, one written at
+each width from one through eight. A ninth addition returned a refusal and
+kept both exact active receipts. After strict reopen of all eight owners and
+both frontends, every cohort had its original bytes on exactly its original
+owner. The busiest witness moved through slots 0, 1, 3 and 7 in the route
+table. The test uses an independent placement oracle and covers CAS only.
+The runtime is the fixture duration, with no latency or throughput target.
+
+The [placement test](../native/service/src/frontend/cluster/disposable/growth/path_cost.rs)
+checks probe order over all 65,536 buckets against published placements.
+The [operating procedure](OWNER_ROTATION.md#add-capacity) describes
+the one-way transition to v2. This covers process failure on one host.
+Measure the extra probes under mixed load before extrapolating.
 
 ## Replace a live one-copy slot
 
@@ -356,6 +435,112 @@ after and drained sample plus separate build and drain reports.
 Count both windows. Device totals include Bazel, logs, scratch, indexes
 and payloads on the same filesystem. They cannot isolate a cache
 process or estimate a physical write ratio from output file sizes.
+
+### Expand while serving large outputs
+
+Run the large transfer tests above, then use a second empty ext4
+directory for the [Bazel append drill](../test/disposable-cache/large-growth.sh).
+
+```sh
+bash test/disposable-cache/large-growth.sh \
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+```
+
+The seed build uploads two outputs. Five fresh output bases must return
+two remote hits apiece with uploads disabled across prepare, activation
+and cold reopen. The added store must stay empty through those reads.
+Then upload one fresh 16,777,232-byte file, check its bytes on that
+store and read it through the other edge with uploads disabled. The
+original payload segment may grow slightly because Bazel also uploads
+the new action and command. Check the unchanged prefix and both segment
+hashes across the final hit. Require `FORGE_DISPOSABLE_LARGE_GROWTH_PASS`.
+This trial measures placement and delivery. It cannot count transferred
+bytes or device operations.
+
+Two ARM64 Linux runs with Bazel 7.6.1 each passed all eight builds.
+In both runs the original segment grew by 470 bytes on the fresh
+upload. Its previous contents stayed intact. An earlier check that
+required an unchanged segment length failed because other objects
+also reached the original owner. The final hit changed neither segment.
+
+Separate Rust cases exercise two enrolled roots at different phases,
+a held 64 KiB prefix whose upload finishes after activation, and a
+restart with the original owner offline. The prefix check needs access
+to the fixture child's `/proc` file descriptors.
+
+## Replace and expand a large rolling fleet
+
+Run the mixed-size case on Linux with local scratch supporting the
+[large edge spool requirements](DISPOSABLE_LARGE.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::large_rolling_replaces_then_appends_with_live_mixed_outputs
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --ignored --exact large_rolling::large_rolling_at_128_mib
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::repeated::large_rolling_second_append_retains_distinct_historical_homes
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service second_large_append_stops_on_terminal_middle_owner_error
+```
+
+Require two independent roots and both edge sessions to serve verified
+bytes through a permanent owner stop, typed replacement and append. Check
+the unaffected data, reject the wrong profile, pin and missing inventory,
+and refuse both a staged write released after prepare and a new write
+with its body still open. Refill the original output and sidecar without
+republishing the action. The normal test uses 16 MiB + 1 byte. The ignored
+variant uses exactly 134,217,728 bytes. Verify both direct destinations
+and the active placement on the original client connections, then reopen
+with the original state and spools. The normal case also stops one edge
+and a selected replacement, completes the exact fenced roster and checks
+that the remaining edge serves the unaffected action on its existing
+connection. These cases passed in an ARM64 Linux guest. The 128 MiB
+case exercises one addition. It does not cover the eight-owner limit.
+
+The [two-addition test](../native/service/tests/disposable_edges/large_rolling/repeated.rs)
+selects three large files whose buckets move from slot 1 to 2 to 3.
+It writes one at each width, checks staggered activation and verifies
+the actions and downloads after cold reopen. Initially the action
+lookup succeeded while ByteStream returned `NOT_FOUND` for the oldest
+file. The corrected download path passed the same test. It tries
+eligible homes within one deadline, holding one transfer permit.
+The last command checks that a late miss or an unclassified server
+failure on the middle owner stops the lookup. The oldest copy must
+receive no request, and the spool reservation must be available again.
+These cases use loopback processes on one host.
+
+The repeated standard and mixed-size append cases also warm RAM through
+an intermediate owner, then compare RAM-enabled and RAM-disabled edges
+after losing it. Require fresh action verification to miss and preserve
+the other files. The mixed-size case checks a 1 KiB RAM budget under
+pressure, a large stream miss and refusal of an oversized RAM setting.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact rolling_expand::rolling_fleet_repeated_appends_preserve_historical_placements
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service coalescing_keys_include_the_last_historical_pin
+```
+
+## Verify owner-local proofs across repeated append
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::repeated::large_rolling_second_append_retains_distinct_historical_homes
+```
+
+Run on Linux with the large spool prerequisites. The fixture records
+ordered Verify attempts for an output above 16 MiB and a small sidecar
+through 2, 3 and 4 owners. On the proof-enabled edge each lookup must
+complete with zero payload Read calls. Compare the distinct copies,
+a terminal error after a valid receipt, actual intermediate-owner loss
+and fresh proofs after strict reopen. The same edge enables RAM with a
+1 KiB payload budget. A verified download can survive intermediate-owner
+loss while the action misses. A failed terminal status during Verify
+still fails a lookup for a RAM-resident output. Check exact bytes after
+eviction and confirm a CAS refill restores the action with a fresh proof.
+The test measures RPC counts and integrity on loopback.
 
 ## Protected large receipt retirement
 

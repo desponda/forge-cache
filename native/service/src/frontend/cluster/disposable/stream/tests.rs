@@ -161,6 +161,7 @@ async fn observed_owner(
 
 fn router(peer: Frontend, dir: &Dir) -> Disposable {
     Disposable {
+        ram: None,
         growth: None,
         local_verify: false,
         spool: None,
@@ -326,6 +327,94 @@ async fn rf1_transport_refusal_is_a_read_miss() {
 }
 
 #[tokio::test]
+async fn hot_joined_read_survives_driver_cancellation_and_releases_both_slots() {
+    use crate::frontend::ram;
+    use std::{future::poll_fn, task::Poll};
+
+    let dir = Dir::new();
+    let (peer, task) = owner(Reply::Exact).await;
+    let mut router = router(peer, &dir);
+    let cache = ram::Cache::with_policy(4096, ram::Admission::FirstHit, true, true)
+        .unwrap()
+        .unwrap();
+    router.ram = Some(cache.clone());
+    let slots = &router.transport().transfers;
+    let available = slots.available_permits();
+    // On the current-thread executor the fake owner cannot respond until
+    // both cold client futures have reached the first I/O suspension.
+    let mut driver = Box::pin(router.read(read_request(PAYLOAD, 0, 0)));
+    let mut joined = Box::pin(router.read(read_request(PAYLOAD, 0, 0)));
+    poll_fn(|cx| {
+        assert!(driver.as_mut().poll(cx).is_pending());
+        assert!(joined.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(slots.available_permits(), available - 2);
+    assert_eq!(cache.snapshot().unwrap().counts.coalesced_joins, 1);
+    drop(driver);
+    assert_eq!(slots.available_permits(), available - 1);
+    let mut reply = timeout(Duration::from_secs(6), joined)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    let data = reply.next().await.unwrap().unwrap().data;
+    assert_eq!(data.as_ref(), PAYLOAD);
+    assert!(reply.next().await.is_none());
+    assert_eq!(slots.available_permits(), available - 1);
+    drop(data);
+    assert_eq!(slots.available_permits(), available);
+    let snapshot = cache.snapshot().unwrap();
+    assert_eq!(snapshot.counts.verified_fills, 1);
+    assert_eq!(snapshot.resident_bytes, PAYLOAD.len());
+    task.abort();
+}
+
+mod hot;
+
+mod eviction;
+
+#[tokio::test]
+async fn historical_homes_stop_on_the_first_hit_or_definitive_error() {
+    let key = Sha256::digest(PAYLOAD).into();
+    let plan = Plan::whole(key, PAYLOAD.len() as u64);
+    for (wire, terminal) in [
+        (Reply::Missing, None),
+        (Reply::Exact, None),
+        (Reply::WrongMember, Some(Code::Unavailable)),
+        (Reply::Unavailable, Some(Code::Unavailable)),
+        (Reply::CorruptTail, Some(Code::DataLoss)),
+        (Reply::LateMissingWithoutData, Some(Code::DataLoss)),
+        (Reply::GatewayMissing, Some(Code::DataLoss)),
+    ] {
+        let (primary, first, a) = observed_owner(Reply::Missing, member_header(&ID)).await;
+        let (middle, second, b) = observed_owner(wire, member_header(&[8; 32])).await;
+        let (oldest, third, c) = observed_owner(Reply::Exact, member_header(&[9; 32])).await;
+        let result = read_verified_sources(
+            &primary,
+            [&middle, &oldest],
+            &plan,
+            Instant::now() + Duration::from_secs(6),
+        )
+        .await;
+        match terminal {
+            Some(code) => assert_eq!(result.unwrap_err().code(), code),
+            None => assert_eq!(result.unwrap(), PAYLOAD),
+        }
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            third.load(Ordering::Relaxed),
+            usize::from(matches!(wire, Reply::Missing))
+        );
+        for task in [a, b, c] {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
 async fn rf1_gateway_status_cannot_prove_a_hit_or_trigger_fallback() {
     let key = Sha256::digest(PAYLOAD).into();
     let plan = Plan::whole(key, PAYLOAD.len() as u64);
@@ -338,7 +427,7 @@ async fn rf1_gateway_status_cannot_prove_a_hit_or_trigger_fallback() {
             observed_owner(wire, member_header(&ID)).await;
         let (secondary, secondary_requests, secondary_task) =
             observed_owner(Reply::Exact, member_header(&[8; 32])).await;
-        let result = read_verified_pair(
+        let result = read_verified_sources(
             &primary,
             Some(&secondary),
             &plan,

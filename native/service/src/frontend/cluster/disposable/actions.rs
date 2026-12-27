@@ -1,6 +1,6 @@
 //! A disposable action is usable only while its whole closure verifies.
 use super::{
-    super::{ranges::Plan, stream::check_disposable_pair},
+    super::{ranges::Plan, stream::check_disposable_sources},
     Disposable, Routes,
     handoff::Stage,
 };
@@ -23,7 +23,7 @@ use tonic::{Code, Request, Response, Status};
 impl Routes {
     // Slot numbers survive both expansion and replacement. An append keeps
     // existing pins, but a different pin invalidates evidence from that
-    // slot. During dual reads either owner could have supplied the bytes.
+    // slot. Any earlier home could have supplied the verified bytes.
     fn still_covers(&self, earlier: &Self, closure: &Closure) -> bool {
         if Arc::ptr_eq(&self.owners, &earlier.owners) {
             return true;
@@ -37,7 +37,7 @@ impl Routes {
             .payloads()
             .chain(closure.descriptors())
             .all(|(key, _)| {
-                unchanged(earlier.index(&key)) && earlier.other(&key).is_none_or(unchanged)
+                unchanged(earlier.index(&key)) && earlier.other_slots(&key).all(unchanged)
             })
     }
 }
@@ -71,7 +71,7 @@ impl Disposable {
                 |edge, retain| {
                     read_dependency_with_fallback(
                         routes.primary(&edge.0),
-                        routes.secondary(&edge.0),
+                        routes.alternatives(&edge.0),
                         edge,
                         retain,
                         local_verify,
@@ -91,16 +91,16 @@ impl Disposable {
     }
 }
 
-async fn read_dependency_with_fallback(
-    primary: &Frontend,
-    secondary: Option<&Frontend>,
+async fn read_dependency_with_fallback<'a>(
+    primary: &'a Frontend,
+    alternatives: impl IntoIterator<Item = &'a Frontend>,
     (key, size): Edge,
     retain: bool,
     local_verify: bool,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, Status> {
     let result = if local_verify && !retain {
-        check_disposable_pair(primary, secondary, (key, size), deadline)
+        check_disposable_sources(primary, alternatives, (key, size), deadline)
             .await
             .map(|()| Vec::new())
     } else {
@@ -109,7 +109,7 @@ async fn read_dependency_with_fallback(
         } else {
             Plan::verify_only(key, size, false)
         };
-        super::stream::read_verified_pair(primary, secondary, &plan, deadline).await
+        super::stream::read_verified_sources(primary, alternatives, &plan, deadline).await
     };
     match result {
         Err(error) if error.code() == Code::NotFound => Ok(None),

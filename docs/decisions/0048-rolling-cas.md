@@ -62,3 +62,11 @@ proof finishes, reject it if any possible source pin changed during the
 walk. This does not cover the later record commit or preserve bytes
 between a hit and a download. The [verification cases](../VERIFICATION.md#replace-a-live-one-copy-slot)
 cover concurrent changes, paused listeners and stalled transfers.
+
+
+Rolling roots bind the full layout digest, including the storage profile.
+With a large layout, both route views use typed large pins. Prepare and
+activate require the dedicated large capability and a writable inventory
+from reachable candidates. Each large edge keeps its exclusive bounded
+spool. An upload checks the slot before reserving memory or scratch and
+checks its current route again after verification, before its single dispatch.

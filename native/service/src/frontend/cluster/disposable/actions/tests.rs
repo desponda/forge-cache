@@ -290,6 +290,7 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     let mut owners = vec![healthy.clone(), healthy];
     owners[1 - live_group] = missing;
     let router = Disposable {
+        ram: None,
         growth: None,
         local_verify: false,
         owners: owners.into(),

@@ -17,10 +17,52 @@ forge-service cluster "$ACTION_DIR" 9092 9101,9102,9103 9201,9202,9203
 ```
 
 The same settings apply to `cluster-current`, `cluster-edge`,
-`cluster-live-edge` and `quorum-router`. Each starts cold. Storage owners
-do not share this budget. The [single-upstream proxy](FRONTEND_RAM.md)
+`cluster-live-edge` and `quorum-router`. Each process starts cold and has
+its own budget. Storage
+owners and action stores do not share the frontend budget. The
+[single-upstream proxy](FRONTEND_RAM.md)
 has a separate cache for ByteStream reads. Avoid an outer caching proxy
 if you need the router to check a quorum receipt on every read.
+
+## Disposable one-copy router and edge
+
+For [one-copy layouts](DISPOSABLE_CACHE.md), enable these three RAM
+settings only on the public read processes. Leave the byte budget unset
+or zero to disable the cache. Choose the command matching your deployment
+and use its existing paths and port. Both examples admit a blob after
+two verified reads and keep miss coalescing off. The disposable processes
+do not support `FORGE_INVENTORY_PORT` or expose the RAM metrics below.
+
+```sh
+FORGE_FRONTEND_RAM_BYTES=67108864 \
+FORGE_FRONTEND_RAM_ADMISSION=second-hit \
+FORGE_FRONTEND_RAM_COALESCE=0 \
+"$FORGE" disposable-router "$AUTHORITY_DIR" "$PORT"
+
+FORGE_FRONTEND_RAM_BYTES=67108864 \
+FORGE_FRONTEND_RAM_ADMISSION=second-hit \
+FORGE_FRONTEND_RAM_COALESCE=0 \
+"$FORGE" disposable-edge "$MAP" "$PORT"
+```
+
+Use the same settings on standard and large `disposable-live-edge`
+processes. After a clean opening miss, a rolling edge can fill from
+an eligible earlier owner, including an intermediate placement.
+All attempts share one deadline. An identity, integrity or terminal
+stream error stops the fill. Activation preserves already verified
+resident bytes. Overlapping cold reads share an unfinished fill only
+if they selected the same complete ordered sequence of typed owner
+pins. A later replacement of any selected owner changes that sequence.
+A large edge uses the same 4 MiB admission limit as a standard edge and
+the existing 3 MiB unary request bound. Keep its `--spool` directory for
+large transfers.
+
+Each edge starts cold with its own budget. RAM adds no owner copy or repair
+path. Fully verified resident bytes can still serve
+eligible CAS reads after their sole owner goes offline. Cold or nonresident
+reads keep the profile's existing miss and outage behavior. The
+[paired hot-read trial](DISPOSABLE_RAM.md) checks which calls reached
+the owner before and during the timed workload.
 
 ## What may be served
 
@@ -43,11 +85,23 @@ FindMissingBlobs, upload status, action validation, repair and migration
 still use the authoritative paths. A hit cannot prove that any replica
 exists, an action is usable, or a replacement is ready.
 
+For a disposable router or edge, the RAM cache does not replace the
+ActionCache's output-closure proof. A `GetActionResult` can still miss when
+its assigned owner is unavailable even if some output bytes remain resident.
+
+Standard one-copy edges and routers can also enable the
+[five-second action download window](DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download).
+Downloads use that window first when both options are enabled. The window
+has its own 64 MiB payload budget and does not fill this cache. Size the
+process for both budgets plus in-flight work and protocol overhead.
+After an action hit, a later eligible CAS download can use those bytes.
+
 ## Budget and observation
 
 - `FORGE_FRONTEND_RAM_BYTES` defaults to zero and accepts up to
   268435456 bytes. One clock retains up to 4,096 objects, each at most
-  4 MiB and no larger than the budget. Placement snapshots share the clock.
+  4 MiB and no larger than the budget. Large-profile blobs above 4 MiB are
+  never admitted. Placement snapshots share the clock.
 - `FORGE_FRONTEND_RAM_ADMISSION` defaults to `first-hit`. With
   `second-hit`, up to 4,096 probation keys remember verified misses.
   Only a second verified fill for the same digest and length while the
@@ -63,7 +117,8 @@ exists, an action is usable, or a replacement is ready.
   admitted bytes out of the upstream reply. The usual eight unary slots,
   3 MiB total requested bytes per batch and per-position response charges
   still apply to hits. See [transport admission](decisions/0004-rust-reapi.md#transport-admission).
-- Read `/metrics` on the printed inventory address. With RAM enabled the
+- On routers with an inventory listener, read `/metrics` on the printed
+  inventory address. With RAM enabled the
   [mirror report](MIRROR_METRICS.md) also includes eight
   [RAM metrics](RAM_METRICS.md) once per process. Batch lookups and fills
   count distinct published keys. Eligible failed item outcomes count once
@@ -104,7 +159,8 @@ cross-group cold reads each registered one owner ByteStream origin.
 ## Measurements
 
 The release trial used two static edges on one local authority and two
-three-owner groups. Eight precomputed 128 KiB objects fit exactly in
+three-owner groups. It does not measure the disposable one-copy profile.
+Eight precomputed 128 KiB objects fit exactly in
 1 MiB. Each edge had 16 open client connections. Every timed cell followed
 two full reads per key and one four-item batch. The driver compared bytes
 and checked the exact RAM hit delta. Each of three fresh Linux guest disks

@@ -25,15 +25,15 @@ owners before enrollment.
   old owner and follow the [replacement procedure](DISPOSABLE_CACHE.md#replace-a-lost-owner).
   The roster digest covers the whole file, including its final newline.
 
-Run these commands with `FORGE_` environment variables unset.
-Among these commands, only `disposable-router` accepts
-`FORGE_DIRECTORY_OUTPUTS`, `FORGE_LOCAL_VERIFY` and
-`FORGE_DISPOSABLE_HANDOFF`. Each accepts `0`
-(default) or `1`. Enable [verification on the owners first](DISPOSABLE_CACHE.md#avoid-fetching-outputs-twice-on-a-hit).
-On this router, `FORGE_LOCAL_VERIFY=1` changes only file proofs during
-action lookup. The [download window](DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download)
-needs verified bytes on the first reservation for a file.
- Owner processes retain their own standard configuration.
+Leave `FORGE_` variables unset for initialization and maintenance.
+The serving router accepts `FORGE_DIRECTORY_OUTPUTS`, `FORGE_LOCAL_VERIFY`
+and `FORGE_DISPOSABLE_HANDOFF` (each `0` or `1`, defaulting to `0`),
+plus the three [RAM read settings](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+[Enable verification on the owners first](DISPOSABLE_CACHE.md#avoid-fetching-outputs-twice-on-a-hit).
+Local verification applies to file proofs during action lookup. The
+[download window](DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download)
+needs verified bytes on the first reservation for a file. Owners retain
+their own standard configuration.
 
 The mapped one-copy profile adds `disposable-layout FILE CAS_MEMBERS
 ACTION_MEMBERS`, `disposable-bind FILE PORT ACTION_DIR`,
@@ -45,11 +45,11 @@ to an empty private directory. The standard layout rejects `--spool`.
 Create the file as `layout` or with a `.layout` suffix outside the store
 directories. This keeps publication clear of reserved storage filenames.
 The layout lists are ordered comma-separated `PORT=LOWERCASE_SHA256`
-members. In this group only `disposable-edge` accepts `FORGE_DIRECTORY_OUTPUTS`
-and `FORGE_LOCAL_VERIFY`. Both take `0` or `1`, defaulting to `0`.
-Enable local verification on every CAS owner first. Action stores do
-not participate in checking file contents.
-On standard layouts an edge can also enable `FORGE_DISPOSABLE_HANDOFF=1`.
+members. Only `disposable-edge` accepts the directory-output, local
+verification and RAM read settings. Enable local verification on every
+CAS owner first. Action stores do not verify file contents. A standard
+edge also accepts `FORGE_DISPOSABLE_HANDOFF=1`. Each edge has its own RAM
+read budget.
 
 `disposable-edge-capacity FILE [--require-writable]` reads the same layout
 without opening an action store or stopping the edges. It reports pinned
@@ -61,21 +61,32 @@ and serving work without inventory. Run the inspection with all
 unknown. The optional flag prints the same report and exits nonzero if
 a CAS owner cannot be sampled or is write-fenced.
 
-For [one live CAS expansion](DISPOSABLE_GROWTH.md), use a private local
-Linux state directory shared by every participating edge. The live
-commands accept only the standard immutable map and action shards. Leave all
-`FORGE_*` settings unset for the live commands. `disposable-live-edge`
-also accepts `FORGE_DIRECTORY_OUTPUTS`, `FORGE_LOCAL_VERIFY` and
-`FORGE_DISPOSABLE_HANDOFF` (each
-`0` or `1`). Enable local verification on both original and added owners
-before using it on the edges. Start each added CAS
-owner with `FORGE_PREFILL_SOURCE=1` for the pinned capacity check at
-prepare and activation.
+For [live CAS expansion](DISPOSABLE_GROWTH.md), use a private local
+Linux state directory shared by every edge in the group, or use fleet
+roots as described below. Both root modes support standard and large
+layouts and preserve the original map and action shards. Leave
+`FORGE_*` settings unset on control commands. On `disposable-live-edge`,
+directory outputs, local verification and the three
+[RAM read settings](ROUTER_RAM.md#disposable-one-copy-router-and-edge)
+apply to either layout. Enable Verify on every CAS owner that can supply
+historical outputs before enabling it on an edge. The action handoff can
+be enabled only on a standard layout. Start each added standard CAS owner with
+`FORGE_PREFILL_SOURCE=1` for pinned capacity checks at prepare and
+activation. Start dedicated large CAS owners, including additions, with
+`FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1` for large live growth.
+
+Start an edge with
+`disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR]`.
+Supply `--fleet` for a bound fleet root and `--spool` for a large layout.
+Each large edge needs its own existing, empty, private spool directory at
+a canonical absolute path. Standard layouts reject `--spool`. When both
+flags are needed, place `--fleet FLEET_SHA256` first.
+
 
 ### Live disposable edge fleet
 
 On trusted Linux, use 2–8 independent local state roots with the same
-immutable standard map. Initialize each fresh root with
+immutable map. Initialize each fresh root with
 `disposable-live-init FILE ROOT --fleet COUNT`, using the same count on
 every root. Save the lowercase root ID printed by each initializer. Recover
 the same ID from a surviving root before or after binding with the read-only
@@ -87,8 +98,9 @@ same set again is safe. The membership is fixed after binding.
 
 After binding all roots, start or restart each edge with
 `disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`, using the
-original map, durable root and expected fleet digest. Prepare the same
-ordered additions on every root. The prepare and status reports include
+original map, durable root and expected fleet digest. For a large
+layout, append `--spool DIR` as described above. Prepare the same ordered
+additions on every root. The prepare and status reports include
 `root_id` and `fleet_sha256`. Save complete stdout reports and transfer
 them between roots through a trusted operator path.
 
@@ -104,11 +116,14 @@ report the local active state. Verification leaves it unchanged.
 
 ### Rolling CAS slots
 
-Use `disposable-live-init FILE ROOT --rolling COUNT` on fresh standard
-roots for [one-slot replacements](OWNER_ROTATION.md). Bind and start
-as for the fixed fleet. Status includes a generation, current and parent
-head digests, proposal root, CAS roster, change and phase. The head is the
-same for the prepared and active forms of one generation.
+Use `disposable-live-init FILE ROOT --rolling COUNT` with a standard or
+large layout and fresh roots for [one-slot replacements](OWNER_ROTATION.md).
+Bind and start as for the fixed fleet. For a large layout, append
+`--spool DIR` after `--fleet FLEET_SHA256` on each edge and use dedicated
+large owners with inventory enabled for new slots. Status includes a
+generation, current and parent head digests, proposal root, CAS roster,
+change and phase. The head is the same for the prepared and active forms
+of one generation.
 
 To replace a permanently fenced slot, start a new empty pinned store. Run
 `disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...`
@@ -532,10 +547,10 @@ reject the three RAM settings, even when set to zero.
 
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
-| `FORGE_FRONTEND_RAM_BYTES` | `0` (disabled) | `0`–`268435456` bytes | Single-upstream frontends and [serving routers](ROUTER_RAM.md). Storage owners ignore this setting. Bounds the optional volatile read cache. It does not change owner storage quotas or durability. |
-| `FORGE_FRONTEND_RAM_ADMISSION` | `first-hit` | `first-hit`, `second-hit` | Single-upstream frontends and [serving routers](ROUTER_RAM.md). Storage owners ignore this setting. Selects admission for the optional RAM cache. The value is validated even when the byte budget is zero. |
-| `FORGE_FRONTEND_RAM_COALESCE` | `0` | `0` or `1` | Single-upstream frontends and serving routers. Enables [overlapping whole ByteStream reads](RAM_COALESCING.md) with a positive RAM budget. The value is validated even when the byte budget is zero. |
-| `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Single-upstream frontend only. Binds loopback HTTP metrics at `/metrics` on a port distinct from the owner. Routers reject this setting and use `FORGE_INVENTORY_PORT`. |
+| `FORGE_FRONTEND_RAM_BYTES` | `0` (disabled) | `0`–`268435456` bytes | Single-upstream frontends, [serving routers and disposable edges](ROUTER_RAM.md). Storage owners ignore this setting. Bounds the optional volatile read cache. It does not change owner storage quotas or durability. |
+| `FORGE_FRONTEND_RAM_ADMISSION` | `first-hit` | `first-hit`, `second-hit` | Single-upstream frontends, [serving routers and disposable edges](ROUTER_RAM.md). Storage owners ignore this setting. Selects admission for the optional RAM cache. The value is validated even when the byte budget is zero. |
+| `FORGE_FRONTEND_RAM_COALESCE` | `0` | `0` or `1` | Single-upstream frontends, serving routers and disposable edges. Enables [overlapping whole ByteStream reads](RAM_COALESCING.md) with a positive RAM budget. The value is validated even when the byte budget is zero. |
+| `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Single-upstream frontend only. Binds loopback HTTP metrics at `/metrics` on a port distinct from the owner. Routers reject this setting. Replicated routers use `FORGE_INVENTORY_PORT`. One-copy routers and edges have no metrics listener. |
 | `FORGE_SHARE_READS` | `0` | `0` or `1` | Frontend only. Enables sharing concurrent singleton batch reads before owner dispatch. Cluster router rejects it; the storage owner does not use it. |
 
 The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRACK_OWNERS`, `FORGE_RETENTION`, `FORGE_MAX_BYTES`, `FORGE_MAX_PARTS`, `FORGE_MAX_OBJECTS`, `FORGE_MIN_FREE_BYTES`, `FORGE_REQUIRE_EXISTING_STORE`, `FORGE_LARGE_BLOBS`, `FORGE_LARGE_INVENTORY` and `FORGE_CLUSTER_SPOOL_DIR` whenever present. Keep storage and frontend settings in separate process environments.
@@ -773,7 +788,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR [--require-writable]", "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-bind FILE PORT ACTION_DIR", "disposable-actions FILE PORT ACTION_DIR", "disposable-edge FILE PORT [--spool DIR]", "disposable-edge-capacity FILE [--require-writable]", "disposable-live-init FILE ROOT", "disposable-live-edge FILE ROOT PORT", "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "disposable-live-activate FILE ROOT STAGE_SHA256", "disposable-live-status FILE ROOT", "disposable-live-capacity FILE ROOT [--require-writable]", "disposable-live-init FILE ROOT --fleet COUNT", "disposable-live-id FILE ROOT", "disposable-live-bind FILE ROOT ROOT_IDS", "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256", "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR [--require-writable]", "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-bind FILE PORT ACTION_DIR", "disposable-actions FILE PORT ACTION_DIR", "disposable-edge FILE PORT [--spool DIR]", "disposable-edge-capacity FILE [--require-writable]", "disposable-live-init FILE ROOT", "disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR]", "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "disposable-live-activate FILE ROOT STAGE_SHA256", "disposable-live-status FILE ROOT", "disposable-live-capacity FILE ROOT [--require-writable]", "disposable-live-init FILE ROOT --fleet COUNT", "disposable-live-init FILE ROOT --rolling COUNT", "disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...", "disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT...", "disposable-live-id FILE ROOT", "disposable-live-bind FILE ROOT ROOT_IDS", "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
@@ -793,9 +808,9 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_RETENTION", "role": "standard storage owner", "default": "unset (off)", "accepted": "off, fifo or second-chance", "restrictions": "frontend and router reject it; prefill source must be disabled", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_PREFILL_SOURCE", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 is incompatible with retention; frontend, router and local-cluster parent reject it; supervised standard owner children receive 1", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_REUSE_GAPS", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires a dedicated pinned CAS owner with strict reopen and prefill, a clean tail and no stored actions, incompatible with retention, tracking and directory outputs", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_FRONTEND_RAM_BYTES", "role": "frontend or serving router", "default": "0", "accepted": "0-268435456 bytes", "restrictions": "volatile cache only", "source": "native/service/src/frontend/ram.rs" },
-    { "name": "FORGE_FRONTEND_RAM_ADMISSION", "role": "frontend or serving router", "default": "first-hit", "accepted": "first-hit or second-hit", "restrictions": "validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
-    { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend or serving router", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
+    { "name": "FORGE_FRONTEND_RAM_BYTES", "role": "frontend, serving router or disposable edge", "default": "0", "accepted": "0-268435456 bytes", "restrictions": "volatile cache only", "source": "native/service/src/frontend/ram.rs" },
+    { "name": "FORGE_FRONTEND_RAM_ADMISSION", "role": "frontend, serving router or disposable edge", "default": "first-hit", "accepted": "first-hit or second-hit", "restrictions": "validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
+    { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend, serving router or disposable edge", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_LARGE_ACTION_ACKS", "role": "local shared large quorum-router and quorum-pool workers", "default": "unset (3)", "accepted": "2 or 3", "restrictions": "Requires a shared large two-ack catalog. Only active file-only publications may omit one owner after a fresh connection failure, two exact proofs and durable ticket renewal", "source": "native/service/src/frontend/cluster/catalog.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "FORGE_LARGE_ACTION_ACKS must be 2 or 3" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "FORGE_LARGE_ACTION_ACKS requires a shared large catalog" }] },

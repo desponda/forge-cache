@@ -41,12 +41,16 @@ pub(super) async fn write(
         // Staging temporarily moves the permit into each scratch worker.
         // Once intake finishes, the replay or buffered send takes it over.
         let mut permit = Some(permit);
-        let input = router_upload(request.into_inner(), lease, &mut permit).await?;
+        let input = router_upload(request.into_inner(), lease, &mut permit, |key| {
+            edge.routes().admit_upload(key)
+        })
+        .await?;
         let permit = permit.ok_or_else(|| Status::internal("missing upload slot"))?;
-        let routes = edge.routes();
         let size = match input {
             RouterUpload::Buffered(key, name, bytes) => {
                 verify_buffered(key, &bytes).await?;
+                let routes = edge.routes();
+                routes.admit_upload(&key)?;
                 let size = bytes.len() as u64;
                 let payload = Arc::new(Upload {
                     bytes,
@@ -56,6 +60,9 @@ pub(super) async fn write(
                 size
             }
             RouterUpload::Sealed(key, name, spool) => {
+                // The first-frame check may precede a prepared replacement.
+                let routes = edge.routes();
+                routes.admit_upload(&key)?;
                 let peer = routes.primary(&key);
                 let size = spool.len();
                 let channel = peer.dispatch(peer.upload_slot()?)?;

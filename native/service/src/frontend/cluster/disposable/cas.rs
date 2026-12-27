@@ -65,7 +65,7 @@ fn assign(
     groups
 }
 
-// Dual lookups and large-profile calls share five seconds across all their
+// Expanded lookups and large-profile calls share five seconds across all their
 // destinations. Other calls retain the standard per-owner timeout.
 #[derive(Clone, Copy)]
 struct Budget(Option<Instant>);
@@ -103,7 +103,7 @@ impl Disposable {
         let budget = if large {
             large_budget
         } else {
-            Budget::new(routes.dual())
+            Budget::new(routes.expanded())
         };
         // Admission above charges every response position. Share only exact
         // pairs in this request, and send only unique RAM misses to owners.
@@ -136,7 +136,7 @@ impl Disposable {
             });
             assign(routes.owners.len(), |key| routes.index(key), entries)
         };
-        for secondary in [false, true] {
+        for hop in 0..routes.owners.len() {
             if groups.is_empty() {
                 break;
             }
@@ -176,14 +176,23 @@ impl Disposable {
                 // can leave a position eligible for another owner.
                 let reads = result.unwrap_or_else(|code| vec![Err(code); positions.len()]);
                 for (i, read) in positions.into_iter().zip(reads) {
-                    if !secondary {
+                    if routes.expanded() {
                         queue_fallback(
                             &mut groups,
                             i,
                             matches!(read, Err(Code::NotFound)),
                             routes.owners.len(),
-                            || routes.other(&blobs[i].expect("validated read digest").0),
+                            || {
+                                routes
+                                    .other_slots(&blobs[i].expect("validated read digest").0)
+                                    .nth(hop)
+                            },
                         );
+                    }
+                    if let (Some(cache), Ok(data)) = (&self.ram, &read) {
+                        // Only the unique, checked successful owner reply
+                        // can count as an observation for this request.
+                        cache.admit_batch(blobs[i].expect("validated read digest"), data);
                     }
                     outcomes[i] = read;
                 }
@@ -242,15 +251,9 @@ where
     if Instant::now() >= until {
         return Err(Status::deadline_exceeded("owner timed out"));
     }
-    // Keep the pin and unary permit through completion. Large owners must
-    // also return the canonical HTTP envelope.
-    let channel = peer.unary_channel()?.map_response(move |reply| {
-        if large {
-            completion::receipt(reply)
-        } else {
-            reply
-        }
-    });
+    // Every pinned reply needs a canonical HTTP envelope, in addition
+    // to the message and trailers checked while holding the unary permit.
+    let channel = peer.unary_channel()?.map_response(completion::receipt);
     let mut client =
         tonic::client::Grpc::new(channel).max_decoding_message_size(completion::BATCH_REPLY_LIMIT);
     let response = forward_until(
@@ -400,7 +403,7 @@ impl ContentAddressableStorage for Disposable {
         let budget = if large {
             large_budget
         } else {
-            Budget::new(routes.dual())
+            Budget::new(routes.expanded())
         };
         let mut groups = assign(
             routes.owners.len(),
@@ -408,7 +411,7 @@ impl ContentAddressableStorage for Disposable {
             blobs.iter().enumerate().map(|(i, &(key, _))| (i, key)),
         );
         let mut missing = vec![false; blobs.len()];
-        for secondary in [false, true] {
+        for hop in 0..routes.owners.len() {
             if groups.is_empty() {
                 break;
             }
@@ -443,9 +446,9 @@ impl ContentAddressableStorage for Disposable {
                 };
                 for i in positions {
                     missing[i] = absent.contains(&blobs[i]);
-                    if !secondary {
+                    if routes.expanded() {
                         queue_fallback(&mut groups, i, missing[i], routes.owners.len(), || {
-                            routes.other(&blobs[i].0)
+                            routes.other_slots(&blobs[i].0).nth(hop)
                         });
                     }
                 }
@@ -466,8 +469,12 @@ impl ContentAddressableStorage for Disposable {
         &self,
         request: Request<api::BatchReadBlobsRequest>,
     ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
-        self.read_batch(request, |blob| self.handoff.as_ref()?.lookup(blob))
-            .await
+        self.read_batch(request, |blob| {
+            // Bound recency-backed batch egress independently of the cache.
+            // Handoff slices instead keep their own reservation charged.
+            self.cached_read(blob, |bytes| Bytes::copy_from_slice(&bytes))
+        })
+        .await
     }
 
     async fn batch_update_blobs(
@@ -568,3 +575,93 @@ mod tests;
 
 #[cfg(test)]
 mod dual_tests;
+
+#[cfg(test)]
+mod batch_envelope_tests {
+    use super::*;
+    use crate::incoming::{REPLICA, large_member_pin, member_header};
+    use http_body_util::{BodyExt, Limited, StreamBody};
+    use hyper::{StatusCode, body::Frame, header::CONTENT_TYPE};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::{convert::Infallible, net::Ipv4Addr};
+    use tokio::net::TcpListener;
+    use tonic::body::Body;
+
+    #[tokio::test]
+    async fn pinned_batches_require_the_http_envelope_for_both_profiles() {
+        const PATH: &str =
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs";
+
+        for large in [false, true] {
+            let pin = member_header(&[9; 32]);
+            let pin = if large { large_member_pin(&pin) } else { pin };
+            for (status, content_type, expected) in [
+                (StatusCode::OK, "application/grpc", None),
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "application/grpc",
+                    Some(Code::DataLoss),
+                ),
+                (
+                    StatusCode::OK,
+                    "application/octet-stream",
+                    Some(Code::DataLoss),
+                ),
+            ] {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let mut peer = Frontend::new(
+                    crate::frontend::cluster::connect_owner(port).unwrap(),
+                    false,
+                );
+                peer.replica = Some(pin.clone());
+                let expected_pin = pin.clone();
+                let server = tokio::spawn(async move {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let handler = hyper::service::service_fn(move |request: hyper::Request<_>| {
+                        assert_eq!(request.uri().path(), PATH);
+                        assert_eq!(request.headers()[REPLICA], expected_pin);
+                        async move {
+                            Limited::new(request.into_body(), 256)
+                                .collect()
+                                .await
+                                .unwrap();
+                            let mut trailers = hyper::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            // An empty encoded protobuf message and clean trailers.
+                            let frames = [
+                                Frame::data(Bytes::from_static(&[0; 5])),
+                                Frame::trailers(trailers),
+                            ];
+                            let reply = hyper::Response::builder()
+                                .status(status)
+                                .header(CONTENT_TYPE, content_type)
+                                .body(Body::new(StreamBody::new(tokio_stream::iter(
+                                    frames.into_iter().map(Ok::<_, Infallible>),
+                                ))))
+                                .unwrap();
+                            Ok::<_, Infallible>(reply)
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), handler)
+                        .await;
+                });
+                let result: Result<api::BatchReadBlobsResponse, Status> = owner_reply(
+                    &peer,
+                    api::BatchReadBlobsRequest::default(),
+                    PATH,
+                    Instant::now() + BATCH_TIMEOUT,
+                    large,
+                )
+                .await;
+                server.abort();
+                assert_eq!(
+                    result.as_ref().err().map(Status::code),
+                    expected,
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
