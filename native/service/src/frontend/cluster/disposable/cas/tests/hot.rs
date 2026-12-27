@@ -91,6 +91,7 @@ async fn fixture(http_status: StatusCode, expected: Code, resident: usize) {
     let router = Disposable {
         handoff: None,
         growth: None,
+        local_verify: false,
         spool: None,
         ram: ram::Cache::with_policy(1 << 20, ram::Admission::FirstHit, true, false).unwrap(),
         owners: Arc::from([peer]),
