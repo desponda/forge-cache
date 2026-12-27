@@ -28,16 +28,16 @@ fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
 
-fn group_bytes(chunks: &[&[u8]]) -> io::Result<u64> {
-    if !(1..=64).contains(&chunks.len()) {
+fn group_bytes(lengths: impl ExactSizeIterator<Item = usize>) -> io::Result<u64> {
+    if !(1..=64).contains(&lengths.len()) {
         return Err(invalid("invalid chunk count"));
     }
     let mut total = 0;
-    for data in chunks {
-        if !(1..=MAX).contains(&data.len()) {
+    for len in lengths {
+        if !(1..=MAX).contains(&len) {
             return Err(invalid("invalid chunk length"));
         }
-        total += data.len() as u64;
+        total += len as u64;
     }
     if total > MAX_GROUP_BYTES {
         return Err(invalid("batch exceeds 4 MiB"));
@@ -51,7 +51,7 @@ impl Segment {
     /// A failed write or sync requires reopening the segment.
     pub fn append_slices(&mut self, chunks: &[&[u8]]) -> io::Result<u64> {
         self.ensure_writable()?;
-        let total = group_bytes(chunks)?;
+        let total = group_bytes(chunks.iter().map(|data| data.len()))?;
         self.append_checked(total, |window| window.write_validated(chunks))
     }
 
@@ -147,10 +147,32 @@ impl AppendWindow<'_> {
     /// Write the next 1–64 chunks (at most 4 MiB) without syncing or retaining
     /// any slices. Any group error prevents publication of the transaction.
     pub fn write_group(&mut self, chunks: &[&[u8]]) -> io::Result<()> {
+        self.write_checked(chunks, || group_bytes(chunks.iter().map(|data| data.len())))
+    }
+
+    /// Write one contiguous group of 1–64 chunks (at most 4 MiB).
+    /// The ordered chunk lengths must account for every byte. Callers verify
+    /// their chunk digests before passing the packed data. Any group error
+    /// prevents publication of the transaction.
+    pub fn write_packed(&mut self, bytes: &[u8], lengths: &[usize]) -> io::Result<()> {
+        self.write_checked(&[bytes], || {
+            let total = group_bytes(lengths.iter().copied())?;
+            if total != bytes.len() as u64 {
+                return Err(invalid("packed chunk lengths do not match group bytes"));
+            }
+            Ok(total)
+        })
+    }
+
+    fn write_checked(
+        &mut self,
+        chunks: &[&[u8]],
+        validate: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<()> {
         if self.failed {
             return Err(Error::other("append transaction write failed"));
         }
-        let result = group_bytes(chunks).and_then(|bytes| {
+        let result = validate().and_then(|bytes| {
             if bytes > self.end - self.next {
                 return Err(invalid("group exceeds append transaction length"));
             }
@@ -181,6 +203,9 @@ impl AppendWindow<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod packed_tests;
 
 #[cfg(test)]
 mod tests {

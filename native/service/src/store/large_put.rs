@@ -316,49 +316,59 @@ fn replay_missing(
     window: &mut forge_storage::segment::AppendWindow<'_>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; (plan.missing_bytes as usize).min(GROUP_BYTES)];
+    let mut lengths = [0; GROUP_CHUNKS];
     let mut pending = plan.missing.as_slice();
     while !pending.is_empty() {
         let mut size = 0;
-        let count = pending
-            .iter()
-            .take(GROUP_CHUNKS)
-            .take_while(|chunk| {
-                if size + chunk.len > GROUP_BYTES {
-                    return false;
-                }
-                size += chunk.len;
-                true
-            })
-            .count();
+        let mut count = 0;
+        for chunk in pending.iter().take(GROUP_CHUNKS) {
+            if chunk.len == 0 {
+                return Err(corrupt());
+            }
+            if chunk.len > GROUP_BYTES - size {
+                break;
+            }
+            lengths[count] = chunk.len;
+            count += 1;
+            size += chunk.len;
+        }
+        if count == 0 {
+            return Err(corrupt());
+        }
         let (group, rest) = pending.split_at(count);
-        let mut staging = &mut buffer[..size];
-        for chunk in group {
-            let (bytes, tail) = staging.split_at_mut(chunk.len);
-            seek(reader, chunk.offset)?;
-            reader.read_exact(bytes)?;
-            if digest(bytes) != chunk.hash {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "large object scratch changed",
-                ));
+        let packed = buffer.get_mut(..size).ok_or_else(corrupt)?;
+        let mut staging = &mut *packed;
+        // Reused and repeated chunks may leave holes in the scratch offsets.
+        // Keep packed output in manifest order and read only contiguous runs.
+        for run in group
+            .chunk_by(|left, right| left.offset.checked_add(left.len as u64) == Some(right.offset))
+        {
+            let run_len = run.iter().map(|chunk| chunk.len).sum();
+            let (run_bytes, tail) = staging.split_at_mut(run_len);
+            seek(reader, run[0].offset)?;
+            reader.read_exact(run_bytes)?;
+
+            let mut verified: &[u8] = run_bytes;
+            for chunk in run {
+                let (part, rest) = verified.split_at(chunk.len);
+                if digest(part) != chunk.hash {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "large object scratch changed",
+                    ));
+                }
+                verified = rest;
             }
             staging = tail;
         }
-        let mut staging = &buffer[..size];
-        let slices: Vec<_> = group
-            .iter()
-            .map(|chunk| {
-                let (bytes, tail) = staging.split_at(chunk.len);
-                staging = tail;
-                bytes
-            })
-            .collect();
-        window.write_group(&slices)?;
+        window.write_packed(packed, &lengths[..count])?;
         pending = rest;
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod packed_replay;
 #[cfg(test)]
 mod prepared_recovery;
 
