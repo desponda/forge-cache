@@ -56,6 +56,23 @@ pub(super) fn inspect(reply: hyper::Response<Body>) -> hyper::Response<Body> {
     })
 }
 
+// A pinned proof or record acknowledgement must also have our owners'
+// canonical HTTP envelope. Tonic can otherwise accept an OK trailer on
+// an error response. RequestChannel already checks status cardinality.
+pub(super) fn receipt(reply: hyper::Response<Body>) -> hyper::Response<Body> {
+    let mut types = reply.headers().get_all(hyper::header::CONTENT_TYPE).iter();
+    if reply.status() != hyper::StatusCode::OK
+        || !types
+            .next()
+            .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
+        || types.next().is_some()
+    {
+        malformed().into_http()
+    } else {
+        reply
+    }
+}
+
 pub(super) fn body<T>(reply: Response<Streaming<T>>) -> Result<Streaming<T>, Status> {
     if reply.metadata().contains_key("grpc-status") {
         return Err(malformed());

@@ -1,10 +1,12 @@
-//! Fixed one-copy placement for rebuildable data. A single action authority
-//! verifies dependencies across owners. There is no replicated-catalog state,
+//! Fixed one-copy placement for rebuildable data. Routers verify dependencies
+//! across owners before serving hits. There is no replicated-catalog state,
 //! secondary placement, background repair, or fallback write destination.
 mod actions;
 mod authority;
 mod capacity;
 mod cas;
+mod layout;
+mod records;
 #[cfg(test)]
 mod recovery_tests;
 mod replacement;
@@ -16,7 +18,7 @@ use super::{Capabilities, Frontend, Placement, api, connect_owner};
 use crate::{Cache, incoming, scope};
 use authority::Authority;
 use roster::Roster;
-use std::{error::Error, net::Ipv4Addr, sync::Arc};
+use std::{error::Error, net::Ipv4Addr, path::Path, sync::Arc};
 use tokio::net::TcpListener;
 use tonic::{Request, Response, Status};
 
@@ -26,7 +28,7 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 struct Disposable {
     owners: Arc<[Frontend]>,
     placement: Arc<Placement>,
-    actions: Cache,
+    actions: records::Records,
 }
 
 impl Disposable {
@@ -60,7 +62,8 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
     // as a disposable one. Directory output parsing is configured in main.
     for (setting, _) in std::env::vars_os() {
         if setting.as_encoded_bytes().starts_with(b"FORGE_")
-            && !(name == "disposable-router" && setting == "FORGE_DIRECTORY_OUTPUTS")
+            && !(matches!(name, "disposable-router" | "disposable-edge")
+                && setting == "FORGE_DIRECTORY_OUTPUTS")
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
@@ -70,10 +73,30 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             Roster::create(dir, ports).await
         }
         ("disposable-router", [dir, port]) => run(dir, port.parse()?).await,
+        ("disposable-layout", [file, blobs, actions]) => layout::Layout::create(Path::new(file), blobs, actions),
+        ("disposable-bind", [file, port, dir]) => records::bind(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir),
+        ("disposable-actions", [file, port, dir]) => records::run(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir).await,
+        ("disposable-edge", [file, port]) => edge(layout::Layout::load(Path::new(file))?, parse_port(port)?).await,
         ("disposable-replace", [dir, generation, fingerprint, slot, old, new]) => {
             replacement::Intent::parse(generation, fingerprint, slot, old, new)?
                 .apply(dir)
                 .await
+        }
+        ("disposable-edge-capacity", [file, options @ ..])
+            if options.is_empty() || matches!(options, [flag] if flag == "--require-writable") =>
+        {
+            let path = Path::new(file);
+            let map = layout::Layout::load(path)?;
+            let peers = Roster::checked(map.blobs)?.connect()?;
+            let report = capacity::report(&peers).await?;
+            // Edges retain their original binding. Refuse a sample taken
+            // across a change to the operator's supposedly immutable map.
+            if layout::Layout::load(path)?.digest != map.digest {
+                return Err("disposable layout changed during capacity check".into());
+            }
+            println!("{}", report.json);
+            report.check(!options.is_empty())?;
+            Ok(())
         }
         ("disposable-capacity", [dir, options @ ..])
             if options.is_empty() || matches!(options, [flag] if flag == "--require-writable") =>
@@ -86,8 +109,40 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             report.check(!options.is_empty())?;
             Ok(())
         }
-        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN".into()),
+        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT | disposable-edge-capacity FILE [--require-writable]".into()),
     }
+}
+
+fn parse_port(value: &str) -> Result<u16> {
+    let port = value.parse::<u16>()?;
+    if port.to_string() != value {
+        return Err("non-canonical port".into());
+    }
+    Ok(port)
+}
+
+// An edge owns no mutable authority. It can start with any subset of
+// shards reachable. Never rebuild the route from that subset.
+async fn edge(map: layout::Layout, port: u16) -> Result<()> {
+    let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let actions = records::Records::remote(&map)?;
+    let blobs = Roster::checked(map.blobs)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let addr = listener.local_addr()?;
+    if blobs.contains_port(addr.port()) || map.actions.iter().any(|(port, _)| *port == addr.port())
+    {
+        return Err("edge cannot listen on a storage or action port".into());
+    }
+    let service = Disposable {
+        owners: blobs.connect()?.into(),
+        placement: Arc::new(Placement::initial(blobs.len())?),
+        actions,
+    };
+    if shutdown.requested().await {
+        return Ok(());
+    }
+    println!("{addr}");
+    crate::serve(shutdown, listener, service, Default::default(), None).await
 }
 
 async fn run(dir: &str, port: u16) -> Result<()> {
@@ -108,7 +163,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     let service = Disposable {
         owners: roster.connect()?.into(),
         placement: Arc::new(placement),
-        actions: Cache::new(store),
+        actions: records::Records::Local(Cache::new(store)),
     };
     if shutdown.requested().await {
         return Ok(());

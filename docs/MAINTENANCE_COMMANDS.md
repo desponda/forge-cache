@@ -25,6 +25,12 @@ service=native/service/target/release/forge-service
 "$service" disposable-capacity "$ACTION_DIR" --require-writable
 "$service" disposable-replace "$ACTION_DIR" "$GENERATION" "$ROSTER_SHA256" "$SLOT" "$OLD_PIN" "$NEW_PIN"
 "$service" disposable-router "$ACTION_DIR" "$PORT"
+"$service" disposable-layout "$LAYOUT_FILE" "$CAS_MEMBERS" "$ACTION_MEMBERS"
+"$service" disposable-bind "$LAYOUT_FILE" "$ACTION_PORT" "$ACTION_DIR"
+"$service" disposable-actions "$LAYOUT_FILE" "$PORT" "$ACTION_DIR"
+FORGE_DIRECTORY_OUTPUTS=1 "$service" disposable-edge "$LAYOUT_FILE" 0
+"$service" disposable-edge-capacity "$LAYOUT_FILE"
+"$service" disposable-edge-capacity "$LAYOUT_FILE" --require-writable
 "$service" team-copy capture "$ROOT" "$COPY"
 "$service" team-copy verify "$COPY" "$EXPECTED"
 "$service" team-copy restore "$COPY" "$EXPECTED" "$NEW_ROOT"
@@ -69,6 +75,13 @@ the HTML report. Redirecting to an input file would truncate it.
 `explain` compares two completed Bazel execution logs locally. It can run
 while the cache serves builds. Use the output selector for a private,
 digest-based report. [Collect and compare logs](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
+
+`disposable-edge-capacity` reads the immutable layout and samples its
+pinned CAS owners while edges can keep serving. Start those owners with
+`FORGE_PREFILL_SOURCE=1` and unset all `FORGE_*` variables for the inspection
+command. The `forge-disposable-capacity-v1` report covers CAS owners only.
+With `--require-writable`, the command prints the report before exiting
+nonzero if any CAS owner cannot be sampled or reports a write fence.
 
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
@@ -307,6 +320,11 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "disposable-router", "usage": "disposable-router ACTION_DIR PORT", "prefix": ["disposable-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-capacity", "usage": "disposable-capacity ACTION_DIR [--require-writable]", "prefix": ["disposable-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-replace", "usage": "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "prefix": ["disposable-replace"], "minArgs": 7, "maxArgs": 7, "evidence": [{ "file": "native/service/tests/disposable_replace_cli.rs", "text": "fn disposable_replace_rejects_noncanonical_arguments_before_open()" }] },
+    { "id": "disposable-layout", "usage": "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "prefix": ["disposable-layout"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-bind", "usage": "disposable-bind FILE PORT ACTION_DIR", "prefix": ["disposable-bind"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-actions", "usage": "disposable-actions FILE PORT ACTION_DIR", "prefix": ["disposable-actions"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-edge", "usage": "disposable-edge FILE PORT", "prefix": ["disposable-edge"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-edge-capacity", "usage": "disposable-edge-capacity FILE [--require-writable]", "prefix": ["disposable-edge-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "cluster-capacity", "usage": "cluster-capacity ACTION_DIR", "prefix": ["cluster-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/support/capacity_report.rs", "text": ".arg(\"cluster-capacity\")" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/repair_contracts/cli.rs", "text": ".arg(\"repair-status\")" }] },

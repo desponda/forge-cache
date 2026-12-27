@@ -25,7 +25,7 @@ pub(super) struct Roster {
 }
 
 impl Roster {
-    fn checked(entries: Vec<(u16, Pin)>) -> Result<Self> {
+    pub(super) fn checked(entries: Vec<(u16, Pin)>) -> Result<Self> {
         Self::with_history(entries, Vec::new())
     }
 

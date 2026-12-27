@@ -19,6 +19,14 @@ action and rebuilt one. Both actions hit after cold reopen. Measure
 device I/O and cost per completed build under repeated loss. An outage between a hit and its
 download remains a client-visible risk.
 
+[Independent action shards](VERIFICATION.md#one-copy-action-shards)
+separate public edges from fixed one-copy metadata and payload stores.
+After a cold restart in [six guests](../test/guest/disposable/README.md),
+both edges returned four hits each. With one action guest stopped each
+returned two hits and two misses. All four payloads survived. Measure
+the extra metadata hop, skew and recomputation on separate hosts before
+recommending this layout for shared use.
+
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
 also exercised action and publication fences, rebuild exclusion and

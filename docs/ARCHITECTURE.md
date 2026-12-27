@@ -305,6 +305,13 @@ after a directory sync. A restart can recover either side of an interrupted
 change. Existing actions still have to prove their complete outputs.
 No payload moves during replacement.
 
+[Decision 0040](decisions/0040-disposable-action-shards.md) adds a
+separate static layout for multiple disposable edges. Each edge resolves
+one record shard by action digest and one CAS owner per output digest.
+The record store checks the pinned layout. The edge proves the output
+closure after the record lookup releases the index. The two placements
+can use different shard counts. Neither uses a shared quota counter.
+
 ## Static cluster mode
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks

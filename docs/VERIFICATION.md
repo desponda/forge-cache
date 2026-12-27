@@ -52,6 +52,61 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## One-copy action shards
+
+Use a fresh scratch directory owned by an unprivileged Linux user.
+Reserve six free loopback ports starting at 19000. Use a standard Cargo
+target layout, or substitute the absolute paths of both built binaries.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges --test disposable_bind --test disposable_roles \
+  --test disposable_edge_capacity \
+  --test disposable_record_completion --test disposable_proof_isolation \
+  --test disposable_shared_outputs
+cargo build --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example quorum-probe
+bin="$PWD/native/service/target/debug"
+bash test/disposable-cache/action-shards.sh \
+  "$bin/forge-service" "$bin/examples/quorum-probe" "$(mktemp -d)"
+```
+
+Query `disposable-edge-capacity` with both edges serving. Require a pinned
+sample from each CAS owner and no connections to action stores. A wrong
+identity or offline CAS owner leaves the report incomplete and aggregate
+totals unknown. The strict option must still print a partial report before
+returning failure. With a cold edge and a missing Tree, require a miss
+for healthy surviving leaves and `DATA_LOSS` for a damaged saved leaf.
+Restore the exact bytes and confirm the action returns without a new update.
+
+The single-router shared-output test checks twelve action results, one
+8 KiB blob and a cold reopening. Both pinned owners together must still
+report one object and one committed part after retries.
+
+Require exact results across both edges for every combination of two
+action and two payload slots. Drop an action store, then a payload store.
+Check only the affected actions miss. Require identical bytes after strict
+reopen. The process trial reconnects edges to isolate opening failures.
+Separate fixtures withhold a dependency during a concurrent update,
+exercise directory proofs and reject malformed or incomplete record
+replies, including an applied write with a lost acknowledgement. Keep
+[layout limits](DISPOSABLE_CACHE.md#independent-action-shards) in view.
+
+For an expected miss both trials use `quorum-probe action-miss`. It
+checks only `GetActionResult`. A later `NOT_FOUND` during dependency
+verification cannot substitute for an action miss.
+
+The [six-guest trial](../test/guest/disposable/README.md) keeps both
+edges running across a hard stop of action shard zero. On one physical
+host, two runs with the direct action probe passed full cold readback
+and returned four affected misses across both edges. The trial closes
+both relays before the degraded checks. It does not qualify a slow or partitioned host. Replay the
+transcript controls without a hypervisor from the repository root.
+
+```sh
+sh test/guest/disposable/tests/verify.sh
+```
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with

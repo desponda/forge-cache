@@ -1,0 +1,336 @@
+import Darwin
+import Foundation
+import Virtualization
+
+enum Phase: String {
+    case fresh, reopen
+}
+
+private let slots = 6
+private let lost = 4 // AC0, slot 5
+private let markers = ["members", "go", "ac0-cut", "routes-closed", "finish"]
+
+private struct Guest {
+    let vm: VZVirtualMachine
+    let serial: SerialCapture
+    var boot: String?
+    var pin: String?
+    var layout: String?
+    var closed = false
+    var done = false
+    var exited = false
+    var stopped = false
+}
+
+final class Lab: NSObject, VZVirtualMachineDelegate {
+    private let phase: Phase
+    private let bin: URL
+    private let disks: [URL]
+    private let ids: [String]
+    private let lock: FileHandle
+    private let lan: LAN
+    private var guests: [Guest] = []
+    private let start = DispatchTime.now()
+    private var members = false
+    private var go = false
+    private var checked = false
+    private var cutting = false
+    private var cut = false
+    private var routesClosed = false
+    private var degraded = false
+    private var finish = false
+    private var failed = false
+    private var signals: [DispatchSourceSignal] = []
+
+    init(root input: URL, phase: Phase) throws {
+        try directory(input)
+        let root = input.resolvingSymlinksInPath()
+        let descriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw systemFailure("open lab directory") }
+        let guardFile = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            throw systemFailure("lock lab directory")
+        }
+        lock = guardFile
+        self.phase = phase
+        let run = root.appendingPathComponent(phase.rawValue)
+        let bin = run.appendingPathComponent("bin")
+        self.bin = bin
+        try directory(run)
+        try directory(bin)
+        let kernel = root.appendingPathComponent("Image")
+        let initrd = root.appendingPathComponent("initrd")
+        try regular(kernel, limit: 256 << 20)
+        try regular(initrd, limit: 256 << 20)
+        for name in ["run.sh", "probe.sh", "relay", "forge-service", "quorum-probe"] {
+            try regular(bin.appendingPathComponent(name), limit: 128 << 20,
+                        executable: !name.hasSuffix(".sh"))
+        }
+        for name in markers { try absent(bin.appendingPathComponent(name)) }
+
+        let images = root.appendingPathComponent("images")
+        try directory(images)
+        var diskPaths: [URL] = []
+        var diskIDs: [String] = []
+        for slot in 1...slots {
+            let node = images.appendingPathComponent("node\(slot)")
+            try directory(node)
+            let disk = node.appendingPathComponent("disk.img")
+            diskPaths.append(disk)
+            diskIDs.append(try diskID(disk))
+            try absent(run.appendingPathComponent("node\(slot).log"))
+        }
+        try require(Set(diskIDs).count == slots, "disk images must be distinct")
+        disks = diskPaths
+        ids = diskIDs
+
+        let sockets = try (1...slots).map { _ in try nicPair() }
+        lan = LAN(sockets.map(\.bridge))
+        super.init()
+        for (index, disk) in diskPaths.enumerated() {
+            let slot = index + 1
+            let serial = try SerialCapture(run.appendingPathComponent("node\(slot).log"))
+            let config = VZVirtualMachineConfiguration()
+            config.cpuCount = slot <= 2 ? 2 : 1
+            config.memorySize = UInt64(slot <= 2 ? 1024 : 640) << 20
+            let loader = VZLinuxBootLoader(kernelURL: kernel)
+            loader.initialRamdiskURL = initrd
+            loader.commandLine = "console=hvc0 quiet rdinit=/forge-init panic=0 forgeid=\(slot) forgephase=\(phase.rawValue)"
+            config.bootLoader = loader
+            config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+            let share = VZVirtioFileSystemDeviceConfiguration(tag: "tests")
+            share.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: bin, readOnly: true))
+            config.directorySharingDevices = [share]
+
+            let console = VZVirtioConsoleDeviceSerialPortConfiguration()
+            console.attachment = VZFileHandleSerialPortAttachment(
+                fileHandleForReading: nil, fileHandleForWriting: serial.writer)
+            config.serialPorts = [console]
+            let nic = VZVirtioNetworkDeviceConfiguration()
+            let mac = guestMAC(slot).map { String(format: "%02x", $0) }.joined(separator: ":")
+            guard let address = VZMACAddress(string: mac) else { throw Failure("invalid lab MAC") }
+            nic.macAddress = address
+            nic.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: sockets[index].guest)
+            config.networkDevices = [nic]
+            let attachment = try VZDiskImageStorageDeviceAttachment(
+                url: disk, readOnly: false, cachingMode: .uncached, synchronizationMode: .full)
+            try require(try diskID(attachment.url) == ids[index], "disk identity changed at attachment")
+            config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: attachment)]
+            try config.validate()
+            let vm = VZVirtualMachine(configuration: config)
+            vm.delegate = self
+            guests.append(Guest(vm: vm, serial: serial))
+        }
+    }
+
+    func run() {
+        event("HOST_PHASE phase=\(phase.rawValue)")
+        for (index, id) in ids.enumerated() { event("HOST_DISK slot=\(index + 1) id=\(id)") }
+        for number in [SIGINT, SIGTERM] {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { self.fail(Failure("signal \(number)"), status: 128 + number) }
+            signals.append(source)
+            source.activate()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 250) {
+            self.fail(Failure("phase exceeded 250 seconds"), status: 124)
+        }
+        for (index, guest) in guests.enumerated() {
+            guest.vm.start { result in
+                switch result {
+                case .success:
+                    if self.failed && guest.vm.canStop { guest.vm.stop { _ in } }
+                case .failure(let error):
+                    self.fail(Failure("slot \(index + 1) failed to start: \(error)"))
+                }
+            }
+        }
+        monitor()
+    }
+
+    private func event(_ text: String) {
+        let ms = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+        print("\(text) ms=\(ms)")
+        fflush(stdout)
+    }
+
+    private func mark(_ name: String, _ bytes: Data = Data()) throws {
+        try publish(bin.appendingPathComponent(name), bytes)
+        event("HOST_MARK name=\(name)")
+    }
+
+    private func field(_ field: Substring, _ prefix: String) -> String? {
+        field.hasPrefix(prefix) ? String(field.dropFirst(prefix.count)) : nil
+    }
+
+    private func hex(_ text: String?) -> Bool {
+        guard let text else { return false }
+        return text.utf8.count == 64 && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private func observe(_ line: String, _ index: Int) throws {
+        if line.hasPrefix("FORGE_VM_EXIT") {
+            try require(line == "FORGE_VM_EXIT=0" && finish && guests[index].done
+                        && !guests[index].exited && !(cut && index == lost),
+                        "slot \(index + 1) invalid guest exit: \(line)")
+            guests[index].exited = true
+            return
+        }
+        let fields = line.split(separator: " ", omittingEmptySubsequences: false)
+        let kinds = ["DLAB_BOOT", "DLAB_PIN", "DLAB_READY", "DLAB_CHECKED",
+                     "DLAB_CLOSED", "DLAB_DEGRADED", "DLAB_DONE"]
+        guard let kind = fields.first, kinds.contains(String(kind)) else { return }
+        let tagged = kind == "DLAB_PIN" || kind == "DLAB_READY"
+        guard fields.count == (tagged ? 5 : 4),
+              fields[1] == "slot=\(index + 1)",
+              let boot = field(fields[2], "boot="),
+              UUID(uuidString: boot)?.uuidString.lowercased() == boot,
+              fields[3] == "phase=\(phase.rawValue)" else {
+            throw Failure("slot \(index + 1) malformed \(kind)")
+        }
+        if kind == "DLAB_BOOT" {
+            try require(guests[index].boot == nil && !guests.contains { $0.boot == boot },
+                        "duplicate guest boot")
+            guests[index].boot = boot
+            return
+        }
+        try require(guests[index].boot == boot && !guests[index].exited
+                    && !(cut && index == lost), "unexpected lifecycle evidence from slot \(index + 1)")
+        switch kind {
+        case "DLAB_PIN":
+            let pin = field(fields[4], "pin=")
+            try require(index >= 2 && !members && guests[index].pin == nil
+                        && hex(pin) && !guests.contains { $0.pin == pin }, "invalid storage pin")
+            guests[index].pin = pin
+        case "DLAB_READY":
+            let layout = field(fields[4], "layout=")
+            try require(members && guests[index].layout == nil && hex(layout)
+                        && guests.allSatisfy { $0.layout == nil || $0.layout == layout },
+                        "invalid or different layout at slot \(index + 1)")
+            guests[index].layout = layout
+        case "DLAB_CHECKED":
+            try require(index == 0 && go && !checked, "unexpected healthy probe")
+            checked = true
+        case "DLAB_CLOSED":
+            try require(index < 2 && cut && !guests[index].closed, "unexpected relay closure")
+            guests[index].closed = true
+        case "DLAB_DEGRADED":
+            try require(index == 0 && routesClosed && !degraded, "unexpected degraded probe")
+            degraded = true
+        case "DLAB_DONE":
+            try require(finish && !guests[index].done, "unexpected completion from slot \(index + 1)")
+            guests[index].done = true
+        default:
+            throw Failure("unhandled lifecycle event")
+        }
+    }
+
+    private func advance() throws {
+        if !members, let cas0 = guests[2].pin, let cas1 = guests[3].pin,
+           let ac0 = guests[4].pin, let ac1 = guests[5].pin {
+            try mark("members", Data("19101=\(cas0),19102=\(cas1)\n19201=\(ac0),19202=\(ac1)\n".utf8))
+            members = true
+        }
+        if !go && guests.allSatisfy({ $0.layout != nil }) {
+            try mark("go")
+            go = true
+        }
+        if checked && phase == .reopen && !cutting {
+            try forceStopAC0()
+        }
+        if cut && !routesClosed && guests[0].closed && guests[1].closed {
+            try mark("routes-closed")
+            routesClosed = true
+        }
+        if !finish && (phase == .fresh ? checked : degraded) {
+            try mark("finish")
+            finish = true
+        }
+    }
+
+    private func forceStopAC0() throws {
+        let vm = guests[lost].vm
+        try require(vm.canStop && vm.state == .running && !guests[lost].stopped,
+                    "slot 5 is not running at the cut")
+        cutting = true
+        event("HOST_CUT_REQUEST slot=5")
+        lan.exclude(lost)
+        vm.stop { error in
+            guard !self.failed else { return }
+            do {
+                if let error { throw error }
+                try require(vm.state == .stopped, "slot 5 did not stop")
+                self.guests[lost].stopped = true
+                self.event("HOST_CUT_CONFIRMED slot=5")
+                try self.mark("ac0-cut")
+                self.cut = true
+            } catch { self.fail(error) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            if !self.cut { self.fail(Failure("slot 5 force-stop deadline"), status: 124) }
+        }
+    }
+
+    private func monitor() {
+        guard !failed else { return }
+        do {
+            for index in guests.indices {
+                let serial = guests[index].serial
+                if guests[index].stopped { try serial.closeWriter() }
+                try serial.poll { try self.observe($0, index) }
+                if guests[index].stopped && serial.drained && !(cut && index == lost) {
+                    try require(guests[index].done && guests[index].exited && !serial.partialProtocolLine,
+                                "slot \(index + 1) stopped without clean completion")
+                }
+            }
+            try advance()
+            if finish && guests.allSatisfy({ $0.stopped && $0.serial.drained }) {
+                try require(try disks.map(diskID) == ids, "lab disk identity changed")
+                let traffic = lan.counts()
+                event("HOST_LAN sent=\(traffic.sent) drops=\(traffic.drops) retries=\(traffic.retries)")
+                try require(traffic.sent > 0 && traffic.drops == 0, "private LAN dropped frames")
+                event("HOST_COMPLETE phase=\(phase.rawValue)")
+                exit(0)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50), execute: monitor)
+        } catch { fail(error) }
+    }
+
+    func guestDidStop(_ vm: VZVirtualMachine) {
+        guard !failed, let index = guests.firstIndex(where: { $0.vm === vm }) else { return }
+        if cutting && index == lost { return } // only the stop completion confirms the cut
+        guard finish else { fail(Failure("slot \(index + 1) stopped before finish")); return }
+        guests[index].stopped = true
+        lan.exclude(index)
+    }
+
+    func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) {
+        fail(error)
+    }
+
+    private func fail(_ error: Error, status: Int32 = 1) {
+        guard !failed else { return }
+        failed = true
+        FileHandle.standardError.write(Data("disposable guest launcher: \(error)\n".utf8))
+        for guest in guests where guest.vm.canStop { guest.vm.stop { _ in } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            for guest in self.guests { try? guest.serial.poll { _ in } }
+            exit(status)
+        }
+    }
+}
+
+do {
+    umask(0o077)
+    let args = CommandLine.arguments
+    guard args.count == 3, let phase = Phase(rawValue: args[2]) else {
+        throw Failure("usage: host LAB fresh|reopen")
+    }
+    let lab = try Lab(root: URL(fileURLWithPath: args[1], isDirectory: true), phase: phase)
+    lab.run()
+    dispatchMain()
+} catch {
+    FileHandle.standardError.write(Data("disposable guest launcher: \(error)\n".utf8))
+    exit(1)
+}
