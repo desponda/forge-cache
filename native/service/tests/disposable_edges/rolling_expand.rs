@@ -340,6 +340,10 @@ async fn exercise() {
     let action = action_result(&[&stable], None);
     let old_key = digest(b"rolling expansion historic action");
     let old_action = action_result(&[&old], None);
+    // During the second prepare this output is written only to slot 1.
+    // After expansion its current write destination is slot 4.
+    let lost_key = digest(b"rolling expansion action on the retired slot");
+    let lost_action = action_result(&[&before[1]], None);
     edges[0].put(&[&old, &stable]).await;
     assert_eq!(edges[0].update(&action_key, &action).await.unwrap(), action);
     assert_eq!(
@@ -371,6 +375,12 @@ async fn exercise() {
         let old_slot = moved[step];
         direct(&direct_reads, &before[step], Some(old_slot)).await;
         residents.push((&before[step], old_slot));
+        if generation == 2 {
+            assert_eq!(
+                edges[1].update(&lost_key, &lost_action).await.unwrap(),
+                lost_action
+            );
+        }
         mixed(&edges[0], &residents, absent, None).await;
 
         let activate_leader = || {
@@ -435,6 +445,10 @@ async fn exercise() {
         direct(&direct_reads, blob, Some(slot)).await;
     }
 
+    for edge in &edges {
+        assert_eq!(edge.action(&lost_key).await.unwrap(), lost_action);
+    }
+
     // Replace a destination introduced by the first append. Historical
     // fallback can still use slot zero and slot three after losing slot one.
     lose(owners.remove(1)).await;
@@ -457,6 +471,12 @@ async fn exercise() {
     )
     .await;
     mixed(&edges[0], &residents, absent, Some(1)).await;
+    for edge in &edges {
+        assert_eq!(
+            edge.action(&lost_key).await.unwrap_err().code(),
+            Code::NotFound
+        );
+    }
     let leader = activate(
         &fleet,
         0,
@@ -492,6 +512,20 @@ async fn exercise() {
         client.read(&[&refill], &[Code::Ok]).await;
         assert_eq!(client.action(&action_key).await.unwrap(), action);
         assert_eq!(client.action(&old_key).await.unwrap(), old_action);
+        assert_eq!(
+            client.action(&lost_key).await.unwrap_err().code(),
+            Code::NotFound
+        );
+    }
+    // Refill only CAS through the current placement. The unchanged action
+    // record must become a hit, and the replacement must stay empty for it.
+    Client::new(&reopened[0]).put(&[&before[1]]).await;
+    direct(&direct_reads, &before[1], Some(4)).await;
+    for edge in &reopened {
+        assert_eq!(
+            Client::new(edge).action(&lost_key).await.unwrap(),
+            lost_action
+        );
     }
     verify(&fleet, &active);
     assert_eq!(fs::read(&map).unwrap(), original_map);
