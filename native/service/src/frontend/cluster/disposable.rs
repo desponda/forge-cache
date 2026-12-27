@@ -21,6 +21,7 @@ struct Disposable {
     owners: Arc<[Frontend]>,
     placement: Arc<Placement>,
     actions: Cache,
+    local_verify: bool,
 }
 
 impl Disposable {
@@ -54,7 +55,8 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
     // as a disposable one. Directory output parsing is configured in main.
     for (setting, _) in std::env::vars_os() {
         if setting.as_encoded_bytes().starts_with(b"FORGE_")
-            && !(name == "disposable-router" && setting == "FORGE_DIRECTORY_OUTPUTS")
+            && !(name == "disposable-router"
+                && (setting == "FORGE_DIRECTORY_OUTPUTS" || setting == "FORGE_LOCAL_VERIFY"))
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
@@ -90,6 +92,7 @@ fn open_authority(dir: &str, roster: &Roster) -> Result<crate::Store> {
 }
 
 async fn run(dir: &str, port: u16) -> Result<()> {
+    let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let root = Path::new(dir);
     let roster = Roster::load(root)?;
@@ -110,6 +113,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
         owners: roster.connect()?.into(),
         placement: Arc::new(placement),
         actions: Cache::new(store),
+        local_verify,
     };
     if shutdown.requested().await {
         return Ok(());

@@ -1,6 +1,6 @@
 //! Black-box REAPI oracle for a loopback quorum lab.
 //!
-//! quorum-probe seed|verify|unavailable|missing|read-only|owner-outage PORT FIRST COUNT
+//! quorum-probe seed|verify|action-hit|unavailable|missing|read-only|owner-outage PORT FIRST COUNT
 //! quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT
 //! quorum-probe race ROUTER_PORT SECOND_PORT COUNT
 //! quorum-probe owner-audit OWNER_PORT FIRST COUNT
@@ -48,7 +48,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
+const USAGE: &str = "usage: quorum-probe seed|verify|action-hit|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
 const PHASE: Duration = Duration::from_secs(240);
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -59,6 +59,7 @@ fn failure(message: impl Into<String>) -> io::Error {
 enum Mode {
     Seed,
     Verify,
+    ActionHit,
     Unavailable,
     Missing,
     ReadOnly,
@@ -71,6 +72,7 @@ impl Mode {
         match self {
             Self::Seed => "seed",
             Self::Verify => "verify",
+            Self::ActionHit => "action-hit",
             Self::Unavailable => "unavailable",
             Self::Missing => "missing",
             Self::ReadOnly => "read-only",
@@ -93,6 +95,7 @@ impl Options {
         let mode = match mode {
             "seed" => Mode::Seed,
             "verify" => Mode::Verify,
+            "action-hit" => Mode::ActionHit,
             "unavailable" => Mode::Unavailable,
             "missing" => Mode::Missing,
             "read-only" => Mode::ReadOnly,
@@ -287,7 +290,7 @@ async fn check_record(
             evidence.retryable_presence_probes += 4;
             return Ok(());
         }
-        Mode::Verify | Mode::ReadOnly | Mode::OwnerAudit => (),
+        Mode::Verify | Mode::ActionHit | Mode::ReadOnly | Mode::OwnerAudit => (),
     }
 
     let visibility = if mode == Mode::ReadOnly {
@@ -301,6 +304,11 @@ async fn check_record(
             client.action(&record.action).await?,
             &result,
         )?;
+    }
+    if mode == Mode::ActionHit {
+        // Keep the measured request window free of client CAS calls.
+        evidence.verified_records += 1;
+        return Ok(());
     }
     evidence.retryable_presence_probes += client.check_blobs(&record, visibility).await?;
     if mode == Mode::OwnerAudit {

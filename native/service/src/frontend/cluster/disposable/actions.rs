@@ -1,5 +1,8 @@
 //! A disposable action is usable only while its whole closure verifies.
-use super::{super::ranges::Plan, Disposable};
+use super::{
+    super::{ranges::Plan, stream::check_disposable_peer},
+    Disposable,
+};
 use crate::{
     action_record::Edge,
     actions::{Closure, Stored, action_key, stored_dependencies, validate_publication},
@@ -21,13 +24,23 @@ impl Disposable {
         &self,
         closure: Closure,
         recorded: Option<&[Edge]>,
+        local_verify: bool,
     ) -> Result<Option<Closure>, Status> {
         let deadline = Instant::now() + OWNER_TIMEOUT;
         timeout_at(deadline, async {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
-            verify_closure(closure, recorded, |edge, tree| {
-                read_dependency(self.peer(&edge.0), edge, tree)
+            verify_closure(closure, recorded, |edge, tree| async move {
+                let peer = self.peer(&edge.0);
+                if local_verify && !tree {
+                    match check_disposable_peer(peer, edge.0, edge.1).await {
+                        Ok(()) => Ok(Some(Vec::new())),
+                        Err(error) if error.code() == Code::NotFound => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    read_dependency(peer, edge, tree).await
+                }
             })
             .await
         })
@@ -156,7 +169,7 @@ impl ActionCache for Disposable {
         };
         drop(bytes);
         if self
-            .prove_action(closure, recorded.as_deref())
+            .prove_action(closure, recorded.as_deref(), self.local_verify)
             .await?
             .is_none()
         {
@@ -184,7 +197,7 @@ impl ActionCache for Disposable {
             }
         })?;
         let closure = self
-            .prove_action(closure, None)
+            .prove_action(closure, None, false)
             .await?
             .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
         let bytes = closure.encode(&result)?;

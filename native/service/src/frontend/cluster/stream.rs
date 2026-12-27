@@ -247,11 +247,25 @@ pub(super) async fn check_peer(
     Ok(())
 }
 
+pub(super) async fn check_disposable_peer(
+    peer: &Frontend,
+    key: [u8; 32],
+    size: u64,
+) -> Result<(), Status> {
+    verify_at_owner(peer, &Plan::verify_only(key, size, true), true).await?;
+    Ok(())
+}
+
 // The trusted owner performs a fresh whole-object verification. A compact
 // receipt is valid for this one dependency only. Never use it for blob data.
-async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
+async fn verify_at_owner(
+    peer: &Frontend,
+    plan: &Plan,
+    disposable: bool,
+) -> Result<ReadAttempt, Status> {
     use crate::incoming::{LARGE_REPLICA, REPLICA};
     use crate::wire::forge::migration::v1::Entry;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tower::ServiceExt as _;
     let invalid = || Status::data_loss("invalid owner verification receipt");
     let refusal = |error: Status| {
@@ -269,24 +283,28 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         .replica
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
-    let channel =
+    let received_headers = AtomicBool::new(false);
+    let channel = if disposable {
+        peer.request_channel(&peer.read_bodies, "owner read queue full")?
+    } else {
         peer.unary_channel()?
-            .map_response(|reply: hyper::Response<tonic::body::Body>| {
-                // The completion layer checks END_STREAM and status
-                // cardinality. Both a proof and a miss also require the
-                // canonical envelope emitted by our pinned gRPC owners.
-                let mut types = reply.headers().get_all(hyper::header::CONTENT_TYPE).iter();
-                if reply.status() != hyper::StatusCode::OK
-                    || !types
-                        .next()
-                        .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
-                    || types.next().is_some()
-                {
-                    invalid().into_http()
-                } else {
-                    reply
-                }
-            });
+    };
+    let channel = channel.map_response(|reply: hyper::Response<tonic::body::Body>| {
+        // Track wire evidence before tonic can strip a status from the headers.
+        received_headers.store(true, Ordering::Relaxed);
+        let mut types = reply.headers().get_all(hyper::header::CONTENT_TYPE).iter();
+        if reply.status() != hyper::StatusCode::OK
+            || !types
+                .next()
+                .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
+            || types.next().is_some()
+        {
+            invalid().into_http()
+        } else {
+            // The leased owner channel already inspected the initial status.
+            reply
+        }
+    });
     let mut client = tonic::client::Grpc::new(channel)
         .max_decoding_message_size(64)
         .max_encoding_message_size(64);
@@ -297,10 +315,13 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
     // A unary decoder drains extra messages and merges headers with trailers.
     // Read the same RPC as a stream so neither can mask a malformed receipt.
     let check = async {
-        client
-            .ready()
-            .await
-            .map_err(|_| Status::unavailable("owner unavailable"))?;
+        client.ready().await.map_err(|error| {
+            if disposable {
+                Status::from_error(Box::new(error))
+            } else {
+                Status::unavailable("owner unavailable")
+            }
+        })?;
         let reply = client
             .server_streaming(
                 Request::new(request),
@@ -339,11 +360,21 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         }
         Ok(Response::new(()))
     };
-    forward_until(
+    let outcome = forward_until(
         check,
         Instant::now() + payload_peer_timeout(plan.size as u64),
     )
-    .await?;
+    .await;
+    if disposable
+        && !received_headers.load(Ordering::Relaxed)
+        && outcome
+            .as_ref()
+            .err()
+            .is_some_and(crate::frontend::disconnected)
+    {
+        return Err(Status::not_found("storage owner absent"));
+    }
+    outcome?;
     Ok(ReadAttempt::Verified)
 }
 
@@ -354,7 +385,7 @@ async fn read_attempt(
     first_budget: Option<Duration>,
 ) -> Result<ReadAttempt, Status> {
     if plan.at_owner {
-        return verify_at_owner(peer, plan).await;
+        return verify_at_owner(peer, plan, false).await;
     }
     let now = Instant::now();
     let cutoff = first_budget.map(|budget| now + budget);
