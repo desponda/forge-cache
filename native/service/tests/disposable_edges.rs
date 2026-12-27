@@ -225,6 +225,8 @@ async fn miss(client: &Client, key: &api::Digest) {
 
 #[path = "disposable_edges/disk_loss.rs"]
 mod disk_loss;
+#[path = "disposable_edges/rolling_expand.rs"]
+mod rolling_expand;
 #[path = "disposable_edges/rolling_failures.rs"]
 mod rolling_failures;
 #[path = "disposable_edges/rolling_fenced.rs"]
@@ -237,6 +239,8 @@ mod rolling_guard;
 mod rolling_loss;
 #[path = "disposable_edges/rolling_proof.rs"]
 mod rolling_proof;
+#[path = "disposable_edges/rolling_stages.rs"]
+mod rolling_stages;
 #[path = "disposable_edges/rolling_support.rs"]
 mod rolling_support;
 #[path = "disposable_edges/rolling_upload.rs"]

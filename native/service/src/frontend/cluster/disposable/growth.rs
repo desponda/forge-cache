@@ -1,9 +1,12 @@
-//! One online capacity addition across cooperative Linux edge processes.
-//! The original layout continues to identify the same action shards. Only
-//! CAS route selection changes. Both generations stay readable thereafter.
+//! Online CAS growth across cooperative Linux edge processes. The original
+//! layout identifies the action shards. Fixed roots can add capacity once,
+//! rolling roots can expand repeatedly and replace fenced CAS slots.
 mod fleet;
 mod follow;
 mod manifest;
+#[cfg(test)]
+mod path_cost;
+mod paths;
 mod receipts;
 mod rolling;
 mod state;

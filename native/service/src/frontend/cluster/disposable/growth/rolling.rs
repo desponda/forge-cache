@@ -103,7 +103,7 @@ impl Control<'_> {
     async fn transition(&self, current: &Epoch, next: &Epoch, fenced: Option<&str>) -> Result<()> {
         let candidates = match next.change {
             Change::Initial => return Err("cannot stage the initial roster".into()),
-            Change::Append => &next.owners[self.map.blobs.len()..],
+            Change::Append => &next.owners[next.before_append()..],
             Change::Replace { slot, .. } => &next.owners[slot..=slot],
         };
         let mut reachable = candidates.to_vec();

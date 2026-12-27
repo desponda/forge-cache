@@ -62,7 +62,7 @@ fn assign(
     groups
 }
 
-// Dual lookups and large-profile calls share five seconds across all their
+// Expanded lookups and large-profile calls share five seconds across all their
 // destinations. Other calls retain the standard per-owner timeout.
 #[derive(Clone, Copy)]
 struct Budget(Option<Instant>);
@@ -264,7 +264,7 @@ impl ContentAddressableStorage for Disposable {
         let budget = if large {
             large_budget
         } else {
-            Budget::new(routes.dual())
+            Budget::new(routes.expanded())
         };
         let mut groups = assign(
             routes.owners.len(),
@@ -272,7 +272,7 @@ impl ContentAddressableStorage for Disposable {
             blobs.iter().enumerate().map(|(i, &(key, _))| (i, key)),
         );
         let mut missing = vec![false; blobs.len()];
-        for secondary in [false, true] {
+        for hop in 0..routes.owners.len() {
             if groups.is_empty() {
                 break;
             }
@@ -307,9 +307,9 @@ impl ContentAddressableStorage for Disposable {
                 };
                 for i in positions {
                     missing[i] = absent.contains(&blobs[i]);
-                    if !secondary {
+                    if routes.expanded() {
                         queue_fallback(&mut groups, i, missing[i], routes.owners.len(), || {
-                            routes.other(&blobs[i].0)
+                            routes.other_slots(&blobs[i].0).nth(hop)
                         });
                     }
                 }
@@ -348,7 +348,7 @@ impl ContentAddressableStorage for Disposable {
         let budget = if large {
             large_budget
         } else {
-            Budget::new(routes.dual())
+            Budget::new(routes.expanded())
         };
         let mut groups = assign(
             routes.owners.len(),
@@ -359,7 +359,7 @@ impl ContentAddressableStorage for Disposable {
                 .filter_map(|(i, blob)| blob.map(|(key, _)| (i, key))),
         );
         let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
-        for secondary in [false, true] {
+        for hop in 0..routes.owners.len() {
             if groups.is_empty() {
                 break;
             }
@@ -399,13 +399,17 @@ impl ContentAddressableStorage for Disposable {
                 // can leave a position eligible for another owner.
                 let reads = result.unwrap_or_else(|code| vec![Err(code); positions.len()]);
                 for (i, read) in positions.into_iter().zip(reads) {
-                    if !secondary {
+                    if routes.expanded() {
                         queue_fallback(
                             &mut groups,
                             i,
                             matches!(read, Err(Code::NotFound)),
                             routes.owners.len(),
-                            || routes.other(&blobs[i].expect("validated read digest").0),
+                            || {
+                                routes
+                                    .other_slots(&blobs[i].expect("validated read digest").0)
+                                    .nth(hop)
+                            },
                         );
                     }
                     outcomes[i] = read;

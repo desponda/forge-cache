@@ -1,8 +1,9 @@
-//! One immutable pair of routes per RPC. A commit can race an old upload.
+//! One immutable view per RPC. A commit can race an old upload.
 //! Prepared and active edges can both read that upload on the old owner.
 use super::{
     super::{Frontend, Placement, connect_owner, incoming},
     Result, Stage,
+    paths::Paths,
 };
 use std::sync::{
     Arc, OnceLock,
@@ -12,8 +13,7 @@ use std::sync::{
 #[derive(Clone)]
 pub(in super::super) struct Routes {
     pub(in super::super) owners: Arc<[Frontend]>,
-    primary: Arc<Placement>,
-    alternate: Option<Arc<Placement>>,
+    pub(super) paths: Paths,
     // A candidate can receive reads from lagging prepared peers before
     // the local operator authorizes publication to the replacement.
     pub(in super::super) blocked_write: Option<usize>,
@@ -23,31 +23,35 @@ impl Routes {
     pub(in super::super) fn base(owners: Arc<[Frontend]>, primary: Arc<Placement>) -> Self {
         Self {
             owners,
-            primary,
-            alternate: None,
+            paths: Paths::initial(primary),
             blocked_write: None,
         }
     }
 
-    pub(in super::super) fn dual(&self) -> bool {
-        self.alternate.is_some()
+    pub(in super::super) fn expanded(&self) -> bool {
+        self.paths.expanded()
     }
 
     pub(in super::super) fn index(&self, key: &[u8; 32]) -> usize {
-        self.primary.route(key)
+        self.paths.writes.route(key)
     }
 
-    pub(in super::super) fn other(&self, key: &[u8; 32]) -> Option<usize> {
-        let slot = self.alternate.as_ref()?.route(key);
-        (slot != self.index(key)).then_some(slot)
+    pub(in super::super) fn other_slots(
+        &self,
+        key: &[u8; 32],
+    ) -> impl Iterator<Item = usize> + use<> {
+        self.paths.alternatives(key)
     }
 
     pub(in super::super) fn primary(&self, key: &[u8; 32]) -> &Frontend {
         &self.owners[self.index(key)]
     }
 
-    pub(in super::super) fn secondary(&self, key: &[u8; 32]) -> Option<&Frontend> {
-        self.other(key).map(|slot| &self.owners[slot])
+    pub(in super::super) fn alternatives<'a>(
+        &'a self,
+        key: &[u8; 32],
+    ) -> impl Iterator<Item = &'a Frontend> + use<'a> {
+        self.other_slots(key).map(|slot| &self.owners[slot])
     }
 }
 
@@ -110,20 +114,19 @@ impl Switch {
                 Err("cannot replace a prepared live growth plan".into())
             };
         }
-        let next = Arc::new(placement(&base.primary, stage)?);
+        let next = Arc::new(placement(&base.paths.writes, stage)?);
+        let [before, after] = Paths::pair(base.paths.writes.clone(), next);
         let mut owners = base.owners.to_vec();
         owners.extend(added_owners(stage, base.owners.first())?);
         let owners: Arc<[Frontend]> = owners.into();
         let prepared = Routes {
             owners: owners.clone(),
-            primary: base.primary.clone(),
-            alternate: Some(next.clone()),
+            paths: before,
             blocked_write: None,
         };
         let active = Routes {
             owners,
-            primary: next,
-            alternate: Some(base.primary.clone()),
+            paths: after,
             blocked_write: None,
         };
         self.expanded
@@ -145,26 +148,15 @@ impl Switch {
 
     pub(super) fn install_roster(
         &self,
-        base: &Routes,
         owners: Vec<Frontend>,
-        preparing_append: bool,
+        paths: Paths,
         blocked_write: Option<usize>,
     ) -> Result<()> {
-        let mut view = Routes::base(owners.into(), base.primary.clone());
-        if view.owners.len() > base.owners.len() {
-            let mut next = base.primary.append(1)?;
-            for _ in base.owners.len() + 1..view.owners.len() {
-                next = next.append(1)?;
-            }
-            let next = Arc::new(next);
-            if preparing_append {
-                view.alternate = Some(next);
-            } else {
-                view.primary = next;
-                view.alternate = Some(base.primary.clone());
-            }
-        }
-        view.blocked_write = blocked_write;
+        let view = Routes {
+            owners: owners.into(),
+            paths,
+            blocked_write,
+        };
         // Exactly one watcher writes. No I/O or connection setup under
         // the lock. Every call takes a snapshot before the first await.
         if let Some(current) = self.rolling.get() {
