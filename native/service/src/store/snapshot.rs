@@ -11,6 +11,11 @@ use std::{
 };
 
 impl LargeSnapshot {
+    /// Use the same persisted owner identity as the payload lookup.
+    pub fn member_id(&self) -> io::Result<Option<Key>> {
+        super::member::read_for(&self.tx, super::StoreFormat::Large)
+    }
+
     /// Authenticate the entire object at this snapshot before returning its slice.
     pub fn get_range(
         &self,

@@ -160,3 +160,76 @@ async fn staged_admission_serves_resident_bytes_without_exposing_its_private_com
     .await
     .expect("the acknowledged upload was not visible");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_verification_uses_the_same_committed_cut_during_upload() {
+    use crate::{
+        incoming,
+        local_verify::Verifier,
+        wire::forge::migration::v1::{Entry, content_verifier_server::ContentVerifier},
+    };
+
+    let dir = Dir::new();
+    let mut owner = Store::open_large(&dir.0, 64 << 20, 8, 256, false).unwrap();
+    let identity = incoming::member_header(&owner.ensure_member_id().unwrap());
+    let pin = incoming::large_member_pin(&identity);
+    let old = b"committed object";
+    let new = b"incoming object";
+    owner.put(Sha256::digest(old).into(), old).unwrap();
+    let mut cache = Cache::new(owner);
+    let budget = Budget::open_with_floor(&dir.0, 0).unwrap();
+    cache.staging = Some(budget.clone());
+    let service = Verifier::new_large(cache.clone(), identity);
+    let wrong_id = incoming::member_header(&[77; 32]);
+    let wrong_pin = incoming::large_member_pin(&wrong_id);
+    let wrong = Verifier::new_large(cache.clone(), wrong_id);
+    let request = |bytes: &[u8], pin: &hyper::header::HeaderValue| {
+        let mut request = Request::new(Entry {
+            digest: Sha256::digest(bytes).to_vec(),
+            size: bytes.len() as u64,
+        });
+        request.metadata_mut().insert(
+            incoming::REPLICA,
+            tonic::metadata::AsciiMetadataValue::try_from(pin.as_bytes()).unwrap(),
+        );
+        request
+    };
+    let db = cache.store.clone();
+    let (committed, held) = oneshot::channel();
+    let (release, gate) = mpsc::channel();
+    let writer = tokio::task::spawn_blocking(move || {
+        budget.admit(&db, |store| {
+            store
+                .put(Sha256::digest(new).into(), new)
+                .map_err(storage_error)?;
+            let _ = committed.send(());
+            gate.recv_timeout(WRITER)
+                .map_err(|_| Status::deadline_exceeded("test writer timeout"))
+        })
+    });
+    timeout(OBSERVE, held).await.unwrap().unwrap();
+    let sample = timeout(OBSERVE, async {
+        tokio::join!(
+            service.verify(request(old, &pin)),
+            service.verify(request(new, &pin)),
+            wrong.verify(request(old, &wrong_pin)),
+        )
+    })
+    .await;
+    release.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    let (resident, private, mismatched) = sample.expect("verification waited for admission");
+    let resident = resident.unwrap();
+    assert_eq!(
+        resident
+            .metadata()
+            .get(incoming::REPLICA)
+            .unwrap()
+            .as_encoded_bytes(),
+        pin.as_bytes()
+    );
+    assert_eq!(resident.into_inner(), request(old, &pin).into_inner());
+    assert_eq!(private.unwrap_err().code(), Code::NotFound);
+    assert_eq!(mismatched.unwrap_err().code(), Code::FailedPrecondition);
+    service.verify(request(new, &pin)).await.unwrap();
+}

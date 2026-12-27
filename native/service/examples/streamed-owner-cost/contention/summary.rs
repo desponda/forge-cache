@@ -32,7 +32,9 @@ pub(super) fn summarize(rows: &[Sample]) -> crate::Result<Value> {
         }
         let invalid = || format!("invalid {:?} timing for read slot {index}", row.outcome);
         match (row.outcome, row.issued_ns) {
-            (Outcome::Busy, None) if (due..next).contains(&finish) => busy += 1,
+            (Outcome::Busy, None) if index >= MAX_IN_FLIGHT && (due..next).contains(&finish) => {
+                busy += 1
+            }
             (Outcome::Late, None) if finish >= next => late += 1,
             (Outcome::Ok | Outcome::Timeout | Outcome::Error, Some(issue))
                 if (due..next).contains(&issue) && finish >= issue =>
@@ -46,13 +48,13 @@ pub(super) fn summarize(rows: &[Sample]) -> crate::Result<Value> {
                     .ok_or_else(|| format!("more than {MAX_IN_FLIGHT} reads at slot {index}"))?;
                 *end = finish;
                 match row.outcome {
-                    Outcome::Ok if finish <= deadline => {
+                    Outcome::Ok if finish < deadline => {
                         scheduled.push(finish - due);
                         service.push(finish - issue);
                         dispatch.push(issue - due);
                     }
                     Outcome::Timeout if finish >= deadline => timeouts += 1,
-                    Outcome::Error if finish <= deadline => errors += 1,
+                    Outcome::Error if finish < deadline => errors += 1,
                     _ => return Err(invalid().into()),
                 }
             }
@@ -171,6 +173,13 @@ mod tests {
             sample(1, 2, 1, Outcome::Error),
             sample(1, 0, 999_999_999, Outcome::Timeout),
             sample(1, 0, 1_000_000_001, Outcome::Ok),
+            sample(1, 0, 1_000_000_000, Outcome::Ok),
+            sample(1, 0, 1_000_000_000, Outcome::Error),
+            Sample {
+                outcome: Outcome::Busy,
+                finished_ns: 10_000_000,
+                ..rows[1]
+            },
             Sample {
                 finished_ns: 19_999_999,
                 ..rows[1]
