@@ -23,9 +23,10 @@ pub(in crate::frontend::cluster) async fn copy_catalog(
     permit: OwnedSemaphorePermit,
     lease: &SpoolLease,
     first: usize,
+    compact: bool,
 ) -> Result<usize, CopyFailure> {
     let mut result = if size > OBJECT_LIMIT as u64 {
-        copy_verified(peers, key, size, permit, lease, first).await
+        copy_verified(peers, key, size, permit, lease, first, compact).await
     } else {
         // Spool-backed authorities always verify the returned bytes.
         super::copy_verified(peers, key, size, permit, false, first).await
@@ -47,6 +48,7 @@ pub(in crate::frontend::cluster) async fn copy_verified(
     permit: OwnedSemaphorePermit,
     lease: &SpoolLease,
     first: usize,
+    compact: bool,
 ) -> Result<usize, CopyFailure> {
     let order =
         std::array::from_fn::<_, 3, _>(|offset| (first % peers.len() + offset) % peers.len());
@@ -72,8 +74,11 @@ pub(in crate::frontend::cluster) async fn copy_verified(
     let mut missing = [false; 3];
     for member in order {
         let peer = &peers[member];
+        // A receipt can replace a presence check only after we hold all
+        // source bytes in a sealed, digest-verified file. The upload below
+        // always replays that file, including for a second missing owner.
         let result = if spool.is_some() {
-            check_peer(peer, key, size, false).await
+            check_peer(peer, key, size, compact).await
         } else {
             replay_fetch::fetch(
                 peer,
@@ -114,7 +119,7 @@ pub(in crate::frontend::cluster) async fn copy_verified(
         replay_upload::send(channel, &name, spool.clone(), transfer.clone(), deadline())
             .await
             .map_err(failed)?;
-        check_peer(peer, key, size, false).await.map_err(failed)?;
+        check_peer(peer, key, size, compact).await.map_err(failed)?;
         copies += 1;
     }
     Ok(copies)
