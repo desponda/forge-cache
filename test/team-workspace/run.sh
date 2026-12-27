@@ -73,12 +73,14 @@ grep -Eq '^host: .+-linux-.+$' "$evidence/rustc-version" || fail "expected a dir
 cd -- "$run/workspace"
 cp -- "$fixture/"{WORKSPACE,BUILD.bazel,onboard.bzl} .
 cp -- "$repo/"{native/examples/capacity.rs,native/examples/cutover_oracle.rs,native/service/examples/disk-deltas.rs} .
+mkdir disk-deltas
+cp -- "$repo/native/service/examples/disk-deltas/"{builds,saved}.rs disk-deltas/
 cat /proc/sys/kernel/random/uuid > run-id
 {
     cat "$evidence/rustc-version"
     sha256sum -- "$rustc"
 } > toolchain.receipt
-sha256sum -- ./*.rs run-id toolchain.receipt > "$evidence/inputs.sha256"
+sha256sum -- ./*.rs disk-deltas/*.rs run-id toolchain.receipt > "$evidence/inputs.sha256"
 mkdir fixtures
 printf '%s\n' '1 0 100 20 2 0 200 30 3 40 50 4 5 6 7 8 9' > fixtures/before.stat
 printf '%s\n' '2 0 103 24 4 0 210 35 0 44 60 4 5 6 7 10 11' > fixtures/after.stat
