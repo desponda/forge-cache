@@ -40,7 +40,11 @@ jobs=$out/jobs
 mkdir "$jobs"
 growth_helpers_only=1 growth_live_relay=1 growth_tools=${DUAL_TOOLS_DIR:?}
 . /host/growth.sh
-growth_start 285
+if [ "${DUAL_BAZEL_LIVE_REPAIR:-0}" = 1 ]; then
+    growth_start 950
+else
+    growth_start 285
+fi
 
 growth_failed_job() {
     printf 'DUAL_CHILD_FAILURE name=%s exit=%s\n' "$1" "$2" >&2

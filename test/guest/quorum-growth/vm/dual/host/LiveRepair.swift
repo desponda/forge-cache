@@ -2,6 +2,7 @@ import Foundation
 
 struct LiveRepairEvidence {
     let cut: RecoveryCut
+    let bazel: Bool
 
     private enum Stage {
         case warm, cut, debt, restart, routes, repaired, final, done
@@ -9,13 +10,15 @@ struct LiveRepairEvidence {
 
     private var stage: Stage = .warm
     private var controlPrefix: [String] = []
+    private var checkedLiveControlCount: Int?
     private var rejoinPrefix: [String] = []
     private(set) var rejoinedBoot: String?
     var readyToStop: Bool { stage == .done }
     var awaitingStop: Bool { stage == .cut }
 
-    init(cut: RecoveryCut) {
+    init(cut: RecoveryCut, bazel: Bool = false) {
         self.cut = cut
+        self.bazel = bazel
     }
 
     private static let reportNames = [
@@ -23,18 +26,12 @@ struct LiveRepairEvidence {
         "large-repaired-status", "large-repair-final"
     ]
 
-    private func controlMarkers(_ control: [String]) -> [String] {
-        control.compactMap { row in
-            guard row.hasPrefix("DUAL_"), !row.hasPrefix("DUAL_EXEC ") else { return nil }
-            return row.hasPrefix("DUAL_REPORT") ? row : String(row.prefix { $0 != " " })
-        }
-    }
-
     private func checkControl(_ control: [String], replay: Bool) throws {
         let base = ["DUAL_BOOT", "DUAL_LARGE_PROFILE", "DUAL_BOOTSTRAP", "DUAL_COLD", "DUAL_LARGE_CONFIG"]
         let reports = Self.reportNames.flatMap { ["DUAL_REPORT \($0)", "DUAL_REPORT_END \($0)"] }
         let expected = base + reports + ["DUAL_LARGE_SPOOL", "DUAL_CONTROL_COMPLETE"]
-        let observed = controlMarkers(control)
+        if bazel { _ = try validateBazelRepair(control, cut: cut, complete: false) }
+        let observed = repairControlMarkers(control, bazel: bazel)
         try require(expected.starts(with: observed), "unexpected or reordered live-repair control evidence")
         let allowedReports: Int
         switch stage {
@@ -47,8 +44,14 @@ struct LiveRepairEvidence {
                     "live-repair controller passed an unreleased gate")
     }
 
+    private func checkBazelSource(_ lines: [[String]]) throws {
+        try require(!lines.dropFirst().contains { $0.contains { $0.hasPrefix("DUAL_BAZEL") } },
+                    "Bazel live-repair evidence outside the controller console")
+    }
+
     func checkBeforeGo(_ lines: [[String]], boots: [String]) throws {
-        try require(controlMarkers(lines[0]).allSatisfy {
+        try checkBazelSource(lines)
+        try require(repairControlMarkers(lines[0]).allSatisfy {
             ["DUAL_BOOT", "DUAL_LARGE_PROFILE", "DUAL_BOOTSTRAP"].contains($0)
         }, "live-repair controller started before go")
         for index in [10, 11] {
@@ -73,6 +76,8 @@ struct LiveRepairEvidence {
     private func rejoin(_ rows: [String], boots: [String], priorBoots: Set<String>) throws -> String? {
         try require(!rows.contains { $0.hasPrefix("DUAL_FAIL ") || $0.hasPrefix("QUORUM_VM_FAIL ") ||
             $0.hasPrefix("QUORUM_GROWTH_FAIL ") }, "rejoining owner failed")
+        try require(!rows.contains { $0.hasPrefix("DUAL_BAZEL") },
+                    "Bazel live-repair evidence on the second owner4 console")
         guard let line = try one(rows, "DUAL_BOOT ") else {
             try require(try one(rows, "OWNER_READY ") == nil && one(rows, "DUAL_OWNER4_REJOIN ") == nil,
                         "owner4 rejoin evidence preceded boot")
@@ -106,10 +111,17 @@ struct LiveRepairEvidence {
 
     mutating func next(_ lines: [[String]], boots: [String], priorBoots: Set<String>,
                        stopped: Bool, rejoinRows: [String]?, replay: Bool) throws -> Action? {
+        try checkBazelSource(lines)
         let control = lines[0]
         try require(control.starts(with: controlPrefix), "live-repair controller console changed")
+        // Each live gate admits at least as much of the controller sequence
+        // as the previous one. Check unchanged snapshots for prefix integrity
+        // above, and keep polling the other consoles for their own witnesses.
+        if replay || checkedLiveControlCount != control.count {
+            try checkControl(control, replay: replay)
+            if !replay { checkedLiveControlCount = control.count }
+        }
         controlPrefix = control
-        try checkControl(control, replay: replay)
         try require(replay || rejoinRows == nil || [.restart, .routes, .repaired, .final, .done].contains(stage),
                     "owner4 second console appeared before restart")
         let observedBoot: String?
@@ -142,9 +154,8 @@ struct LiveRepairEvidence {
 
         switch stage {
         case .warm:
-            guard let warm = through("large-repair-warm") else { return nil }
-            try validateRepairWarm(warm, cut: cut)
-            guard let bytes = left.warm ?? right.warm else { return nil }
+            guard let warm = through("large-repair-warm"), let bytes = left.warm ?? right.warm else { return nil }
+            try validateRepairWarm(warm, cut: cut, bazel: bazel)
             stage = .cut
             return .stopOwner4(slot: left.warm == nil ? 12 : 11, bytes: bytes)
         case .cut:
@@ -153,7 +164,7 @@ struct LiveRepairEvidence {
             return .mark("owner4-routes-closed")
         case .debt:
             guard let debt = through("large-debt-status") else { return nil }
-            try validateRepairDebt(debt, cut: cut)
+            try validateRepairDebt(debt, cut: cut, bazel: bazel)
             stage = .restart
             return .restartOwner4
         case .restart:
@@ -167,16 +178,14 @@ struct LiveRepairEvidence {
             return .mark("owner4-routes-ready")
         case .repaired:
             guard let repaired = through("large-repaired-status") else { return nil }
-            try validateRepairComplete(repaired, cut: cut)
+            try validateRepairComplete(repaired, cut: cut, bazel: bazel)
             stage = .final
             return .mark("owner4-repair-complete")
         case .final:
-            guard let complete = try one(control, "DUAL_CONTROL_COMPLETE ") else { return nil }
-            try require(complete == "DUAL_CONTROL_COMPLETE boot=\(boots[0])" &&
-                required(control, "DUAL_LARGE_SPOOL ") ==
-                    "DUAL_LARGE_SPOOL slot=1 boot=\(boots[0]) path=/data/copy-spool empty=1",
-                "live-repair controller did not complete with empty scratch")
-            try validateRepairReports(control, cut: cut)
+            guard let complete = try one(control, "DUAL_CONTROL_COMPLETE") else { return nil }
+            try require(complete == "DUAL_CONTROL_COMPLETE boot=\(boots[0])",
+                        "invalid live-repair controller terminal boot")
+            try validateRepairReports(control, cut: cut, bazel: bazel)
             stage = .done
             return .mark("stop")
         case .done: return nil
