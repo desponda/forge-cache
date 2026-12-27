@@ -256,6 +256,14 @@ A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurre
 
 The transport drain deadline excludes blocking storage work and runtime teardown. A signal during startup can wait for synchronous recovery. Preserve the directory pair and verify uncertain client outcomes following a forced stop. Validate the [Helm maintenance procedure](OPERATIONS.md) on a real volume and run the [container checks](IMAGE_SMOKE.md) before rollout.
 
+## Mixed upload commits
+
+For [mixed uploads](MIXED_UPLOADS.md), track device write completions,
+flushes, busy time and latency by method through pressure and restart.
+Check that failed groups do not produce success replies and a quiet
+queue adds no intentional wait. Require independent device measurements
+before inferring provisioned IOPS or cost.
+
 ## Workload validation
 
 Run [real Bazel actions across membership changes](BAZEL_GROWTH.md).

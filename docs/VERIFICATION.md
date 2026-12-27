@@ -1,5 +1,9 @@
 # Verification and benchmark protocol
 
+Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
+volumes. Save the full attempts, per-method tails, guest block counters,
+owner counters and cold reopen audit for both executable hashes.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with
