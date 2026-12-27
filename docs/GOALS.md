@@ -429,6 +429,16 @@ Local operators can inspect [capacity](CAPACITY.md) and [mirror availability](HE
 
 M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. These milestones describe the Node reference. The Rust service uses a different storage format and quota contract.
 
+The [matched replica trial](REPLICA_COST.md) recorded 191 owner write
+completions for one copy and 573 for three in both orders. Include loss
+and rebuild cost in the next comparison. The four guests measured a
+small CAS-only workload.
+
+The [mixed upload trial](MIXED_UPLOADS.md) measures how often both upload
+methods share an immediate commit, including the single-client control.
+Repeat on independent storage hosts under turnover and check the effect
+on whole builds, failure isolation and disk queueing.
+
 ## Engineering targets
 
 These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them.

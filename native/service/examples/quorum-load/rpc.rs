@@ -327,6 +327,27 @@ mod tests {
     use super::*;
     use tonic::Status;
 
+    #[tokio::test]
+    async fn ledger_distinguishes_admission_refusals_from_contradictory_replies() {
+        let [write, read, contradicted] = strict::tests::refused_then_contradicted().await;
+        let write = failed(write, true);
+        assert_eq!(write.transport, Code::ResourceExhausted);
+        assert!(write.items.is_none() && write.fatal.is_none());
+
+        let read = failed(read, false);
+        assert_eq!(read.transport, Code::ResourceExhausted);
+        assert!(read.items.is_none());
+        assert_eq!(read.fatal, Some("read RPC admission capacity exhausted"));
+
+        let contradicted = failed(contradicted, true);
+        assert_eq!(contradicted.transport, Code::ResourceExhausted);
+        assert!(contradicted.items.is_none());
+        assert_eq!(
+            contradicted.fatal,
+            Some("gRPC failed after response message")
+        );
+    }
+
     #[test]
     fn admission_messages_use_exact_bounded_labels() {
         for (message, label) in [
