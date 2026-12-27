@@ -312,6 +312,13 @@ The record store checks the pinned layout. The edge proves the output
 closure after the record lookup releases the index. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
+[Live disposable edges](decisions/0044-edge-growth.md) can share a
+single append on one Linux host. Two file locks fence the switch from
+base writes to final writes. Requests capture pinned routes in RAM and
+never open the state directory. A moved digest has one alternate read
+destination. The old and new views share admission limits. The immutable
+action-store map remains the authority for every action digest.
+
 ## Static cluster mode
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks

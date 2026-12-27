@@ -2,6 +2,14 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
+#[path = "disposable_edges/growth.rs"]
+mod growth;
+#[path = "disposable_edges/growth_cli.rs"]
+mod growth_cli;
+#[path = "disposable_edges/growth_failure.rs"]
+mod growth_failure;
+#[path = "disposable_edges/growth_stream.rs"]
+mod growth_stream;
 #[allow(dead_code, unsafe_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;

@@ -52,6 +52,28 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## Grow live disposable edges
+
+On Linux, use local scratch with file locking and loopback. Exercise
+the [operator procedure](DISPOSABLE_GROWTH.md) and the focused checks.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --test-threads=1
+```
+
+Require a two-edge 1-to-3 owner change with no listener restart. Compare
+moved buckets against the independent placement oracle. Verify both old
+and new payloads directly, repeat after cold reopen, and check partial
+reads and upload status. A moved key can consult the other placement
+after absence. A corrupt primary must fail even with a healthy alternate.
+Confirm that a held directory lock blocks activation, that a changed
+candidate identity fails the second probe and that truncated state
+prevents cold reopen. This local test does not measure throughput or
+coordination across hosts.
+
 ## One-copy action shards
 
 Use a fresh scratch directory owned by an unprivileged Linux user.

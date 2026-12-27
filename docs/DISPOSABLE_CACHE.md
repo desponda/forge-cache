@@ -97,8 +97,9 @@ answer or reports a write fence. It cannot reserve quota or guarantee a
 subsequent write. Owners must expose the capacity method through
 `FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
 
-The number of slots, their ordering and ports are fixed. Online expansion,
-retaining volumes and router RAM caching are unavailable here.
+The local authority uses fixed slots and ports. Retaining volumes and
+router RAM caching are unavailable here. To add storage online, start
+with [live edges](DISPOSABLE_GROWTH.md) and independent action shards.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -210,6 +211,10 @@ include other traffic. No measured write-amplification or performance
 claim is established by this guide.
 
 ## Independent action shards
+
+For one online CAS expansion, follow the [live-edge guide](DISPOSABLE_GROWTH.md)
+after preparing the map and stores below. The plain `disposable-edge`
+command continues to use the original layout.
 
 Use this separate layout to share action results between stateless edges
 without tripling payload storage. It is an opt-in, trusted loopback trial.
