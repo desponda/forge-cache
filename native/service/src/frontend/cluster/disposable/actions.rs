@@ -2,6 +2,7 @@
 use super::{
     super::{ranges::Plan, stream::check_disposable_pair},
     Disposable, Routes,
+    handoff::Stage,
 };
 use crate::{
     action_record::Edge,
@@ -54,6 +55,7 @@ impl Disposable {
         &self,
         closure: Closure,
         recorded: Option<&[Edge]>,
+        stage: Option<&mut Stage>,
         local_verify: bool,
     ) -> Result<Option<Closure>, Status> {
         let deadline = Instant::now() + OWNER_TIMEOUT;
@@ -61,18 +63,23 @@ impl Disposable {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
             let routes = self.routes();
-            let verified =
-                verify_closure(closure, self.action_profile(), recorded, |edge, tree| {
+            let verified = verify_closure(
+                closure,
+                self.action_profile(),
+                recorded,
+                stage,
+                |edge, retain| {
                     read_dependency_with_fallback(
                         routes.primary(&edge.0),
                         routes.secondary(&edge.0),
                         edge,
-                        tree,
+                        retain,
                         local_verify,
                         deadline,
                     )
-                })
-                .await?;
+                },
+            )
+            .await?;
             // Do not return a hit or start a publication using proof
             // retired while another dependency was still in flight.
             Ok(verified.filter(|proof| {
@@ -88,16 +95,16 @@ async fn read_dependency_with_fallback(
     primary: &Frontend,
     secondary: Option<&Frontend>,
     (key, size): Edge,
-    tree: bool,
+    retain: bool,
     local_verify: bool,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, Status> {
-    let result = if local_verify && !tree {
+    let result = if local_verify && !retain {
         check_disposable_pair(primary, secondary, (key, size), deadline)
             .await
             .map(|()| Vec::new())
     } else {
-        let plan = if tree {
+        let plan = if retain {
             Plan::whole(key, size)
         } else {
             Plan::verify_only(key, size, false)
@@ -127,6 +134,7 @@ async fn verify_closure<F, Read>(
     mut closure: Closure,
     profile: OutputProfile,
     recorded: Option<&[Edge]>,
+    mut stage: Option<&mut Stage>,
     mut read: F,
 ) -> Result<Option<Closure>, Status>
 where
@@ -143,6 +151,11 @@ where
     for edge in closure.descriptors() {
         if let Some(bytes) = read(edge, true).await? {
             closure.expand(edge, &bytes)?;
+            if let Some(stage) = stage.as_deref_mut()
+                && stage.needs(edge)
+            {
+                stage.accept(edge, bytes);
+            }
         } else {
             missing_tree = true;
         }
@@ -171,7 +184,17 @@ where
     };
     for edge in payloads {
         owner_size(edge, profile)?;
-        missing |= read(edge, false).await?.is_none();
+        // An existing RAM lease saves a second buffer, never a proof.
+        // A failed read still invalidates this action even if RAM has it.
+        let pending = stage.as_deref_mut().filter(|s| s.needs(edge));
+        match read(edge, pending.is_some()).await? {
+            Some(bytes) => {
+                if let Some(stage) = pending {
+                    stage.accept(edge, bytes);
+                }
+            }
+            None => missing = true,
+        }
     }
     Ok((!missing).then_some(closure))
 }
@@ -199,12 +222,29 @@ impl ActionCache for Disposable {
             closure.validate_recorded(edges)?;
         }
         drop(bytes);
+        let mut stage = self
+            .handoff
+            .as_ref()
+            .and_then(|handoff| match &stored.edges {
+                Some(edges) => handoff.begin(edges),
+                None => handoff.begin_direct(closure.payloads()),
+            });
+        // Even if reservation failed, finish the ordinary proof so that
+        // pressure cannot turn a corrupt owner response into a cache miss.
         if self
-            .prove_action(closure, stored.edges.as_deref(), self.local_verify)
+            .prove_action(
+                closure,
+                stored.edges.as_deref(),
+                stage.as_mut(),
+                self.local_verify,
+            )
             .await?
             .is_none()
         {
             return Err(Status::not_found("disposable action output unavailable"));
+        }
+        if self.handoff.is_some() && !stage.is_some_and(Stage::publish) {
+            return Err(Status::not_found("disposable handoff unavailable"));
         }
         Ok(Response::new(stored.result))
     }
@@ -228,7 +268,7 @@ impl ActionCache for Disposable {
             }
         })?;
         let closure = self
-            .prove_action(closure, None, false)
+            .prove_action(closure, None, None, false)
             .await?
             .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
         let bytes = closure.encode(&result)?;

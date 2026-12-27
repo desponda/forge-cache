@@ -135,6 +135,26 @@ async fn exercise() {
         Code::Unimplemented
     );
 
+    // The first reservation needs actual bytes from the secondary.
+    // Once held, those bytes can satisfy downloads, never an action proof.
+    // A peer without Verify makes any accidental second full read observable.
+    let mut combined = command("disposable-live-edge", &map);
+    combined
+        .arg(&state)
+        .arg("0")
+        .env("FORGE_LOCAL_VERIFY", "1")
+        .env("FORGE_DISPOSABLE_HANDOFF", "1");
+    let window = root.start(combined, START).expect("combined live edge");
+    let downloader = Client::new(&window);
+    assert_eq!(downloader.action(&new_key).await.unwrap(), new_action);
+    assert_eq!(
+        downloader.action(&new_key).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+    downloader.stream(&new, 0, 0, Code::Ok).await;
+    drop(downloader);
+    stop(window);
+
     drop(client);
     stop(serving);
     stop(candidate);

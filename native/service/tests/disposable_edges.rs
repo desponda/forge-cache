@@ -28,6 +28,8 @@ mod growth_inflight;
 mod growth_proof;
 #[path = "disposable_edges/growth_stream.rs"]
 mod growth_stream;
+#[path = "disposable_edges/handoff.rs"]
+mod handoff;
 #[allow(dead_code)]
 #[path = "../examples/prefill-load/oracle.rs"]
 mod placement_oracle;

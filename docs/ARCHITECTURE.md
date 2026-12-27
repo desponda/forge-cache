@@ -304,15 +304,17 @@ opening connection refusal or reset into an affected miss. After response
 evidence, faults stay errors.
 
 Proof of an action hit checks its output graph anew. It shares the four
-transfer slots with ordinary ByteStream calls. The default streams leaf
-data without retaining it. With `FORGE_LOCAL_VERIFY=1` the pinned standard
-owner checks the file and returns its exact digest and size for this
-lookup only. The router requires a single receipt, matching pin and
-successful completion within the same bounded walk. A live edge can
-try the other placement only after absence and within the remaining
-deadline. Corruption or a malformed receipt ends the lookup. Tree expansion and
-publication still require bytes. A range request verifies the full object and
-retains the requested slice. The permit follows the returned bytes.
+transfer slots with ordinary ByteStream calls. By default a lookup discards
+verified file data. With `FORGE_LOCAL_VERIFY=1` a pinned owner can instead
+check a file and return its exact digest and size. The router requires one
+receipt, a matching pin and successful completion within the same bounded
+walk. Only absence allows fallback. Tree expansion, publication and filling
+a [download window](decisions/0039-action-handoff.md) still require bytes.
+A window holds a complete small closure in RAM for five seconds for batch
+and ByteStream downloads. A new action lookup always checks storage, even
+when the file is already held. Each distinct batch miss goes to storage once
+per request. A range miss verifies the full object and retains the requested
+slice. The permit follows the returned bytes.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and fixed shard assignment.
 

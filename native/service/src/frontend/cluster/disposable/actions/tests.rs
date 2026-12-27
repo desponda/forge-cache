@@ -66,6 +66,7 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
         Closure::new(&result).unwrap(),
         OutputProfile::Standard,
         None,
+        None,
         |item, descriptor| {
             calls.borrow_mut().push((item, descriptor));
             ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
@@ -91,6 +92,7 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
         Closure::new(&result).unwrap(),
         OutputProfile::Standard,
         edges.as_deref(),
+        None,
         |item, descriptor| {
             calls.push((item, descriptor));
             ready(if descriptor {
@@ -145,6 +147,7 @@ async fn large_action_reproves_a_saved_large_tree_leaf() {
         Closure::with_profile(&result, large).unwrap(),
         large,
         None,
+        None,
         read,
     )
     .await
@@ -158,7 +161,7 @@ async fn large_action_reproves_a_saved_large_tree_leaf() {
     closure.validate_recorded(saved).unwrap();
 
     let mut calls = Vec::new();
-    let error = verify_closure(closure, large, Some(saved), |item, descriptor| {
+    let error = verify_closure(closure, large, Some(saved), None, |item, descriptor| {
         calls.push((item, descriptor));
         ready(if descriptor {
             Ok(None)
@@ -217,7 +220,7 @@ impl ByteStream for Reply {
     }
 }
 
-async fn peer(reply: Reply) -> (Frontend, tokio::task::JoinHandle<()>) {
+async fn peer(reply: impl ByteStream) -> (Frontend, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut peer = Frontend::new(
         connect_owner(listener.local_addr().unwrap().port()).unwrap(),
@@ -295,6 +298,7 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
         actions: super::super::records::Records::Local(Cache::new(
             Store::open(&dir.0, 1 << 20, 16, 32).unwrap(),
         )),
+        handoff: None,
     };
     let absent_blob = (0u8..=255)
         .map(|byte| [byte])
@@ -364,3 +368,6 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     serving.abort();
     absent.abort();
 }
+
+#[path = "atomic_tests.rs"]
+mod atomic_tests;
