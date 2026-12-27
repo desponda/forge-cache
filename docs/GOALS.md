@@ -16,6 +16,12 @@ after the original store returned. Measure device I/O and cost per
 completed build under repeated loss. An outage between a hit and its
 download remains a client-visible risk.
 
+[Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
+1,024 objects accounted for in eight short runs on one guest. Earlier
+limits refused requests. Measure whether grouping small requests can
+reduce device operations without increasing misses, tail latency or
+work after cancellation.
+
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
 also exercised action and publication fences, rebuild exclusion and

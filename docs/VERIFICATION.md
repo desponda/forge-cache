@@ -158,6 +158,24 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --test e
 
 ## Concurrent batch publication
 
+For current disk-backed admission, use the
+[shared-device commands and results](BATCH_ADMISSION.md). From
+`native/service` run the following focused checks.
+
+```sh
+cargo test --offline --locked --bin forge-service logical_admission
+cargo test --offline --locked --bin forge-service write_wait_oracle
+cargo test --offline --locked --bin forge-service batch_wait_tests
+cargo test --offline --locked --example quorum-load --example quorum-pressure
+```
+
+Require queue rejection before a fourth writer contacts an owner,
+cancellation without a leaked permit, and a full three-member write
+after cancellation. A late permit cannot extend the shared wait.
+Check receipt timing for all calls and successful calls independently.
+
+### Historical memory filesystem trial
+
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
 and [admission decision](decisions/0029-batch-publication.md). Run each
 arm in its own Linux guest with 4 ARM64 vCPUs, 4 GiB RAM, an empty 1 GiB

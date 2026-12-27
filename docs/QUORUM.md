@@ -231,10 +231,15 @@ transfers and recovery on dedicated large owners.
   fence. Concurrent updates to one key can both succeed in order. Read the
   authoritative result after an ambiguous response. Blind replay could
   overwrite a newer result.
-* A routed CAS batch that has already passed unary admission can wait
-  up to 25 ms for one of four owner-transfer slots. A batch shares that
-  deadline across groups and fallbacks. This bounds waiting for a slot,
-  not the duration of a transfer.
+* A routed batch read has 25 ms to acquire slots after unary admission.
+  A nonempty routed write with valid items reserves one of three
+  [writer slots](decisions/0038-router-write-admission.md) before its
+  first owner mutation and holds it through publication. Its shared
+  one-second cutoff covers waiting for the writer slot and for any of
+  four outbound body slots across groups and fallbacks. A free slot
+  can be acquired immediately after the cutoff. A queued call that
+  resumes late must give the slot back. Dispatched work keeps its
+  existing RPC deadlines.
 * Each router has a separate [publication queue](decisions/0029-batch-publication.md).
   Up to 16 batches can wait for pickup for 250 ms. Fully acknowledged
   sets of 1–16 distinct, nonempty objects at the same placement revision
