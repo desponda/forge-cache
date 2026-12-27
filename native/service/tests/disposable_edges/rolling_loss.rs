@@ -1,37 +1,7 @@
 //! A rolling fleet replaces one lost CAS slot without restarting its edges.
+use super::rolling_support::{Fleet, report};
 use super::*;
-use serde_json::Value;
 use std::fs;
-
-fn hex(value: &str) -> &str {
-    assert_eq!(value.len(), 64, "{value:?}");
-    assert!(
-        value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "{value:?}"
-    );
-    value
-}
-
-fn id(cmd: &mut Command) -> String {
-    let output = setup(cmd);
-    let value = hex(output.strip_suffix('\n').expect("one LF-terminated ID"));
-    assert!(value.bytes().any(|b| b != b'0'));
-    value.to_owned()
-}
-
-fn receipt(stdout: &str, phase: &str, generation: u64, root_id: &str, fleet: &str) -> Value {
-    let line = stdout.strip_suffix('\n').expect("one LF-terminated report");
-    assert!(line.starts_with('{') && line.ends_with('}') && !line.contains(['\r', '\n']));
-    let report: Value = serde_json::from_str(line).expect("one fleet report");
-    assert_eq!(report["phase"], phase, "{report}");
-    assert_eq!(report["generation"].as_u64(), Some(generation), "{report}");
-    assert_eq!(report["root_id"], root_id, "{report}");
-    assert_eq!(report["fleet_sha256"], fleet, "{report}");
-    hex(report["head_sha256"].as_str().expect("fleet head"));
-    report
-}
 
 fn refuses(cmd: &mut Command) {
     let result = process::output(cmd, START, 4096).expect("bounded refusal");
@@ -51,33 +21,20 @@ async fn exercise() {
         ..
     } = start_shards();
     let original_layout = fs::read(&layout).unwrap();
-    let mut states = ["rolling-a", "rolling-b"].map(|name| root.path().join(name));
-    let mut ids = states
-        .each_ref()
-        .map(|state| id(fleet_command("init", &layout, state).args(["--rolling", "2"])));
-    assert_ne!(ids[0], ids[1]);
-    if ids[1] < ids[0] {
-        ids.swap(0, 1);
-        states.swap(0, 1);
-    }
-    let roster = ids.join(",");
-    let bound = states
-        .each_ref()
-        .map(|state| id(fleet_command("bind", &layout, state).arg(&roster)));
-    assert_eq!(bound[0], bound[1]);
-    let fleet = bound[0].as_str();
-    let cli = |i: usize, verb: &str| fleet_command(verb, &layout, &states[i]);
-    let report = |i: usize, text: &str, phase: &str, generation: u64| {
-        receipt(text, phase, generation, &ids[i], fleet)
+    let roots = ["rolling-a", "rolling-b"].map(|name| root.path().join(name));
+    let fleet = Fleet::enroll(&layout, roots);
+    let cli = |i, verb| fleet.command(i, verb);
+    let checked = |i, text: &str, phase, generation| {
+        let row = report(text);
+        fleet.check(i, &row, phase, generation);
+        row
     };
     let paths =
         |suffix: &str| ["a", "b"].map(|edge| root.path().join(format!("{edge}-{suffix}.json")));
     let genesis_files = paths("genesis");
     let genesis = [0, 1].map(|i| {
         let text = setup(&mut cli(i, "status"));
-        let parsed = report(i, &text, "active", 0);
-        fs::write(&genesis_files[i], text).unwrap();
-        parsed
+        fleet.save(i, &text, "active", 0, &genesis_files[i])
     });
     let genesis_head = genesis[0]["head_sha256"].as_str().unwrap();
     assert_eq!(genesis[1]["head_sha256"], genesis_head);
@@ -119,8 +76,7 @@ async fn exercise() {
     let [left_socket, right_socket, replacement_socket] = restart_ports::reserve().unwrap();
     let ports = [&left_socket, &right_socket].map(|socket| socket.local_addr().unwrap().port());
     let start = |i: usize| {
-        let mut cmd = cli(i, "edge");
-        cmd.arg(ports[i].to_string()).args(["--fleet", fleet]);
+        let cmd = fleet.edge_command(i, ports[i]);
         let service = root.start(cmd, START).expect("rolling edge ready");
         assert_eq!(service.ready.address.port(), ports[i]);
         service
@@ -163,7 +119,7 @@ async fn exercise() {
     };
     refuses(&mut replace(0, &cas_pins[0]));
     assert_eq!(
-        report(0, &setup(&mut cli(0, "status")), "active", 0),
+        checked(0, &setup(&mut cli(0, "status")), "active", 0),
         genesis[0]
     );
     let prepared_files = paths("prepared");
@@ -173,9 +129,7 @@ async fn exercise() {
             proposal.arg(&prepared_files[0]);
         }
         let text = setup(&mut proposal);
-        let parsed = report(i, &text, "prepared", 1);
-        fs::write(&prepared_files[i], text).unwrap();
-        parsed
+        fleet.save(i, &text, "prepared", 1, &prepared_files[i])
     });
     let head = prepared[0]["head_sha256"].as_str().unwrap();
     assert_ne!(head, genesis_head);
@@ -190,7 +144,7 @@ async fn exercise() {
     };
     refuses(activate(0).args([&prepared_files[0], &genesis_files[1]]));
     assert_eq!(
-        report(0, &setup(&mut cli(0, "status")), "prepared", 1),
+        checked(0, &setup(&mut cli(0, "status")), "prepared", 1),
         prepared[0]
     );
     a.write(&[&blocked], &[Code::Unavailable]).await.unwrap();
@@ -209,9 +163,9 @@ async fn exercise() {
     let active_files = paths("active");
     let left_text = setup(activate(0).args(&prepared_files));
     fs::write(&active_files[0], &left_text).unwrap();
-    assert_eq!(report(0, &left_text, "active", 1)["head_sha256"], head);
+    assert_eq!(checked(0, &left_text, "active", 1)["head_sha256"], head);
     assert_eq!(
-        report(1, &setup(&mut cli(1, "status")), "prepared", 1),
+        checked(1, &setup(&mut cli(1, "status")), "prepared", 1),
         prepared[1]
     );
     assert_eq!(a.upload(&fresh).await.unwrap(), fresh.data.len() as i64);
@@ -226,10 +180,10 @@ async fn exercise() {
 
     let right_text = setup(activate(1).args([&active_files[0], &prepared_files[1]]));
     fs::write(&active_files[1], &right_text).unwrap();
-    assert_eq!(report(1, &right_text, "active", 1)["head_sha256"], head);
+    assert_eq!(checked(1, &right_text, "active", 1)["head_sha256"], head);
     let verify = |i| setup(cli(i, "verify").arg(head).args(&active_files));
     for i in [0, 1] {
-        assert_eq!(report(i, &verify(i), "active", 1)["head_sha256"], head);
+        assert_eq!(checked(i, &verify(i), "active", 1)["head_sha256"], head);
     }
     // Refill the original digest without republishing its action record.
     b.put(&[&removed]).await;
@@ -257,7 +211,7 @@ async fn exercise() {
     let [left, right] = [0, 1].map(start);
     for (i, edge) in [&left, &right].into_iter().enumerate() {
         assert_eq!(
-            report(i, &setup(&mut cli(i, "status")), "active", 1)["head_sha256"],
+            checked(i, &setup(&mut cli(i, "status")), "active", 1)["head_sha256"],
             head
         );
         verify_hits(&Client::new(edge)).await;

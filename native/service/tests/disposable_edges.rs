@@ -221,6 +221,8 @@ mod rolling_guard;
 mod rolling_loss;
 #[path = "disposable_edges/rolling_proof.rs"]
 mod rolling_proof;
+#[path = "disposable_edges/rolling_support.rs"]
+mod rolling_support;
 #[path = "disposable_edges/rolling_upload.rs"]
 mod rolling_upload;
 

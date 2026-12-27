@@ -1,6 +1,6 @@
 //! Adoption invalidates action proofs that crossed the lost CAS slot.
+use super::rolling_support::{Fleet, report};
 use super::*;
-use serde_json::Value;
 use std::{
     convert::Infallible,
     fs,
@@ -99,36 +99,19 @@ async fn exercise() {
     let replacement = owner(&root, &candidate_dir, candidate_port);
     let candidate = format!("{candidate_port}={candidate_pin}");
 
-    let mut roots = ["proof-a", "proof-b"].map(|name| root.path().join(name));
-    let mut ids = roots.each_ref().map(|path| {
-        setup(fleet_command("init", &layout, path).args(["--rolling", "2"]))
-            .trim_end()
-            .to_owned()
-    });
-    assert_ne!(ids[0], ids[1]);
-    if ids[1] < ids[0] {
-        ids.swap(0, 1);
-        roots.swap(0, 1);
-    }
-    let members = ids.join(",");
-    let [fleet, other] = roots.each_ref().map(|path| {
-        setup(fleet_command("bind", &layout, path).arg(&members))
-            .trim_end()
-            .to_owned()
-    });
-    assert_eq!(fleet, other);
-    let cli = |i: usize, verb| fleet_command(verb, &layout, &roots[i]);
+    let roots = ["proof-a", "proof-b"].map(|name| root.path().join(name));
+    let fleet = Fleet::enroll(&layout, roots);
+    let cli = |i, verb| fleet.command(i, verb);
     let edges = [0, 1].map(|i| {
-        let mut cmd = cli(i, "edge");
-        cmd.args(["0", "--fleet", &fleet])
-            .env("FORGE_DIRECTORY_OUTPUTS", "1");
+        let mut cmd = fleet.edge_command(i, 0);
+        cmd.env("FORGE_DIRECTORY_OUTPUTS", "1");
         root.start(cmd, START).expect("rolling edge ready")
     });
     let [a, b] = edges.each_ref().map(Client::new);
     let save = |i, label, text: String| {
         let path = root.path().join(format!("{label}-{i}.json"));
         fs::write(&path, &text).unwrap();
-        (path, serde_json::from_str::<Value>(&text).unwrap())
+        (path, report(&text))
     };
     let [(left, genesis), (right, peer)] =
         [0, 1].map(|i| save(i, "active", setup(&mut cli(i, "status"))));

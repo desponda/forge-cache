@@ -1,30 +1,7 @@
 //! Finish a selected rollout whose candidate died, then replace that slot again.
+use super::rolling_support::{Fleet, report};
 use super::*;
-use serde_json::Value;
 use std::fs;
-
-fn hex(text: &str) -> &str {
-    assert_eq!(text.len(), 64, "{text:?}");
-    assert!(text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    assert!(text.bytes().any(|b| b != b'0'), "{text:?}");
-    text
-}
-
-fn identifier(command: &mut Command) -> String {
-    let text = setup(command);
-    hex(text.strip_suffix('\n').expect("one LF-terminated ID")).to_owned()
-}
-
-fn receipt(text: &str, phase: &str, generation: u64, id: &str, fleet: &str) -> String {
-    let line = text.strip_suffix('\n').expect("one LF-terminated report");
-    assert!(!line.contains(['\r', '\n']), "{text:?}");
-    let row: Value = serde_json::from_str(line).expect("one rolling fleet report");
-    assert_eq!(row["phase"], phase, "{row}");
-    assert_eq!(row["generation"].as_u64(), Some(generation), "{row}");
-    assert_eq!(row["root_id"], id, "{row}");
-    assert_eq!(row["fleet_sha256"], fleet, "{row}");
-    hex(row["head_sha256"].as_str().expect("rolling head")).to_owned()
-}
 
 fn refuse(command: &mut Command) {
     let result = process::output(command, START, 4096).expect("bounded command refusal");
@@ -43,40 +20,23 @@ async fn exercise() {
         ..
     } = start_shards();
     let layout_bytes = fs::read(&layout).unwrap();
-    let mut roots = ["state-a", "state-b"].map(|name| root.path().join(name));
-    let mut ids = roots
-        .each_ref()
-        .map(|path| identifier(fleet_command("init", &layout, path).args(["--rolling", "2"])));
-    assert_ne!(ids[0], ids[1]);
-    if ids[1] < ids[0] {
-        roots.swap(0, 1);
-        ids.swap(0, 1);
-    }
-    let roster = ids.join(",");
-    let bound = roots
-        .each_ref()
-        .map(|path| identifier(fleet_command("bind", &layout, path).arg(&roster)));
-    assert_eq!(bound[0], bound[1]);
-    let fleet = bound[0].as_str();
-    let cli = |i: usize, verb: &str| fleet_command(verb, &layout, &roots[i]);
+    let roots = ["state-a", "state-b"].map(|name| root.path().join(name));
+    let fleet = Fleet::enroll(&layout, roots);
+    let cli = |i, verb| fleet.command(i, verb);
     let save = |i: usize, text: String, phase: &str, generation: u64, path: &Path| {
-        let head = receipt(&text, phase, generation, &ids[i], fleet);
-        fs::write(path, text).unwrap();
-        head
+        fleet.save(i, &text, phase, generation, path)["head_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
-    let status = |i: usize, phase: &str, generation: u64| {
-        receipt(
-            &setup(&mut cli(i, "status")),
-            phase,
-            generation,
-            &ids[i],
-            fleet,
-        )
+    let status = |i, phase, generation| {
+        let text = setup(&mut cli(i, "status"));
+        fleet.check(i, &report(&text), phase, generation).to_owned()
     };
     let verify = |head: &str, active: &[PathBuf; 2], generation: u64| {
-        for (i, root_id) in ids.iter().enumerate() {
+        for i in 0..2 {
             let text = setup(cli(i, "verify").arg(head).args(active));
-            assert_eq!(receipt(&text, "active", generation, root_id, fleet), head);
+            assert_eq!(fleet.check(i, &report(&text), "active", generation), head);
         }
     };
     let paths = |stage: &str| [0, 1].map(|i| root.path().join(format!("{stage}-{i}.json")));
@@ -126,10 +86,7 @@ async fn exercise() {
         .into_iter()
         .enumerate()
         .map(|(i, socket)| {
-            let mut command = cli(i, "edge");
-            command
-                .arg(restart_ports::release(socket).to_string())
-                .args(["--fleet", fleet]);
+            let command = fleet.edge_command(i, restart_ports::release(socket));
             root.start(command, START).expect("rolling edge readiness")
         })
         .collect::<Vec<_>>();

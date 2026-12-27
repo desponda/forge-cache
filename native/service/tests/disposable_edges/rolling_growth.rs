@@ -1,24 +1,9 @@
 //! A two-root fleet appends once and rotates the added slot twice.
+use super::rolling_support::{Fleet, report};
 use super::*;
 use placement_oracle::Placement;
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::fs;
-
-fn hex_line(output: &str) -> &str {
-    let value = output.strip_suffix('\n').expect("LF-terminated identity");
-    assert_hex(value);
-    value
-}
-
-fn assert_hex(value: &str) {
-    assert_eq!(value.len(), 64);
-    assert!(
-        value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    );
-}
 
 fn witness(label: &str, predicate: impl Fn(&[u8; 32]) -> bool) -> Blob {
     for nonce in 0..256 {
@@ -30,72 +15,21 @@ fn witness(label: &str, predicate: impl Fn(&[u8; 32]) -> bool) -> Blob {
     panic!("no placement witness for {label}");
 }
 
-struct Fleet<'a> {
-    map: &'a Path,
-    receipts: &'a Path,
-    roots: [PathBuf; 2],
-    ids: [String; 2],
-    digest: String,
-}
-
 struct Reports {
     paths: [PathBuf; 2],
     head: String,
 }
 
-impl<'a> Fleet<'a> {
-    fn enroll(map: &'a Path, dir: &'a Path) -> Self {
-        let mut roots = ["rolling-a", "rolling-b"].map(|name| dir.join(name));
-        let mut ids = roots.each_ref().map(|root| {
-            hex_line(&setup(
-                fleet_command("init", map, root).args(["--rolling", "2"]),
-            ))
-            .to_owned()
-        });
-        assert_ne!(ids[0], ids[1]);
-        if ids[1] < ids[0] {
-            ids.swap(0, 1);
-            roots.swap(0, 1);
-        }
-        let members = ids.join(",");
-        let digests = roots.each_ref().map(|root| {
-            hex_line(&setup(fleet_command("bind", map, root).arg(&members))).to_owned()
-        });
-        assert_eq!(digests[0], digests[1]);
-        Self {
-            map,
-            receipts: dir,
-            roots,
-            ids,
-            digest: digests[0].clone(),
-        }
-    }
-
-    fn command(&self, index: usize, verb: &str) -> Command {
-        fleet_command(verb, self.map, &self.roots[index])
-    }
-
-    fn report(&self, index: usize, output: &str, generation: u64, phase: &str) -> Value {
-        let line = output.strip_suffix('\n').expect("LF-terminated report");
-        assert!(!line.contains('\n'), "{output:?}");
-        let report: Value = serde_json::from_str(line).unwrap();
-        assert_eq!(report["phase"], phase);
-        assert_eq!(report["generation"].as_u64(), Some(generation));
-        assert_eq!(report["root_id"], self.ids[index]);
-        assert_eq!(report["fleet_sha256"], self.digest);
-        assert_hex(report["head_sha256"].as_str().unwrap());
-        report
-    }
-
-    fn capture(
+impl Fleet<'_> {
+    fn capture_pair(
         &self,
         generation: u64,
         phase: &str,
         mut command: impl FnMut(usize, &[PathBuf; 2]) -> Command,
     ) -> Reports {
         let paths = [0, 1].map(|index| {
-            self.receipts
-                .join(format!("{generation}-{phase}-{index}.json"))
+            self.map
+                .with_file_name(format!("{generation}-{phase}-{index}.json"))
         });
         let heads = [0, 1].map(|index| {
             let mut request = command(index, &paths);
@@ -103,11 +37,14 @@ impl<'a> Fleet<'a> {
                 request.arg(&paths[0]);
             }
             let output = setup(&mut request);
-            let admission = self.report(index, &output, generation, phase);
+            let admission = report(&output);
+            let head = self.check(index, &admission, phase, generation).to_owned();
             let status = setup(&mut self.command(index, "status"));
-            assert_eq!(self.report(index, &status, generation, phase), admission);
+            let status = report(&status);
+            self.check(index, &status, phase, generation);
+            assert_eq!(status, admission);
             fs::write(&paths[index], output).unwrap();
-            admission["head_sha256"].as_str().unwrap().to_owned()
+            head
         });
         assert_eq!(heads[0], heads[1]);
         Reports {
@@ -117,7 +54,7 @@ impl<'a> Fleet<'a> {
     }
 
     fn activate(&self, generation: u64, prepared: &Reports) -> Reports {
-        let active = self.capture(generation, "active", |index, active| {
+        let active = self.capture_pair(generation, "active", |index, active| {
             let mut cmd = self.command(index, "activate");
             let first = if index == 0 {
                 &prepared.paths[0]
@@ -150,13 +87,15 @@ async fn exercise_rolling_growth() {
         ..
     } = start_shards();
     let original_map = fs::read(&layout).unwrap();
-    let fleet = Fleet::enroll(&layout, root.path());
-    let genesis = fleet.capture(0, "active", |index, _| fleet.command(index, "status"));
+    let fleet = Fleet::enroll(
+        &layout,
+        ["rolling-a", "rolling-b"].map(|name| root.path().join(name)),
+    );
+    let genesis = fleet.capture_pair(0, "active", |index, _| fleet.command(index, "status"));
     let [left, right, appended, first, second] = restart_ports::reserve().unwrap();
     let [left, right] = [(0, left), (1, right)].map(|(index, listener)| {
         let port = listener.local_addr().unwrap().port();
-        let mut cmd = fleet.command(index, "edge");
-        cmd.arg(port.to_string()).args(["--fleet", &fleet.digest]);
+        let cmd = fleet.edge_command(index, port);
         assert_eq!(restart_ports::release(listener), port);
         let edge = root.start(cmd, START).expect("rolling edge");
         assert_eq!(edge.ready.address.port(), port);
@@ -181,7 +120,7 @@ async fn exercise_rolling_growth() {
     let mut pin = prepare(&dir);
     let appended = owner(&root, &dir, restart_ports::release(appended));
     let addition = format!("{}={pin}", appended.ready.address.port());
-    let prepared = fleet.capture(1, "prepared", |index, _| {
+    let prepared = fleet.capture_pair(1, "prepared", |index, _| {
         let mut cmd = fleet.command(index, "prepare");
         cmd.arg(&genesis.head).arg(&addition).args(&genesis.paths);
         cmd
@@ -234,7 +173,7 @@ async fn exercise_rolling_growth() {
             }
         }
 
-        let next = fleet.capture(generation, "prepared", |index, _| {
+        let next = fleet.capture_pair(generation, "prepared", |index, _| {
             let mut cmd = replace(index);
             cmd.args(&active.paths);
             cmd

@@ -1,22 +1,12 @@
 //! A prepared replacement must reject a stalled upload at its first frame.
+use super::rolling_support::Fleet;
 use super::*;
 use forge_service::store::{STORE_SEGMENT_FILE, Store};
-use serde_json::Value;
 use std::fs;
 use tokio::{sync::oneshot, task::JoinSet};
 use tokio_stream::StreamExt;
 use tonic::{Request, transport::Endpoint};
 use wire::google::bytestream::{WriteRequest, byte_stream_client::ByteStreamClient};
-
-fn report(command: &mut Command, path: &Path, phase: &str, generation: u64) -> Value {
-    let output = setup(command);
-    let value: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(output, format!("{value}\n"));
-    assert_eq!(value["phase"], phase);
-    assert_eq!(value["generation"].as_u64(), Some(generation));
-    fs::write(path, output).unwrap();
-    value
-}
 
 fn blob(slot: u16, label: &str) -> Blob {
     Blob::new(&on_slot(slot, |nonce| {
@@ -41,26 +31,24 @@ async fn exercise() {
         actions,
         ..
     } = start_shards();
-    let mut members = ["upload-a", "upload-b"].map(|name| {
-        let state = root.path().join(name);
-        let id = setup(fleet_command("init", &layout, &state).args(["--rolling", "2"]));
-        (id.trim_end().to_owned(), state)
-    });
-    members.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    assert!(members[0].0 < members[1].0);
-    let ids = members.each_ref().map(|(id, _)| id.as_str()).join(",");
-    let control = |i: usize, verb| fleet_command(verb, &layout, &members[i].1);
-    let bound = [0, 1].map(|i| setup(control(i, "bind").arg(&ids)));
-    assert_eq!(bound[0], bound[1]);
-    let fleet = bound[0].trim_end();
+    let roots = ["upload-a", "upload-b"].map(|name| root.path().join(name));
+    let fleet = Fleet::enroll(&layout, roots);
+    let control = |i, verb| fleet.command(i, verb);
     let genesis_files = [0, 1].map(|i| root.path().join(format!("upload-genesis-{i}")));
-    let genesis = [0, 1].map(|i| report(&mut control(i, "status"), &genesis_files[i], "active", 0));
+    let genesis = [0, 1].map(|i| {
+        fleet.save(
+            i,
+            &setup(&mut control(i, "status")),
+            "active",
+            0,
+            &genesis_files[i],
+        )
+    });
     let head = genesis[0]["head_sha256"].as_str().unwrap();
     assert_eq!(genesis[1]["head_sha256"], head);
     let edges = [0, 1].map(|i| {
-        let mut command = control(i, "edge");
-        command.args(["0", "--fleet", fleet]);
-        root.start(command, START).expect("rolling edge ready")
+        root.start(fleet.edge_command(i, 0), START)
+            .expect("rolling edge ready")
     });
     let client = Client::new(&edges[0]);
     let kept = blob(0, "kept");
@@ -84,7 +72,7 @@ async fn exercise() {
         if i == 1 {
             replace.arg(&prepared_files[0]);
         }
-        report(&mut replace, &prepared_files[i], "prepared", 1)
+        fleet.save(i, &setup(&mut replace), "prepared", 1, &prepared_files[i])
     });
     assert_eq!(prepared[0]["head_sha256"], prepared[1]["head_sha256"]);
     assert_ne!(prepared[0]["head_sha256"], head);

@@ -1,4 +1,5 @@
 //! A paused rolling edge must fence the receipt for its durable replacement.
+use super::rolling_support::{Fleet, capture, hex};
 use super::*;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde_json::Value;
@@ -8,32 +9,6 @@ use tokio::time::sleep;
 
 const UNCONFIRMED: &str =
     "Error: \"published growth has unconfirmed edges, check disposable-live-status\"\n";
-
-fn id(value: &str) -> &str {
-    assert_eq!(value.len(), 64, "{value:?}");
-    assert!(
-        value
-            .bytes()
-            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-    );
-    assert!(value.bytes().any(|c| c != b'0'));
-    value
-}
-
-fn id_line(output: &str) -> &str {
-    id(output.strip_suffix('\n').expect("terminated ID"))
-}
-
-fn capture(cmd: &mut Command, path: Option<&Path>) -> Value {
-    let output = setup(cmd);
-    let row: Value = serde_json::from_str(&output).expect("receipt JSON");
-    assert!(row.is_object());
-    assert_eq!(output, format!("{row}\n"), "canonical receipt stdout");
-    if let Some(path) = path {
-        fs::write(path, output).unwrap();
-    }
-    row
-}
 
 fn refuse(cmd: &mut Command, stderr: Option<&str>) {
     let result = process::output(cmd, START, 4096).expect("bounded refusal");
@@ -108,33 +83,13 @@ async fn rolling_replace_requires_the_paused_root_to_adopt_before_activation() {
     } = start_shards();
     let layout_bytes = fs::read(&map).unwrap();
     let base_sha = format!("{:x}", Sha256::digest(&layout_bytes));
-    let mut enrolled = ["rolling-a", "rolling-b"].map(|name| {
-        let state = root.path().join(name);
-        let output = setup(fleet_command("init", &map, &state).args(["--rolling", "2"]));
-        (id_line(&output).to_owned(), state)
-    });
-    enrolled.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let ids = enrolled.each_ref().map(|(id, _)| id.as_str());
-    let roots = enrolled.each_ref().map(|(_, state)| state);
-    assert!(ids[0] < ids[1]);
-    let control = |verb, index: usize| fleet_command(verb, &map, roots[index]);
-    let bind = |i, order: [usize; 2]| {
-        setup(control("bind", i).arg(order.map(|index| ids[index]).join(",")))
-    };
-    let fleet = bind(0, [0, 1]);
-    let fleet = id_line(&fleet);
-    assert_eq!(id_line(&bind(1, [1, 0])), fleet);
+    let roots = ["rolling-a", "rolling-b"].map(|name| root.path().join(name));
+    let fleet = Fleet::enroll_with_follower_order(&map, roots, [1, 0]);
+    let control = |verb, index| fleet.command(index, verb);
 
     let pid_path = root.path().join("edge-b.pid");
     let edge_a = root
-        .start(
-            {
-                let mut cmd = control("edge", 0);
-                cmd.args(["0", "--fleet", fleet]);
-                cmd
-            },
-            START,
-        )
+        .start(fleet.edge_command(0, 0), START)
         .expect("rolling edge A");
     let mut edge_b_cmd = Command::new("/bin/sh");
     edge_b_cmd
@@ -149,8 +104,8 @@ async fn rolling_replace_requires_the_paused_root_to_adopt_before_activation() {
         .arg(env!("CARGO_BIN_EXE_forge-service"))
         .arg("disposable-live-edge")
         .arg(&map)
-        .arg(roots[1])
-        .args(["0", "--fleet", fleet]);
+        .arg(&fleet.roots[1])
+        .args(["0", "--fleet", &fleet.digest]);
     let edge_b = root.start(edge_b_cmd, START).expect("rolling edge B");
     let [a, b] = [&edge_a, &edge_b].map(Client::new);
 
@@ -160,16 +115,12 @@ async fn rolling_replace_requires_the_paused_root_to_adopt_before_activation() {
     let active_files = paths("active");
     let status = |i, path: Option<&Path>| capture(&mut control("status", i), path);
     let check = |row: &Value, i: usize, phase: &str, generation: u64, head: &str| {
-        assert_eq!(row["phase"], phase);
-        assert_eq!(row["generation"].as_u64(), Some(generation));
-        assert_eq!(row["head_sha256"], head);
-        assert_eq!(row["root_id"], ids[i]);
-        assert_eq!(row["fleet_sha256"], fleet);
+        assert_eq!(fleet.check(i, row, phase, generation), head);
         assert_eq!(row["base_sha256"], base_sha);
     };
 
     let genesis_a = status(0, Some(&genesis_files[0]));
-    let genesis = id(genesis_a["head_sha256"].as_str().unwrap());
+    let genesis = hex(genesis_a["head_sha256"].as_str().unwrap());
     check(&genesis_a, 0, "active", 0, genesis);
     let genesis_b = status(1, Some(&genesis_files[1]));
     check(&genesis_b, 1, "active", 0, genesis);
@@ -203,9 +154,9 @@ async fn rolling_replace_requires_the_paused_root_to_adopt_before_activation() {
     // follower must use A's original prepared stdout in addition to genesis.
     refuse(&mut replace(1), None);
     assert_eq!(status(1, None), genesis_b);
-    let paused = Pause::edge(&pid_path, roots[1]).await;
+    let paused = Pause::edge(&pid_path, &fleet.roots[1]).await;
     let prepared = capture(&mut replace(0), Some(&prepared_files[0]));
-    let head = id(prepared["head_sha256"].as_str().unwrap());
+    let head = hex(prepared["head_sha256"].as_str().unwrap());
     assert_ne!(head, genesis);
     check(&prepared, 0, "prepared", 1, head);
 

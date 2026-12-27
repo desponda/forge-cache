@@ -1,32 +1,12 @@
 //! A refused transition leaves both rolling roots on their exact prior cut.
+use super::rolling_support::Fleet;
 use super::*;
-use serde_json::Value;
 use std::fs;
 
 struct Receipt {
     path: PathBuf,
     stdout: String,
     head: String,
-}
-
-struct Rolling {
-    map: PathBuf,
-    roots: [PathBuf; 2],
-    ids: [String; 2],
-    fleet: String,
-}
-
-fn hex(text: &str) -> &str {
-    assert_eq!(text.len(), 64, "{text:?}");
-    assert!(text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    text
-}
-
-fn identity(cmd: &mut Command) -> String {
-    let stdout = setup(cmd);
-    let id = hex(stdout.strip_suffix('\n').expect("one LF-terminated ID"));
-    assert!(id.bytes().any(|b| b != b'0'));
-    id.to_owned()
 }
 
 fn other(id: &str) -> String {
@@ -47,12 +27,8 @@ fn refuses(cmd: &mut Command) {
     assert!(!result.stderr.is_empty(), "{cmd:?}: {result:?}");
 }
 
-impl Rolling {
-    fn command(&self, index: usize, verb: &str) -> Command {
-        fleet_command(verb, &self.map, &self.roots[index])
-    }
-
-    fn capture(
+impl Fleet<'_> {
+    fn capture_cut(
         &self,
         index: usize,
         cmd: &mut Command,
@@ -61,18 +37,9 @@ impl Rolling {
         generation: u64,
     ) -> Receipt {
         let stdout = setup(cmd);
-        let line = stdout
-            .strip_suffix('\n')
-            .expect("LF-terminated rolling receipt");
-        assert!(!line.contains('\n'), "{stdout:?}");
-        let report: Value = serde_json::from_str(line).expect("one rolling receipt");
-        assert_eq!(report["phase"], phase, "{report}");
-        assert_eq!(report["generation"].as_u64(), Some(generation), "{report}");
-        assert_eq!(report["root_id"], self.ids[index], "{report}");
-        assert_eq!(report["fleet_sha256"], self.fleet, "{report}");
-        let head = hex(report["head_sha256"].as_str().expect("cut head")).to_owned();
         let path = self.map.with_file_name(name);
-        fs::write(&path, &stdout).unwrap();
+        let row = self.save(index, &stdout, phase, generation, &path);
+        let head = row["head_sha256"].as_str().unwrap().to_owned();
         Receipt { path, stdout, head }
     }
 
@@ -114,7 +81,7 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
         ..
     } = start_shards();
     let map_bytes = fs::read(&layout).unwrap();
-    let mut roots = ["rolling-a", "rolling-b"].map(|name| root.path().join(name));
+    let roots = ["rolling-a", "rolling-b"].map(|name| root.path().join(name));
     for args in [
         vec!["--rolling"],
         vec!["--rolling", "1"],
@@ -123,36 +90,16 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
         refuses(fleet_command("init", &layout, &roots[0]).args(args));
         assert!(!roots[0].try_exists().unwrap());
     }
-    let mut ids = roots
-        .each_ref()
-        .map(|dir| identity(fleet_command("init", &layout, dir).args(["--rolling", "2"])));
-    assert_ne!(ids[0], ids[1]);
-    if ids[1] < ids[0] {
-        ids.swap(0, 1);
-        roots.swap(0, 1);
-    }
-    let ab = format!("{},{}", ids[0], ids[1]);
-    let ba = format!("{},{}", ids[1], ids[0]);
-    let fleet = identity(fleet_command("bind", &layout, &roots[0]).arg(ab));
-    assert_eq!(
-        identity(fleet_command("bind", &layout, &roots[1]).arg(ba)),
-        fleet
-    );
-    let rolling = Rolling {
-        map: layout,
-        roots,
-        ids,
-        fleet,
-    };
+    let rolling = Fleet::enroll_with_follower_order(&layout, roots, [1, 0]);
 
-    let a0 = rolling.capture(
+    let a0 = rolling.capture_cut(
         0,
         &mut rolling.command(0, "status"),
         "a-genesis",
         "active",
         0,
     );
-    let b0 = rolling.capture(
+    let b0 = rolling.capture_cut(
         1,
         &mut rolling.command(1, "status"),
         "b-genesis",
@@ -176,7 +123,7 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
     let foreign = root.path().join("foreign-genesis");
     let mutated = b0
         .stdout
-        .replacen(&rolling.fleet, &other(&rolling.fleet), 1);
+        .replacen(&rolling.digest, &other(&rolling.digest), 1);
     assert_ne!(mutated, b0.stdout);
     fs::write(&foreign, mutated).unwrap();
     let invalid_receipts = [
@@ -225,7 +172,7 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
         rolling.refuse(&mut rolling.replace(0, correct, invalid), genesis);
     }
 
-    let a1 = rolling.capture(
+    let a1 = rolling.capture_cut(
         0,
         &mut rolling.replace(0, correct, &active),
         "a-prepared",
@@ -249,7 +196,7 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
         rolling.replace(1, correct, &active).arg(&a0.path),
         [&a1, &b0],
     );
-    let b1 = rolling.capture(
+    let b1 = rolling.capture_cut(
         1,
         rolling.replace(1, correct, &active).arg(&a1.path),
         "b-prepared",
@@ -273,7 +220,7 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
     .unwrap();
     let foreign_prepared = b1
         .stdout
-        .replacen(&rolling.fleet, &other(&rolling.fleet), 1);
+        .replacen(&rolling.digest, &other(&rolling.digest), 1);
     assert_ne!(foreign_prepared, b1.stdout);
     fs::write(&foreign, foreign_prepared).unwrap();
     for (head, reports) in [
@@ -294,7 +241,7 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
         prepared_cut,
     );
 
-    let a2 = rolling.capture(
+    let a2 = rolling.capture_cut(
         0,
         &mut rolling.transition(0, "activate", &a1.head, &[prepared[1], prepared[0]]),
         "a-active",
@@ -312,7 +259,7 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
     );
     rolling.refuse(&mut rolling.replace(0, correct, &active), [&a2, &b1]);
 
-    let b2 = rolling.capture(
+    let b2 = rolling.capture_cut(
         1,
         &mut rolling.transition(1, "activate", &a1.head, &[&a2.path, &b1.path]),
         "b-active",
