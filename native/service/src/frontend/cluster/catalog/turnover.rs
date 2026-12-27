@@ -66,6 +66,15 @@ async fn check(
     Ok(snapshot)
 }
 
+// The action revision fences the dependency scan. The modified
+// receipt lanes independently fence the refunded capacity.
+#[derive(Clone, Copy)]
+pub(super) struct Retirement<'a> {
+    pub(super) usage: record::Usage,
+    pub(super) revision: i64,
+    pub(super) credits: Option<&'a super::credits::Credits>,
+}
+
 async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bool) -> Result<()> {
     let after = if retire {
         epoch.routes.clear_turnover()?
@@ -87,7 +96,11 @@ async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bo
                 .blobs
                 .checked_sub(keys.len() as u64)
                 .ok_or("missing receipt usage")?;
-            Some((usage, state.revision))
+            Some(Retirement {
+                usage,
+                revision: state.revision,
+                credits: state.credits.as_deref(),
+            })
         } else {
             None
         };
@@ -95,7 +108,7 @@ async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bo
         // A transport error can follow a committed withdrawal.
         if catalog
             .client
-            .turnover((&epoch.bytes, epoch.revision), bytes.clone(), keys, debit)
+            .turnover(epoch, bytes.clone(), keys, debit)
             .await?
         {
             return Ok(());
@@ -180,6 +193,39 @@ async fn sweep(
     Ok((present.len(), trimmed))
 }
 
+async fn sweep_large(
+    catalog: &Catalog,
+    epoch: &Epoch,
+    port: u16,
+    directory: &str,
+    items: &[(Key, u64)],
+) -> Result<(usize, u64)> {
+    use forge_service::store::LargeRetirement;
+    let next = epoch.routes.large_barrier()?;
+    let source = Source::member(catalog, epoch, port)?;
+    source.check_large_items(catalog, items)?;
+    source.large_survivors().await?;
+    check(catalog, epoch, items.iter().copied(), None).await?;
+    // Keep the exclusive lease through the publication barrier. Recheck
+    // availability after the full owner audit, which can be expensive.
+    let plan = LargeRetirement::inspect(
+        std::path::Path::new(directory),
+        source.pin(),
+        crate::limit("FORGE_MAX_BYTES", 1 << 30)?,
+        crate::limit("FORGE_MAX_OBJECTS", 65536)?,
+        crate::limit("FORGE_MAX_PARTS", 262144)?,
+        items,
+    )?;
+    source.large_survivors().await?;
+    let barrier = catalog.advance(epoch, &next, None).await?;
+    check(catalog, &barrier, items.iter().copied(), None).await?;
+    #[cfg(all(feature = "guest-lab", target_os = "linux"))]
+    pause_after_absence(barrier.revision)?;
+    plan.apply().map_err(|e| {
+        format!("large sweep may have committed, recheck status and reopen: {e}").into()
+    })
+}
+
 // The private integration drill passes a connected Unix socket as stdin.
 // A lost controller or malformed reply aborts before any owner deletion.
 #[cfg(all(feature = "guest-lab", target_os = "linux"))]
@@ -205,14 +251,36 @@ fn pause_after_absence(revision: i64) -> io::Result<()> {
 }
 
 pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
+    run_profile(sweeping, args, Role::Operator).await
+}
+
+pub(crate) async fn run_large(args: &[String]) -> Result<()> {
+    run_profile(false, args, Role::LargeTurnover).await
+}
+
+pub(crate) async fn run_large_sweep(args: &[String]) -> Result<()> {
+    run_profile(true, args, Role::LargeTurnover).await
+}
+
+async fn run_profile(sweeping: bool, args: &[String], role: Role) -> Result<()> {
+    let large = role == Role::LargeTurnover;
     if !sweeping
         && let [verb, file, limit] = args
         && matches!(verb.as_str(), "candidates" | "plan")
     {
-        return inventory::candidates(file, limit, verb == "plan").await;
+        return inventory::candidates(file, limit, verb == "plan", large).await;
     }
-    let request = request::parse(sweeping, args)?;
-    let catalog = growth::open(request.file, Role::Operator).await?;
+    let request = if large && sweeping {
+        request::parse_large_sweep(args)?
+    } else if large {
+        request::parse_large(args)?
+    } else {
+        request::parse(sweeping, args)?
+    };
+    let catalog = growth::open(request.file, role).await?;
+    if large && !catalog.large() {
+        return Err("large receipt turnover requires a shared large catalog".into());
+    }
     let (snapshot, _) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
     if !catalog.base.two_copy
@@ -222,6 +290,9 @@ pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
         || request.revision != epoch.revision
     {
         return Err("expected the current active two-ack generation and CONFIG revision".into());
+    }
+    if large && !epoch.routes.protected_turnover() && !matches!(&request.op, Operation::Protect) {
+        return Err("large receipt turnover requires protection before changing a mark".into());
     }
     let result = match request.op {
         Operation::Enable => {
@@ -247,7 +318,7 @@ pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
             format!("marked={}", keys.len())
         }
         Operation::Retire => {
-            let count = if epoch.routes.protected_turnover() {
+            let count = if large || epoch.routes.protected_turnover() {
                 // Construct the monotonic timer only after confirming the mark.
                 retire_after(&catalog, epoch, async {
                     tokio::time::sleep(Duration::from_secs(RETIREMENT_GRACE_SECONDS)).await;
@@ -263,7 +334,11 @@ pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
             directory,
             items,
         } => {
-            let (removed, trimmed) = sweep(&catalog, epoch, port, directory, &items).await?;
+            let (removed, trimmed) = if large {
+                sweep_large(&catalog, epoch, port, directory, &items).await?
+            } else {
+                sweep(&catalog, epoch, port, directory, &items).await?
+            };
             format!("removed={removed} trimmed_bytes={trimmed}")
         }
     };

@@ -7,14 +7,21 @@ mod inventory;
 pub(crate) use inventory::inventory as quorum_inventory;
 mod client;
 mod config;
+mod credits;
 pub(super) mod growth;
 mod hints;
 mod large;
+mod ledger;
 mod nearby;
 mod operations;
 pub(super) use operations::ActionLookup;
+mod pressure;
+pub(crate) use pressure::run as quorum_action_pressure;
 mod turnover;
-pub(crate) use turnover::run as quorum_turnover;
+pub(crate) use turnover::{
+    run as quorum_turnover, run_large as quorum_large_turnover,
+    run_large_sweep as quorum_large_sweep,
+};
 mod reclaim;
 pub(crate) use reclaim::reclaim as quorum_reclaim;
 #[cfg(target_os = "linux")]
@@ -63,6 +70,10 @@ pub(super) struct Catalog {
     // Process-local, never carries payloads or durable metadata across revisions.
     publications: operations::gather::Gather,
     hints: hints::Hints,
+    // Admit a bounded number of complete batch write sequences per router.
+    // Every outbound body still reserves its own transport permit.
+    pub(super) batch_writers: Arc<tokio::sync::Semaphore>,
+    pub(super) singletons: super::cas::singletons::Queue,
     config: Vec<u8>,
     fingerprint: [u8; 32],
     base: Config,
@@ -70,6 +81,7 @@ pub(super) struct Catalog {
     observer: Option<(u16, Arc<super::metrics::Metrics>)>,
     // Process-local verification policy. Never encoded in the catalog.
     local_verify: bool,
+    compact_large_repairs: bool,
     allow_degraded_actions: bool,
     nearby: nearby::Owners,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
@@ -92,6 +104,10 @@ impl Catalog {
         self.large() && self.local_verify
     }
 
+    pub(in crate::frontend::cluster) fn compact_large_repairs(&self) -> bool {
+        self.compact_large_repairs && self.base.two_copy && self.large() && self.local_verify
+    }
+
     pub(super) fn degraded_actions(&self) -> bool {
         self.allow_degraded_actions && self.base.two_copy && self.large()
     }
@@ -102,6 +118,11 @@ impl Catalog {
         self.base.two_copy || self.large()
     }
 
+    #[cfg(test)]
+    pub(super) fn queued_singletons(&self) -> usize {
+        self.singletons.len()
+    }
+
     fn new(config: &Config) -> io::Result<Self> {
         let client = Client::pinned(config.endpoints, config.cluster_id, config.member_ids);
         let base = config.clone();
@@ -109,7 +130,9 @@ impl Catalog {
         let fingerprint = Sha256::digest(&config).into();
         Ok(Self {
             client,
-            publications: Default::default(),
+            publications: operations::gather::Gather::new(base.striped),
+            batch_writers: Arc::new(tokio::sync::Semaphore::new(3)),
+            singletons: Default::default(),
             hints: Default::default(),
             config,
             fingerprint,
@@ -117,6 +140,7 @@ impl Catalog {
             listener: 0,
             observer: None,
             local_verify: false,
+            compact_large_repairs: false,
             allow_degraded_actions: false,
             nearby: Default::default(),
             installed: Default::default(),
@@ -135,6 +159,15 @@ impl Catalog {
                 Op::put(USAGE_KEY.to_vec(), Usage::default().encode()),
             ],
         };
+        if self.base.striped {
+            init.ops[1] = Op::put(USAGE_KEY.to_vec(), ledger::encode_actions(Usage::default()));
+            for id in 0..ledger::LANES {
+                let key = ledger::key(id);
+                init.conditions.push(Compare::missing(&key));
+                init.ops
+                    .push(Op::put(key, ledger::Slots::initial().encode(id)));
+            }
+        }
         if self.base.two_copy {
             init.conditions.push(Compare::missing(record::DEBT_COUNT));
             init.ops
@@ -156,6 +189,7 @@ pub(super) fn batch_wait_catalog(groups: Vec<super::Ports>, two_copy: bool) -> A
             endpoints: [19901, 19902, 19903],
             groups,
             two_copy,
+            striped: false,
             members: Members {
                 large: false,
                 generation: 1,
@@ -192,6 +226,8 @@ enum Role {
     RecoveryWorker,
     Inspect,
     Operator,
+    ActionPressure,
+    LargeTurnover,
 }
 
 struct Policy {
@@ -201,6 +237,7 @@ struct Policy {
     degraded_actions: Option<bool>,
     serving: bool,
     local_verify: bool,
+    compact_large_repairs: bool,
     nearby: nearby::Owners,
 }
 
@@ -209,6 +246,14 @@ fn action_acks(value: &std::ffi::OsStr) -> Result<bool, &'static str> {
         Some("2") => Ok(true),
         Some("3") => Ok(false),
         _ => Err("FORGE_LARGE_ACTION_ACKS must be 2 or 3"),
+    }
+}
+
+fn large_repair_verify(value: &std::ffi::OsStr) -> Result<bool, &'static str> {
+    match value.to_str() {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err("FORGE_LARGE_REPAIR_VERIFY must be 0 or 1"),
     }
 }
 
@@ -275,12 +320,28 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         return Err("FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool".into());
     }
     let nearby = nearby::Owners::parse(std::env::var_os("FORGE_NEAR_OWNER_IDS").as_deref())?;
+    let repair_verify = std::env::var_os(crate::LARGE_REPAIR_VERIFY);
+    if repair_verify.is_some() && !serving {
+        return Err("FORGE_LARGE_REPAIR_VERIFY requires a local quorum router or pool".into());
+    }
+    let compact_large_repairs = repair_verify
+        .as_deref()
+        .map(large_repair_verify)
+        .transpose()?
+        .unwrap_or(false);
+    if compact_large_repairs && !local_verify {
+        return Err("FORGE_LARGE_REPAIR_VERIFY requires FORGE_LOCAL_VERIFY=1".into());
+    }
+    if compact_large_repairs && !two_copy {
+        return Err("FORGE_LARGE_REPAIR_VERIFY requires FORGE_MIRROR_ACKS=2".into());
+    }
     Ok(Policy {
         degraded_actions,
         nearby,
         two_copy,
         serving,
         local_verify,
+        compact_large_repairs,
     })
 }
 
@@ -288,6 +349,9 @@ fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     let config = Config::load(path)?;
     if policy.degraded_actions.is_some() && (!config.members.large || !config.two_copy) {
         return Err("FORGE_LARGE_ACTION_ACKS requires a shared large catalog".into());
+    }
+    if policy.compact_large_repairs && (!config.members.large || !config.two_copy) {
+        return Err("FORGE_LARGE_REPAIR_VERIFY requires a shared large two-ack catalog".into());
     }
     if config.two_copy != policy.two_copy {
         return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
@@ -302,12 +366,19 @@ fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     Ok(config)
 }
 
+pub(crate) enum CatalogProfile {
+    Standard,
+    Large,
+    Striped,
+}
+
 pub(crate) async fn init(
     file: &str,
     endpoints: &str,
     groups: &[String],
-    large: bool,
+    profile: CatalogProfile,
 ) -> Result<(), Box<dyn Error>> {
+    let large = matches!(profile, CatalogProfile::Large);
     let two_copy = policy(Role::Operator)?.two_copy;
     if large && (!two_copy || !matches!(groups.len(), 1 | 2)) {
         return Err(
@@ -331,6 +402,7 @@ pub(crate) async fn init(
     let (cluster_id, member_ids) = Client::discover(endpoints).await?;
     let members = Members::discover_profile(&groups, large).await?;
     let config = Config {
+        striped: matches!(profile, CatalogProfile::Striped),
         two_copy,
         cluster_id,
         member_ids,
@@ -375,6 +447,9 @@ async fn serve_config(
     // All epoch snapshots inherit this setting, including the successor
     // checked during a live change in placement.
     catalog.local_verify = policy.local_verify;
+    // Compact repair requires local verification, so the existing large
+    // startup check also probes the verifier on each reachable pinned owner.
+    catalog.compact_large_repairs = policy.compact_large_repairs;
     catalog.nearby = policy.nearby;
     catalog.allow_degraded_actions = policy.degraded_actions.unwrap_or(false);
     let inventory = super::metrics_listener().await?;

@@ -2,10 +2,9 @@
 use crate::{
     Result,
     block::Block,
-    duplicate::{connect, owner_counters},
+    duplicate::{connect, connect_channel, owner_counters},
     local::{Server, TrialDir, binary_hash},
     sample,
-    wire::google::bytestream::WriteRequest,
     workload::{Blob, Client, FRAGMENTS, RPC_LIMIT},
 };
 use serde_json::{Value, json};
@@ -23,9 +22,54 @@ use tokio::{
     task::{JoinSet, spawn_blocking},
     time::{Instant, timeout, timeout_at},
 };
-use tonic::{Code, Status};
+use tonic::{Code, Status, transport::Channel};
 
-const VERSION: &str = "owner-stream-fresh-v1";
+mod mixed;
+mod observed;
+use mixed::{Body, Kind};
+pub(crate) use observed::consistent as mixed_counters_consistent;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Fresh,
+    Mixed,
+}
+
+impl Mode {
+    fn version(self) -> &'static str {
+        match self {
+            Self::Fresh => "owner-stream-fresh-v1",
+            Self::Mixed => "owner-stream-mixed-v1",
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    fn kind(self, id: usize) -> Kind {
+        if self == Self::Mixed && !id.is_multiple_of(2) {
+            Kind::Batch
+        } else {
+            Kind::Stream
+        }
+    }
+
+    pub(crate) fn lane(self, id: usize, lanes: usize) -> usize {
+        let lane = id % lanes;
+        // Swap adjacent lanes every other round so mixed lanes each run
+        // both RPC kinds while retaining one object per lane per round.
+        if self == Self::Mixed && lanes > 1 && !(id / lanes).is_multiple_of(2) {
+            lane ^ 1
+        } else {
+            lane
+        }
+    }
+}
+
 const OBJECT: usize = 131_072;
 const COUNT: usize = 3200;
 const WINDOW: usize = 128;
@@ -76,7 +120,8 @@ async fn start(
     root: &Arc<TrialDir>,
     store: &Path,
     reopen: bool,
-) -> Result<(Server, String)> {
+    observe: bool,
+) -> Result<(Server, String, Option<std::net::SocketAddrV4>)> {
     let mut command = Server::command(binary, &root.0);
     command
         .arg(store)
@@ -87,8 +132,12 @@ async fn start(
     if reopen {
         command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
     }
-    let (owner, address, _) = Server::start(command, root, None).await?;
-    Ok((owner, format!("http://{address}")))
+    if observe {
+        command.env("FORGE_INVENTORY_PORT", "0");
+    }
+    let (owner, address, inventory) =
+        Server::start(command, root, observe.then_some(" inventory=")).await?;
+    Ok((owner, format!("http://{address}"), inventory))
 }
 
 async fn sync_store(root: &Arc<TrialDir>, store: &Path) -> Result<u64> {
@@ -114,6 +163,7 @@ fn ns(start: Instant) -> u64 {
 enum Outcome {
     Acknowledged,
     Rpc(Code),
+    Item(Code),
     InvalidAcknowledgement,
     ClientTimeout,
     Unattempted,
@@ -126,29 +176,42 @@ struct Attempt {
 }
 
 impl Attempt {
-    fn row(&self) -> Value {
+    fn row(&self, mode: Mode) -> Value {
         let (outcome, code) = match self.outcome {
             Outcome::Acknowledged => ("acknowledged", Some(Code::Ok as i32)),
             Outcome::Rpc(code) => ("rpc_error", Some(code as i32)),
+            Outcome::Item(code) => ("item_error", Some(code as i32)),
             Outcome::InvalidAcknowledgement => ("invalid_acknowledgement", None),
             Outcome::ClientTimeout => ("client_timeout", None),
             Outcome::Unattempted => ("unattempted", None),
         };
-        json!({"object": self.id, "elapsed_ns": self.elapsed_ns, "outcome": outcome, "rpc_code": code})
+        let mut row = json!({
+            "object": self.id, "elapsed_ns": self.elapsed_ns, "outcome": outcome, "rpc_code": code,
+        });
+        if mode == Mode::Mixed {
+            row["rpc_kind"] = json!(mode.kind(self.id).name());
+        }
+        row
     }
 }
 
 struct Write {
     id: usize,
-    frames: Vec<WriteRequest>,
+    body: Body,
+}
+
+struct Lane {
+    stream: Client,
+    mixed: Channel,
 }
 
 async fn window(
     blobs: &Arc<Vec<Blob>>,
-    clients: Vec<Client>,
+    clients: Vec<Lane>,
     offset: usize,
     deadline: Instant,
-) -> Result<(Vec<Client>, Vec<Attempt>, Value)> {
+    mode: Mode,
+) -> Result<(Vec<Lane>, Vec<Attempt>, Value)> {
     let count = clients.len();
     let start = Instant::now();
     let mut queues: Vec<Vec<Write>> = (0..count).map(|_| Vec::new()).collect();
@@ -156,8 +219,11 @@ async fn window(
         if Instant::now() >= deadline {
             break;
         }
-        let frames = blobs[id].frames(&format!("fresh-{id}")).collect();
-        queues[id % count].push(Write { id, frames });
+        let body = match mode.kind(id) {
+            Kind::Stream => Body::Stream(blobs[id].frames(&format!("fresh-{id}")).collect()),
+            Kind::Batch => Body::Batch(mixed::input(&blobs[id])),
+        };
+        queues[mode.lane(id, count)].push(Write { id, body });
     }
     let prepared_ns = ns(start);
     let start = Instant::now();
@@ -166,24 +232,33 @@ async fn window(
         let blobs = blobs.clone();
         tasks.spawn(async move {
             let mut attempts = Vec::with_capacity(queue.len());
-            for Write { id, frames } in queue {
+            for Write { id, body } in queue {
                 let start = Instant::now();
                 if start >= deadline {
                     break;
                 }
-                let result = timeout_at(
-                    deadline.min(start + RPC_LIMIT),
-                    blobs[id].upload_frames(&mut client, frames.into_iter()),
-                )
-                .await;
-                let outcome = match result {
-                    Ok(Ok(_)) => Outcome::Acknowledged,
-                    Ok(Err(error)) => match error.downcast_ref::<Status>() {
-                        Some(status) => Outcome::Rpc(status.code()),
-                        None => Outcome::InvalidAcknowledgement,
-                    },
-                    Err(_) => Outcome::ClientTimeout,
-                };
+                let outcome = timeout_at(deadline.min(start + RPC_LIMIT), async {
+                    if mode == Mode::Mixed {
+                        return mixed::upload(&client.mixed, body, blobs[id].size)
+                            .await
+                            .unwrap_or_else(|status| Outcome::Rpc(status.code()));
+                    }
+                    match body {
+                        Body::Stream(frames) => match blobs[id]
+                            .upload_frames(&mut client.stream, frames.into_iter())
+                            .await
+                        {
+                            Ok(_) => Outcome::Acknowledged,
+                            Err(error) => match error.downcast_ref::<Status>() {
+                                Some(status) => Outcome::Rpc(status.code()),
+                                None => Outcome::InvalidAcknowledgement,
+                            },
+                        },
+                        Body::Batch(_) => unreachable!("fresh mode always issues streams"),
+                    }
+                })
+                .await
+                .unwrap_or(Outcome::ClientTimeout);
                 attempts.push(Attempt {
                     id,
                     elapsed_ns: Some(ns(start)),
@@ -244,7 +319,7 @@ fn tails(mut values: Vec<u64>) -> Value {
 
 async fn audit(binary: &Path, root: &Arc<TrialDir>, store: &Path, blobs: &[Blob]) -> Result<Value> {
     let started = Instant::now();
-    let (owner, address) = start(binary, root, store, true).await?;
+    let (owner, address, _) = start(binary, root, store, true, false).await?;
     let mut reader = connect(&address).await?;
     let deadline = Instant::now() + PHASE;
     let mut verified = 0;
@@ -282,16 +357,19 @@ async fn audit(binary: &Path, root: &Arc<TrialDir>, store: &Path, blobs: &[Blob]
     }))
 }
 
-pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+pub(super) async fn run(mode: Mode, mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let command = mode.command();
     let binary = PathBuf::from(args.next().ok_or("missing owner executable")?).canonicalize()?;
     let lanes = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("1") => 1,
         Some("4") => 4,
         Some("8") => 8,
-        _ => return Err("fresh requires FORGE_SERVICE 1|4|8".into()),
+        _ => return Err(format!("{command} requires FORGE_SERVICE 1|4|8").into()),
     };
     if args.next().is_some() || !binary.metadata()?.is_file() {
-        return Err("fresh requires an executable regular file and one lane count".into());
+        return Err(
+            format!("{command} requires an executable regular file and one lane count").into(),
+        );
     }
     let owner_sha256 = binary_hash(&binary)?;
     let started = Instant::now();
@@ -307,7 +385,19 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     fs::create_dir(&store)?;
     let block = Block::for_store(&store)?;
     let started = Instant::now();
-    let (mut owner, address) = start(&binary, &root, &store, false).await?;
+    let (mut owner, address, inventory) =
+        start(&binary, &root, &store, false, mode == Mode::Mixed).await?;
+    if let Some(port) = inventory {
+        let counters = observed::observe(port.into()).await?;
+        if counters
+            .as_object()
+            .ok_or("missing initial metrics")?
+            .values()
+            .any(|v| v.as_u64().is_some_and(|x| x != 0))
+        {
+            return Err("mixed trial must begin with idle counters".into());
+        }
+    }
     let owner_ready_ns = ns(started);
     let segment = store.join("payload.v1.seg");
     if fs::metadata(&segment)?.len() != 0 {
@@ -316,7 +406,11 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     let started = Instant::now();
     let mut clients = Vec::with_capacity(lanes);
     for _ in 0..lanes {
-        clients.push(connect(&address).await?);
+        let channel = connect_channel(&address).await?;
+        clients.push(Lane {
+            stream: Client::new(channel.clone()),
+            mixed: channel,
+        });
     }
     let client_connect_ns = ns(started);
     let initial_sync_ns = sync_store(&root, &store).await?;
@@ -330,7 +424,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
         if Instant::now() >= deadline {
             break;
         }
-        let (persistent, mut batch, receipt) = window(&blobs, clients, offset, deadline).await?;
+        let (persistent, mut batch, receipt) =
+            window(&blobs, clients, offset, deadline, mode).await?;
         clients = persistent;
         attempts.append(&mut batch);
         windows.push(receipt);
@@ -341,6 +436,11 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     let proc_io = sample::delta(io_before, io_after)?;
     let drain_sync_ns = sync_store(&root, &store).await?;
     let device = block.finish(block_before)?;
+    // Outside all measured windows. No requests remain at a passing cut.
+    let counters = match inventory {
+        Some(port) => Some(observed::observe(port.into()).await?),
+        None => None,
+    };
     let measured_segment = fs::metadata(&segment)?.len();
     drop(clients);
     owner.stop().await?;
@@ -377,46 +477,56 @@ pub(super) async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     if binary_hash(&binary)? != owner_sha256 {
         return Err("owner executable changed during trial".into());
     }
-    let passed = acknowledged == COUNT
+    let evidence = mode != Mode::Mixed || counters.as_ref().is_some_and(observed::consistent);
+    let passed = evidence
+        && acknowledged == COUNT
         && elapsed_ns > 0
         && measured_segment == logical_bytes
         && audit["verified_objects"] == COUNT
         && audit["reopen_segment_bytes"] == logical_bytes;
-    println!(
-        "{}",
-        json!({
-            "workload": {
-                "version": VERSION, "lanes": lanes, "object_bytes": OBJECT, "objects": COUNT,
-                "logical_bytes": logical_bytes, "capacity_bytes": CAPACITY, "ordered_sha256": sha256,
-                "unique_chunks": chunks, "frame_pattern_bytes": FRAGMENTS, "window_objects": WINDOW,
-            },
+    let mut report = json!({
+        "workload": {
+            "version": mode.version(), "lanes": lanes, "object_bytes": OBJECT, "objects": COUNT,
+            "logical_bytes": logical_bytes, "capacity_bytes": CAPACITY, "ordered_sha256": sha256,
+            "unique_chunks": chunks, "frame_pattern_bytes": FRAGMENTS, "window_objects": WINDOW,
+        },
         "environment": {
             "owner_sha256": owner_sha256, "arch": std::env::consts::ARCH,
             "kernel": sample::bounded("/proc/sys/kernel/osrelease")?.trim(),
             "filesystem_type": rustix::fs::statfs(&store)?.f_type,
         },
-            "timing": {
+        "timing": {
             "preflight_ns": preflight_ns, "owner_ready_ns": owner_ready_ns,
             "client_connect_ns": client_connect_ns, "initial_sync_ns": initial_sync_ns,
-                "upload_windows_ns": elapsed_ns, "upload_phase_ns": turnaround_ns,
-                "post_upload_sync_ns": drain_sync_ns, "windows": windows,
-                "all_attempts": tails(attempts.iter().filter_map(|row| row.elapsed_ns).collect()),
-                "acknowledged_attempts": tails(accepted),
-            },
-            "acknowledged_objects": acknowledged, "acknowledged_bytes": acknowledged * OBJECT,
+            "upload_windows_ns": elapsed_ns, "upload_phase_ns": turnaround_ns,
+            "post_upload_sync_ns": drain_sync_ns, "windows": windows,
+            "all_attempts": tails(attempts.iter().filter_map(|row| row.elapsed_ns).collect()),
+            "acknowledged_attempts": tails(accepted),
+        },
+        "acknowledged_objects": acknowledged, "acknowledged_bytes": acknowledged * OBJECT,
         "attempted_objects": attempted, "unattempted_objects": COUNT - attempted,
         "acknowledged_calls_per_second": NonZeroU64::new(elapsed_ns)
             .map(|elapsed| acknowledged as f64 * 1e9 / elapsed.get() as f64),
-            "segment_after_sync_bytes": measured_segment,
-            "attempts": attempts.iter().map(Attempt::row).collect::<Vec<_>>(),
-            "owner_during_upload_phase": {"user_ticks": user_ticks, "system_ticks": system_ticks, "proc_io_delta": proc_io},
-            "guest_device_through_post_upload_sync": device, "strict_reopen": audit, "passed": passed,
-        })
-    );
+        "segment_after_sync_bytes": measured_segment,
+        "attempts": attempts.iter().map(|row| row.row(mode)).collect::<Vec<_>>(),
+        "owner_during_upload_phase": { "user_ticks": user_ticks, "system_ticks": system_ticks, "proc_io_delta": proc_io },
+        "guest_device_through_post_upload_sync": device, "strict_reopen": audit, "passed": passed,
+    });
+    if mode == Mode::Mixed {
+        report["by_rpc"] = mixed::summarize(&attempts);
+        report["owner_uploads"] = counters.ok_or("missing mixed owner counters")?;
+        report["counters_reconciled"] = json!(evidence);
+    }
+    println!("{report}");
     if passed {
         Ok(())
     } else {
-        Err("fresh ByteStream workload or strict readback incomplete".into())
+        let workload = if mode == Mode::Fresh {
+            "fresh ByteStream"
+        } else {
+            "mixed"
+        };
+        Err(format!("{workload} workload or strict readback incomplete").into())
     }
 }
 

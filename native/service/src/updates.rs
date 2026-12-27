@@ -1,3 +1,5 @@
+mod mixed;
+
 use crate::metrics::Uploads;
 use crate::{BATCH, Backend, storage_error};
 use forge_service::store::BatchInput;
@@ -12,8 +14,18 @@ type Reply = Result<Vec<io::Result<()>>, Status>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Batch,
+    SingletonBatch,
     Stream,
     StreamFallback,
+}
+
+impl Kind {
+    fn homogeneous(self) -> Self {
+        match self {
+            Self::SingletonBatch => Self::Batch,
+            other => other,
+        }
+    }
 }
 
 struct Job {
@@ -119,14 +131,29 @@ impl Queue {
         };
         let start = Instant::now();
         let result = check_reply(write(), count);
-        let service = start.elapsed().as_nanos() as u64;
-        let wait = jobs
-            .iter()
-            .filter_map(|job| job.enqueued)
-            .map(|at| start.duration_since(at).as_nanos() as u64)
-            .fold(0, u64::wrapping_add);
-        metrics.observe(jobs.len() as u64, wait, service, result.is_err());
+        Self::record_flush(metrics, jobs, start, &result);
         result
+    }
+
+    fn record_flush(metrics: &Uploads, jobs: &[Job], start: Instant, result: &Reply) {
+        let service = start.elapsed().as_nanos() as u64;
+        // Preserve the documented batch-only queue count and wait time.
+        // A mixed attempt can also commit streams, which have their own count.
+        let mut wait = 0u64;
+        let mut batches = 0u64;
+        for job in jobs.iter().filter(|j| j.kind.homogeneous() == Kind::Batch) {
+            batches += 1;
+            if let Some(enqueued) = job.enqueued {
+                wait = wait.wrapping_add(start.duration_since(enqueued).as_nanos() as u64);
+            }
+        }
+        metrics.observe(
+            batches,
+            jobs.len() as u64 - batches,
+            wait,
+            service,
+            result.is_err(),
+        );
     }
 
     // Cache::run retains one of eight slots for each caller until its reply.
@@ -137,6 +164,18 @@ impl Queue {
         cancel: oneshot::Sender<()>,
     ) -> Reply {
         self.submit_job(store, items, cancel, Kind::Batch)
+    }
+
+    // Use this only when the original BatchUpdateBlobs had one item,
+    // before malformed item replies are split out at the protocol boundary.
+    pub(crate) fn submit_singleton_batch(
+        &self,
+        store: &RwLock<Backend>,
+        items: Vec<BatchInput>,
+        cancel: oneshot::Sender<()>,
+    ) -> Reply {
+        debug_assert_eq!(items.len(), 1);
+        self.submit_job(store, items, cancel, Kind::SingletonBatch)
     }
 
     pub(crate) fn submit_stream(
@@ -214,41 +253,66 @@ impl Queue {
                 self.pending.lock().map_err(|_| unavailable())?.jobs.clear();
                 return Err(unavailable());
             };
-            let mut pending = self.pending.lock().map_err(|_| unavailable())?;
-            let queue = &mut pending.jobs;
-            let first = queue.pop_front().ok_or_else(unavailable)?;
-            let mut jobs = vec![first];
-            if jobs[0].kind != Kind::StreamFallback
-                && let [input] = jobs[0].items.as_slice()
-            {
-                // A client batch remains indivisible. Only limit optional
-                // grouping of independent calls, never the first request.
-                let budget = match &*db {
-                    Backend::Standard(_) => BATCH,
-                    Backend::Retaining(db, _) => BATCH.min(db.grouping_budget()),
-                };
-                let mut remaining = (budget as usize).saturating_sub(input.as_pair().1.len());
-                while let Some(job) = queue.front() {
-                    if job.kind != jobs[0].kind {
-                        break;
-                    }
-                    let [input] = job.items.as_slice() else {
-                        break;
-                    };
-                    let len = input.as_pair().1.len();
-                    if len > remaining {
-                        break;
-                    }
-                    remaining -= len;
-                    jobs.push(queue.pop_front().unwrap());
-                }
-            }
-            drop(pending);
-            self.dispatch(&mut db, jobs);
+            self.dispatch_waiting(&mut db)?;
             if let Ok(reply) = answer.try_recv() {
                 return reply;
             }
         }
+    }
+
+    fn dispatch_waiting(&self, db: &mut Backend) -> Result<(), Status> {
+        let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+        let waiting = pending.jobs.len();
+        if let Backend::Standard(owner) = db
+            && let Some(count) = mixed::prefix_len(&pending.jobs)
+        {
+            let jobs = pending.jobs.drain(..count).collect();
+            drop(pending);
+            let Some(unstarted) = self.try_mixed(owner, jobs) else {
+                return Ok(());
+            };
+            pending = self.pending.lock().map_err(|_| unavailable())?;
+            // Run the same homogeneous turn that would have run before the
+            // read-only mixed preflight. Arrivals during that preflight stay
+            // behind the jobs that were already waiting.
+            for job in unstarted.into_iter().rev() {
+                pending.jobs.push_front(job);
+            }
+        }
+
+        let queue = &mut pending.jobs;
+        let first = queue.pop_front().ok_or_else(unavailable)?;
+        let kind = first.kind.homogeneous();
+        let mut jobs = vec![first];
+        if kind != Kind::StreamFallback
+            && let [input] = jobs[0].items.as_slice()
+        {
+            // A client batch remains indivisible. Only limit optional
+            // grouping of independent calls, never the first request.
+            let budget = match db {
+                Backend::Standard(_) => BATCH,
+                Backend::Retaining(db, _) => BATCH.min(db.grouping_budget()),
+            };
+            let mut remaining = (budget as usize).saturating_sub(input.as_pair().1.len());
+            while jobs.len() < waiting {
+                let Some(job) = queue.front() else { break };
+                if job.kind.homogeneous() != kind {
+                    break;
+                }
+                let [input] = job.items.as_slice() else {
+                    break;
+                };
+                let len = input.as_pair().1.len();
+                if len > remaining {
+                    break;
+                }
+                remaining -= len;
+                jobs.push(queue.pop_front().unwrap());
+            }
+        }
+        drop(pending);
+        self.dispatch(db, jobs);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -265,8 +329,8 @@ impl Queue {
         Ok(vec![owner.put_input(input)])
     }
 
-    // Buffering, admission and permits stay per call. Group only streams
-    // already waiting behind another writer, never a batch and a stream.
+    // The homogeneous stream path retains its original admission and
+    // fallback rules. Buffering and transfer permits stay per call.
     fn streams(&self, db: &mut Backend, jobs: Vec<Job>) {
         let result = match db {
             Backend::Standard(owner) if jobs.len() > 1 => {
@@ -327,7 +391,7 @@ impl Queue {
         let Some(first) = jobs.first() else {
             return;
         };
-        if first.kind != Kind::Batch {
+        if first.kind.homogeneous() != Kind::Batch {
             return self.streams(db, jobs);
         }
         let inputs = jobs.iter().flat_map(|job| &job.items);
@@ -756,6 +820,8 @@ mod dispatch_wake_oracle;
 mod fallback_commit_replies;
 #[cfg(test)]
 mod first_wave;
+#[cfg(test)]
+mod mixed_oracle;
 
 #[cfg(test)]
 mod stream_group_tests;

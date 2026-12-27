@@ -1,6 +1,8 @@
 use super::{
     CONFIG, Catalog,
     client::LIMIT,
+    credits::{self, Credits},
+    ledger,
     record::{self, Key, USAGE_KEY, Usage},
     wire::{Compare, Entry, Op, Txn},
 };
@@ -26,6 +28,7 @@ fn invalid() -> Status {
 }
 
 pub(super) struct Snapshot {
+    pub(super) credits: Option<Box<Credits>>,
     pub(super) usage: Usage,
     pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
     pub(super) revision: i64,
@@ -61,14 +64,41 @@ pub(in super::super) struct ReceiptState {
     pub(in super::super) protected: bool,
 }
 
-impl Snapshot {
-    fn receipt_state(&self) -> ReceiptState {
-        ReceiptState {
-            serial: self.epoch.routes.serial(),
-            protected: self.epoch.routes.protected_turnover(),
+// Keep the placement captured by the final receipt page until the caller
+// selects peers. A concurrent CONFIG refresh must not pair an old receipt
+// with a later set of peers, even when the pins happen to be identical.
+pub(in super::super) struct Admission {
+    pub(in super::super) missing: HashSet<Blob>,
+    pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
+}
+
+impl Admission {
+    // A completed prepare/abort can restore the old peer list, but cannot
+    // restore the original CONFIG revision used for grouped debt accounting.
+    pub(in super::super) fn initial(&self, catalog: &Catalog) -> bool {
+        self.epoch.revision == self.epoch.origin && self.epoch.bytes == catalog.config
+    }
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("Admission")
+            .field("missing", &self.missing.len())
+            .field("revision", &self.epoch.revision)
+            .finish()
+    }
+}
+
+impl ReceiptState {
+    fn at(epoch: &super::routing::Epoch) -> Self {
+        Self {
+            serial: epoch.routes.serial(),
+            protected: epoch.routes.protected_turnover(),
         }
     }
+}
 
+impl Snapshot {
     fn check_hit(&self, items: &[Blob]) -> Result<(), Status> {
         if self.epoch.routes.protected_turnover()
             && self
@@ -105,6 +135,9 @@ impl Catalog {
         let (epoch, row, rows, cut) = loop {
             let mut ops = Vec::with_capacity(keys.len() + 2);
             ops.extend(keys.iter().map(|key| Op::get(key)));
+            if self.base.striped {
+                ops.extend(credits::reads().map(|key| Op::get(&key)));
+            }
             let guard = if let Some(epoch) = &cached {
                 Compare::revision(CONFIG, epoch.revision)
             } else {
@@ -150,12 +183,18 @@ impl Catalog {
         &self,
         epoch: std::sync::Arc<super::routing::Epoch>,
         row: Entry,
-        rows: Vec<Option<Entry>>,
+        mut rows: Vec<Option<Entry>>,
         cut: i64,
     ) -> Result<Snapshot, Status> {
-        let usage = Usage::decode(&row.value)?;
-        if epoch.origin != row.created
-            || rows.iter().flatten().any(|v| {
+        if epoch.origin != row.created {
+            return Err(invalid());
+        }
+        let (usage, credits) = if self.base.striped {
+            let (usage, credits) = Credits::decode(&mut rows, &row, self.base.two_copy)?;
+            (usage, Some(credits))
+        } else {
+            let usage = Usage::decode(&row.value)?;
+            if rows.iter().flatten().any(|v| {
                 // The separate queue counter shares the bootstrap's
                 // creation revision. Retirement updates only the counter
                 // and matching tickets, without rewriting usage.
@@ -164,11 +203,13 @@ impl Catalog {
                 } else {
                     v.created <= row.created || v.revision > row.revision
                 }
-            })
-        {
-            return Err(invalid());
-        }
+            }) {
+                return Err(invalid());
+            }
+            (usage, None)
+        };
         Ok(Snapshot {
+            credits,
             usage,
             epoch,
             revision: row.revision,
@@ -181,29 +222,46 @@ impl Catalog {
         self.repair_snapshot().await.map(|_| ())
     }
 
-    fn mutation(snapshot: &Snapshot, writes: Vec<(usize, Vec<u8>, Vec<u8>)>, usage: Usage) -> Txn {
-        let mut conditions = vec![
-            // Revision numbers can coincide across clusters. If an endpoint
-            // changes after the snapshot the reply identity check comes too
-            // late to prevent a mutation against a different topology.
-            Compare::value(CONFIG, &snapshot.epoch.bytes),
-            Compare::revision(CONFIG, snapshot.epoch.revision),
-            Compare::revision(USAGE_KEY, snapshot.revision),
-        ];
-        let mut ops = Vec::with_capacity(writes.len() + 1);
+    fn mutation(
+        snapshot: &Snapshot,
+        writes: Vec<(usize, Vec<u8>, Vec<u8>)>,
+        usage: Usage,
+    ) -> Result<Txn, Status> {
+        let mut txn = Txn {
+            conditions: vec![
+                // Revision numbers can coincide across clusters. A reply
+                // identity check alone comes too late to prevent a mutation.
+                Compare::value(CONFIG, &snapshot.epoch.bytes),
+                Compare::revision(CONFIG, snapshot.epoch.revision),
+            ],
+            ops: Vec::with_capacity(writes.len() + 1),
+            failure: Vec::new(),
+        };
+        let action =
+            matches!(writes.as_slice(), [(_, key, _)] if key.starts_with(record::ACTION_PREFIX));
+        let usage_bytes = match &snapshot.credits {
+            Some(credits) if !action => {
+                credits.publish(&mut txn, &writes, usage.blobs)?;
+                None
+            }
+            Some(_) => Some(ledger::encode_actions(usage)),
+            None => Some(usage.encode()),
+        };
+        if usage_bytes.is_some() {
+            txn.conditions
+                .push(Compare::revision(USAGE_KEY, snapshot.revision));
+        }
         for (index, key, value) in writes {
-            conditions.push(match &snapshot.rows[index] {
+            txn.conditions.push(match &snapshot.rows[index] {
                 Some(row) => Compare::revision(&key, row.revision),
                 None => Compare::missing(&key),
             });
-            ops.push(Op::put(key, value));
+            txn.ops.push(Op::put(key, value));
         }
-        ops.push(Op::put(USAGE_KEY.to_vec(), usage.encode()));
-        Txn {
-            conditions,
-            ops,
-            failure: Vec::new(),
+        if let Some(bytes) = usage_bytes {
+            txn.ops.push(Op::put(USAGE_KEY.to_vec(), bytes));
         }
+        Ok(txn)
     }
 
     async fn blobs(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
@@ -253,22 +311,25 @@ impl Catalog {
         Ok(())
     }
 
-    async fn inspect(
-        &self,
-        items: &[Blob],
-        access: Access,
-    ) -> Result<(HashSet<Blob>, Usage, ReceiptState), Status> {
+    async fn inspect(&self, items: &[Blob], access: Access) -> Result<(Admission, Usage), Status> {
         let mut missing = HashSet::new();
-        let mut usage = None;
+        let mut last: Option<(Usage, std::sync::Arc<super::routing::Epoch>)> = None;
         let mut observed = 0u64;
-        for page in distinct(items).chunks(LIMIT) {
+        for page in distinct(items).chunks(if self.base.striped {
+            credits::PAGE
+        } else {
+            LIMIT
+        }) {
             let keys: Vec<_> = page
                 .iter()
                 .map(|&(k, n)| record::object_key(k, n))
                 .collect();
             let snapshot = self.blobs(&keys).await?;
-            let state = snapshot.receipt_state();
-            if usage.is_some_and(|(_, prior)| prior != state) {
+            let state = ReceiptState::at(&snapshot.epoch);
+            if last
+                .as_ref()
+                .is_some_and(|(_, prior)| ReceiptState::at(prior) != state)
+            {
                 return Err(Status::aborted("receipt lifecycle changed across pages"));
             }
             match access {
@@ -284,7 +345,7 @@ impl Catalog {
             if observed > snapshot.usage.blobs {
                 return Err(invalid());
             }
-            usage = Some((snapshot.usage, state));
+            last = Some((snapshot.usage, snapshot.epoch));
             for (blob, row) in page.iter().zip(snapshot.rows) {
                 if row.is_none() {
                     missing.insert(*blob);
@@ -293,20 +354,20 @@ impl Catalog {
         }
         // An implicit empty blob has no receipt, but the following owner
         // operation still needs the latest placement, even on an idle router.
-        let (usage, state) = match usage {
+        let (usage, epoch) = match last {
             Some(pair) => pair,
             None => {
                 let snapshot = self.snapshot(&[]).await?;
-                (snapshot.usage, snapshot.receipt_state())
+                (snapshot.usage, snapshot.epoch)
             }
         };
-        Ok((missing, usage, state))
+        Ok((Admission { missing, epoch }, usage))
     }
 
-    pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<HashSet<Blob>, Status> {
+    pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<Admission, Status> {
         self.inspect(items, Access::Read)
             .await
-            .map(|(missing, _, _)| missing)
+            .map(|(check, _)| check)
     }
 
     /// Check the entire validated request before allowing any owner I/O.
@@ -315,10 +376,7 @@ impl Catalog {
     /// each commit still checks the latest counters and their revision.
     /// Return only keys whose receipts may still need publication. Always
     /// resend the payload to the owners, even for an immutable receipt.
-    pub(in super::super) async fn preflight(
-        &self,
-        items: &[Blob],
-    ) -> Result<HashSet<Blob>, Status> {
+    pub(in super::super) async fn preflight(&self, items: &[Blob]) -> Result<Admission, Status> {
         if items.len() > crate::ITEMS {
             return Err(Status::resource_exhausted("too many entries"));
         }
@@ -332,9 +390,9 @@ impl Catalog {
             }
         }
         drop(sizes);
-        let (missing, usage, _) = self.inspect(items, Access::Write).await?;
-        usage.add_blobs(missing.len() as u64)?;
-        Ok(missing)
+        let (check, usage) = self.inspect(items, Access::Write).await?;
+        usage.add_blobs(check.missing.len() as u64)?;
+        Ok(check)
     }
 
     /// A receipt predating the prepare was committed only on the active
@@ -374,9 +432,9 @@ impl Catalog {
     }
 
     async fn require_access(&self, items: &[Blob], access: Access) -> Result<ReceiptState, Status> {
-        let (missing, _, state) = self.inspect(items, access).await?;
-        if missing.is_empty() {
-            Ok(state)
+        let (check, _) = self.inspect(items, access).await?;
+        if check.missing.is_empty() {
+            Ok(ReceiptState::at(&check.epoch))
         } else {
             Err(Status::not_found("object is not published"))
         }
@@ -419,7 +477,11 @@ impl Catalog {
     ) -> Result<bool, Status> {
         // Leave room under the default transaction limit for the config,
         // the usage compare and the corresponding usage update.
-        for page in distinct(items).chunks(LIMIT - 4) {
+        for page in distinct(items).chunks(if self.base.striped {
+            credits::PAGE
+        } else {
+            LIMIT - 4
+        }) {
             let keys: Vec<_> = page
                 .iter()
                 .map(|&(k, n)| record::object_key(k, n))
@@ -443,7 +505,7 @@ impl Catalog {
                 }
                 let usage = snapshot.usage.add_blobs(writes.len() as u64)?;
                 if page_read
-                    .commit(attempt, Self::mutation(&snapshot, writes, usage))
+                    .commit(attempt, Self::mutation(&snapshot, writes, usage)?)
                     .await?
                 {
                     break;
@@ -474,6 +536,13 @@ impl Catalog {
         self.read_action(key, size)
             .await
             .map(|(bytes, read)| (bytes, read.epoch))
+    }
+
+    pub(in super::super) async fn confirm_batch_epoch(&self, expected: i64) -> Result<(), Status> {
+        if self.snapshot(&[]).await?.epoch.revision != expected {
+            return Err(Status::aborted("placement changed during batch admission"));
+        }
+        Ok(())
     }
 
     pub(in super::super) async fn confirm_action_epoch(&self, expected: i64) -> Result<(), Status> {
@@ -515,6 +584,7 @@ impl Catalog {
                 (&snapshot.epoch.bytes, snapshot.epoch.revision),
                 (digest, size, expected),
                 (usage, snapshot.revision),
+                self.base.striped,
             )
             .await?
         {
@@ -608,7 +678,7 @@ impl Catalog {
             // by another writer. Only a definite compare loss can retry.
             if self
                 .client
-                .transact(Self::mutation(&snapshot, writes, usage))
+                .transact(Self::mutation(&snapshot, writes, usage)?)
                 .await?
                 .is_some()
             {

@@ -2,6 +2,20 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[test]
+fn absent_owner_probe_is_explicit_and_bounded() {
+    let opts = Options::parse(["owner-absent", "19102", "4294967295", "1"]).unwrap();
+    assert_eq!(opts.mode.name(), "owner-absent");
+    assert_eq!((opts.port, opts.first, opts.count), (19102, MAX_ID, 1));
+    for args in [
+        ["owner-absent", "0", "1", "1"],
+        ["owner-absent", "19102", "4294967295", "2"],
+        ["owner-absent", "19102", "1", "33"],
+    ] {
+        assert!(Options::parse(args).is_err());
+    }
+}
+
+#[test]
 fn cli_bounds_primary_and_reserved_ranges() {
     let opts = Options::parse(["seed", "65535", "2147483616", "32"]).unwrap();
     assert_eq!(
@@ -100,4 +114,86 @@ fn action_lookup_requires_exact_replacement() {
     let mut broken = latest.clone();
     broken.stderr_digest = None;
     assert!(check_action("get", Ok(broken), &latest).is_err());
+}
+
+// The earlier shell oracle inferred an action miss from a whole-record
+// verification failure. A hit followed by a missing payload looks the same
+// at that boundary. Give every RPC after GetActionResult a NotFound status.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn action_miss_requires_the_lookup_itself_to_miss() {
+    use prost::Message as _;
+    use tokio::net::TcpListener;
+    use tonic::codegen::{Bytes, http};
+
+    async fn trial(mode: &str, action_status: &'static str) -> (Result<Value>, Vec<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(socket).await.unwrap();
+            let mut calls = Vec::new();
+            while let Some(request) = conn.accept().await {
+                let (request, mut send) = request.unwrap();
+                let method = request.uri().path().rsplit('/').next().unwrap();
+                calls.push(method.to_string());
+                assert!(calls.len() <= 2);
+                let status = if method == "GetActionResult" {
+                    action_status
+                } else {
+                    "5"
+                };
+                let headers = http::Response::builder().header("content-type", "application/grpc");
+                if status == "0" {
+                    let mut stream = send
+                        .send_response(headers.body(()).unwrap(), false)
+                        .unwrap();
+                    let msg = Record::new(1).result(false).encode_to_vec();
+                    let mut frame = vec![0];
+                    frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&msg);
+                    stream.send_data(Bytes::from(frame), false).unwrap();
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    stream.send_trailers(trailers).unwrap();
+                } else {
+                    send.send_response(
+                        headers.header("grpc-status", status).body(()).unwrap(),
+                        true,
+                    )
+                    .unwrap();
+                }
+            }
+            calls
+        });
+        let options = Options::parse([mode, &port.to_string(), "1", "1"]).unwrap();
+        let result = run(options).await;
+        (result, peer.await.unwrap())
+    }
+
+    timeout(Duration::from_secs(8), async {
+        let (whole, methods) = trial("verify", "0").await;
+        assert_eq!(methods, ["GetActionResult", "FindMissingBlobs"]);
+        assert!(
+            whole
+                .unwrap_err()
+                .to_string()
+                .contains("Some requested entity was not found")
+        );
+        for status in ["0", "14", "5"] {
+            let (report, methods) = trial("action-miss", status).await;
+            assert_eq!(methods, ["GetActionResult"]);
+            if status == "5" {
+                let report = report.unwrap();
+                assert_eq!(report["mode"], "action-miss");
+                assert_eq!(report["missing_records"], 1);
+                assert_eq!(report["verified_records"], 0);
+                assert_eq!(report["verified_bytes"], 0);
+            } else {
+                assert!(report.is_err());
+            }
+        }
+    })
+    .await
+    .expect("action-miss trial timed out");
 }

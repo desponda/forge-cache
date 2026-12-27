@@ -5,6 +5,7 @@
 //! device I/O, or filesystem cache. A gated upload guarantees one observation.
 
 use super::*;
+use crate::restart_ports::{release, reserve};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -426,9 +427,18 @@ async fn large_cluster_observes_128_mib_process_and_scratch_envelope() {
     let dir = root.store("authority").unwrap();
     let scratch = root.store("scratch").unwrap().canonicalize().unwrap();
     let dirs: [_; 3] = std::array::from_fn(|i| root.store(&format!("owner-{i}")).unwrap());
-    let owners = std::array::from_fn::<_, 3, _>(|i| start_owner(&root, &dirs[i], i, 0, false));
+    let [a, b, c, router_listener] = reserve::<4>().unwrap();
+    let owners = [(0, a), (1, b), (2, c)]
+        .map(|(i, listener)| start_owner(&root, &dirs[i], i, release(listener), false));
     let peers = owners.each_ref().map(|owner| owner.address().port());
-    let authority = start_router(&root, &dir, &scratch, peers, 0, false);
+    let authority = start_router(
+        &root,
+        &dir,
+        &scratch,
+        peers,
+        release(router_listener),
+        false,
+    );
     let address = authority.address();
     let members = fs::read(dir.join("members.v1")).unwrap();
     let mut pins = Vec::new();

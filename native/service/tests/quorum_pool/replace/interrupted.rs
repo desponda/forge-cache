@@ -7,8 +7,7 @@ use crate::child::Managed;
 use std::time::Duration;
 use tokio::{net::TcpSocket, time::timeout};
 
-#[path = "../../replace_recovery/gate.rs"]
-mod gate;
+use crate::owner_gate as gate;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires trusted local etcd and etcdctl binaries on Linux"]

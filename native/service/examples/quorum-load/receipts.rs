@@ -322,7 +322,11 @@ impl Phase {
             return Err("receipt wave lost a client result".into());
         }
         let elapsed = self.elapsed;
-        let mut samples = Vec::new();
+        let calls = plan
+            .iter()
+            .map(|items| items.len().div_ceil(batch_items))
+            .sum();
+        let mut timings = wave::Timings::with_capacity(calls);
         let mut confirmed = BTreeSet::new();
         let mut by_lane = Vec::new();
         let mut exhaustion_by_router: BTreeMap<u16, BTreeMap<&'static str, usize>> = options
@@ -346,7 +350,7 @@ impl Phase {
             if lane.endpoint != client {
                 return Err(format!("client {client} used an unassigned RPC endpoint").into());
             }
-            let mut endpoint = wave::Endpoint::default();
+            let mut endpoint = wave::Endpoint::with_capacity(lane.slots.len());
             let mut accepted = BTreeSet::new();
             for slot in lane.slots {
                 if slot.outcome.items.as_ref().is_some_and(|items| {
@@ -356,9 +360,9 @@ impl Phase {
                         format!("client {client} RPC item evidence contradicts its call").into(),
                     );
                 }
-                samples.push(slot.ns);
                 endpoint.record(slot, &mut accepted);
             }
+            timings.extend(&endpoint);
             bad |= endpoint.fatal.is_some();
             confirmed.extend(&accepted);
             let port = ports[client];
@@ -372,15 +376,17 @@ impl Phase {
                 "rpc": endpoint.report(port),
             }));
         }
-        samples.sort_unstable();
+        let timing = timings.report();
         Ok(Report {
             confirmed,
             fatal: bad,
             elapsed,
             value: json!({
                 "elapsed_ns": elapsed,
-                "rpc_calls": samples.len(),
-                "rpc_ns": wave::percentiles(&samples),
+                "rpc_calls": timing["rpc_calls"],
+                "rpc_ns": timing["rpc_ns"],
+                "successful_rpc_calls": timing["successful_rpc_calls"],
+                "successful_rpc_ns": timing["successful_rpc_ns"],
                 "rpc_resource_exhausted_by_router": exhaustion_by_router,
                 "clients": by_lane,
             }),
@@ -499,6 +505,7 @@ pub(super) async fn run(args: &[String], mode: Mode) -> Result<Value> {
     .await;
     let mut report = json!({
         "workload": mode.workload(),
+        "timing_evidence": {"schema": "forge-quorum-rpc-timing-v1"},
         "corpus": super::VERSION,
         "ports": options.ports, "acks": options.acks,
         "first": options.first, "count": options.count, "clients": options.clients,

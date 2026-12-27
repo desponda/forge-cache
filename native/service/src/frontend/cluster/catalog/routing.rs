@@ -364,6 +364,21 @@ impl Cluster {
             return Ok((Cow::Borrowed(self), 0, false));
         };
         let epoch = catalog.installed()?.ok_or_else(invalid)?;
+        self.route_epoch(&epoch)
+    }
+
+    pub(in super::super) fn admitted_route(
+        &self,
+        admission: Option<&super::operations::Admission>,
+    ) -> Result<(Cow<'_, Self>, i64, bool), Status> {
+        match (self.catalog(), admission) {
+            (Some(_), Some(check)) => self.route_epoch(&check.epoch),
+            (None, None) => Ok((Cow::Borrowed(self), 0, false)),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn route_epoch(&self, epoch: &Epoch) -> Result<(Cow<'_, Self>, i64, bool), Status> {
         if epoch.routes.current.added.is_empty()
             && epoch.routes.next.is_none()
             && !epoch.routes.has_replacements()
@@ -411,6 +426,7 @@ mod tests {
     async fn a_replacement_rebinds_only_its_slot_and_survives_a_skipped_cutover() {
         let base = Config {
             two_copy: true,
+            striped: false,
             cluster_id: 11,
             member_ids: [12, 13, 14],
             endpoints: [19201, 19202, 19203],
@@ -498,6 +514,7 @@ mod tests {
         for two_copy in [false, true] {
             let base = Config {
                 two_copy,
+                striped: false,
                 cluster_id: 11,
                 member_ids: [12, 13, 14],
                 endpoints: [19201, 19202, 19203],

@@ -16,12 +16,18 @@ mod child;
 mod deferred;
 #[path = "quorum_pool/degraded_roles.rs"]
 mod degraded_roles;
+#[path = "quorum_pool/large_turnover.rs"]
+mod large_turnover;
+#[path = "quorum_large_loss/voters.rs"]
+mod large_voters;
 #[path = "quorum_pool/large_workers.rs"]
 mod large_workers;
 #[path = "quorum_pool/nearby.rs"]
 mod nearby;
 #[path = "quorum_pool/nearby_roles.rs"]
 mod nearby_roles;
+#[path = "replace_recovery/gate.rs"]
+mod owner_gate;
 #[path = "quorum_pool/owner_verify.rs"]
 mod owner_verify;
 #[path = "quorum_pool/wire.rs"]
@@ -31,6 +37,8 @@ mod pool_wire;
 mod process;
 #[path = "quorum_pool/ram.rs"]
 mod ram;
+#[path = "quorum_pool/rebuild_many.rs"]
+mod rebuild_many;
 #[path = "quorum_pool/reclaim.rs"]
 mod reclaim;
 #[path = "quorum_pool/reclaim_refusal.rs"]

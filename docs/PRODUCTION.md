@@ -48,6 +48,11 @@ isolates concurrent CAS clients. Repeat on durable media with traffic
 from real builds, including ByteStream writes, cancellation, a slow voter,
 different router counts and queues at their limits. Report declined
 items and ambiguous outcomes alongside latency for successful requests.
+Check [disk-backed write admission](BATCH_ADMISSION.md) for head-of-line
+blocking, mixed request sizes and queued cancellations. Confirm that
+claimed groups retain their writer charges after disconnect and that
+repair catches up while foreground writes continue. Preserve raw
+RPC outcomes and the actual number of items committed during overload.
 The [loopback endpoint drills](QUORUM_DRILL.md) check a switch between
 requests and an interrupted read. Require an explicit failed first RPC,
 a verified whole read through the standby and a successful cold audit.
@@ -100,6 +105,12 @@ and device I/O as separate observations. [Large repair measurement protocol](LAR
 Independent host and disk loss, power-loss recovery, sustained mixed load
 and authority-loss qualification remain open.
 
+Keep `FORGE_LARGE_REPAIR_VERIFY` off by default. The [single-miss
+trials](LARGE_REPAIR_COST.md#measured-transfer) measured router–owner bytes.
+Require sustained repair with independent persistent devices and a mixed
+router rollout. Track device traffic, CPU, RSS, backlog age and foreground
+tail latency. Preserve every ticket on failed owner verification.
+
 The [large team profile](LARGE_TEAM.md) adds a shared voter
 quorum and two routers. Budget 256 MiB of scratch per worker, 512 MiB for a
 pair, plus owner staging and durable storage. Single-host tests exercise
@@ -122,6 +133,53 @@ Forge Cache is a Linux content-addressed storage service for build infrastructur
 The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. The [action database receipt](MEMBERSHIP_RECOVERY.md#action-database-receipt) rejects an older membership file when the current action index survives. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a coordinated rollback of both files. Three local acknowledgements still share a failure domain. The [growth experiment](decisions/0008-weighted-growth.md) measures reassignment and checks offline transfer within one host. A prefill rate limits logical input per process. Measure aggregate disk and network costs, foreground p99 and shutdown duration on real volumes. The [restart trial](VERIFICATION.md#rolling-owner-restarts) exercises a single failed owner per triple on loopback. Qualify prolonged outages, queue exhaustion, network partitions and router loss separately. The production replication, scale and recovery gates below remain open.
 
 For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity and recheck the store on every start. Require an independently recorded acknowledgement ledger, tests for partial writes and uncertain index commits, fencing of the prior writer, and a recovery trial on the intended storage class. The local ext4 drill covers capacity exhaustion across clean reboots. Power loss and attachment on a different host remain open.
+
+## Disposable data
+
+The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
+experiments. They have no repair.
+The local router owns one action index. [Replacing a lost volume](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+requires stopping that router, fencing the former owner and verifying a
+fresh mount. Keep the index on stable storage. Rehearse interruption at
+each commit boundary, rollback of either file, candidate reuse and lost
+client reads. Keep other writers out until the new pin is committed.
+
+The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
+has one authority per action shard. [Live growth](DISPOSABLE_GROWTH.md)
+allows one CAS append. Each group of edges needs one local lock domain.
+A [fixed fleet](DISPOSABLE_FLEET.md) coordinates groups using trusted
+operator transfers. This assumes all serving edges participate, control
+state survives and no root is cloned or rolled back. An absent member
+can block activation or confirmation indefinitely. Test process loss,
+delayed reports, full disks and recovery on independent hosts. Measure
+alternate reads, duplicate uploads and client latency during mixed
+placement. Prove safe replacement of a permanently lost root before
+relying on this path for unattended operation.
+The layout cannot use the local router's replacement procedure.
+With [rolling roots](OWNER_ROTATION.md), the operator can retire a
+permanently fenced CAS slot while other slots serve. The operator must
+keep every control root and all action stores. Rehearse loss of a
+candidate between preparation and activation and require a clean refusal
+on every fenced route. Verify no stale hit during dependency checks.
+Test stalled uploads before and after admission and also after a hit.
+Independent host and storage failures, root replacement and continuous
+operation through an interrupted download remain open. Verify both action and payload loss, including
+hot-key skew, saturation and restart with no new writes. Keep the shared
+service gates separate. Before using replaceable disks
+at scale, measure how many local recomputations, upload warnings, failed
+downloads and retries each removal causes. Include disk-full responses,
+cold restart, loss immediately after a hit and complete erasure of one
+owner under concurrent traffic. Demand correct surviving hits and zero
+false write acknowledgements. Evaluate the cost per successful build
+including lost compute, traffic, service time and storage.
+
+For [large disposable files](DISPOSABLE_LARGE.md), measure writes and
+busy time on edge scratch and owner disks separately. Exercise full
+scratch, slow receivers, cancellation and simultaneous 128 MiB transfers.
+Verify that held files stay charged through outstanding I/O. Include
+short range reads and large action hits in read amplification measurements.
+The fixed large layout requires fresh stores and has no live growth
+or in-place conversion path.
 
 ## Data contract
 
@@ -168,6 +226,15 @@ A wrong storage member response fails the mirrored operation even in two-ack mod
 4. No refresh writes on a hit. Bound volatile popularity state. Schedule scrub, repair, garbage collection and relocation separately with per-device bandwidth limits. Report traffic for each cause. Repair must verify a healthy source and preserve the last known good copy.
 5. Enforce limits on memory, concurrent streams, queue depth, temporary bytes, metadata growth and physical space. Reject excess work early. Expose backpressure. Prove that small or empty objects cannot exhaust metadata under a payload-only quota.
 
+## Striped receipt limits
+
+Keep [striped receipt accounting](decisions/0036-striped-receipts.md)
+opt-in. Qualify the added metadata reads, hot-lane contention, wide
+batches, lost acknowledgements, skewed borrowing, repair backlog,
+rebuild, withdrawal and cold recovery on independent hosts. Require
+confirmed work and complete readback at the target load. A fast refusal
+does not improve successful throughput.
+
 ## Horizontal architecture to validate
 
 For multi-group reads, require verified bytes in original request order. Measure latency, refusals and retained response memory with unique and repeated digests alongside concurrent writers. Include a slow group and cancellation during replica fallback.
@@ -212,6 +279,29 @@ cargo run --locked --manifest-path native/Cargo.toml --no-default-features \
 
 At a 128 KiB mean chunk size this yields 7,629,394,532 chunks. Assuming a 64-byte index entry, the index alone consumes about 488 GB per copy. The resulting 126 hosts are a lower bound for this example. Actual chunk distribution, manifest references, journal space, replication skew, failure reserves, network and IOPS constraints require separate sizing. The calculator models capacity using these assumptions.
 
+For a payload-only comparison at fixed unique bytes, use the copy budget
+calculator.
+[Reproduce the one- and three-copy trial](REPLICA_COST.md) to measure
+owner-device writes, flushes and busy time separately.
+
+```sh
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example copy-budget -- 1000000000000000
+```
+
+Append a saved [quorum capacity report](QUORUM_CAPACITY.md) from an active
+placement to include measured indexed chunk bytes and payload and index
+file allocation. Append `--json` for exact decimal strings. The report shows
+write acknowledgements separately from the three-copy placement target.
+An unavailable owner or an explicit `null` value makes the associated total
+unknown. A missing metric key is malformed. Keep an owner's indexed chunk
+bytes separate from allocation.
+The model excludes indexes and other overhead, and the observations may
+include retained copies. They exclude voter storage and device writes.
+The input unique byte count is supplied separately. Use a complete receipt
+inventory from the same quiet deployment when comparing it with owner
+observations.
+
 ## Decisions to compare with current primary sources
 
 - Compare SIEVE with a simple baseline on build traces. [The NSDI paper](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo) studies web caches. Shared chunk ownership changes the cost of eviction here.
@@ -255,6 +345,14 @@ A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurre
 ## Graceful termination
 
 The transport drain deadline excludes blocking storage work and runtime teardown. A signal during startup can wait for synchronous recovery. Preserve the directory pair and verify uncertain client outcomes following a forced stop. Validate the [Helm maintenance procedure](OPERATIONS.md) on a real volume and run the [container checks](IMAGE_SMOKE.md) before rollout.
+
+## Mixed upload commits
+
+For [mixed uploads](MIXED_UPLOADS.md), track device write completions,
+flushes, busy time and latency by method through pressure and restart.
+Check that failed groups do not produce success replies and a quiet
+queue adds no intentional wait. Require independent device measurements
+before inferring provisioned IOPS or cost.
 
 ## Workload validation
 

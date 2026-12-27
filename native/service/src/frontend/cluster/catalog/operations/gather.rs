@@ -1,6 +1,6 @@
-//! One FIFO for short batch publications. Full acknowledgements can
-//! share a transaction. A degraded batch needs an exclusive turn to
-//! renew its own tickets and validate its exact placement.
+//! One FIFO for short batch publications. Independent healthy calls can
+//! share a transaction. Pre-grouped writes and degraded batches each
+//! need an exclusive turn to preserve their own receipt boundaries.
 use super::Blob;
 use std::{
     collections::VecDeque,
@@ -22,6 +22,7 @@ type Outcome = Result<bool, Status>;
 
 #[derive(Default)]
 pub(in crate::frontend::cluster::catalog) struct Gather {
+    striped: bool,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -66,6 +67,18 @@ fn leader_lost() -> Status {
 }
 
 impl Gather {
+    pub(in crate::frontend::cluster::catalog) fn new(striped: bool) -> Self {
+        Self {
+            striped,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_len(&self) -> usize {
+        self.state.lock().expect("publication queue").waiting.len()
+    }
+
     pub(super) async fn enter(
         &self,
         revision: i64,
@@ -158,15 +171,18 @@ impl Gather {
 
     fn start(&self, state: &mut State, revision: Option<i64>, items: Vec<Blob>) -> Flight<'_> {
         state.active = true;
+        let limit = if self.striped {
+            super::super::credits::PAGE
+        } else {
+            MAX_ITEMS
+        };
         let mut count = items.len();
         let mut batches = vec![items];
         let mut followers = Vec::new();
         loop {
             self.expire_waiters(state);
             if !state.waiting.front().is_some_and(|head| {
-                revision.is_some()
-                    && head.revision == revision
-                    && count + head.items.len() <= MAX_ITEMS
+                revision.is_some() && head.revision == revision && count + head.items.len() <= limit
             }) {
                 break;
             }
@@ -217,17 +233,15 @@ impl Gather {
 }
 
 impl super::Catalog {
-    // Acquired only after the two surviving owners replied. Never wait
+    // Acquire only after the last required owner reply. Never wait
     // for a remote owner or a second queue entry while holding the turn.
-    pub(in crate::frontend::cluster) async fn batch_repair_turn(
+    pub(in crate::frontend::cluster) async fn batch_publication_turn(
         &self,
     ) -> Result<impl Drop + '_, Status> {
         match self.publications.enqueue(None, &[]).await? {
             Admission::Leader(turn) => Ok(turn),
             Admission::Direct => Err(Status::resource_exhausted("catalog publication queue full")),
-            Admission::Completed(_) => {
-                Err(Status::internal("repair ticket publication was grouped"))
-            }
+            Admission::Completed(_) => Err(Status::internal("exclusive publication was grouped")),
         }
     }
 }

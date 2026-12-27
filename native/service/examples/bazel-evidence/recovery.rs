@@ -4,6 +4,8 @@ mod checks;
 mod cost;
 mod hot;
 mod placement;
+#[cfg(test)]
+mod repair_poll_tests;
 
 use crate::{
     continuity::Canary,
@@ -93,18 +95,32 @@ pub(super) fn wait_for_repairs(
     groups: usize,
 ) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(20);
+    let mut last_count = None;
+    let mut busy = 0;
     loop {
-        // The diagnostic scans at most once per second, including the
-        // sample taken before recovery.
-        thread::sleep(Duration::from_millis(1100));
-        let left = repair_count(fleet, generation, groups)?;
-        if left == 0 {
+        // The diagnostic admits one sample per second. A busy store
+        // consumes that opportunity too. Never restart the drain clock.
+        let pause = Duration::from_millis(1100);
+        if limit.saturating_duration_since(Instant::now()) <= pause {
+            break;
+        }
+        thread::sleep(pause);
+        let Some(out) = fleet.repair_sample(ACTIONS, limit)? else {
+            busy += 1;
+            eprintln!(
+                "repair status unavailable (busy samples {busy}), awaiting verified zero debt"
+            );
+            continue;
+        };
+        let left = checks::debt(&out, generation, groups)?;
+        if left == 0 && Instant::now() < limit {
             return Ok(());
         }
-        if Instant::now() >= limit {
-            return Err(format!("{left} repairs still pending after recovery"));
-        }
+        last_count = Some(left);
     }
+    Err(format!(
+        "repair deadline expired without verified zero debt (last count {last_count:?}, busy samples {busy})"
+    ))
 }
 
 fn serving(fleet: &mut Fleet<'_>, canary: &Canary<'_>, args: &[String]) -> Result<String> {

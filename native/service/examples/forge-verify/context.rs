@@ -21,7 +21,7 @@ const REQUIRED_PREFIXES: [&str; 4] = [
     "native/service/protocol/",
     "proto/",
 ];
-const REQUIRED_FILES: [&str; 17] = [
+const REQUIRED_FILES: [&str; 18] = [
     "native/Cargo.toml",
     "native/src/lib.rs",
     "native/src/segment.rs",
@@ -31,6 +31,7 @@ const REQUIRED_FILES: [&str; 17] = [
     "native/service/build.rs",
     "native/service/src/lib.rs",
     "native/service/src/main.rs",
+    "native/service/protocol/action_records.proto",
     "native/service/protocol/migration.proto",
     "native/service/ui/index.html",
     "native/service/ui/app.js",

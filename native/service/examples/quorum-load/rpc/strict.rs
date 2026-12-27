@@ -238,4 +238,4 @@ where
 
 #[cfg(test)]
 #[path = "strict_tests.rs"]
-mod tests;
+pub(super) mod tests;

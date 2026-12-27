@@ -12,16 +12,24 @@ mod degraded_actions;
 mod group_fences;
 mod group_handoff;
 mod group_quota;
+mod grouped_debt;
 mod hint_cost;
 #[cfg(target_os = "linux")]
 mod hint_large_miss;
 mod hint_race;
 mod hint_wire;
 mod large_actions;
+mod large_grace;
 mod large_proof_race;
+mod logical_admission;
+mod pressure_count;
+mod pressure_fences;
 mod protected_lookup;
 mod protected_retire;
+mod queued_owner_results;
+mod queued_singletons;
 mod rebuild_fence;
+mod rebuild_page;
 mod replacement_debt;
 mod retire_action;
 #[cfg(target_os = "linux")]
@@ -826,6 +834,7 @@ impl Fixture {
             endpoints,
             groups,
             two_copy,
+            striped: false,
             members: Members {
                 large,
                 ids,
@@ -1039,7 +1048,8 @@ async fn compare_conflict_preserves_the_winner_and_replans_only_missing_objects(
             .catalog
             .missing(&[(FIRST.0, FIRST.1 + 1)])
             .await
-            .unwrap(),
+            .unwrap()
+            .missing,
         HashSet::from([(FIRST.0, FIRST.1 + 1)])
     );
     fixture
@@ -1474,6 +1484,10 @@ mod repair_pages;
 mod repair_pin_fairness;
 mod scan;
 mod status;
+mod striped_commits;
+mod striped_pressure;
+mod striped_queue;
+mod striped_queue_barrier;
 mod worker;
 
 #[tokio::test]

@@ -10,6 +10,7 @@ pub(in crate::frontend::cluster::catalog) fn large_config(groups: usize) -> Conf
             .map(|group| [41003, 41001, 41002].map(|port| port + group * 3))
             .collect(),
         two_copy: true,
+        striped: false,
         members: Members {
             large: true,
             ids: (1..=(groups * 3) as u8).map(|id| [id; 32]).collect(),
@@ -46,6 +47,7 @@ fn large_two_copy_has_a_distinct_golden_fingerprint_and_preserves_pin_order() {
         config.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert!(loaded.two_copy && loaded.members.large);
+        assert!(!loaded.striped);
         assert_eq!(loaded.groups, config.groups);
         assert_eq!(loaded.members, config.members);
         assert_eq!(loaded.encode().unwrap(), bytes);

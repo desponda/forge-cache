@@ -141,6 +141,9 @@ pub(super) async fn metrics(address: SocketAddr, pins: Option<u64>) {
     assert_eq!(direct + queued, calls);
     assert_eq!(upload("forge_cache_upload_flushes_total"), calls);
     assert_eq!(upload("forge_cache_upload_failed_flushes_total"), 0);
+    // This fixture submits calls serially. No mixed queue turn is possible.
+    assert_eq!(upload("forge_cache_mixed_upload_flushes_total"), 0);
+    assert_eq!(upload("forge_cache_mixed_upload_stream_calls_total"), 0);
     let waiting = upload("forge_cache_upload_queue_wait_nanoseconds_total");
     assert!(queued != 0 || waiting == 0);
     assert_eq!(
