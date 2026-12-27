@@ -9,6 +9,8 @@ mod evidence_json;
 mod format;
 #[path = "quorum-audit/large.rs"]
 mod large;
+#[path = "quorum-audit/striped.rs"]
+mod striped;
 #[cfg(test)]
 #[path = "quorum-audit/tests.rs"]
 mod tests;
@@ -75,25 +77,39 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
     } else {
         Default::default()
     };
-    let expected_rows = 2 + blobs.len() + actions.len() + races.len();
+    let mut stripes = striped::Ledger::new(identity.profile);
+    let controls = stripes.as_ref().map_or(0, striped::Ledger::control_rows);
+    let expected_rows = 2 + controls + blobs.len() + actions.len() + races.len();
+    let extra_rows = stripes
+        .as_ref()
+        .map_or(0, |ledger| ledger.ticket_limit(blobs.len()));
     let records = blobs.len() / 3;
-    let document: Value = serde_json::from_slice(snapshot).map_err(|error| error.to_string())?;
+    let document = if stripes.is_some() {
+        let text = std::str::from_utf8(snapshot).map_err(|error| error.to_string())?;
+        evidence_json::parse(text).map_err(|error| error.to_string())?
+    } else {
+        serde_json::from_slice(snapshot).map_err(|error| error.to_string())?
+    };
     let rows = document["kvs"]
         .as_array()
         .ok_or("missing catalog snapshot rows")?;
-    if rows.len() != expected_rows
-        || number(&document, "count")? != expected_rows as u64
+    if !(expected_rows..=expected_rows + extra_rows).contains(&rows.len())
+        || number(&document, "count")? != rows.len() as u64
         || document
             .get("more")
             .is_some_and(|more| more.as_bool() != Some(false))
     {
-        return Err(format!(
-            "expected exactly {expected_rows} complete catalog rows"
-        ));
+        if extra_rows == 0 {
+            return Err(format!(
+                "expected exactly {expected_rows} complete catalog rows"
+            ));
+        }
+        return Err("expected a complete catalog range with bounded repair tickets".into());
     }
     let header = &document["header"];
     let revision = number(header, "revision")?;
     if revision == 0
+        || (stripes.is_some() && revision > i64::MAX as u64)
         || number(header, "cluster_id")? != identity.cluster
         || !identity.members.contains(&number(header, "member_id")?)
     {
@@ -120,6 +136,7 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
             || create > modified
             || modified > revision
             || version == 0
+            || (stripes.is_some() && version == 1 && create != modified)
             || version > modified - create + 1
             || row
                 .get("lease")
@@ -140,8 +157,13 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
         let payload = format::payload(&key, &value)?;
         if key == USAGE {
             let mut fields = payload;
+            let blobs = if stripes.is_some() {
+                0
+            } else {
+                u64::from_be_bytes(format::field(&mut fields)?)
+            };
             let counters = [
-                u64::from_be_bytes(format::field(&mut fields)?),
+                blobs,
                 u64::from_be_bytes(format::field(&mut fields)?),
                 u64::from_be_bytes(format::field(&mut fields)?),
             ];
@@ -151,8 +173,15 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
             usage = Some((create, modified, counters));
             continue;
         }
+        if let Some(ledger) = &mut stripes
+            && ledger.control_or_ticket(&key, payload, create, modified, &identity.fingerprint)?
+        {
+            continue;
+        }
         earliest_publication = earliest_publication.min(create);
-        latest_publication = latest_publication.max(modified);
+        if stripes.is_none() || key.starts_with(ACTION) {
+            latest_publication = latest_publication.max(modified);
+        }
         if let Some(suffix) = key.strip_prefix(BLOB) {
             let digest = format::digest_key(suffix)?;
             if !blobs.remove(&digest) {
@@ -160,6 +189,9 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
             }
             if payload != identity.fingerprint {
                 return Err("blob fingerprint differs from the canonical configuration".into());
+            }
+            if let Some(ledger) = &mut stripes {
+                ledger.receipts.insert(digest, create);
             }
             counted[0] += 1;
         } else if let Some(suffix) = key.strip_prefix(ACTION) {
@@ -194,13 +226,17 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
         return Err("missing expected configuration, blob or action keys".into());
     }
     let (usage_origin, usage_revision, counters) = usage.ok_or("missing catalog usage row")?;
-    if counters != counted {
+    let mut usage_counts = counted;
+    if stripes.is_some() {
+        usage_counts[0] = 0;
+    }
+    if counters != usage_counts {
         return Err(
             "usage does not match the observed catalog counts or logical action bytes".into(),
         );
     }
-    // Bootstrap creates CONFIG and usage together. Every later publication
-    // updates usage in the same transaction as the receipt or action row.
+    // Bootstrap creates CONFIG and usage together. Every action publication
+    // updates usage in the same transaction. Striped receipts update lanes.
     if config_origin != Some(usage_origin) {
         return Err("configuration and usage creation revisions differ".into());
     }
@@ -219,6 +255,11 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
         "config_sha256": format::hex(identity.fingerprint),
         "owner_pins": identity.pins.map(format::hex),
     });
+    if let Some(ledger) = stripes {
+        let (lanes, tickets) = ledger.verify(usage_origin)?;
+        receipt["receipt_lanes"] = json!(lanes);
+        receipt["repair_tickets"] = json!(tickets);
+    }
     if post_race {
         receipt["race_winners"] = json!(winners);
     }
