@@ -72,10 +72,16 @@ prefix as a passing sample. Without `FORGE_COST_DISK_STAT` a functional
 run emits `null` disk records and cannot enter a device comparison.
 
 Collect the four original JSONL files in execution order. The comparator
-requires all five verified phases and a final success in every file. It
-rejects missing fields, duplicate active samples and mismatched outputs.
-It cannot attest that an operator supplied independent guests, kept the
-devices quiet or used the same binaries.
+requires all five verified phases and a final success in every file.
+Version 2 binds every row to the guest boot ID and the ordered executable
+digests for the service, evidence reader, Bazel and disk meter. The
+runner checks those files before and after each run. Require one boot
+ID per file, four distinct boots and one toolset across the four files.
+The comparator rejects legacy rows, missing fields, duplicate active
+samples, spliced phases from different boots and mismatched outputs.
+These are consistency checks on reported observations. An operator still
+has to isolate the devices, keep the original files and verify guest
+provenance.
 
 ```sh
 native/service/target/release/examples/build-pair \
@@ -89,7 +95,11 @@ from a single device window. Use samples from the same device and boot.
 Both ends require zero I/O in flight. A counter regression fails the
 calculation. Keep optional metrics unavailable when the kernel omits them.
 
-## Four fresh ARM64 guests
+## Earlier four-guest trial
+
+These measurements predate version 2. Keep the original observations
+separate from new comparisons. Repeating the trial needs four fresh
+receipts with the required boot and executable fields.
 
 The runner and counter reader were from `f5ba92fa`. The release service
 and Bazel verifier were built from `50ca62b6` with identical production

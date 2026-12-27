@@ -40,7 +40,7 @@ cleanup() {
     done
     if ((rc)); then
         printf 'build-cost: failed in %s (exit %d)\n' "$phase" "$rc" >&2
-        printf '{"schema":"forge-bazel-build-cost-v1","arm":"%s","status":"failed","phase":"%s","verified_builds":%d,"exit":%d}\n' \
+        printf '{"schema":"forge-bazel-build-cost-v2","arm":"%s","status":"failed","phase":"%s","verified_builds":%d,"exit":%d}\n' \
             "$arm" "$phase" "$completed" "$rc"
     fi
     exit "$rc"
@@ -266,8 +266,8 @@ build() {
     fi
     hash=$(sha256sum <"$scratch/$name.artifacts")
     completed=$((completed + 1))
-    printf '{"schema":"forge-bazel-build-cost-v1","arm":"%s","status":"verified","phase":"%s","elapsed_ms":%d,"hits":%d,"local_executions":%d,"new_output_bytes":%d,"artifacts_sha256":"%s","disk":%s}\n' \
-        "$arm" "$name" "$((end - begin))" "$hits" "$locals" "$logical" "${hash%% *}" "$disk"
+    printf '{"schema":"forge-bazel-build-cost-v2","arm":"%s","status":"verified","boot_id":"%s","toolset_sha256":"%s","phase":"%s","elapsed_ms":%d,"hits":%d,"local_executions":%d,"new_output_bytes":%d,"artifacts_sha256":"%s","disk":%s}\n' \
+        "$arm" "$boot_id" "$toolset_sha256" "$name" "$((end - begin))" "$hits" "$locals" "$logical" "${hash%% *}" "$disk"
 }
 
 logged "$scratch/bazel-version" 16384 timeout -k 3s 10s "${clean[@]}" "$bazel" --version
@@ -275,6 +275,13 @@ grep -Fxq 'bazel 7.6.1' "$scratch/bazel-version" || fail 'expected Bazel 7.6.1'
 tools=("$forge" "$evidence" "$bazel")
 if [[ $disk_stat ]]; then tools+=("$meter"); fi
 sha256sum -- "${tools[@]}" >"$scratch/executables.sha256"
+IFS= read -r boot_id </proc/sys/kernel/random/boot_id
+[[ $boot_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+    fail 'invalid Linux boot ID'
+# Hash the ordered executable digests independent of their paths. GNU
+# sha256sum prefixes the checksum with a backslash for escaped filenames.
+toolset_sha256=$(awk '{ sub(/^\\/, "", $1); print $1 }' "$scratch/executables.sha256" | sha256sum)
+toolset_sha256=${toolset_sha256%% *}
 logged "$scratch/fixture.log" 16384 timeout -k 2s 30s "${clean[@]}" "$evidence" cost-fixture "$scratch"
 for port in "${ports[@]}"; do
     mkdir -- "$cache/owner-$port"
@@ -308,4 +315,5 @@ sha256sum --check --status "$scratch/executables.sha256" || fail 'trial executab
 for log in "$scratch/"{owner,router}-*.{stdout,stderr}; do
     [[ $(wc -c <"$log") -le $log_limit ]] || fail "oversized service log: $log"
 done
-printf '{"schema":"forge-bazel-build-cost-v1","arm":"%s","status":"passed","verified_builds":%d}\n' "$arm" "$completed"
+printf '{"schema":"forge-bazel-build-cost-v2","arm":"%s","status":"passed","boot_id":"%s","toolset_sha256":"%s","verified_builds":%d}\n' \
+    "$arm" "$boot_id" "$toolset_sha256" "$completed"

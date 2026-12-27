@@ -1,6 +1,6 @@
 //! Validate four completed build-cost.sh receipts supplied in ABBA order.
-//! Sum active build windows. Artifact fingerprints and disk counters are
-//! evidence from the producers. They do not identify the device or boot.
+//! Sum active build windows from distinct reported boots and one toolset.
+//! Device counters remain observations supplied by each producer.
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +14,7 @@ use std::{
 };
 
 const USAGE: &str = "usage: build-pair FIRST.jsonl SECOND.jsonl THIRD.jsonl FOURTH.jsonl";
-const BUILD_SCHEMA: &str = "forge-bazel-build-cost-v1";
+const BUILD_SCHEMA: &str = "forge-bazel-build-cost-v2";
 const REPORT_LIMIT: usize = 8192;
 const ROW_LIMIT: usize = 2048;
 const METRICS: [&str; 7] = [
@@ -58,13 +58,53 @@ struct Window {
 
 struct Report {
     arm: Arm,
+    identity: Identity,
     original: String,
     edited: String,
     windows: Vec<Window>,
 }
 
+#[derive(PartialEq, Eq)]
+struct Identity {
+    boot: String,
+    toolset: String,
+}
+
+impl Identity {
+    fn read(row: &Value) -> io::Result<Self> {
+        let boot = row["boot_id"]
+            .as_str()
+            .filter(|text| {
+                text.len() == 36
+                    && text.bytes().enumerate().all(|(i, byte)| {
+                        if matches!(i, 8 | 13 | 18 | 23) {
+                            byte == b'-'
+                        } else {
+                            hex_digit(byte)
+                        }
+                    })
+            })
+            .ok_or_else(|| invalid("expected a lowercase Linux boot UUID"))?;
+        Ok(Self {
+            boot: boot.to_owned(),
+            toolset: fingerprint(&row["toolset_sha256"], "toolset")?.to_owned(),
+        })
+    }
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn hex_digit(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+}
+
+fn fingerprint<'a>(value: &'a Value, field: &str) -> io::Result<&'a str> {
+    value
+        .as_str()
+        .filter(|text| text.len() == 64 && text.bytes().all(hex_digit))
+        .ok_or_else(|| invalid(format!("expected a lowercase {field} SHA-256")))
 }
 
 fn object<'a>(value: &'a Value, keys: &[&str]) -> io::Result<&'a Map<String, Value>> {
@@ -176,6 +216,7 @@ fn parse(input: impl Read) -> io::Result<Report> {
     let mut windows = Vec::with_capacity(PHASES.len());
     let mut fingerprints = Vec::with_capacity(PHASES.len());
     let mut arm = None;
+    let mut identity = None;
     for (phase, hits, locals, new_bytes) in PHASES {
         let record = row(rows.next().ok_or_else(|| invalid("missing build phase"))?)?;
         object(
@@ -183,6 +224,8 @@ fn parse(input: impl Read) -> io::Result<Report> {
             &[
                 "schema",
                 "arm",
+                "boot_id",
+                "toolset_sha256",
                 "status",
                 "phase",
                 "elapsed_ms",
@@ -194,6 +237,14 @@ fn parse(input: impl Read) -> io::Result<Report> {
             ],
         )?;
         let current = Arm::read(&record["arm"])?;
+        let current_identity = Identity::read(&record)?;
+        if identity
+            .as_ref()
+            .is_some_and(|prior| prior != &current_identity)
+        {
+            return Err(invalid("boot or toolset changed across build phases"));
+        }
+        identity = Some(current_identity);
         if arm.replace(current).is_some_and(|prior| prior != current)
             || record["schema"] != BUILD_SCHEMA
             || record["status"] != "verified"
@@ -208,15 +259,7 @@ fn parse(input: impl Read) -> io::Result<Report> {
             .as_u64()
             .filter(|elapsed| *elapsed > 0)
             .ok_or_else(|| invalid("expected positive elapsed milliseconds"))?;
-        let fingerprint = record["artifacts_sha256"]
-            .as_str()
-            .filter(|text| {
-                text.len() == 64
-                    && text
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            .ok_or_else(|| invalid("expected a lowercase artifact SHA-256"))?;
+        let fingerprint = fingerprint(&record["artifacts_sha256"], "artifact")?;
         fingerprints.push(fingerprint.to_owned());
         windows.push(Window {
             elapsed_ms,
@@ -226,12 +269,24 @@ fn parse(input: impl Read) -> io::Result<Report> {
     let passed = row(rows
         .next()
         .ok_or_else(|| invalid("missing passed receipt"))?)?;
-    object(&passed, &["schema", "arm", "status", "verified_builds"])?;
+    object(
+        &passed,
+        &[
+            "schema",
+            "arm",
+            "status",
+            "verified_builds",
+            "boot_id",
+            "toolset_sha256",
+        ],
+    )?;
     let arm = arm.ok_or_else(|| invalid("missing arm"))?;
+    let identity = identity.ok_or_else(|| invalid("missing run identity"))?;
     if rows.next().is_some()
         || passed["schema"] != BUILD_SCHEMA
         || passed["status"] != "passed"
         || Arm::read(&passed["arm"])? != arm
+        || Identity::read(&passed)? != identity
         || passed["verified_builds"].as_u64() != Some(PHASES.len() as u64)
     {
         return Err(invalid(
@@ -248,6 +303,7 @@ fn parse(input: impl Read) -> io::Result<Report> {
     }
     Ok(Report {
         arm,
+        identity,
         original: cold,
         edited,
         windows,
@@ -283,6 +339,15 @@ fn pair(reports: [Report; 4]) -> io::Result<Value> {
         ));
     }
     for (index, report) in reports.iter().enumerate() {
+        if report.identity.toolset != a.identity.toolset {
+            return Err(invalid("toolset differs across trials"));
+        }
+        if reports[..index]
+            .iter()
+            .any(|prior| prior.identity.boot == report.identity.boot)
+        {
+            return Err(invalid("duplicate boot across trials"));
+        }
         if report.original != a.original || report.edited != a.edited {
             return Err(invalid("artifact fingerprints differ across trials"));
         }
@@ -356,6 +421,8 @@ mod tests {
 
     fn receipt(arm: &str, tag: u64, hashes: [char; 2], flushes: bool) -> Vec<Value> {
         let mut rows = Vec::new();
+        let boot = format!("00000000-0000-4000-8000-{tag:012x}");
+        let toolset = "e".repeat(64);
         // Keep the test oracle independent from PHASES and METRICS.
         let phases = [
             ("control", 0, 64, 0, hashes[0]),
@@ -387,7 +454,8 @@ mod tests {
                 })
                 .collect();
             rows.push(json!({
-                "schema":"forge-bazel-build-cost-v1", "arm":arm, "status":"verified",
+                "schema":"forge-bazel-build-cost-v2", "arm":arm, "status":"verified",
+                "boot_id":boot, "toolset_sha256":toolset,
                 "phase":phase, "elapsed_ms": 10 * sample, "hits":hits, "local_executions":local,
                 "new_output_bytes":new_bytes, "artifacts_sha256":artifact.to_string().repeat(64),
                 "disk":{
@@ -397,7 +465,8 @@ mod tests {
             }));
         }
         rows.push(json!({
-            "schema":"forge-bazel-build-cost-v1", "arm":arm, "status":"passed", "verified_builds":5
+            "schema":"forge-bazel-build-cost-v2", "arm":arm, "status":"passed",
+            "boot_id":boot, "toolset_sha256":toolset, "verified_builds":5
         }));
         rows
     }
@@ -454,6 +523,9 @@ mod tests {
         );
         let mut repeated = receipt("one", 10, ['a', 'b'], true);
         repeated[0]["elapsed_ms"] = json!(9000);
+        for row in &mut repeated {
+            row["boot_id"] = json!("00000000-0000-4000-8000-000000000028");
+        }
         assert!(
             pair([
                 parsed("one", 10),
@@ -476,11 +548,46 @@ mod tests {
     }
 
     #[test]
+    fn refuses_spliced_phases_even_with_identical_artifacts() {
+        let original = receipt("one", 10, ['a', 'b'], true);
+        let other_boot = receipt("one", 40, ['a', 'b'], true);
+        for index in [1, 5] {
+            let mut mixed = original.clone();
+            mixed[index] = other_boot[index].clone();
+            assert!(parse(encode(&mixed).as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_another_toolset_or_the_same_boot_with_different_measurements() {
+        let compare = |last| {
+            pair([
+                parsed("one", 10),
+                parsed("three", 20),
+                parsed("three", 30),
+                last,
+            ])
+        };
+        for (key, value) in [
+            ("boot_id", json!("00000000-0000-4000-8000-00000000000a")),
+            ("toolset_sha256", json!("d".repeat(64))),
+        ] {
+            let mut other = receipt("one", 40, ['a', 'b'], true);
+            for row in &mut other {
+                row[key] = value.clone();
+            }
+            assert!(compare(parse(encode(&other).as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn refuses_incomplete_failed_or_malformed_rows() {
         let valid = receipt("one", 10, ['a', 'b'], true);
         for (index, pointer, bad) in [
             (0, "/hits", json!(1)),
             (0, "/hits", json!("0")),
+            (0, "/boot_id", json!("00000000-0000-4000-8000-00000000000A")),
+            (0, "/toolset_sha256", json!("e".repeat(63))),
             (1, "/elapsed_ms", json!(0)),
             (2, "/new_output_bytes", json!(1)),
             (3, "/status", json!("failed")),
