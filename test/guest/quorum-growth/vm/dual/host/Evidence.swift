@@ -97,15 +97,17 @@ struct Evidence {
     let recovery: RecoveryCut?
     let liveLoss: RecoveryCut?
     private var liveRepair: LiveRepairEvidence?
+    private let bazel: Bool
 
-    init(phase: String, expectedBootstrap: String?, large: Bool = false, previousBoots: Set<String> = [], recovery: RecoveryCut? = nil, liveLoss: RecoveryCut? = nil) {
+    init(phase: String, expectedBootstrap: String?, large: Bool = false, previousBoots: Set<String> = [], recovery: RecoveryCut? = nil, liveLoss: RecoveryCut? = nil, bazel: Bool = false) {
         self.phase = phase
         self.expectedBootstrap = expectedBootstrap
         self.large = large
         self.previousBoots = previousBoots
         self.recovery = recovery
         self.liveLoss = liveLoss
-        self.liveRepair = phase == "live-repair" ? liveLoss.map { LiveRepairEvidence(cut: $0) } : nil
+        self.bazel = bazel
+        self.liveRepair = phase == "live-repair" ? liveLoss.map { LiveRepairEvidence(cut: $0, bazel: bazel) } : nil
     }
     private(set) var boots = Array(repeating: "", count: slots)
     private(set) var step = 0
@@ -208,15 +210,20 @@ struct Evidence {
                        rejoin: [String]? = nil) throws -> Action? {
         try require(lines.count == slots, "bad console roster")
         try require((phase == "live-repair") == (liveRepair != nil) &&
-                    (liveRepair == nil || (large && recovery == nil && candidateAttached == nil)),
+                    (liveRepair == nil || (large && recovery == nil && candidateAttached == nil)) &&
+                    (!bazel || liveRepair != nil),
                     "invalid live-repair phase configuration")
         try require(rejoin == nil || (liveRepair != nil && step >= 3),
                     "unexpected second owner4 console")
+        try require(rejoin?.contains { $0.hasPrefix("DUAL_BAZEL") } != true,
+                    "Bazel witness appeared in the owner4 restart console")
         var profiles = 0
         var owner4RoutesOpen = 0
         var liveClosed = 0
         var warmRouterA: Int?
         for (index, rows) in lines.enumerated() {
+            try require((bazel && index == 0) || !rows.contains { $0.hasPrefix("DUAL_BAZEL") },
+                        "misplaced Bazel live-repair witness at slot \(index+1)")
             if let boot = try one(rows, "DUAL_BOOT ") {
                 let f = try words(boot)
                 try require(f.count == 3 && f["slot"] == String(index+1) &&

@@ -39,6 +39,8 @@ stop reconstruction mid-copy and resume against the published placement.
    preserved both deferred downloads on one connection after a hit.
    A [second run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial)
    kept two streams open and repaired a new upload after same-disk rejoin.
+   [Fresh Bazel clients](VERIFICATION.md#bazel-during-live-repair) then
+   fetched the exact output before the stop, during it and after repair.
    Exercise an entire build under pressure on independent hosts. Bound
    failure time with no spare, then [rebuild online](QUORUM_REPLACE.md#when-a-local-disk-disappears)
    with a repair bandwidth limit.

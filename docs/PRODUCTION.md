@@ -36,6 +36,8 @@ physical failure domains, concurrent foreground writes through loss and
 rejoin, bounded log and database growth, catalog backup and restore, pressure
 on the shared usage record, and agreement after a topology change. Include
 network, log, database and stranded owner bytes in amplification results.
+The [twelve-guest Bazel test](VERIFICATION.md#bazel-during-live-repair) holds
+the node offline through one hit on one physical machine.
 The [batch pressure trial](VERIFICATION.md#concurrent-batch-publication)
 isolates concurrent CAS clients. Repeat on durable media with traffic
 from real builds, including ByteStream writes, cancellation, a slow voter,
