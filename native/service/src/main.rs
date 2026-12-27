@@ -305,6 +305,9 @@ impl ContentAddressableStorage for Cache {
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
         let updates = self.updates.clone();
+        // A multi-item call stays on its ordered batch path even if only
+        // one item survives protocol validation.
+        let singleton = r.requests.len() == 1;
         let standard_store = self.standard_store;
         // Cancellation can prevent admission until the durable group starts.
         let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
@@ -335,7 +338,11 @@ impl ContentAddressableStorage for Cache {
                         item.prevalidate();
                     }
                 }
-                let outcomes = updates.submit(db, items, cancelled)?;
+                let outcomes = if singleton {
+                    updates.submit_singleton_batch(db, items, cancelled)?
+                } else {
+                    updates.submit(db, items, cancelled)?
+                };
                 for (position, result) in positions.into_iter().zip(outcomes) {
                     responses[position].status = status(result.err().map(storage_error));
                 }

@@ -161,6 +161,23 @@ impl Store {
         &mut self,
         items: &[&BatchInput],
     ) -> io::Result<Option<Vec<io::Result<()>>>> {
+        self.group_fresh(items, false)
+    }
+
+    /// Like the stream-only group, with no shared object or chunk identities
+    /// across callers of different RPCs. A decline starts no storage writes.
+    pub fn try_group_mixed_fresh(
+        &mut self,
+        items: &[&BatchInput],
+    ) -> io::Result<Option<Vec<io::Result<()>>>> {
+        self.group_fresh(items, true)
+    }
+
+    fn group_fresh(
+        &mut self,
+        items: &[&BatchInput],
+        disjoint: bool,
+    ) -> io::Result<Option<Vec<io::Result<()>>>> {
         if !(2..=4).contains(&items.len())
             || self.format != super::StoreFormat::Standard
             || self.owners.is_some()
@@ -175,7 +192,8 @@ impl Store {
         {
             return Ok(None);
         }
-        let Some(prepared) = self.index_mutation(|store| store.fresh_inputs(items))? else {
+        let Some(prepared) = self.index_mutation(|store| store.fresh_inputs(items, disjoint))?
+        else {
             return Ok(None);
         };
         self.admit_batch(&prepared).map(Some)
@@ -183,7 +201,11 @@ impl Store {
 
     // Caller retains the exclusive Store borrow through admission. Keep no
     // read transaction during writes, and reuse these exact chunk boundaries.
-    fn fresh_inputs<'a>(&self, items: &[&'a BatchInput]) -> io::Result<Option<Vec<Prepared<'a>>>> {
+    fn fresh_inputs<'a>(
+        &self,
+        items: &[&'a BatchInput],
+        disjoint: bool,
+    ) -> io::Result<Option<Vec<Prepared<'a>>>> {
         use redb::ReadableTableMetadata;
 
         self.payload.ensure_writable()?;
@@ -215,18 +237,29 @@ impl Store {
         }
         let mut remaining_parts = self.max_parts.saturating_sub(actions).saturating_sub(parts);
         let mut uploads = Vec::with_capacity(items.len());
-        for &item in items {
+        let mut earlier_chunks = disjoint.then(std::collections::HashSet::new);
+        for (index, &item) in items.iter().enumerate() {
             let (key, data) = item.as_pair();
-            if objects.get(&key).map_err(Error::other)?.is_some() {
+            if (disjoint && items[..index].iter().any(|prior| prior.as_pair().0 == key))
+                || objects.get(&key).map_err(Error::other)?.is_some()
+            {
                 return Ok(None);
             }
             let mut fresh = Vec::new();
             for (hash, part) in input_chunks(key, data) {
-                if remaining_parts == 0 || chunks.get(&hash).map_err(Error::other)?.is_some() {
+                if remaining_parts == 0
+                    || earlier_chunks
+                        .as_ref()
+                        .is_some_and(|seen| seen.contains(&hash))
+                    || chunks.get(&hash).map_err(Error::other)?.is_some()
+                {
                     return Ok(None);
                 }
                 remaining_parts -= 1;
                 fresh.push((hash, part));
+            }
+            if let Some(earlier_chunks) = &mut earlier_chunks {
+                earlier_chunks.extend(fresh.iter().map(|(hash, _)| *hash));
             }
             uploads.push(Prepared {
                 object: (key, data),
@@ -270,6 +303,74 @@ mod tests {
     use std::ptr;
 
     const CHUNK: usize = 256 << 10;
+
+    #[test]
+    fn mixed_fresh_declines_distinct_objects_with_a_shared_chunk() {
+        let dir = super::super::cas_dir::Dir::new();
+        let mut store = Store::open(&dir.0, 4 << 20, 8, 32).unwrap();
+        // An identical full-length prefix has the same first CDC boundary,
+        // while the different final bytes make the object digests distinct.
+        let first = vec![42; CHUNK + 1];
+        let mut second = first.clone();
+        second[CHUNK] ^= 1;
+        assert_ne!(digest(&first), digest(&second));
+        assert_eq!(split(&first).next(), split(&second).next());
+        let mut first = BatchInput::new(digest(&first), first);
+        let mut second = BatchInput::new(digest(&second), second);
+        first.prevalidate();
+        second.prevalidate();
+
+        assert!(
+            store
+                .try_group_mixed_fresh(&[&first, &second])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::metadata(dir.0.join("payload.v1.seg"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(
+            store
+                .get(first.as_pair().0, (CHUNK + 1) as u64)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get(second.as_pair().0, (CHUNK + 1) as u64)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mixed_fresh_index_failure_fences_the_store_without_publishing_the_group() {
+        use super::super::failed_sync;
+
+        let dir = super::super::cas_dir::Dir::new();
+        let path = dir.0.join("payload.v1.seg");
+        let mut store = Store::open(&dir.0, 8192, 4, 4).unwrap();
+        let [a, b] = [[19; 4096], [20; 4096]].map(|bytes| {
+            let mut input = BatchInput::new(digest(&bytes), bytes.to_vec());
+            input.prevalidate();
+            input
+        });
+
+        let fault = failed_sync::inject(&mut store, &dir.0);
+        fault.arm_post_payload_write(&path, 8192);
+        assert!(store.try_group_mixed_fresh(&[&a, &b]).is_err());
+        assert!(fault.write_failed());
+        assert!(store.get(a.as_pair().0, 4096).is_err());
+        drop(store);
+
+        let reopened = Store::open_existing(&dir.0, 8192, 4, 4).unwrap();
+        assert!(reopened.get(a.as_pair().0, 4096).unwrap().is_none());
+        assert!(reopened.get(b.as_pair().0, 4096).unwrap().is_none());
+        assert_eq!(reopened.inventory_summary().unwrap().tail_bytes, 8192);
+    }
 
     #[test]
     fn preparation_borrows_exact_ordered_split_coverage() {

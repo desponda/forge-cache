@@ -28,6 +28,7 @@ const VERSION: &str = "streamed-owner-cost-v1";
 const USAGE: &str = "[FORGE_COST_BLOCK_STAT=1] streamed-owner-cost FORGE_SERVICE [--case=16|16+37|64+37|128]\n\
                     streamed-owner-cost duplicate FORGE_SERVICE 4|128 1|4 hot|disjoint\n\
                     streamed-owner-cost fresh FORGE_SERVICE 1|4|8\n\
+                    streamed-owner-cost mixed FORGE_SERVICE 1|4|8\n\
                     streamed-owner-cost audit-fresh BASE_JSON BASE_OWNER_SHA256 CANDIDATE_JSON CANDIDATE_OWNER_SHA256 KERNEL";
 const MIB: usize = 1 << 20;
 const MAX_BLOB: usize = 128 * MIB;
@@ -361,12 +362,18 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         return crate::audit_fresh::run(args);
     }
     let repetition = args.next_if(|arg| arg == "duplicate").is_some();
-    let fresh = !repetition && args.next_if(|arg| arg == "fresh").is_some();
+    let mode = if !repetition && args.next_if(|arg| arg == "fresh").is_some() {
+        Some(crate::fresh::Mode::Fresh)
+    } else if !repetition && args.next_if(|arg| arg == "mixed").is_some() {
+        Some(crate::fresh::Mode::Mixed)
+    } else {
+        None
+    };
     let work = async {
         if repetition {
             crate::duplicate::run(args).await
-        } else if fresh {
-            crate::fresh::run(args).await
+        } else if let Some(mode) = mode {
+            crate::fresh::run(mode, args).await
         } else {
             execute(Options::parse(args)?).await
         }
