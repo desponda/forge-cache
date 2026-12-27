@@ -1,5 +1,5 @@
 use crate::parse_hash;
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -58,6 +58,14 @@ fn group<const N: usize>(fields: &[String]) -> Result<&[[String; N]]> {
 /// Parse the arguments after the command name. Only mark and sweep
 /// accept a variable number of trailing fields.
 pub(super) fn parse(sweep: bool, args: &[String]) -> Result<Request<'_>> {
+    parse_profile(sweep, false, args)
+}
+
+pub(super) fn parse_large(args: &[String]) -> Result<Request<'_>> {
+    parse_profile(false, true, args)
+}
+
+fn parse_profile(sweep: bool, large: bool, args: &[String]) -> Result<Request<'_>> {
     let (verb, args) = if sweep {
         ("sweep", args)
     } else {
@@ -71,17 +79,22 @@ pub(super) fn parse(sweep: bool, args: &[String]) -> Result<Request<'_>> {
         return Err("expected a configuration file".into());
     }
     let op = match (verb, fields) {
-        ("enable", []) => Operation::Enable,
+        ("enable", []) if !large => Operation::Enable,
         ("protect", []) => Operation::Protect,
         ("cancel", []) => Operation::Cancel,
         ("retire", []) => Operation::Retire,
         ("mark", fields) => {
+            let limit = if large {
+                LARGE_OBJECT_LIMIT
+            } else {
+                OBJECT_LIMIT
+            } as u64;
             let triples = group::<3>(fields)?;
             let mut items = Vec::with_capacity(triples.len());
             for [hash, size, created] in triples {
                 items.push((
                     parse_hash(hash)?,
-                    positive(size, OBJECT_LIMIT as u64, "size")?,
+                    positive(size, limit, "size")?,
                     positive_revision(created)?,
                 ));
             }
@@ -309,6 +322,48 @@ mod tests {
     }
 
     #[test]
+    fn large_mark_accepts_small_and_large_receipts_at_their_exact_bounds() {
+        let lower = OBJECT_LIMIT as u64;
+        let upper = LARGE_OBJECT_LIMIT as u64;
+        for size in [1, lower, lower + 1, upper] {
+            let args = strings(&["mark", "c", "1", "2", &hash('a'), &size.to_string(), "3"]);
+            assert_eq!(
+                parse_large(&args).unwrap().op,
+                Operation::Mark(vec![([0xaa; 32], size, 3)])
+            );
+            assert_eq!(parse(false, &args).is_ok(), size <= lower);
+        }
+        for size in ["0", "01", "+1", &(upper + 1).to_string()] {
+            let args = strings(&["mark", "c", "1", "2", &hash('a'), size, "3"]);
+            assert!(parse_large(&args).is_err(), "{size}");
+        }
+    }
+
+    #[test]
+    fn large_profile_has_no_enable_or_sweep_and_preserves_exact_arity() {
+        for (verb, op) in [
+            ("protect", Operation::Protect),
+            ("cancel", Operation::Cancel),
+            ("retire", Operation::Retire),
+        ] {
+            let mut args = strings(&[verb, "c", "1", "2"]);
+            assert_eq!(parse_large(&args).unwrap().op, op);
+            assert!(parse_large(&args[..3]).is_err());
+            args.push("0".to_owned());
+            assert!(parse_large(&args).is_err());
+        }
+        for args in [
+            strings(&["enable", "c", "1", "2"]),
+            strings(&["sweep", "c", "1", "2", "3", "/owner", &hash('a'), "4"]),
+            strings(&["c", "1", "2", "3", "/owner", &hash('a'), "4"]),
+            strings(&["mark", "c", "1", "2", &hash('a'), "1"]),
+            strings(&["mark", "c", "1", "2", &hash('A'), "1", "3"]),
+        ] {
+            assert!(parse_large(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn bounds_mark_and_sweep_to_sixteen_items() {
         let mut mark = vec![
             "mark".to_owned(),
@@ -321,8 +376,10 @@ mod tests {
             mark.extend(["1".to_owned(), "2".to_owned()]);
         }
         assert!(parse(false, &mark).is_ok());
+        assert!(parse_large(&mark).is_ok());
         mark.extend(["ff".repeat(32), "1".to_owned(), "2".to_owned()]);
         assert!(parse(false, &mark).is_err());
+        assert!(parse_large(&mark).is_err());
 
         let mut sweep = vec![
             "c".to_owned(),

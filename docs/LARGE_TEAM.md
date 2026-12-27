@@ -7,6 +7,13 @@ domain. Use matching binaries. This profile has its own bootstrap and
 large-owner volumes; never convert or reuse a standard catalog or owners.
 The [large-object guide](LARGE_CLUSTER.md) defines the 128 MiB file,
 192 MiB distinct action closure, 64 MiB combined log and Tree limits.
+For action-row or encoded-action-byte pressure, use the separate
+[shared-large action-pressure procedure](LARGE_ACTION_PRESSURE.md); coordinate
+one operator at a time. It retires action rows only, never CAS receipts or
+owner payloads, and has no measured performance result yet. Protected
+retirement of eligible catalog receipt rows is separate. See
+[large receipt pressure](LARGE_RECEIPT_PRESSURE.md); it does not delete owner
+payloads, imply catalog physical-byte shrinkage or recover owner disk capacity.
 
 ## Start a fresh roster
 
@@ -303,8 +310,16 @@ finish repair before depending on restored redundancy.
   in-flight RPC is not guaranteed.
 - Use the procedure below to add storage in groups of three.
 - Use the [large replacement and rebuild procedure](QUORUM_REPLACE.md#replace-a-large-owner)
-  only with compatible readers and a large recovery coordinator. Reclaim,
-  turnover and sweep are unsupported. Do not mix standard and large owners
+  only with compatible readers and a large recovery coordinator. For the
+  explicit v5 protected shared-large receipt-retirement workflow, use
+  [large receipt pressure](LARGE_RECEIPT_PRESSURE.md). Its
+  `quorum-large-turnover` command supports only `protect`, `candidates`,
+  `plan`, `mark`, `cancel` and `retire`. It has no `enable` or `sweep` mode.
+  Retirement releases receipt slots only. It does not delete owner payloads,
+  imply catalog physical-byte shrinkage or recover owner disk capacity.
+  The default remains unchanged. Drain old binaries before enabling v5 and
+  prevent them from reopening the catalog, since older binaries refuse v5.
+  Reclaim and sweep remain unsupported. Do not mix standard and large owners
   or use retention, owner tracking, prefill or edges.
 - `FORGE_LOCAL_VERIFY` stays off unless explicitly enabled on every large
   owner before the serving router or pool. Its scope is fresh action lookup

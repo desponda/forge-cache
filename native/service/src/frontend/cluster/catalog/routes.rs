@@ -8,8 +8,8 @@
 //! replacement count and one-byte rebuild flag before the nested records,
 //! followed by that many (u64 LE generation, u8 slot, old pin, new pin) entries.
 //! V3 wraps the unchanged canonical placement record with the turnover state.
-//! V4 uses the same payload and a distinct magic for protected withdrawal.
-//! Large catalogs use V1 and V2 with large-profile member seals.
+//! V4 identifies protected withdrawal for standard catalogs. V5 identifies
+//! protected withdrawal for large catalogs and preserves the large member seals.
 
 mod replacement;
 mod turnover;
@@ -64,8 +64,9 @@ impl Routes {
     }
 
     pub(super) fn decode(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
-        if !base.members.large
-            && (bytes.starts_with(turnover::MAGIC) || bytes.starts_with(turnover::PROTECTED_MAGIC))
+        if bytes.starts_with(turnover::MAGIC)
+            || bytes.starts_with(turnover::PROTECTED_MAGIC)
+            || bytes.starts_with(turnover::LARGE_PROTECTED_MAGIC)
         {
             return Self::decode_turnover(base, bytes, listener);
         }
@@ -152,7 +153,7 @@ impl Routes {
         if self.serial() == 0 {
             return Ok(nested);
         }
-        self.turnover.wrap(&nested)
+        self.turnover.wrap(&nested, self.current.large)
     }
 
     fn encode_legacy(&self, base: &Config) -> io::Result<Vec<u8>> {
@@ -267,9 +268,8 @@ impl Routes {
     }
 
     pub(super) fn version(&self) -> io::Result<i64> {
-        if self.current.large && (!self.two_copy || self.serial() != 0) {
-            return Err(unsupported_large_route());
-        }
+        self.turnover
+            .validate(self.two_copy, self.is_active(), self.current.large)?;
         self.placement_version()?
             .checked_add(i64::try_from(self.serial()).map_err(invalid)?)
             .ok_or_else(|| invalid("catalog transition counter exhausted"))
@@ -291,8 +291,10 @@ impl Routes {
     }
 
     fn validate_members(&self, base: &Config, listener: u16) -> io::Result<()> {
+        if self.two_copy != base.two_copy {
+            return Err(invalid("catalog route acknowledgement policy changed"));
+        }
         self.version()?;
-        self.turnover.validate(base.two_copy, self.is_active())?;
         let validate = |members: &Members| -> io::Result<()> {
             let ports = members.ports(&base.groups).map_err(invalid)?;
             let mut pins = HashSet::with_capacity(ports.len() * 3);
@@ -354,14 +356,12 @@ fn require_successor(current: &Members, next: &Members) -> io::Result<()> {
     Ok(())
 }
 
-fn unsupported_large_route() -> io::Error {
-    invalid("large catalog routes require two-copy policy and forbid turnover")
-}
-
 fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
+#[cfg(test)]
+mod large_protected_tests;
 #[cfg(test)]
 mod large_tests;
 #[cfg(test)]

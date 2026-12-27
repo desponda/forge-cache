@@ -1,15 +1,17 @@
-//! V3 and V4 wrap the canonical legacy placement with a lifecycle serial.
-//! V4 changes only the magic and records irreversible protected withdrawal.
+//! V3, V4 and V5 wrap the canonical legacy placement with a lifecycle serial.
+//! V4 and V5 identify irreversible protected withdrawal for standard and
+//! large catalogs, respectively.
 //! The checksum covers the little-endian serial, candidate count, nested
 //! length, sorted candidate records and complete legacy bytes.
 
 use super::{Config, DIGEST_BYTES, MAX_BYTES, Routes, invalid};
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use sha2::{Digest, Sha256};
 use std::io;
 
 pub(super) const MAGIC: &[u8] = b"forge-catalog-routes-v3\0";
 pub(super) const PROTECTED_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-routes-v4\0";
+pub(super) const LARGE_PROTECTED_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-routes-v5\0";
 const MAX_CANDIDATES: usize = 16;
 const CANDIDATE_BYTES: usize = 32 + 8 + 8;
 const HEADER_BYTES: usize = 8 + 1 + 2;
@@ -25,19 +27,25 @@ pub(super) struct Turnover {
     marked: Vec<Candidate>,
 }
 
-fn valid_candidates(marked: &[Candidate]) -> bool {
+fn valid_candidates(marked: &[Candidate], object_limit: usize) -> bool {
     marked.len() <= MAX_CANDIDATES
         && marked
             .iter()
-            .all(|&(_, size, created)| (1..=OBJECT_LIMIT as u64).contains(&size) && created > 0)
+            .all(|&(_, size, created)| (1..=object_limit as u64).contains(&size) && created > 0)
         && marked.windows(2).all(|pair| pair[0].0 < pair[1].0)
 }
 
 impl Turnover {
-    pub(super) fn validate(&self, two_copy: bool, active: bool) -> io::Result<()> {
-        if self.serial != 0 && !two_copy
+    pub(super) fn validate(&self, two_copy: bool, active: bool, large: bool) -> io::Result<()> {
+        let object_limit = if large {
+            LARGE_OBJECT_LIMIT
+        } else {
+            OBJECT_LIMIT
+        };
+        if (large || self.serial != 0) && !two_copy
             || self.protected && self.serial == 0
-            || !valid_candidates(&self.marked)
+            || large && self.serial != 0 && !self.protected
+            || !valid_candidates(&self.marked, object_limit)
             || !self.marked.is_empty() && (self.serial < 2 || !active)
         {
             return Err(invalid("invalid catalog turnover state"));
@@ -68,7 +76,7 @@ impl Turnover {
         steps >= minimum
     }
 
-    pub(super) fn wrap(&self, nested: &[u8]) -> io::Result<Vec<u8>> {
+    pub(super) fn wrap(&self, nested: &[u8], large: bool) -> io::Result<Vec<u8>> {
         if nested.is_empty() || nested.len() > MAX_BYTES {
             return Err(invalid("invalid nested catalog placement length"));
         }
@@ -79,7 +87,9 @@ impl Turnover {
                 + nested.len()
                 + DIGEST_BYTES,
         );
-        let magic = if self.protected {
+        let magic = if large {
+            LARGE_PROTECTED_MAGIC
+        } else if self.protected {
             PROTECTED_MAGIC
         } else {
             MAGIC
@@ -99,7 +109,7 @@ impl Turnover {
         Ok(bytes)
     }
 
-    fn unwrap(bytes: &[u8]) -> io::Result<(Self, &[u8])> {
+    fn unwrap(bytes: &[u8], large: bool) -> io::Result<(Self, &[u8])> {
         let length = bytes
             .len()
             .checked_sub(DIGEST_BYTES)
@@ -109,12 +119,18 @@ impl Turnover {
         if &Sha256::digest(body)[..] != checksum {
             return Err(invalid("invalid catalog turnover checksum"));
         }
-        let (protected, payload) = if let Some(payload) = body.strip_prefix(PROTECTED_MAGIC) {
-            (true, payload)
-        } else if let Some(payload) = body.strip_prefix(MAGIC) {
-            (false, payload)
+        let protected_magic = if large {
+            LARGE_PROTECTED_MAGIC
         } else {
-            return Err(invalid("unknown catalog turnover record format"));
+            PROTECTED_MAGIC
+        };
+        let wrong_format = || invalid("catalog turnover record does not match the profile");
+        let (protected, payload) = if let Some(payload) = body.strip_prefix(protected_magic) {
+            (true, payload)
+        } else if !large {
+            (false, body.strip_prefix(MAGIC).ok_or_else(wrong_format)?)
+        } else {
+            return Err(wrong_format());
         };
         let (header, payload) = payload.split_first_chunk::<HEADER_BYTES>().unwrap();
         let serial = u64::from_le_bytes(header[..8].try_into().unwrap());
@@ -153,11 +169,10 @@ impl Turnover {
 
 impl Routes {
     pub(super) fn decode_turnover(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
-        let (turnover, nested) = Turnover::unwrap(bytes)?;
+        let (turnover, nested) = Turnover::unwrap(bytes, base.members.large)?;
         // The legacy decoder already checks exact base bytes or canonical
         // member records and replacement history. Never unwrap a nested lifecycle record.
         let mut routes = Self::decode_legacy(base, nested, listener)?;
-        turnover.validate(base.two_copy, routes.is_active())?;
         routes.turnover = turnover;
         routes.version()?;
         Ok(routes)
@@ -176,21 +191,25 @@ impl Routes {
     }
 
     pub(in crate::frontend::cluster::catalog) fn protect_turnover(&self) -> io::Result<Self> {
-        if self.current.large || self.protected_turnover() || !self.marked().is_empty() {
+        if self.protected_turnover()
+            || !self.marked().is_empty()
+            || self.current.large && self.serial() != 0
+        {
             return Err(invalid(
-                "catalog turnover protection requires an unprotected standard catalog without a mark",
+                "catalog turnover protection requires an unprotected catalog without a mark",
             ));
         }
-        let mut protected = self.advance_turnover(Vec::new())?;
-        protected.turnover.protected = true;
-        Ok(protected)
+        self.advance_turnover(Vec::new(), true)
     }
 
     pub(in crate::frontend::cluster::catalog) fn enable_turnover(&self) -> io::Result<Self> {
+        if self.current.large {
+            return Err(invalid("large catalogs require protected turnover"));
+        }
         if self.serial() != 0 {
             return Err(invalid("catalog turnover is already enabled"));
         }
-        self.advance_turnover(Vec::new())
+        self.advance_turnover(Vec::new(), false)
     }
 
     pub(in crate::frontend::cluster::catalog) fn mark_turnover(
@@ -202,26 +221,29 @@ impl Routes {
                 "catalog turnover mark requires enabled unmarked state",
             ));
         }
-        self.advance_turnover(sorted)
+        self.advance_turnover(sorted, self.protected_turnover())
     }
 
     pub(in crate::frontend::cluster::catalog) fn clear_turnover(&self) -> io::Result<Self> {
         if self.marked().is_empty() {
             return Err(invalid("no active catalog turnover mark"));
         }
-        self.advance_turnover(Vec::new())
+        self.advance_turnover(Vec::new(), self.protected_turnover())
     }
 
     pub(in crate::frontend::cluster::catalog) fn barrier(&self) -> io::Result<Self> {
+        if self.current.large {
+            return Err(invalid("catalog sweep barrier requires a standard catalog"));
+        }
         if self.serial() == 0 || !self.marked().is_empty() {
             return Err(invalid(
                 "catalog turnover barrier requires enabled unmarked state",
             ));
         }
-        self.advance_turnover(Vec::new())
+        self.advance_turnover(Vec::new(), self.protected_turnover())
     }
 
-    fn advance_turnover(&self, marked: Vec<Candidate>) -> io::Result<Self> {
+    fn advance_turnover(&self, marked: Vec<Candidate>, protected: bool) -> io::Result<Self> {
         if !self.two_copy || !self.is_active() {
             return Err(invalid(
                 "catalog turnover requires an active two-copy placement",
@@ -233,10 +255,9 @@ impl Routes {
             .ok_or_else(|| invalid("catalog turnover serial exhausted"))?;
         let turnover = Turnover {
             serial,
-            protected: self.protected_turnover(),
+            protected,
             marked,
         };
-        turnover.validate(self.two_copy, true)?;
         let routes = Self {
             turnover,
             ..self.clone()
@@ -254,6 +275,7 @@ mod tests {
 
     const FIRST: [u16; 3] = [23001, 23002, 23003];
     const PINS: [[u8; 32]; 3] = [[31; 32], [32; 32], [33; 32]];
+    const V5: &[u8] = b"forge-catalog-routes-v5\0";
     const A: Candidate = ([10; 32], 45, 67);
     const B: Candidate = ([11; 32], OBJECT_LIMIT as u64, i64::MAX);
 
@@ -548,9 +570,9 @@ mod tests {
         let strict = base(false);
         let mut large = config.clone();
         large.members.large = true;
+        assert!(Routes::initial(&strict).protect_turnover().is_err());
         for unsupported in [strict, large] {
             let nested = unsupported.encode().unwrap();
-            assert!(Routes::initial(&unsupported).protect_turnover().is_err());
             assert!(
                 Routes::decode(
                     &unsupported,
@@ -670,6 +692,175 @@ mod tests {
         let real_successor = newer_unprotected.protect_turnover().unwrap();
         assert!(real_successor.follows(&newer_unprotected));
         assert!(real_successor.follows(&protected));
+    }
+
+    #[test]
+    fn large_v5_preserves_exact_placement_bytes_and_protection() {
+        let mut config = base(true);
+        config.members.large = true;
+        let initial = Routes::initial(&config);
+        let nested = config.encode().unwrap();
+        assert_eq!(initial.encode(&config).unwrap(), nested);
+        assert!(initial.enable_turnover().is_err());
+
+        let protected = initial.protect_turnover().unwrap();
+        let bytes = protected.encode(&config).unwrap();
+        assert_eq!(bytes, wire_version(V5, &nested, 1, &[]));
+        assert!(!bytes.starts_with(b"forge-catalog-routes-v3\0"));
+        assert!(!bytes.starts_with(b"forge-catalog-routes-v4\0"));
+        assert!(Routes::decode_legacy(&config, &bytes, 0).is_err());
+        let protected = reopen(&config, &protected);
+        assert!(protected.protected_turnover());
+        assert_eq!(protected.current, initial.current);
+        assert_eq!(protected.version().unwrap(), 2);
+        assert!(protected.follows(&initial));
+        assert!(protected.protect_turnover().is_err());
+        assert!(protected.enable_turnover().is_err());
+        assert!(protected.barrier().is_err());
+
+        let large = ([12; 32], 128 << 20, i64::MAX);
+        let marked = protected.mark_turnover(vec![A, B, large]).unwrap();
+        assert_eq!(
+            marked.encode(&config).unwrap(),
+            wire_version(V5, &nested, 2, &[A, B, large])
+        );
+        let marked = reopen(&config, &marked);
+        assert_eq!(marked.marked(), &[A, B, large]);
+        assert!(marked.follows(&protected));
+        assert!(!protected.follows(&marked));
+
+        let cleared = reopen(&config, &marked.clear_turnover().unwrap());
+        assert_eq!(
+            cleared.encode(&config).unwrap(),
+            wire_version(V5, &nested, 3, &[])
+        );
+        assert!(cleared.protected_turnover());
+        assert!(cleared.follows(&marked));
+        assert!(!initial.follows(&cleared));
+
+        let copying = cleared.begin(&config, FIRST, PINS, 17).unwrap();
+        let grown = copying.finish().unwrap();
+        let rebuilding = grown
+            .begin_replacement(&config, 4, PINS[1], [44; 32])
+            .unwrap();
+        let active = rebuilding.finish_replacement().unwrap();
+        for route in [copying, grown, rebuilding, active.clone()] {
+            assert_eq!(
+                route.encode(&config).unwrap(),
+                wire_version(V5, &route.encode_legacy(&config).unwrap(), 3, &[]),
+            );
+            assert!(reopen(&config, &route).protected_turnover());
+            assert!(route.follows(&cleared));
+        }
+        // Even a later placement with the same lineage cannot forget protection.
+        let later_unprotected = initial
+            .begin(&config, FIRST, PINS, 17)
+            .unwrap()
+            .finish()
+            .unwrap()
+            .begin_replacement(&config, 4, PINS[1], [44; 32])
+            .unwrap()
+            .finish_replacement()
+            .unwrap()
+            .begin(
+                &config,
+                [25001, 25002, 25003],
+                [[51; 32], [52; 32], [53; 32]],
+                3,
+            )
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(!later_unprotected.follows(&active));
+        assert!(!active.follows(&later_unprotected));
+    }
+
+    #[test]
+    fn large_v5_rejects_resealed_wrong_profiles_bounds_and_topology() {
+        let standard = base(true);
+        let mut large = standard.clone();
+        large.members.large = true;
+        let mut strict = large.clone();
+        strict.two_copy = false;
+        let initial = Routes::initial(&large);
+        let nested = large.encode().unwrap();
+        let large_limit = 128 << 20;
+        let valid = ([12; 32], large_limit, 68);
+
+        for magic in [b"forge-catalog-routes-v3\0", b"forge-catalog-routes-v4\0"] {
+            assert!(Routes::decode(&large, &wire_version(magic, &nested, 1, &[]), 0).is_err());
+        }
+        let wrapped = wire_version(V5, &nested, 2, &[valid]);
+        let std_nested = standard.encode().unwrap();
+        assert!(Routes::decode(&standard, &wire_version(V5, &std_nested, 1, &[]), 0).is_err());
+        assert!(Routes::decode(&large, &wire_version(V5, &std_nested, 1, &[]), 0).is_err());
+        assert!(Routes::decode(&strict, &wrapped, 0).is_err());
+        assert!(Routes::initial(&strict).protect_turnover().is_err());
+        assert!(Routes::decode(&large, &wire_version(V5, &wrapped, 1, &[]), 0).is_err());
+        let mut damaged = wrapped.clone();
+        damaged[V5.len()] ^= 1;
+        assert!(Routes::decode(&large, &damaged, 0).is_err());
+        for end in 0..wrapped.len() {
+            assert!(Routes::decode(&large, &wrapped[..end], 0).is_err());
+        }
+        let overfull: Vec<_> = (1..=17).map(|id| ([id; 32], large_limit, 69)).collect();
+        let full = &overfull[..16];
+        let opened = Routes::decode(&large, &wire_version(V5, &nested, 2, full), 0).unwrap();
+        assert_eq!(opened.marked(), full);
+        assert!(
+            Routes::decode(
+                &standard,
+                &wire_version(b"forge-catalog-routes-v4\0", &std_nested, 2, &[valid]),
+                0
+            )
+            .is_err()
+        );
+        for (serial, items) in [
+            (0, &[][..]),
+            (1, &[valid][..]),
+            (2, &[([12; 32], 0, 68)][..]),
+            (2, &[([12; 32], large_limit + 1, 68)][..]),
+            (2, &[([12; 32], large_limit, 0)][..]),
+            (2, &[valid, valid][..]),
+            (2, &[valid, A][..]),
+            (2, overfull.as_slice()),
+            (i64::MAX as u64, &[][..]),
+        ] {
+            assert!(Routes::decode(&large, &wire_version(V5, &nested, serial, items), 0).is_err());
+            if serial == 2 {
+                assert!(
+                    initial
+                        .protect_turnover()
+                        .unwrap()
+                        .mark_turnover(items.to_vec())
+                        .is_err()
+                );
+            }
+        }
+
+        let copying = initial.begin(&large, FIRST, PINS, 17).unwrap();
+        let rebuilding = initial
+            .begin_replacement(&large, 0, [1; 32], [44; 32])
+            .unwrap();
+        for busy in [&copying, &rebuilding] {
+            assert!(busy.protect_turnover().is_err());
+            let nested_busy = busy.encode(&large).unwrap();
+            assert!(
+                Routes::decode(&large, &wire_version(V5, &nested_busy, 2, &[valid]), 0).is_err()
+            );
+        }
+        let marked = Routes::decode(&large, &wrapped, 0).unwrap();
+        assert!(marked.begin(&large, FIRST, PINS, 17).is_err());
+        assert!(
+            marked
+                .begin_replacement(&large, 0, [1; 32], [44; 32])
+                .is_err()
+        );
+        assert!(marked.protect_turnover().is_err());
+
+        let grown = copying.finish().unwrap().encode(&large).unwrap();
+        let forged = wire_version(V5, &grown, 2, &[valid]);
+        assert!(!Routes::decode(&large, &forged, 0).unwrap().follows(&marked));
     }
 
     #[test]

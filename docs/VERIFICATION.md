@@ -1,5 +1,28 @@
 # Verification and benchmark protocol
 
+## Protected large receipt retirement
+
+On a trusted Linux host use fresh disposable directories, with
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` set to the absolute paths of
+etcd and etcdctl 3.7.5. Run from `native/service`.
+
+```sh
+cargo test --offline --locked --bin forge-service -- \
+  frontend::cluster::catalog:: frontend::cluster::stream:: frontend::cluster::cas::
+cargo test --offline --locked --test quorum_pool -- --ignored --test-threads=1 --nocapture \
+  large_turnover_fences large_turnover_race large_turnover_rebuild large_protected_turnover_withdraws
+```
+
+Require four real-voter checks. A buffered duplicate paused across
+activation must lose its old acknowledgement. Exercise a protected mark
+with a live action on two routers. The action misses, direct CAS reads
+still work, and cancellation restores the hit. A mark also blocks owner
+replacement until cancellation. For an unreferenced large object, check
+the exact revision fence, at least 60 seconds of grace, unchanged owner
+data, one fewer receipt, a routed miss and successful republication.
+See [the operator procedure](LARGE_RECEIPT_PRESSURE.md). These runs
+exercise catalog headroom only.
+
 ## Offline cache costs
 
 Run the [synthetic comparison](CACHE_COST.md) and check the signed change
@@ -378,6 +401,29 @@ The scan timings are individual observations at low foreground load.
 They do not establish a sustained eviction rate, durability under power
 loss or latency on independent hosts. Test the separate
 [64 MiB action byte limit](#shared-catalog-at-the-action-limit) as well.
+
+### Shared large action pressure
+
+On Linux, point the tests at the pinned etcd binaries and an empty disposable
+temporary directory with at least 1 GiB free. Run them serially. Each starts
+its own three voters. See the [operator guide](LARGE_ACTION_PRESSURE.md)
+for the scope of retirement and the protected download check.
+
+```sh
+export FORGE_TEST_ETCD=/absolute/path/to/etcd
+export FORGE_TEST_ETCDCTL=/absolute/path/to/etcdctl
+export FORGE_TEST_ACTION_PRESSURE_COUNT=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service pressure_watch_drains_count_quota_to_low_water -- --ignored --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool large_action_byte_pressure -- --ignored --test-threads=1
+```
+
+The count test runs the worker steps without pacing, with a 300-second
+deadline. It fills 16,384 rows and checks the survivors and exact charge at
+13,107. The byte test fills the independent 64 MiB budget, interrupts a
+running watcher, reconciles the removed rows, and checks that an outstanding
+download still returns the original bytes. Neither test measures disk reclamation.
 
 ### Receipt pressure and owner reuse
 
