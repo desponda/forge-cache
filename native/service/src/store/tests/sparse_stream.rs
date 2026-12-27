@@ -84,6 +84,9 @@ fn sparse_stream_pins_retirement_and_survives_disjoint_gap_reuse() {
     assert_eq!(sparse.member_id().unwrap(), Some(member));
     assert!(!sparse.contains(selected[0].0, selected[0].1).unwrap());
     let in_flight = boundary(&sparse, retained);
+    // A staged writer can publish this view before changing the store.
+    // Resolve a new read from its old index only *after* overwriting the gap.
+    let before = sparse.large_snapshot().unwrap();
     upload[..OBJECT_LIMIT].fill(13);
     upload[OBJECT_LIMIT..].fill(17);
     let replacement = digest(&upload);
@@ -98,6 +101,32 @@ fn sparse_stream_pins_retirement_and_survives_disjoint_gap_reuse() {
     assert_eq!(reused[gap.end..], original[gap.end..]);
     assert_ne!(reused[gap.clone()], original[gap]);
     verify_boundary(in_flight, 7, 9);
+    assert_eq!(before.member_id().unwrap(), Some(member));
+    assert!(!before.contains(replacement, SIZE as u64).unwrap());
+    assert!(!before.contains(selected[0].0, selected[0].1).unwrap());
+    assert_eq!(
+        before
+            .get_range(digest(&shared), CHUNK as u64, 0..CHUNK)
+            .unwrap()
+            .unwrap(),
+        shared
+    );
+    verify_boundary(
+        before
+            .large_read_while(retained, SIZE as u64, OBJECT_LIMIT - BLOCK..SIZE, || true)
+            .unwrap()
+            .unwrap(),
+        7,
+        9,
+    );
+    assert!(
+        sparse
+            .large_snapshot()
+            .unwrap()
+            .contains(replacement, SIZE as u64)
+            .unwrap()
+    );
+    drop(before);
     drop(sparse);
 
     let reopened = open(&dir.0, true);

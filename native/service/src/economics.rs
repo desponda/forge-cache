@@ -42,6 +42,9 @@ use std::{
 use crate::json_fields;
 
 mod comparison;
+#[cfg(test)]
+mod device_tests;
+mod devices;
 mod html;
 use comparison::{Comparison, Scope};
 
@@ -205,6 +208,7 @@ struct Report {
     scope: Option<Scope>,
     spend: Spend,
     bytes: Bytes,
+    device_io: Option<devices::Devices>,
     estimate: Option<Estimate>,
 }
 
@@ -233,6 +237,7 @@ impl Report {
                 "scope",
                 "spend_micros",
                 "bytes",
+                "device_io",
                 "avoided_compute",
             ],
         )?;
@@ -353,6 +358,12 @@ impl Report {
             currency: currency.to_owned(),
             scope: root.0.get("scope").map(Scope::parse).transpose()?,
             spend,
+            device_io: root
+                .0
+                .get("device_io")
+                .filter(|v| !v.is_null())
+                .map(|v| devices::Devices::parse(v, duration_seconds, bytes.device))
+                .transpose()?,
             bytes,
             estimate,
         })
@@ -396,6 +407,9 @@ impl Report {
                 "coverage": ratio(Some(estimate.covered_successes), Some(self.successes)),
             })),
         });
+        if let Some(devices) = &self.device_io {
+            report["device_io"] = devices.json(self);
+        }
         if let Some(scope) = &self.scope {
             report["scope"] = scope.json();
         }
@@ -458,6 +472,9 @@ impl Report {
             amount_text(bytes.traffic),
             ratio_text(bytes.cross_zone, bytes.traffic),
         )?;
+        if let Some(devices) = &self.device_io {
+            devices.write_text(self, out)?;
+        }
         if let Some(estimate) = &self.estimate {
             writeln!(
                 out,

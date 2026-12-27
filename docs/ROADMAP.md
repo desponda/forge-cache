@@ -31,7 +31,7 @@ stop reconstruction mid-copy and resume against the published placement.
 | --- | --- | --- |
 | Install and understand a build | Start from a clean checkout, run the trial, attach a project, and explain cold, warm and edited actions from real logs. | The [installed Linux walkthrough](VERIFICATION.md#installed-service-and-cold-reboot) passed growth, repair and cold reboot on ARM64. Rehearse upgrade and rollback on the supported architecture matrix. |
 | Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | [Ten guests](../test/guest/quorum-growth/vm/POOL.md) covered a worker failure. [Twelve guests](../test/guest/quorum-growth/vm/dual/README.md) covered router guest loss, a client retry, online expansion, repair and cold reopen. Repeat under load and on separate machines. |
-| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Standard action retirement](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Active two-ack shared-large catalogs have a separate [bounded action-pressure procedure](LARGE_ACTION_PRESSURE.md); neither path evicts payloads. Shared catalogs still stop at 65,536 receipts or 16,384 actions. [After growth](QUORUM_RECLAIM.md), a full owner reused an interior gap for a repair. [Manual receipt retirement](VERIFICATION.md#retirement-at-both-catalog-limits) recovered quota at the cap. [Protected large withdrawal](LARGE_RECEIPT_PRESSURE.md) also returns receipt slots, with at most 16 per minute and no owner sweep. [Pressure planning and refill tests](VERIFICATION.md#receipt-pressure-and-owner-reuse) now cover limited repeated turnover. Continuous reclamation, the full action scan and the metadata limits remain open. |
+| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Standard action retirement](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Active two-ack shared-large catalogs have a separate [bounded action-pressure procedure](LARGE_ACTION_PRESSURE.md); neither path evicts payloads. Shared catalogs still stop at 65,536 receipts or 16,384 actions. [After growth](QUORUM_RECLAIM.md), a full owner reused an interior gap for a repair. [Manual receipt retirement](VERIFICATION.md#retirement-at-both-catalog-limits) recovered quota at the cap. [Protected large withdrawal](LARGE_RECEIPT_PRESSURE.md) also returns at most 16 receipt slots per minute. A separate [offline large sweep](LARGE_VOLUME_REUSE.md) demonstrated reuse at a fixed file length. [Pressure planning and refill tests](VERIFICATION.md#receipt-pressure-and-owner-reuse) now cover limited repeated turnover. Continuous reclamation, the full action scan and the metadata limits remain open. |
 
 ## What determines the next candidate
 
@@ -65,7 +65,7 @@ stop reconstruction mid-copy and resume against the published placement.
    existing execution service separately from cache-only reuse.
 
 Use successful builds as the unit of comparison. Include an optimized
-chunking baseline, measured recomputation, storage wear, replica traffic and
+chunking baseline, measured recomputation, device operations, replica traffic and
 recovery overhead in the [cost trial](decisions/0030-replaceable-data-volumes.md#compare-equal-service-levels).
 Test clustered chunk sharing and alternate copy counts separately. A lower
 acknowledgement threshold still targets three stored copies.
@@ -122,8 +122,9 @@ working set larger than RAM, and writes during repair and growth.
 | User question | Required measurements |
 | --- | --- |
 | Is the build faster? | End-to-end wall time, verified remote hits, local fallbacks, completed bytes per second, RPC p50/p95/p99, retries and refusals. |
-| What did storage pay? | Device bytes read and written, logical bytes accepted, unique new payload, metadata, staging, replication, repair, flushes, network traffic and the shutdown drain. Count a zero-ingest warm phase in absolute bytes. |
-| Can a popular artifact wear out the disk? | Repeated verified reads with maintenance isolated. Require zero payload refresh and zero persistent recency writes. Attribute any other writes. |
+| What did storage cost per successful build? | [Device operations](BAZEL_DEVICE_IO.md) inside and between builds, bytes read and written, logical bytes accepted, unique new payload, metadata, staging, replication, repair, flushes, network traffic and the shutdown drain. Count a zero-ingest warm phase in absolute bytes. |
+| Do hot reads add writes? | Repeated verified reads with maintenance isolated. Require zero payload refresh and zero persistent recency writes. Attribute any other writes. |
+| Can a read finish while uploads compete for the disk? | [Schedule reads during uploads](READ_CONTENTION.md). Count every missed arrival. Compare lock wait, device time in flight, operations per build, tail latency and completed uploads before adding hardware. |
 | Can a larger team add capacity? | Hold load per storage host constant, then hold total load constant. Vary routers and groups independently. Report useful throughput, worst group headroom, p99, moved bytes, foreground interruptions and time to full redundancy. |
 
 The standard profile has a 16 MiB object limit and the current placement

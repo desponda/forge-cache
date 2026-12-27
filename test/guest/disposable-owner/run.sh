@@ -9,6 +9,9 @@ export PATH=/usr/bin:/bin LC_ALL=C
 die() { printf 'disposable-owner: %s\n' "$*" >&2; exit 1; }
 [[ $# == 10 && $1 == --disposable ]] ||
     die 'usage: run.sh --disposable FORGE BAZEL ETCD ETCDCTL STABLE OWNER1 OWNER2 OWNER3 SPARE'
+if [[ ${FORGE_BUILD_IO+x} && $FORGE_BUILD_IO != 1 ]]; then
+    die 'FORGE_BUILD_IO must be unset or exactly 1'
+fi
 [[ $(uname -s) == Linux && $EUID != 0 ]] || die 'requires an unprivileged Linux guest'
 forge=$2 bazel=$3 etcd=$4 ctl=$5 stable=$6
 owner_root=([1]="$7" [2]="$8" [3]="$9")
@@ -23,6 +26,9 @@ checkout=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 suite=$checkout/test/guest/disposable-owner
 source "$suite/actors.sh"
 source "$suite/volumes.sh"
+if [[ ${FORGE_BUILD_IO-} == 1 ]]; then
+    source "$suite/build-io.sh"
+fi
 source "$suite/volume-controls.sh"
 source "$suite/workspace.sh"
 source "$suite/ledger.sh"
@@ -33,11 +39,16 @@ printf 'Evidence directory: %s\n' "$run"
 config=$run/quorum.conf
 clean=(env -i PATH=/usr/bin:/bin LC_ALL=C)
 pins=()
+disposable_pass='FORGE_DISPOSABLE_OWNER_PASS generation=2 builds=12 hits=9 repairs=0'
+build_io_complete=0
 
 cleanup() {
     local rc=$?
     trap - EXIT HUP INT TERM
     actors_cleanup || rc=1
+    if ((rc == 0 && build_io_complete)); then
+        printf '%s\n' "$disposable_pass" >>"$run/build-io.tsv" || rc=1
+    fi
     exit "$rc"
 }
 trap cleanup EXIT
@@ -202,6 +213,9 @@ build() {
 
 volume_controls
 volumes_check
+if [[ ${FORGE_BUILD_IO-} == 1 ]]; then
+    (set -o noclobber; : >"$run/build-io.tsv") || die 'cannot create fresh build I/O evidence'
+fi
 printf '%s\n' "${disposable_volume_ids[@]}" >"$run/filesystems"
 workspace_prepare
 voters new
@@ -261,4 +275,7 @@ for dir in "$run/coordinator" "$run"/router-{1,2}-{initial,cold}; do
     entry=$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit)
     [[ -z $entry ]] || die "scratch survived shutdown: $dir"
 done
-printf 'FORGE_DISPOSABLE_OWNER_PASS generation=2 builds=12 hits=9 repairs=0\n'
+printf '%s\n' "$disposable_pass"
+if [[ ${FORGE_BUILD_IO-} == 1 ]]; then
+    build_io_complete=1
+fi

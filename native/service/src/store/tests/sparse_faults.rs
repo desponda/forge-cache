@@ -84,7 +84,9 @@ fn check_second_pass(fault: Fault) {
     let segment = dir.0.join(STORE_SEGMENT_FILE);
     let mut victim = vec![11; GAP];
     for (i, chunk) in victim[..NOVEL_CHUNKS * CHUNK]
-        .chunks_exact_mut(CHUNK)
+        .as_chunks_mut::<CHUNK>()
+        .0
+        .iter_mut()
         .enumerate()
     {
         chunk[0] = 64 + i as u8;
@@ -114,7 +116,12 @@ fn check_second_pass(fault: Fault) {
     );
 
     let mut data = vec![7; LARGE];
-    for (index, chunk) in data[..OBJECT_LIMIT].chunks_exact_mut(CHUNK).enumerate() {
+    for (index, chunk) in data[..OBJECT_LIMIT]
+        .as_chunks_mut::<CHUNK>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         chunk[0] = (index % NOVEL_CHUNKS) as u8;
     }
     assert!(

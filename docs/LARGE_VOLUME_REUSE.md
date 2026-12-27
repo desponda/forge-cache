@@ -148,8 +148,7 @@ eviction or guarantee of physical disk relief. [Production gates](PRODUCTION.md#
 
 ## Verification
 
-After integrating the sweep and sparse admission, run the focused Linux
-store fixtures from the checkout root:
+Run these Linux fixtures from the checkout root.
 
 ```sh
 cargo test --offline --locked -j1 --manifest-path native/service/Cargo.toml \
@@ -159,5 +158,10 @@ cargo test --offline --locked -j1 --manifest-path native/service/Cargo.toml \
 The fixtures exercise shared chunks, exclusive locks, wrong-pin and
 wrong-size refusal, retry, strict reopen, and refill at a fixed segment
 length. They also check that corruption in a surviving extent blocks
-sparse reopen. CLI fencing, interruption on persistent storage, and device
-write cost require separate evidence.
+sparse reopen. The [three-voter fixtures](VERIFICATION.md#retire-and-refill-a-dedicated-large-owner)
+withdrew a 24 MiB + 37 byte object after the grace period and admitted a
+new 16 MiB + 53 byte object without extending the segment. An early trial
+found that an unpublished copy on an unrelated shard could be selected.
+The worker now checks each digest against the current placement. Both
+single and mixed wrong-group selections leave the owner untouched.
+Physical interruption and device write cost still need separate evidence.
