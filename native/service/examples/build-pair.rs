@@ -7,11 +7,13 @@
 use serde_json::{Map, Value, json};
 use std::{
     env,
-    fs::{self, File},
     io::{self, Read, Write},
     path::Path,
     process::ExitCode,
 };
+
+#[path = "disk-deltas/saved.rs"]
+mod saved;
 
 const USAGE: &str = "usage: build-pair FIRST.jsonl SECOND.jsonl THIRD.jsonl FOURTH.jsonl";
 const BUILD_SCHEMA: &str = "forge-bazel-build-cost-v2";
@@ -373,13 +375,7 @@ fn pair(reports: [Report; 4]) -> io::Result<Value> {
 
 fn load(path: &Path) -> io::Result<Report> {
     let read = || {
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(invalid("expected a regular receipt file"));
-        }
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(invalid("expected a regular receipt file"));
-        }
+        let file = saved::open(path, "expected a regular receipt file")?;
         parse(file)
     };
     read().map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
@@ -477,6 +473,19 @@ mod tests {
 
     fn parsed(arm: &str, tag: u64) -> Report {
         parse(encode(&receipt(arm, tag, ['a', 'b'], true)).as_bytes()).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn receipts_are_opened_in_nonblocking_mode() {
+        use rustix::fs::{OFlags, fcntl_getfl};
+        assert_eq!(
+            saved::input_flags(),
+            (OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32
+        );
+        let path = std::env::current_exe().unwrap();
+        let file = saved::open(&path, "expected a regular receipt file").unwrap();
+        assert!(fcntl_getfl(&file).unwrap().contains(OFlags::NONBLOCK));
     }
 
     #[test]

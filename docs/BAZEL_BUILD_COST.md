@@ -65,6 +65,10 @@ FORGE_COST_DISK_STAT=/sys/class/block/vdb/stat \
     "$SCRATCH_MOUNT/run" "$CACHE_MOUNT/data" "$ARM" >"$SCRATCH_MOUNT/result.jsonl"
 ```
 
+Use saved regular files for the snapshots and the build receipts. On Unix
+the tools open those files in nonblocking mode and check the opened file
+type. The disk meter also builds in the [offline Rust workspace](../test/team-workspace/README.md).
+
 Preserve the command's exit status, executable checksums, raw `*.stat`
 snapshots, reports, logs and final JSONL from each guest. A failed or
 interrupted run is evidence of a failure. Never include its completed

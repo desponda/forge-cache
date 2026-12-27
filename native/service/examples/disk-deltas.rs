@@ -10,12 +10,14 @@
 
 use std::{
     env,
-    fs::{self, File},
     io::{self, Read, Write},
     num::NonZeroU64,
     path::Path,
     process::ExitCode,
 };
+
+#[path = "disk-deltas/saved.rs"]
+mod saved;
 
 #[path = "disk-deltas/builds.rs"]
 mod builds;
@@ -113,14 +115,7 @@ fn snapshot(reader: impl Read, build_window: bool) -> io::Result<Snapshot> {
 
 fn load(path: &Path, build_window: bool) -> io::Result<Snapshot> {
     let load = || {
-        // Refuse devices, pipes and symlinks. Inputs are saved local snapshots.
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(invalid("expected a regular snapshot file"));
-        }
-        let file = File::open(path)?;
-        if build_window && !file.metadata()?.is_file() {
-            return Err(invalid("expected a regular snapshot file"));
-        }
+        let file = saved::open(path, "expected a regular snapshot file")?;
         snapshot(file, build_window)
     };
     load().map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
