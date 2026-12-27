@@ -98,6 +98,15 @@ while one edge is still on the base, reads through mixed placements,
 direct owner checks and a cold reopen with the same pins. Preserve both
 console directories on failure. These guests share one physical machine.
 
+In the seven-guest trial the third CAS store received 21,845 of the
+65,536 routing buckets. With one frontend active and one still prepared,
+both returned the newly published action. All three referenced blobs
+(192,641 bytes total) were checked at the new owner. After both
+frontends activated, each returned all five actions. A second boot
+reopened the same seven disks and repeated all ten lookups and the
+direct owner checks. This measured functional behavior with synthetic
+requests. It did not measure throughput or loss of a control disk.
+
 ## One-copy action shards
 
 Use a fresh scratch directory owned by an unprivileged Linux user.
@@ -297,6 +306,25 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --test e
 ```
 
 ## Concurrent batch publication
+
+For current disk-backed admission, use the
+[shared-device commands and results](BATCH_ADMISSION.md). From
+`native/service` run the following focused checks.
+
+```sh
+cargo test --offline --locked --bin forge-service logical_admission
+cargo test --offline --locked --bin forge-service write_wait_oracle
+cargo test --offline --locked --bin forge-service batch_wait_tests
+cargo test --offline --locked --bin forge-service -- queued_ grouped_ singletons::
+cargo test --offline --locked --example quorum-load --example quorum-pressure
+```
+
+Require queue rejection before a fourth writer contacts an owner,
+cancellation without a leaked permit, and a full three-member write
+after cancellation. A late permit cannot extend the shared wait.
+Check receipt timing for all calls and successful calls independently.
+
+### Historical memory filesystem trial
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
 and [admission decision](decisions/0029-batch-publication.md). Run each
