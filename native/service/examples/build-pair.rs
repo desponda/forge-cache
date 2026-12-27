@@ -480,6 +480,46 @@ mod tests {
     }
 
     #[test]
+    fn published_receipts_reproduce_cold_and_edited_totals() {
+        let report = pair([
+            parse(&include_bytes!("build-pair/01-one.jsonl")[..]).unwrap(),
+            parse(&include_bytes!("build-pair/02-three.jsonl")[..]).unwrap(),
+            parse(&include_bytes!("build-pair/03-three.jsonl")[..]).unwrap(),
+            parse(&include_bytes!("build-pair/04-one.jsonl")[..]).unwrap(),
+        ])
+        .unwrap();
+        // Each total covers two cold and two edited builds. Divide by two
+        // for the mean per cold + edit pair in BAZEL_BUILD_COST.md.
+        for (arm, writes, bytes, flushes, busy) in [
+            ("one", 4_347, 59_809_792, 1_094, 3_958),
+            ("three", 13_802, 183_304_192, 3_012, 10_706),
+        ] {
+            let counts = &report["arms"][arm];
+            let sum = |field: &str| {
+                ["cold", "edit"]
+                    .iter()
+                    .map(|phase| {
+                        counts[*phase][field]
+                            .as_str()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                    })
+                    .sum::<u64>()
+            };
+            assert_eq!(sum("writes"), writes);
+            assert_eq!(sum("write_bytes"), bytes);
+            assert_eq!(sum("flushes"), flushes);
+            assert_eq!(sum("busy_ms"), busy);
+            for phase in ["warm", "reopen"] {
+                assert_eq!(counts[phase]["write_bytes"], "0");
+                assert_eq!(counts[phase]["writes"], "2");
+                assert_eq!(counts[phase]["flushes"], "2");
+            }
+        }
+    }
+
+    #[test]
     fn sums_active_windows_in_either_abba_order() {
         let forward = pair([
             parsed("one", 10),

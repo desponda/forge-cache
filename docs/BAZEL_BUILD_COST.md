@@ -95,6 +95,54 @@ from a single device window. Use samples from the same device and boot.
 Both ends require zero I/O in flight. A counter regression fails the
 calculation. Keep optional metrics unavailable when the kernel omits them.
 
+## Four fresh boots with version 2
+
+On one ARM64 host, four Linux guests ran in sequence using the release
+binaries and runner from `ea00d06f`. The [four receipts](../native/service/examples/build-pair)
+record the boot IDs of the disposable guests, one matching toolset and
+the measured windows. All 20 builds verified. Each warm and reopened
+build hit 64 of 64 actions. Each edit hit 48 of 64. Replay the recorded
+comparison from the repository root after the release build above.
+
+```sh
+d=native/service/examples/build-pair
+native/service/target/release/examples/build-pair \
+  "$d/01-one.jsonl" "$d/02-three.jsonl" "$d/03-three.jsonl" "$d/04-one.jsonl"
+```
+
+| Run | Copies | Phase | Build ms | Writes | Bytes written | Flushes | Busy ms | Weighted ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | Cold | 3,320 | 1,772 | 26,148,864 | 445 | 1,617 | 3,622 |
+| 1 | 1 | Edit | 2,030 | 470 | 4,100,096 | 115 | 413 | 892 |
+| 2 | 3 | Cold | 6,300 | 5,884 | 81,043,456 | 1,278 | 4,688 | 12,146 |
+| 2 | 3 | Edit | 2,470 | 1,161 | 11,231,232 | 260 | 861 | 2,204 |
+| 3 | 3 | Cold | 6,060 | 5,577 | 79,826,944 | 1,213 | 4,227 | 11,012 |
+| 3 | 3 | Edit | 2,560 | 1,180 | 11,202,560 | 261 | 930 | 2,319 |
+| 4 | 1 | Cold | 3,160 | 1,638 | 25,550,848 | 422 | 1,535 | 3,146 |
+| 4 | 1 | Edit | 1,990 | 467 | 4,009,984 | 112 | 393 | 823 |
+
+For each profile, sum cold and edit across both runs and divide by two.
+The resulting means cover **one cold build plus one edited build**.
+
+| Profile | Completed writes | Bytes written | Flushes | Busy ms | Build ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One copy | 2,173.5 | 29,904,896 | 547 | 1,979 | 5,250 |
+| Three copies | 6,901 | 91,652,096 | 1,506 | 5,353 | 8,695 |
+
+In this workload the one-copy configuration used 68.5% fewer completed
+writes and 63.0% less busy time. Moving to one copy also changes the router,
+publication protocol and response to disk loss. The trial cannot isolate
+the cost of a single replica or predict a change in the storage bill.
+Count extra executions during owner loss before choosing a cheaper profile.
+
+Every control, warm and reopened window recorded zero bytes written,
+one write and one flush. The guest recorded zero reads in all windows.
+Warm builds ranged from 1,610 to 1,740 ms with one copy and 1,610 to
+1,700 ms with three. The OS page cache remained warm across process
+restart. There is no demonstrated warm-build speedup. Busy time counts
+intervals with I/O in progress. Use queue latency under concurrent load
+to evaluate contention. Completed writes alone cannot establish peak IOPS.
+
 ## Earlier four-guest trial
 
 These measurements predate version 2. Keep the original observations

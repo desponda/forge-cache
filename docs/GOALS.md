@@ -18,9 +18,11 @@ trial the first combined build with an empty replacement reused one
 action and rebuilt one. Both actions hit after cold reopen. An outage
 between a hit and its download remains a client-visible risk.
 
-A [separate Bazel trial](BAZEL_BUILD_COST.md) recorded a mean of
-2,154 guest device writes per cold and edited build pair with one copy
-and 6,864 with three. Repeat under loss and turnover, counting
+In a [four-boot Bazel trial](BAZEL_BUILD_COST.md#four-fresh-boots-with-version-2),
+each cold plus edited build pair averaged 2,173.5 guest device writes
+and 1,979 busy ms with one copy versus 6,901 and 5,353 with three.
+The profiles have different failure behavior and routing. Repeat with
+concurrent builds, loss and turnover, counting queue latency,
 recomputation and unsuccessful builds.
 
 [Independent action shards](VERIFICATION.md#one-copy-action-shards)
