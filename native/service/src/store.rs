@@ -131,13 +131,13 @@ mod register_mapping;
 mod repair_presence;
 mod retention;
 mod retention_metrics;
-mod snapshot;
 #[cfg(test)]
 #[path = "store/tests/retirement_cuts.rs"]
 mod retirement_cuts;
 #[cfg(test)]
 #[path = "store/tests/retirement_model.rs"]
 mod retirement_model;
+mod snapshot;
 #[cfg(test)]
 #[path = "store/tests/sparse_bounds.rs"]
 mod sparse_bounds;
