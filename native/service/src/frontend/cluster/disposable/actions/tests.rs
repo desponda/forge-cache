@@ -174,8 +174,7 @@ async fn disposable_action_partial_stream_and_remote_unavailable_are_hard_failur
         (Reply::Interrupted, Code::DataLoss),
     ] {
         let (peer, task) = peer(reply).await;
-        let result =
-            read_dependency(&peer, edge(b"live"), false, Instant::now() + OWNER_TIMEOUT).await;
+        let result = read_dependency(&peer, edge(b"live"), false).await;
         assert_eq!(result.unwrap_err().code(), code);
         task.abort();
     }

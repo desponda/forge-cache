@@ -1,5 +1,29 @@
 # Verification and benchmark protocol
 
+## One-copy outage
+
+Use an isolated Linux account with writable temporary storage and free
+loopback ports. From the repository root with locked dependencies cached,
+run the Rust checks and the [Bazel trial](../test/disposable-cache/README.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_actions --test disposable_integrity --test disposable_router \
+  --test disposable_capacity --test disposable_enrollment
+bash test/disposable-cache/test.sh
+```
+
+The failure cases include incomplete enrollment, a valid foreign roster,
+a new identity at an old port, lost dependencies and truncated replies.
+The Bazel 7.6.1 trial uses separate output bases for cold and warm builds,
+two read-only outage builds, one combined build with uploads and a warm
+build after strict reopen. The combined build must succeed with one
+local action and one remote hit. Accept upload warnings only for the
+stopped slot and require the failed output digest. Check all four
+materialized outputs by length and hash.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with

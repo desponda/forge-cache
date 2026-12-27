@@ -3,8 +3,9 @@
 This opt-in profile routes each digest to one standard owner. Use it for
 trusted, throwaway builds on a local host. It provides no replica-loss
 tolerance, repair queue or backup. Losing an owner store loses the cached
-objects assigned to it. Existing three-copy and two-copy catalogs keep
-their current enrollment and acknowledgement rules.
+objects assigned to it. The replicated profiles
+still target three copies, including when they accept two acknowledgements.
+See the [capacity comparison](CHOOSE_A_CACHE.md#how-many-copies-will-i-pay-for).
 
 The profile uses ordinary owner stores and a local authority directory.
 Strictly restarting the same stores preserves their contents when the
@@ -16,22 +17,24 @@ existing cache. Do not point initialization at a standard or quorum catalog.
 
 ## Start a fresh instance
 
-Use a fresh parent directory. Prepare one, two, four or eight distinct
+On a trusted Linux host, choose an unused directory below your home
+and prepare one, two, four or eight distinct
 standard owner stores. Keep owner and authority state out of shared or
 production data paths.
 
 ```sh
 umask 077
 FORGE=/absolute/path/to/forge-service
-ROOT="$HOME/.local/state/forge-disposable-01"
+ROOT="$HOME/forge-disposable-01"
 mkdir -m 700 "$ROOT"
 mkdir -m 700 "$ROOT/authority" "$ROOT/owner-1" "$ROOT/owner-2"
 "$FORGE" prepare-member "$ROOT/owner-1"
 "$FORGE" prepare-member "$ROOT/owner-2"
 ```
 
-Start each owner in a separate terminal and leave it running. Use strict
-reopen even on the first start after preparation:
+Run each owner in its own terminal with the same `FORGE` and `ROOT` shell
+variables. Leave both running. Use strict reopen even on the first start
+after preparation.
 
 ```sh
 FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-1" 19101
@@ -46,13 +49,23 @@ example, each digest maps to exactly one of those owners.
 "$FORGE" disposable-init "$ROOT/authority" 19101 19102
 ```
 
-Inspect capacity before routing builds. Start the router in a separate
-terminal and keep it running:
+Keep the router stopped for the capacity check. This opens the existing
+action database exclusively and matches its receipt to the checksummed
+roster. A report with `"complete": false` leaves aggregate totals null
+when even one owner cannot be checked. Inspect per-owner status, including
+write fences, before starting the router. Each owner has its own quota.
+A free byte on one owner cannot serve a write assigned to another.
 
 ```sh
 "$FORGE" disposable-capacity "$ROOT/authority"
 "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
+
+Configure Bazel with `--remote_cache=grpc://127.0.0.1:19000`. Use the
+[read and write outage trial](../test/disposable-cache/README.md) to
+rehearse the tradeoff on a fresh cache. Blobs are limited to 16 MiB.
+Roster changes, online expansion, replacement, retaining volumes and
+router RAM caching are unavailable here.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -71,7 +84,8 @@ data, admission refusal or a malformed response. Those failures remain
 errors.
 
 There is no copy to fall back to and no repair path. If the only owner for a
-digest is unavailable, the profile cannot serve that digest. A write must
+digest is unavailable, the profile cannot serve that digest. Bazel can still
+finish a cache-only build with a failed-upload warning. A write must
 receive the selected owner's exact successful acknowledgement before it
 can be acknowledged. An unavailable owner is not a successful write and
 must not produce a published ActionResult.

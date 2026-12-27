@@ -2,7 +2,6 @@
 //! Its checksum is also recorded in the action store. Never infer a new
 //! layout by looking at the subset of owners currently reachable.
 use super::{Frontend, Placement, Result, api, connect_owner, incoming};
-use crate::frontend::CapabilitiesClient;
 use forge_service::store::OBJECT_LIMIT;
 use sha2::{Digest, Sha256};
 use std::{
@@ -154,28 +153,39 @@ impl Roster {
 }
 
 async fn discover(peer: &Frontend) -> Result<Pin> {
-    let mut client = CapabilitiesClient::new(peer.unary_channel()?).max_decoding_message_size(4096);
-    let response = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.get_capabilities(api::GetCapabilitiesRequest::default()),
-    )
-    .await??;
-    let metadata = response.metadata();
-    let ids = metadata.get_all(incoming::REPLICA);
-    let mut ids = ids.iter();
-    let id = ids.next().ok_or("expected a standard storage member")?;
-    if ids.next().is_some()
-        || metadata.contains_key(incoming::LARGE_REPLICA)
-        || response
-            .get_ref()
-            .cache_capabilities
-            .as_ref()
-            .map(|cache| cache.max_cas_blob_size_bytes)
-            != Some(OBJECT_LIMIT as i64)
-    {
-        return Err("expected one standard owner identity and the standard CAS limit".into());
-    }
-    Ok(crate::parse_hash(id.to_str()?)?)
+    use crate::frontend::completion;
+    use tonic::{Request, client::Grpc};
+    const METHOD: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
+
+    // Enrollment is a durable decision. Do not use a unary decoder that can
+    // discard an extra response or merge a late identity into the headers.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = Grpc::new(peer.unary_channel()?).max_decoding_message_size(4096);
+        client.ready().await?;
+        let reply = client.server_streaming(
+            Request::new(api::GetCapabilitiesRequest::default()),
+            hyper::http::uri::PathAndQuery::from_static(METHOD),
+            tonic_prost::ProstCodec::<api::GetCapabilitiesRequest, api::ServerCapabilities>::default(),
+        ).await?;
+        let ids = reply.metadata().get_all(incoming::REPLICA);
+        let mut ids = ids.iter();
+        let id = ids.next().ok_or("expected a standard storage member")?;
+        let pin = crate::parse_hash(id.to_str()?)?;
+        if ids.next().is_some() || reply.metadata().contains_key(incoming::LARGE_REPLICA) {
+            return Err("expected one standard owner identity".into());
+        }
+        let mut stream = completion::body(reply)?;
+        let response = stream.message().await?.ok_or("missing owner capabilities")?;
+        if response.cache_capabilities.map(|cache| cache.max_cas_blob_size_bytes)
+            != Some(OBJECT_LIMIT as i64) || stream.message().await?.is_some() {
+            return Err("expected one standard CAS capability response".into());
+        }
+        let trailers = completion::finish(&mut stream).await?;
+        if trailers.contains_key(incoming::REPLICA) || trailers.contains_key(incoming::LARGE_REPLICA) {
+            return Err("unexpected owner identity in trailers".into());
+        }
+        Result::Ok(pin)
+    }).await?
 }
 
 #[cfg(test)]

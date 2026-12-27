@@ -255,6 +255,24 @@ When configured for [strict reopen](decisions/0014-reopen.md), the serving proce
 
 The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts using retained local-path claims. The chart rolls one owner forward from initialization to strict reopen. The four-guest fixture replaces the authority and one owner while preserving repair debt and acknowledged blobs. An offline Rust verifier checks the recorded Kubernetes identities and workload reports. The four guests use one physical host. The lab does not change the stock chart or the service's normal request path.
 
+## Disposable shards
+
+The [one-copy profile](DISPOSABLE_CACHE.md) has one process serving
+the public endpoint and owning its action index. It deterministically
+routes distinct digests to one standard member each. It has no voters,
+repair tickets or spare placements. Startup and capacity inspection
+match the ordered port and identity list to a receipt in that index.
+Router startup dials owners lazily. Read operations can translate an
+opening connection refusal or reset into an affected miss. After response
+evidence, faults stay errors.
+
+Proof of an action hit checks its output graph anew. It shares the four
+transfer slots with ordinary ByteStream calls and streams verified leaf
+data without retaining it. A range request verifies the full object and
+retains the requested slice. The permit follows the returned bytes.
+[Decision 0035](decisions/0035-disposable-shards.md) covers costs,
+loss after a hit and why the roster stays fixed.
+
 ## Static cluster mode
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks

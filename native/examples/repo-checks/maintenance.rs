@@ -366,8 +366,8 @@ impl<'a> Scan<'a> {
         let mut aliases = BTreeMap::new();
         // These procedures take the service path from their setup.
         match file {
-            ACTION_PRESSURE_GUIDE => aliases.insert("FORGE", "forge-service"),
-            RECEIPT_PRESSURE_GUIDE | DISPOSABLE_GUIDE => aliases.insert("service", "forge-service"),
+            ACTION_PRESSURE_GUIDE | DISPOSABLE_GUIDE => aliases.insert("FORGE", "forge-service"),
+            RECEIPT_PRESSURE_GUIDE => aliases.insert("service", "forge-service"),
             _ => None,
         };
         let mut joined: Vec<String> = Vec::new();
@@ -625,6 +625,34 @@ mod tests {
         ] {
             assert!(scan.documented.contains(id), "{id}");
         }
+        assert!(GUIDES.contains(&DISPOSABLE_GUIDE));
+        let guide = include_str!("../../../docs/DISPOSABLE_CACHE.md");
+        scan.documented.clear();
+        scan.guide(guide, DISPOSABLE_GUIDE);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for id in [
+            "prepare-member",
+            "owner",
+            "disposable-init",
+            "disposable-router",
+            "disposable-capacity",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+        }
+
+        // The executable assignment is in the setup fence. The malformed
+        // router invocation must still be checked in the later fence.
+        let router = r#""$FORGE" disposable-router "$ROOT/authority" 19000"#;
+        assert!(guide.contains(router));
+        let malformed = guide.replacen(router, &format!("{router} EXTRA"), 1);
+        scan.guide(&malformed, DISPOSABLE_GUIDE);
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [format!(
+                "{DISPOSABLE_GUIDE}: extra arguments for disposable-router: got 4, max 3"
+            )],
+        );
+
         for owner_count in 0..=9 {
             scan.shell(
                 &format!(

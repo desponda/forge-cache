@@ -27,7 +27,7 @@ impl Disposable {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
             verify_closure(closure, recorded, |edge, tree| {
-                read_dependency(self.peer(&edge.0), edge, tree, deadline)
+                read_dependency(self.peer(&edge.0), edge, tree)
             })
             .await
         })
@@ -40,7 +40,6 @@ async fn read_dependency(
     peer: &Frontend,
     (key, size): Edge,
     tree: bool,
-    deadline: Instant,
 ) -> Result<Option<Vec<u8>>, Status> {
     if peer.replica.is_none() {
         return Err(Status::failed_precondition(
@@ -52,10 +51,9 @@ async fn read_dependency(
     } else {
         Plan::verify_only(key, size, false)
     };
-    match timeout_at(deadline, super::stream::read_verified(peer, &plan)).await {
-        Ok(Err(error)) if error.code() == Code::NotFound => Ok(None),
-        Ok(result) => result.map(Some),
-        Err(_) => Err(Status::deadline_exceeded("action proof timed out")),
+    match super::stream::read_verified(peer, &plan).await {
+        Err(error) if error.code() == Code::NotFound => Ok(None),
+        result => result.map(Some),
     }
 }
 

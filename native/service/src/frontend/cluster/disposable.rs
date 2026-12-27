@@ -66,6 +66,7 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
         ("disposable-router", [dir, port]) => run(dir, port.parse()?).await,
         ("disposable-capacity", [dir]) => {
             let roster = Roster::load(Path::new(dir))?;
+            let _authority = open_authority(dir, &roster)?;
             let peers = roster.connect()?;
             let report = capacity::report(&peers).await?;
             println!("{report}");
@@ -75,20 +76,25 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
     }
 }
 
-async fn run(dir: &str, port: u16) -> Result<()> {
-    let mut shutdown = crate::shutdown::Shutdown::install()?;
-    let root = Path::new(dir);
-    let roster = Roster::load(root)?;
-    let placement = Placement::initial(roster.len())?;
-    let mut store = crate::open_local_store_mode(dir, true)?;
-    // A manifest restored over an unrelated database cannot give its
-    // action results a new meaning. Startup never enrolls or edits owners.
+fn open_authority(dir: &str, roster: &Roster) -> Result<crate::Store> {
+    let store = crate::open_local_store_mode(dir, true)?;
+    // Both the router and offline capacity preflight require the same
+    // durable binding. Another authority's valid manifest is insufficient.
     if store.placement_receipt()? != Some((1, roster.fingerprint()?))
         || store.member_id()?.is_some()
         || !store.pending_repairs(None)?.is_empty()
     {
         return Err("disposable action authority does not match the pinned roster".into());
     }
+    Ok(store)
+}
+
+async fn run(dir: &str, port: u16) -> Result<()> {
+    let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let root = Path::new(dir);
+    let roster = Roster::load(root)?;
+    let placement = Placement::initial(roster.len())?;
+    let mut store = open_authority(dir, &roster)?;
     let (notify, failed) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = notify.send(());

@@ -16,8 +16,9 @@ owners before enrollment.
 - `disposable-router ACTION_DIR PORT` opens that authority. Pass `0` to let
   the OS choose a listener port. The router can start with an enrolled
   owner absent. Blob size is limited to 16 MiB.
-- `disposable-capacity ACTION_DIR` checks the enrolled owners. Treat capacity
-  on an absent owner as unknown.
+- `disposable-capacity ACTION_DIR` requires the router to be stopped. It
+  checks the authority receipt and samples the pinned owners. Missing
+  samples leave aggregate capacity unknown.
 
 Run these three commands with `FORGE_` environment variables unset.
 Only `disposable-router` accepts `FORGE_DIRECTORY_OUTPUTS=0` or `1`.
