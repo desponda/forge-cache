@@ -193,6 +193,17 @@ The scripts leave evidence under the scratch directory. This trial
 covers one host and a fixed layout. See the [operator guide](DISPOSABLE_LARGE.md)
 for deployment limits.
 
+To capture device work per build, use an otherwise idle guest with
+scratch on a separate whole virtio disk. Build the `disk-deltas`
+example in release mode. Set both `FORGE_COST_DISK_STAT` to that
+disk's path, such as `/sys/class/block/vda/stat`, and
+`FORGE_COST_DISK_DELTAS` to the absolute path of the built example.
+Pass a new empty directory to the drill. Each phase saves a before,
+after and drained sample plus separate build and drain reports.
+Count both windows. Device totals include Bazel, logs, scratch, indexes
+and payloads on the same filesystem. They cannot isolate a cache
+process or estimate a physical write ratio from output file sizes.
+
 ### Expand while serving large outputs
 
 Run the large transfer tests above, then use a second empty ext4
@@ -214,21 +225,16 @@ hashes across the final hit. Require `FORGE_DISPOSABLE_LARGE_GROWTH_PASS`.
 This trial measures placement and delivery. It cannot count transferred
 bytes or device operations.
 
+Two ARM64 Linux runs with Bazel 7.6.1 each passed all eight builds.
+In both runs the original segment grew by 470 bytes on the fresh
+upload. Its previous contents stayed intact. An earlier check that
+required an unchanged segment length failed because other objects
+also reached the original owner. The final hit changed neither segment.
+
 Separate Rust cases exercise two enrolled roots at different phases,
 a held 64 KiB prefix whose upload finishes after activation, and a
 restart with the original owner offline. The prefix check needs access
 to the fixture child's `/proc` file descriptors.
-
-To capture device work per build, use an otherwise idle guest with
-scratch on a separate whole virtio disk. Build the `disk-deltas`
-example in release mode. Set both `FORGE_COST_DISK_STAT` to that
-disk's path, such as `/sys/class/block/vda/stat`, and
-`FORGE_COST_DISK_DELTAS` to the absolute path of the built example.
-Pass a new empty directory to the drill. Each phase saves a before,
-after and drained sample plus separate build and drain reports.
-Count both windows. Device totals include Bazel, logs, scratch, indexes
-and payloads on the same filesystem. They cannot isolate a cache
-process or estimate a physical write ratio from output file sizes.
 
 ## Protected large receipt retirement
 
