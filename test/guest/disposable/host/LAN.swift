@@ -35,9 +35,9 @@ final class LAN {
     private var drops = 0
     private var retries = 0
 
-    init(_ ends: [FileHandle]) {
+    init(_ ends: [FileHandle], slots: [Int]) {
         self.ends = ends
-        macs = ends.indices.map { guestMAC($0 + 1) }
+        macs = slots.map(guestMAC)
         for (index, end) in ends.enumerated() {
             let descriptor = end.fileDescriptor
             let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)

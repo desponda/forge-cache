@@ -5,6 +5,7 @@ mod fleet;
 mod follow;
 mod manifest;
 mod receipts;
+mod rolling;
 mod state;
 mod switch;
 
@@ -91,6 +92,10 @@ async fn observed(state: &State, phase: &Phase) -> Result<()> {
         Phase::Prepared(_) => state.lock_file()?,
         Phase::Active(_) => state.adoption()?,
     };
+    wait_guard(state, guard).await
+}
+
+async fn wait_guard(state: &State, guard: std::fs::File) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         match guard.try_lock() {
@@ -138,9 +143,13 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
             State::create(&map, root)?;
             return unchanged(path, &map);
         }
-        ("disposable-live-init", [flag, count]) if flag == "--fleet" => {
+        ("disposable-live-init", [flag, count]) if flag == "--fleet" || flag == "--rolling" => {
             let member = Identity::new(count)?;
-            State::create_member(&map, root, &member)?;
+            if flag == "--rolling" {
+                State::create_rolling(&map, root, &member)?;
+            } else {
+                State::create_member(&map, root, &member)?;
+            }
             unchanged(path, &map)?;
             println!("{:x}", Output::<Sha256>::from(member.local));
             return Ok(());
@@ -160,6 +169,9 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
         _ => {}
     }
     let state = State::open(&map, root)?;
+    if state.rolling() && name != "disposable-live-edge" {
+        return rolling::command(&map, path, &state, name, options).await;
+    }
     match (name, options) {
         ("disposable-live-edge", [port, pins @ ..]) => {
             match (state.fleet(), pins) {

@@ -2,6 +2,20 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[test]
+fn absent_owner_probe_is_explicit_and_bounded() {
+    let opts = Options::parse(["owner-absent", "19102", "4294967295", "1"]).unwrap();
+    assert_eq!(opts.mode.name(), "owner-absent");
+    assert_eq!((opts.port, opts.first, opts.count), (19102, MAX_ID, 1));
+    for args in [
+        ["owner-absent", "0", "1", "1"],
+        ["owner-absent", "19102", "4294967295", "2"],
+        ["owner-absent", "19102", "1", "33"],
+    ] {
+        assert!(Options::parse(args).is_err());
+    }
+}
+
+#[test]
 fn cli_bounds_primary_and_reserved_ranges() {
     let opts = Options::parse(["seed", "65535", "2147483616", "32"]).unwrap();
     assert_eq!(

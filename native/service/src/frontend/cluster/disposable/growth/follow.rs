@@ -103,8 +103,12 @@ impl Control {
 pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> Result<()> {
     let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
-    let guard = state.share()?;
-    let phase = state.phase(&map)?;
+    let fixed = if state.rolling() {
+        None
+    } else {
+        let guard = state.share()?;
+        Some((guard, state.phase(&map)?))
+    };
     let actions = Records::remote(&map)?;
     let blobs = Roster::checked(map.blobs.clone())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -122,25 +126,38 @@ pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> 
         spool: None,
     };
     unchanged(path, &map)?;
-    let mut edge = Edge {
-        base: service.routes(),
-        control: Arc::new(Control {
-            map,
-            path: path.into(),
-            state,
-        }),
-        port: addr.port(),
-        switch,
-        prepared: false,
-        guard: Some(guard),
-    };
-    edge.install(phase)?;
+    let follow: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        if let Some((guard, phase)) = fixed {
+            let mut edge = Edge {
+                base: service.routes(),
+                control: Arc::new(Control {
+                    map,
+                    path: path.into(),
+                    state,
+                }),
+                port: addr.port(),
+                switch,
+                prepared: false,
+                guard: Some(guard),
+            };
+            edge.install(phase)?;
+            Box::pin(edge.follow())
+        } else {
+            Box::pin(super::rolling::watch::attach(
+                map,
+                path,
+                state,
+                service.routes(),
+                addr.port(),
+                switch,
+            )?)
+        };
     if shutdown.requested().await {
         return Ok(());
     }
     println!("{addr}");
     tokio::select! {
         result = crate::serve(shutdown, listener, service, Default::default(), None) => result,
-        () = edge.follow() => unreachable!("the edge watcher never terminates"),
+        () = follow => unreachable!("the edge watcher never terminates"),
     }
 }
