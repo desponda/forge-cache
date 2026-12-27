@@ -150,6 +150,34 @@ reopened the same seven disks and repeated all ten lookups and the
 direct owner checks. This measured functional behavior with synthetic
 requests. It did not measure throughput or loss of a control disk.
 
+## Successive online additions
+
+From the checkout on Linux, run the independent protocol and allocation
+checks using the standard service toolchain.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::disposable::
+```
+
+Two active frontends in an ARM64 Linux guest expanded the same one-copy
+fleet from one to two, then four, then five storage processes. The
+[fixture](../native/service/tests/disposable_edges/rolling_expand.rs)
+selects digests that move at every step. It verifies old and new bytes
+during staggered adoption, holds a read across activation, replaces the
+first added slot and checks surviving results after reopening both
+frontends. An independent test reopens a prepared second addition,
+rejects stale proposals and refuses a nonempty candidate and a ninth
+slot. The first implementation rejected the second prepare.
+
+The [placement test](../native/service/src/frontend/cluster/disposable/growth/path_cost.rs)
+checks probe order over all 65,536 buckets against published placements.
+The [operating procedure](OWNER_ROTATION.md#add-capacity) describes
+the one-way transition to v2. This covers process failure on one host.
+Measure the extra probes under mixed load before extrapolating.
+
 ## Replace a live one-copy slot
 
 Run the [rolling procedure](OWNER_ROTATION.md) on Linux with a service

@@ -138,14 +138,50 @@ replica and runs no background repair.
 
 ## Add capacity
 
-A rolling fleet can append CAS slots once, up to eight owners in total.
-Use the same active reports and proposal order. Instead of replacing a
-slot, run `disposable-live-prepare FILE ROOT CURRENT_HEAD ADDITIONS ACTIVE_REPORTS...`
-where `ADDITIONS` is a comma-separated list of fresh `PORT=PIN` pairs.
-Each follower also appends the leader's prepared report. Activate and verify
-the new head as above. During an append, prepared edges still write the
-original placement and can read both. Keep the original owners for old
-content. Either set of slots can subsequently receive replacements.
+Add storage more than once, up to **eight CAS owners total**. A standard
+rolling fleet can grow from one to two, then four, then five stores at
+the original client addresses. Its action stores and control roots stay
+fixed. There is no automatic copy or disk drain.
+
+> [!IMPORTANT]
+> Before a second addition, upgrade every running frontend and every
+> copy of the operator CLI. The second prepare writes a v2 roster before
+> waiting for listeners to adopt it. Earlier binaries cannot open it.
+> If an older listener delays adoption, upgrade it against its original
+> control root, check status again and finish the selected proposal.
+> Preserve the root. Rolling back the roster can lose access to uploads.
+
+1. Collect fresh active reports at the **current** head from all roots.
+   Use a new receipts directory for each operation. Keep the original
+   map even if its initial owner pins have since changed.
+2. Start only fresh, empty CAS candidates. Use the same preparation
+   procedure as for a replacement. Use distinct pins and ports. Set
+   `ADDITIONS` to one or more comma-separated `PORT=PIN` pairs.
+3. Have the lowest-ID root prepare first. Each follower receives the
+   prior active reports and the leader's selected proposal. For the
+   two-root example with A as leader, run these commands.
+
+```sh
+ADDITIONS="$NEW_PORT=$NEW_PIN"
+"$FORGE" disposable-live-prepare "$MAP" "$ROOT_A" "$CURRENT_HEAD" \
+  "$ADDITIONS" "$RECEIPTS/a-before.json" "$RECEIPTS/b-before.json" \
+  > "$RECEIPTS/a-prepared.json"
+"$FORGE" disposable-live-prepare "$MAP" "$ROOT_B" "$CURRENT_HEAD" \
+  "$ADDITIONS" "$RECEIPTS/a-before.json" "$RECEIPTS/b-before.json" \
+  "$RECEIPTS/a-prepared.json" > "$RECEIPTS/b-prepared.json"
+```
+
+[Activate and verify](#activate-the-proposal-on-every-root) this head
+on every root before another change. During preparation, uploads go to
+the most recent active placement. After activation, new writes go to
+the expanded placement. Reads can still find content at earlier homes.
+Keep the disks from every stage. An old slot can still be replaced
+after fencing, at the cost of the files found only there.
+
+Adding several stores together can reduce the number of probes for a
+cold miss. For example, growing from two to four to eight stores allows
+at most three possible homes per key. Adding one store at a time from
+one to eight allows up to eight. [See the placement costs](decisions/0052-repeated-growth.md#cost-and-alternatives).
 
 ## If the selected candidate is lost
 

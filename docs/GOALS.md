@@ -37,8 +37,14 @@ returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
 
-[Live growth](DISPOSABLE_GROWTH.md) adds CAS slots to a standard multi-edge
-layout once. Two local edges expanded from one to three owners without
+[Rolling clusters](OWNER_ROTATION.md#add-capacity) can add CAS slots
+repeatedly, up to eight. [Two frontends](VERIFICATION.md#successive-online-additions)
+preserved reads across three additions, replacement and cold reopen.
+Test skewed misses and staggered releases on independent hosts, then
+bound growth in historical lookups before increasing the limit.
+
+[Live growth on ordinary roots](DISPOSABLE_GROWTH.md) adds CAS slots
+once. Two local edges expanded from one to three owners without
 rebinding their listeners. A [Bazel trial](VERIFICATION.md#grow-live-disposable-edges)
 added a second owner with zero uploads on warm reads. An edit put two
 files on that new owner. [Independent groups of edges](DISPOSABLE_FLEET.md)

@@ -17,7 +17,7 @@ on every frontend host. Keep the action roster and map unchanged for the fleet.
 Choose a private, durable local control path on each root. Keep transferred
 receipts outside these paths.
 
-This profile adds capacity once. To also replace individual CAS disks,
+This profile adds capacity once. To grow repeatedly or replace CAS disks,
 choose [rolling roots](OWNER_ROTATION.md) before enrollment. The
 profiles use distinct root formats and reports.
 

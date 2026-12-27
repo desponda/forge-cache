@@ -319,7 +319,7 @@ Stop a failed deployment before replacing it. Never silently remove a
 member from the list. The single-router `disposable-capacity` command
 does not cover this layout.
 
-To replace lost CAS volumes while serving, start with
+To add storage repeatedly or replace lost CAS volumes while serving, use
 [rolling control roots](OWNER_ROTATION.md). These keep the layout
 file and the action stores fixed. A failed disk costs only its missing
 data. The other slots can serve during replacement.

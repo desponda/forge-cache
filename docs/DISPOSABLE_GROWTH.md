@@ -4,6 +4,10 @@ Add storage once to a running disposable cache. Start with live edges and
 an immutable action-shard layout. Grow from one owner to three, for
 example, without restarting either edge or copying existing blobs.
 
+For multiple additions or disk replacement, start with
+[rolling roots](OWNER_ROTATION.md#add-capacity). The procedure here
+supports one addition.
+
 Choose the control layout **before** starting edges. This guide uses one
 private state directory on one trusted Linux host. For two to eight
 independent directories, use the [fleet procedure](DISPOSABLE_FLEET.md)

@@ -156,6 +156,12 @@ alternate reads, duplicate uploads and client latency during mixed
 placement. Prove safe replacement of a permanently lost root before
 relying on this path for unattended operation.
 The layout cannot use the local router's replacement procedure.
+[Successive additions](OWNER_ROTATION.md#add-capacity) need tests with
+a lagging old binary, repeated crashes on both sides of the v2 rename
+and a missing historical owner under load. Require bounded probe counts,
+one deadline per lookup, exact earlier files and explicit recovery of
+a stalled adoption. Measure tail latency and CAS traffic per build.
+
 With [rolling roots](OWNER_ROTATION.md), the operator can retire a
 permanently fenced CAS slot while other slots serve. The operator must
 keep every control root and all action stores. Rehearse loss of a

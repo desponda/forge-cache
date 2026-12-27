@@ -350,8 +350,13 @@ absence or opening disconnect can yield a miss. Wrong pins, integrity
 failures and errors after positive response evidence remain errors.
 An action hit leaves the following download exposed to owner loss.
 
-A [rolling fleet](decisions/0048-rolling-cas.md) can replace one fenced
-CAS slot at a time before or after that append. Each group keeps one
+A [rolling fleet](decisions/0048-rolling-cas.md) supports
+[repeated additions](decisions/0052-repeated-growth.md) up to eight CAS
+owners. Each digest still has a single write destination. An extra
+64 KiB per expanded routing view records all eligible read slots across
+successive additions. A lookup tries the primary first. Eligible misses
+can continue to earlier homes under the original deadline. A root can
+also replace one fenced slot at a time. Each group keeps one
 bounded roster with its parent digest and phase. The lowest enrolled
 root selects the next roster. No data is copied. Prepared frontends
 read the replacement in both placement maps and refuse writes to the
