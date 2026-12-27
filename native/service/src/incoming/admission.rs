@@ -19,6 +19,28 @@ const REGISTER: &str =
 const GET_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
 const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
 
+const STREAM_READ: &str = "/google.bytestream.ByteStream/Read";
+const BATCH_READ: &str =
+    "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs";
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Clone)]
+struct ReadBacklog {
+    stream: Arc<Semaphore>,
+    batch: Arc<Semaphore>,
+}
+
+impl ReadBacklog {
+    fn reserve(&self, method: &str) -> Option<OwnedSemaphorePermit> {
+        let pool = match method {
+            STREAM_READ => &self.stream,
+            BATCH_READ => &self.batch,
+            _ => return None,
+        };
+        pool.clone().try_acquire_owned().ok()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
     identity: Option<HeaderValue>,
@@ -28,6 +50,9 @@ pub(crate) struct AdmissionLayer {
     action_pin: Option<tokio::sync::watch::Sender<HeaderValue>>,
     unary: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    // Only unpinned public one-copy endpoints opt in. An undecoded read
+    // waits in one of two small queues, outside the active payload budget.
+    backlog: Option<ReadBacklog>,
 }
 
 impl Default for AdmissionLayer {
@@ -37,6 +62,16 @@ impl Default for AdmissionLayer {
 }
 
 impl AdmissionLayer {
+    pub(crate) fn public_reads() -> Self {
+        Self {
+            backlog: Some(ReadBacklog {
+                stream: Arc::new(Semaphore::new(8)),
+                batch: Arc::new(Semaphore::new(8)),
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn new(replica: Option<HeaderValue>) -> Self {
         Self {
             identity: replica.clone(),
@@ -46,6 +81,7 @@ impl AdmissionLayer {
             follower_pin: None,
             unary: Arc::new(Semaphore::new(8)),
             reads: Arc::new(Semaphore::new(8)),
+            backlog: None,
         }
     }
 
@@ -100,7 +136,7 @@ pub(crate) struct Admission<S> {
 
 impl<S> Service<Request<Body>> for Admission<S>
 where
-    S: Service<Request<Body>, Response = Response<Body>>,
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
     S::Future: Send + 'static,
     S::Error: 'static,
 {
@@ -154,12 +190,37 @@ where
             "/google.bytestream.ByteStream/Write" | REGISTER => {
                 return Box::pin(self.inner.call(request));
             }
-            "/google.bytestream.ByteStream/Read" => &self.limits.reads,
+            STREAM_READ => &self.limits.reads,
             _ => &self.limits.unary,
         };
         let Ok(permit) = pool.clone().try_acquire_owned() else {
-            return Box::pin(async {
-                Ok(Status::resource_exhausted("RPC capacity exhausted").into_http())
+            let Some(waiter) = self
+                .limits
+                .backlog
+                .as_ref()
+                .and_then(|q| q.reserve(request.uri().path()))
+            else {
+                return Box::pin(async { Ok(overloaded()) });
+            };
+            let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+            let pool = pool.clone();
+            // poll_ready reserved the current service. Move that instance
+            // with this request, keeping a fresh clone for the next poll.
+            let next = self.inner.clone();
+            let mut ready = std::mem::replace(&mut self.inner, next);
+            return Box::pin(async move {
+                let permit = tokio::time::timeout_at(deadline, pool.acquire_owned()).await;
+                drop(waiter);
+                // timeout_at can poll its inner future first, even after
+                // expiry. No late call may reach the decoder.
+                let Ok(Ok(permit)) = permit else {
+                    return Ok(overloaded());
+                };
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(overloaded());
+                }
+                let response = ready.call(request).await?;
+                Ok(track(response, permit, peer))
             });
         };
         let identity = if request.uri().path()
@@ -178,13 +239,25 @@ where
             if let Some((header, id)) = identity {
                 response.headers_mut().insert(header, id);
             }
-            let permit = Arc::new(permit);
-            if let Some(peer) = peer {
-                peer.track(&permit);
-            }
-            Ok(response.map(|body| charge_response(body, permit)))
+            Ok(track(response, permit, peer))
         })
     }
+}
+
+fn overloaded() -> Response<Body> {
+    Status::resource_exhausted("RPC capacity exhausted").into_http()
+}
+
+fn track(
+    response: Response<Body>,
+    permit: OwnedSemaphorePermit,
+    peer: Option<super::drain::Peer>,
+) -> Response<Body> {
+    let permit = Arc::new(permit);
+    if let Some(peer) = peer {
+        peer.track(&permit);
+    }
+    response.map(|body| charge_response(body, permit))
 }
 
 fn charge_response(body: Body, permit: Arc<OwnedSemaphorePermit>) -> Body {
@@ -274,7 +347,11 @@ impl AsRef<[u8]> for QueuedData {
 mod tests {
     use super::*;
     use crate::incoming::REPLICA;
-    use std::{cell::Cell, convert::Infallible, future::ready};
+    use std::{
+        convert::Infallible,
+        future::ready,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     use tower::service_fn;
 
     const CAPABILITIES: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
@@ -290,9 +367,10 @@ mod tests {
         expected_status: Option<&str>,
         advertised: Option<&str>,
     ) -> Response<Body> {
-        let called = Cell::new(false);
-        let inner = service_fn(|_: Request<Body>| {
-            called.set(true);
+        let called = Arc::new(AtomicBool::new(false));
+        let marker = called.clone();
+        let inner = service_fn(move |_: Request<Body>| {
+            marker.store(true, Ordering::Relaxed);
             ready(Ok::<_, Infallible>(Response::new(Body::empty())))
         });
         let mut admission = layer.layer(inner);
@@ -303,7 +381,11 @@ mod tests {
                 .append(REPLICA, HeaderValue::from_static(pin));
         }
         let response = admission.call(request).await.unwrap();
-        assert_eq!(called.get(), expected_status.is_none(), "{path} {pins:?}");
+        assert_eq!(
+            called.load(Ordering::Relaxed),
+            expected_status.is_none(),
+            "{path} {pins:?}"
+        );
         let header = |name| {
             response
                 .headers()
@@ -461,3 +543,8 @@ mod tests {
 
 #[cfg(test)]
 mod response_tests;
+
+#[cfg(test)]
+mod burst_tests;
+#[cfg(test)]
+mod deadline_tests;
