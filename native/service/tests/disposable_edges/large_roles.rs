@@ -1,5 +1,5 @@
 //! Exercise fixed-roster large profile and spool admission through the CLI.
-use super::*;
+use super::{large_fixture::*, *};
 use forge_service::store::Store;
 use std::{
     fs,
@@ -12,34 +12,10 @@ fn layout(verb: &str, file: &Path, blobs: &str, actions: &str) -> Command {
     cmd
 }
 
-fn edge_command(file: &Path, spool: Option<&Path>) -> Command {
-    let mut cmd = command();
-    cmd.arg("disposable-edge").arg(file).arg("0");
-    if let Some(dir) = spool {
-        cmd.arg("--spool").arg(dir);
-    }
-    cmd
-}
-
 fn action_command(verb: &str, file: &Path, port: u16, dir: &Path) -> Command {
     let mut cmd = command();
     cmd.arg(verb).arg(file).arg(port.to_string()).arg(dir);
     cmd
-}
-
-fn refused(cmd: &mut Command) {
-    let result = process::output(cmd, START, 8192)
-        .unwrap_or_else(|error| panic!("refused command {cmd:?}: {error}"));
-    assert_eq!(result.status.code(), Some(1), "{cmd:?}: {result:?}");
-    assert!(result.stdout.is_empty(), "{cmd:?}: {result:?}");
-    assert!(!result.stderr.is_empty(), "{cmd:?}: {result:?}");
-}
-
-fn assert_empty(dir: &Path) {
-    assert!(
-        fs::read_dir(dir).unwrap().next().is_none(),
-        "unexpected spool entry in {dir:?}"
-    );
 }
 
 fn binding(dir: &Path) -> (u64, [u8; 32]) {
@@ -56,13 +32,7 @@ fn disposable_large_requires_typed_owners_private_spools_and_exact_action_bindin
     let [small_dir, large_dir, ac_a, ac_b] =
         ["small", "large", "ac-a", "ac-b"].map(|name| root.store(name).unwrap());
     let small_pin = prepare(&small_dir);
-    let large_pin = setup(
-        command()
-            .args(["prepare-member", "--large"])
-            .arg(&large_dir),
-    );
-    let large_pin = large_pin.strip_suffix('\n').expect("large member pin");
-    assert_eq!(large_pin.len(), 64);
+    let large_pin = prepare_large(&large_dir);
     assert_ne!(large_pin, small_pin);
     let ac_pins = [&ac_a, &ac_b].map(|dir| prepare(dir));
     let [small_socket, large_socket, ac_socket_a, ac_socket_b] = restart_ports::reserve().unwrap();
@@ -72,16 +42,7 @@ fn disposable_large_requires_typed_owners_private_spools_and_exact_action_bindin
     let small_port = restart_ports::release(small_socket);
     let large_port = restart_ports::release(large_socket);
     let small_owner = owner(&root, &small_dir, small_port);
-    let mut start_large = command();
-    start_large
-        .arg(&large_dir)
-        .arg(large_port.to_string())
-        .env("FORGE_LARGE_BLOBS", "1")
-        .env("FORGE_REQUIRE_EXISTING_STORE", "1");
-    let large_owner = root
-        .start(start_large, START)
-        .expect("strict large CAS owner");
-    assert_eq!(large_owner.ready.address.port(), large_port);
+    let large_owner = large_owner(&root, &large_dir, large_port);
 
     let small_members = format!("{small_port}={small_pin}");
     let large_members = format!("{large_port}={large_pin}");

@@ -23,6 +23,8 @@ enum Reply {
     Exact,
     Empty,
     Missing,
+    GatewayMissing,
+    GatewayHit,
     WrongMember,
     Unavailable,
     CorruptTail,
@@ -48,7 +50,11 @@ async fn reply(
     wire: Reply,
 ) -> Result<HttpResponse<Body>, Infallible> {
     assert_eq!(request.uri().path(), "/google.bytestream.ByteStream/Read");
-    assert_eq!(request.headers()[REPLICA], member_header(&ID));
+    let mut pin = member_header(&ID);
+    if matches!(wire, Reply::GatewayMissing | Reply::GatewayHit) {
+        pin = crate::incoming::large_member_pin(&pin);
+    }
+    assert_eq!(request.headers()[REPLICA], pin);
     let body = Limited::new(request.into_body(), 1024)
         .collect()
         .await
@@ -73,11 +79,16 @@ async fn reply(
 
     let frames = match wire {
         Reply::Missing => return Ok(Status::not_found("missing blob").into_http()),
+        Reply::GatewayMissing => {
+            let mut response = Status::not_found("upstream absent").into_http();
+            *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+            return Ok(response);
+        }
         Reply::WrongMember => {
             return Ok(Status::unavailable(crate::incoming::WRONG_MEMBER).into_http());
         }
         Reply::Unavailable => return Ok(Status::unavailable("owner unavailable").into_http()),
-        Reply::Exact | Reply::LateMissing | Reply::ConflictingTrailers => {
+        Reply::Exact | Reply::GatewayHit | Reply::LateMissing | Reply::ConflictingTrailers => {
             vec![data_frame(&data[..3]), data_frame(&data[3..])]
         }
         Reply::Truncated => vec![data_frame(&data[..3])],
@@ -99,6 +110,11 @@ async fn reply(
         .chain([Frame::trailers(trailers)])
         .map(Ok::<_, Infallible>);
     Ok(HttpResponse::builder()
+        .status(if matches!(wire, Reply::GatewayHit) {
+            hyper::StatusCode::BAD_GATEWAY
+        } else {
+            hyper::StatusCode::OK
+        })
         .header("content-type", "application/grpc")
         .body(Body::new(StreamBody::new(tokio_stream::iter(frames))))
         .unwrap())
@@ -113,7 +129,10 @@ fn peer(port: u16) -> Frontend {
 
 async fn owner(wire: Reply) -> (Frontend, JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let peer = peer(listener.local_addr().unwrap().port());
+    let mut peer = peer(listener.local_addr().unwrap().port());
+    if matches!(wire, Reply::GatewayMissing | Reply::GatewayHit) {
+        peer.replica = Some(crate::incoming::large_member_pin(&member_header(&ID)));
+    }
     let task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let handler = hyper::service::service_fn(move |request| reply(request, wire));
@@ -246,4 +265,49 @@ async fn rf1_transport_refusal_is_a_read_miss() {
         .unwrap()
         .unwrap_err();
     assert_eq!(failure.code(), Code::NotFound, "{failure:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn small_payload_and_action_proofs_on_large_edges_require_valid_http_status() {
+    use crate::{
+        api::{ActionResult, Digest, UpdateActionResultRequest, action_cache_server::ActionCache},
+        frontend::spool_lease::SpoolLease,
+    };
+    for wire in [Reply::GatewayMissing, Reply::GatewayHit] {
+        let (peer, task) = owner(wire).await;
+        let data = Dir::new();
+        let scratch = Dir::new();
+        let mut edge = router(peer, &data);
+        edge.spool = Some(SpoolLease::open(&scratch.0, 2, 256 << 20).unwrap());
+        let read = edge.read(read_request(PAYLOAD, 1, 2)).await.err();
+        let name = read_request(PAYLOAD, 0, 0).into_inner().resource_name;
+        let status = edge
+            .query_write_status(Request::new(QueryWriteStatusRequest {
+                resource_name: format!("uploads/id/{name}"),
+            }))
+            .await
+            .err();
+        let dependency = Digest {
+            hash: format!("{:x}", Sha256::digest(PAYLOAD)),
+            size_bytes: PAYLOAD.len() as i64,
+        };
+        let action = edge
+            .update_action_result(Request::new(UpdateActionResultRequest {
+                action_digest: Some(Digest {
+                    hash: "22".repeat(32),
+                    size_bytes: 1,
+                }),
+                action_result: Some(ActionResult {
+                    stdout_digest: Some(dependency),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .err();
+        task.abort();
+        let outcomes = [read, status, action].map(|err| err.map(|s| s.code()));
+        assert_eq!(outcomes, [Some(Code::DataLoss); 3]);
+    }
 }

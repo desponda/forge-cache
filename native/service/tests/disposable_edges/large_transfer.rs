@@ -1,5 +1,5 @@
 //! Public large ByteStream and action proofs through a fixed one-copy edge.
-use super::*;
+use super::{large_fixture::*, *};
 use sha2::{Digest, Sha256};
 use tonic::{Request, Status, transport::Channel};
 use wire::google::bytestream::{
@@ -11,42 +11,6 @@ const STANDARD_LIMIT: usize = 16 << 20;
 const LARGE_LIMIT: usize = 128 << 20;
 const TRANSFER: Duration = Duration::from_secs(35);
 const PIN_HEADER: &str = "x-forge-static-replica-v1";
-
-fn refuse(cli: &mut Command) {
-    let result = process::output(cli, START, 4096).expect("bounded startup refusal");
-    assert_eq!(result.status.code(), Some(1), "{cli:?}: {result:?}");
-    assert!(result.stdout.is_empty(), "{cli:?}: {result:?}");
-}
-
-fn large_owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
-    let mut cli = root.owner(dir, port);
-    cli.env_clear()
-        .env("TOKIO_WORKER_THREADS", "2")
-        .env("FORGE_LARGE_BLOBS", "1")
-        .env("FORGE_MAX_BYTES", (LARGE_LIMIT + (1 << 20)).to_string())
-        .env("FORGE_REQUIRE_EXISTING_STORE", "1");
-    let member = root
-        .start(cli, START)
-        .expect("strict dedicated large owner");
-    assert_eq!(member.ready.address.port(), port);
-    member
-}
-
-fn edge_command(layout: &Path, spool: Option<&Path>) -> Command {
-    let mut cli = command();
-    cli.arg("disposable-edge").arg(layout).arg("0");
-    if let Some(spool) = spool {
-        cli.arg("--spool").arg(spool);
-    }
-    cli
-}
-
-fn assert_empty(spool: &Path) {
-    assert!(
-        std::fs::read_dir(spool).unwrap().next().is_none(),
-        "unexpected spool entry in {spool:?}"
-    );
-}
 
 fn blob_name(key: &api::Digest) -> String {
     format!("blobs/{}/{}", key.hash, key.size_bytes)
@@ -185,13 +149,7 @@ async fn exercise_large_transfer(size: usize) {
     let spool = root.store("spool").unwrap().canonicalize().unwrap();
     let cas_dirs = ["large-a", "large-b"].map(|name| root.store(name).unwrap());
     let ac_dirs = ["ac-a", "ac-b"].map(|name| root.store(name).unwrap());
-    let cas_pins = cas_dirs.each_ref().map(|dir| {
-        let output = setup(command().args(["prepare-member", "--large"]).arg(dir));
-        output
-            .strip_suffix('\n')
-            .expect("prepared large pin")
-            .to_owned()
-    });
+    let cas_pins = cas_dirs.each_ref().map(|dir| prepare_large(dir));
     let ac_pins = ac_dirs.each_ref().map(|dir| prepare(dir));
 
     let [left, right, ac_a, ac_b] = restart_ports::reserve().unwrap();
@@ -210,7 +168,7 @@ async fn exercise_large_transfer(size: usize) {
         )),
     ];
     let reversed = [cas_pins[1].clone(), cas_pins[0].clone()];
-    refuse(
+    refused(
         command()
             .arg("disposable-large-layout")
             .arg(&bad_layout)
@@ -240,19 +198,19 @@ async fn exercise_large_transfer(size: usize) {
     ];
 
     let standard_dir = root.store("standard-authority").unwrap();
-    refuse(
+    refused(
         command()
             .arg("disposable-init")
             .arg(&standard_dir)
             .args(cas_ports.map(|port| port.to_string())),
     );
     assert_empty(&standard_dir);
-    refuse(&mut edge_command(&layout, None));
+    refused(&mut edge_command(&layout, None));
 
     let edge = root
         .start(edge_command(&layout, Some(&spool)), START)
         .unwrap();
-    refuse(&mut edge_command(&layout, Some(&spool)));
+    refused(&mut edge_command(&layout, Some(&spool)));
     let client = Client::new(&edge);
     let mut streams = Streams::new(&edge, None);
     let key = payload_digest(size);

@@ -1,7 +1,7 @@
 use super::{
     super::{
         ranges::Plan,
-        stream::{open_replica, payload_peer_timeout, replay_fetch, verify_frames, write_peer},
+        stream::{payload_peer_timeout, replay_fetch, verify_frames, write_peer},
     },
     Disposable,
 };
@@ -10,7 +10,6 @@ use crate::{
     frontend::{
         Frontend, OWNER_TIMEOUT,
         completion::{self, after_evidence},
-        disconnected, forward_until,
         stream::Upload,
     },
     wire::google::bytestream::{
@@ -36,32 +35,15 @@ mod tests;
 pub(super) async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
     let size = plan.size as u64;
     let deadline = Instant::now() + payload_peer_timeout(size);
-    // Only an opening disconnect may count as absence, for both an
-    // action dependency and a direct read.
-    // A genuine absent object from the owner also fails before it opens a
-    // successful ReadResponse stream.
-    let mut body = if size > OBJECT_LIMIT as u64 {
-        if !plan.whole_read() || !plan.retain.is_empty() {
-            return Err(Status::invalid_argument(
-                "large proof must verify without retaining bytes",
-            ));
-        }
-        replay_fetch::open_disposable(peer, plan.key, size, deadline).await?
-    } else {
-        forward_until(
-            async { open_replica(peer, plan).await.map(Response::new) },
-            deadline,
-        )
-        .await
-        .map_err(|error| {
-            if disconnected(&error) {
-                Status::not_found("storage owner absent")
-            } else {
-                error
-            }
-        })?
-        .into_inner()
-    };
+    if !plan.whole_read() || (size > OBJECT_LIMIT as u64 && !plan.retain.is_empty()) {
+        return Err(Status::invalid_argument(
+            "disposable proofs read the whole object and retain only bounded ranges",
+        ));
+    }
+    // A gateway failure carrying a gRPC status must never attest either
+    // absence or success. Use one strict opener for every payload size,
+    // including small action dependencies and upload status probes.
+    let mut body = replay_fetch::open_disposable(peer, plan.key, size, deadline).await?;
     timeout_at(deadline, async {
         let mut bytes = Vec::with_capacity(plan.retain.len());
         // Once the owner accepted the read, a late miss contradicts that

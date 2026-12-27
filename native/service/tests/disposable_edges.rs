@@ -20,6 +20,10 @@ mod codec {
 #[path = "cluster_contract/wire_client.rs"]
 mod wire_client;
 
+#[path = "disposable_edges/large_actions.rs"]
+mod large_actions;
+#[path = "disposable_edges/large_fixture.rs"]
+mod large_fixture;
 #[path = "disposable_edges/large_roles.rs"]
 mod large_roles;
 #[path = "disposable_edges/large_transfer.rs"]
@@ -57,7 +61,10 @@ fn setup(command: &mut Command) -> String {
 }
 
 fn prepare(dir: &Path) -> String {
-    let output = setup(command().arg("prepare-member").arg(dir));
+    prepared_pin(setup(command().arg("prepare-member").arg(dir)))
+}
+
+fn prepared_pin(output: String) -> String {
     let pin = output.strip_suffix('\n').expect("prepared member pin");
     assert_eq!(pin.len(), 64);
     assert!(
