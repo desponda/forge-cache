@@ -26,6 +26,8 @@ use worker::Worker;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+pub(super) const RETIREMENT_GRACE_SECONDS: u64 = 60;
+
 fn damaged() -> Status {
     Status::data_loss("invalid catalog migration coverage")
 }
@@ -274,15 +276,28 @@ pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
 pub(crate) async fn status(file: &str) -> Result<()> {
     let catalog = open(file, Role::Inspect).await?;
     let (snapshot, pending_repairs) = catalog.repair_snapshot().await?;
+    let worker = catalog.worker_revision(&snapshot.epoch).await?;
+    println!(
+        "{}",
+        status_report(&catalog.base, &snapshot, worker, pending_repairs)?
+    );
+    Ok(())
+}
+
+fn status_report(
+    base: &Config,
+    snapshot: &Snapshot,
+    worker: Option<i64>,
+    pending_repairs: u64,
+) -> Result<serde_json::Value> {
     let epoch = &snapshot.epoch;
-    let worker = catalog.worker_revision(epoch).await?;
     let routes = &epoch.routes;
     let target = routes.next.as_ref().and_then(|m| m.added.last());
     let mut report = serde_json::json!({
         "state":routes.state(),"revision":epoch.revision,"generation":routes.current.generation,
-        "groups":routes.current.ports(&catalog.base.groups)?,"aborts":routes.aborts,
+        "groups":routes.current.ports(&base.groups)?,"aborts":routes.aborts,
         "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
-        "worker_revision":worker,"repairs":pending_repairs,"acks":if catalog.base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
+        "worker_revision":worker,"repairs":pending_repairs,"acks":if base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
     });
     if routes.serial() != 0 {
         report["receipt_serial"] = serde_json::json!(routes.serial());
@@ -294,11 +309,13 @@ pub(crate) async fn status(file: &str) -> Result<()> {
             })
         }).collect());
     }
+    if routes.protected_turnover() {
+        report["retirement_grace_seconds"] = serde_json::json!(RETIREMENT_GRACE_SECONDS);
+    }
     if let Some(slot) = routes.rebuilding() {
         report["rebuilding_slot"] = serde_json::json!(slot);
     }
-    println!("{report}");
-    Ok(())
+    Ok(report)
 }
 
 /// Never label a set of probe results with a different placement. Ordinary
@@ -532,7 +549,7 @@ async fn scan(
 }
 
 #[cfg(test)]
-mod abandonment_tests {
+mod tests {
     use super::*;
 
     fn catalog(two_copy: bool) -> Catalog {
@@ -552,7 +569,7 @@ mod abandonment_tests {
         .unwrap()
     }
 
-    fn install(catalog: &Catalog, routes: &Routes, revision: i64) {
+    fn install(catalog: &Catalog, routes: &Routes, revision: i64) -> Arc<Epoch> {
         catalog
             .install(
                 Entry {
@@ -565,7 +582,62 @@ mod abandonment_tests {
                 },
                 1,
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_adds_grace_only_for_protected_turnover() {
+        let catalog = catalog(true);
+        let initial = Routes::decode(&catalog.base, &catalog.config, 0).unwrap();
+        let enabled = initial.enable_turnover().unwrap();
+        let marked = vec![([0x5a; 32], 7, 2)];
+        let protected = initial.protect_turnover().unwrap();
+        let upgraded = enabled.protect_turnover().unwrap();
+        for (routes, serial, grace, is_marked) in [
+            (initial, 0, false, false),
+            (
+                enabled.mark_turnover(marked.clone()).unwrap(),
+                2,
+                false,
+                true,
+            ),
+            (protected, 1, true, false),
+            (upgraded.mark_turnover(marked).unwrap(), 3, true, true),
+        ] {
+            let revision = if serial == 0 { 1 } else { 12 };
+            let fresh = Catalog::new(&catalog.base).unwrap();
+            let snapshot = Snapshot {
+                usage: record::Usage {
+                    blobs: 4,
+                    actions: 1,
+                    action_bytes: 3,
+                },
+                epoch: install(&fresh, &routes, revision),
+                revision,
+                cut: revision,
+                rows: Vec::new(),
+            };
+            let mut expected = serde_json::json!({
+                "state":"active","revision":revision,"generation":1,"groups":[[19101,19102,19103]],
+                "aborts":0,"destination":null,"weight":null,"worker_revision":null,"repairs":1,
+                "acks":2,"objects":4,"actions":1
+            });
+            if serial != 0 {
+                expected["receipt_serial"] = serde_json::json!(serial);
+                expected["marked_receipts"] = if is_marked {
+                    serde_json::json!([{"sha256":"5a".repeat(32),"size":"7","mod_revision":"2"}])
+                } else {
+                    serde_json::json!([])
+                };
+            }
+            if grace {
+                expected["retirement_grace_seconds"] = serde_json::json!(60);
+            }
+            assert_eq!(
+                status_report(&catalog.base, &snapshot, None, 1).unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

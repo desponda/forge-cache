@@ -80,6 +80,12 @@ impl Catalog {
         self.base.members.large
     }
 
+    // An unmarked two-ack catalog can activate protected retirement while
+    // a lookup is still reading its owners. Fence that lookup too.
+    pub(super) fn fence_action_hits(&self) -> bool {
+        self.base.two_copy || self.large()
+    }
+
     fn new(config: &Config) -> io::Result<Self> {
         let client = Client::pinned(config.endpoints, config.cluster_id, config.member_ids);
         let base = config.clone();

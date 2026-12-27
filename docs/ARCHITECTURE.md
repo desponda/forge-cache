@@ -199,6 +199,15 @@ authorizing receipt, even when an owner or router retains the payload.
 An optional offline owner sweep fences delayed acknowledgements before
 removing unreferenced local manifests. There is no automatic eviction.
 
+[Protected withdrawal](decisions/0031-protected-withdrawal.md) adds
+an optional v4 format for standard two-acknowledgement catalogs. Marked
+dependencies now make an action lookup miss. Direct CAS downloads can
+still use their receipts. The retirement command confirms the exact
+mark, waits 60 seconds and checks it again before scanning actions.
+Streaming action lookups recheck CONFIG after the last owner proof,
+including before activation. This costs a read on the standard two-copy
+path. No hit updates persistent metadata.
+
 [Pressure planning](QUORUM_TURNOVER.md#plan-a-batch) uses the same
 read-only cut as candidate selection. The operator pages through all
 receipts, tags exact digest and size pairs with action references and

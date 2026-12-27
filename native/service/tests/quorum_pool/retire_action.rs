@@ -11,10 +11,14 @@ use tonic::Code;
 
 #[path = "retire_action/concurrent.rs"]
 mod concurrent;
+#[path = "retire_action/held_download.rs"]
+mod held_download;
 #[path = "retire_action/ledger.rs"]
 mod ledger;
 #[path = "retire_action/pressure.rs"]
 mod pressure;
+#[path = "retire_action/protected.rs"]
+mod protected;
 
 fn retirement(config: &Path, action: &api::Digest, revision: i64) -> Command {
     let mut command = service("quorum-retire-action");
