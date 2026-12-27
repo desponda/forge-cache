@@ -205,8 +205,12 @@ installation. It can succeed before the state root or owner stores exist.
 Both forms require the enrolled mount interlock and matching markers. The
 helper does not create them.
 After restoring an enrolled volume, use the optional owner slot to check
-one installed owner before reopening the team. Stop the team first and
-confirm the mount is the intended writable filesystem.
+one installed owner before reopening the team. Run the whole procedure
+from the checkout that matches the installed helper, and use that
+installation's state and kit paths. The installed version must support
+`volume-check SLOT`. If it lacks the slot form, follow the
+[planned upgrade procedure](TEAM_UPGRADE.md) before using this recipe.
+Stop the team first and confirm the mount is the intended writable filesystem.
 
 ```sh
 state="$HOME/.local/state"
@@ -215,12 +219,14 @@ bin="$HOME/.local/bin"
 kit="$HOME/.local/libexec/forge-team-cache"
 slot=2
 
-./team-cache stop
-findmnt --mountpoint "$state" --submounts -o TARGET,SOURCE,FSTYPE,OPTIONS
-"$kit" "$root" "$bin" volume-check "$slot"
+./team-cache stop &&
+  findmnt --mountpoint "$state" --submounts -o TARGET,SOURCE,FSTYPE,OPTIONS &&
+  "$kit" "$root" "$bin" volume-check "$slot"
 ```
 
-Use a slot from 1 through 6 and repeat for each owner you need to preflight.
+If the stop or mount inspection fails, resolve that failure before
+checking any owner. Use a slot from 1 through 6 and repeat for each owner
+you need to preflight.
 The check requires the installed state and bootstrap marker. It verifies
 the selected owner's local directory and profile-specific index and payload
 files, the installed profile markers, readability, and the catalog file's

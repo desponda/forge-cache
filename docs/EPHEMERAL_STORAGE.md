@@ -66,8 +66,9 @@ mount independently, then verify the active pin and known bytes.
 
 For the installed team kit, use its slot-specific
 [pre-reopen check](TEAM_CACHE.md#check-an-installed-owner-before-reopen).
-It requires the enrolled mount interlock and checks local files and the
-profile header. It does not verify the catalog's active pin or placement,
+Use the matching installed helper and source checkout, and confirm that
+the team stopped successfully before running the slot check. It requires
+the enrolled mount interlock and checks local files and the profile header. It does not verify the catalog's active pin or placement,
 the full configuration checksum, or payload bytes. Follow it with the
 normal strict team start and status checks.
 
