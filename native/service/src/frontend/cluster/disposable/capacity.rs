@@ -63,7 +63,10 @@ pub(super) async fn expanded(owners: &[Frontend]) -> Result<Report, Box<dyn Erro
     Ok(render(&probe(owners, Profile::Standard).await?))
 }
 
-async fn probe(owners: &[Frontend], profile: Profile) -> Result<Vec<Reading>, Box<dyn Error>> {
+pub(super) async fn probe(
+    owners: &[Frontend],
+    profile: Profile,
+) -> Result<Vec<Reading>, Box<dyn Error>> {
     if owners.is_empty() || owners.len() > MAX_GROUPS {
         return Err("expected one to eight disposable owners".into());
     }

@@ -97,7 +97,15 @@ pub(crate) fn validate_read(r: &ReadRequest) -> Result<ReadRange, Status> {
 pub(crate) async fn upload(
     input: Streaming<WriteRequest>,
 ) -> Result<([u8; 32], String, Vec<u8>), Status> {
-    match receive(input, None).await? {
+    upload_checked(input, |_| Ok(())).await
+}
+
+/// Check the first frame's destination before reserving the buffered body.
+pub(crate) async fn upload_checked(
+    input: Streaming<WriteRequest>,
+    admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
+) -> Result<([u8; 32], String, Vec<u8>), Status> {
+    match receive(input, None, admit).await? {
         Upload::Routed(RouterUpload::Buffered(key, name, bytes)) => Ok((key, name, bytes)),
         _ => Err(Status::internal("unexpected staged upload")),
     }
@@ -114,7 +122,13 @@ pub(crate) async fn router_upload(
     lease: &SpoolLease,
     permit: &mut Option<OwnedSemaphorePermit>,
 ) -> Result<RouterUpload, Status> {
-    let Upload::Routed(upload) = receive(input, Some(ScratchTarget::Router(lease, permit))).await?
+    let Upload::Routed(upload) =
+        receive(
+            input,
+            Some(ScratchTarget::Router(lease, permit)),
+            |_| Ok(()),
+        )
+        .await?
     else {
         return Err(Status::internal("unexpected owner upload"));
     };
@@ -141,6 +155,7 @@ enum ScratchWriter {
 async fn receive(
     mut input: Streaming<WriteRequest>,
     target: Option<ScratchTarget<'_>>,
+    admit_buffered: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
 ) -> Result<Upload, Status> {
     let mut frame = input
         .message()
@@ -168,6 +183,7 @@ async fn receive(
         };
         Some(scratch)
     } else {
+        admit_buffered(&key)?;
         bytes.reserve_exact(size as usize);
         None
     };
@@ -294,7 +310,7 @@ impl ByteStream for Cache {
             .staging
             .as_ref()
             .map(|budget| ScratchTarget::Owner(budget, &mut permit));
-        let upload = receive(request.into_inner(), staging).await?;
+        let upload = receive(request.into_inner(), staging, |_| Ok(())).await?;
         let standard = self.standard_store;
         let updates = self.updates.clone();
         let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();

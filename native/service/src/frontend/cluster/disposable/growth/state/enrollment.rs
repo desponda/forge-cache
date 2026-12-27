@@ -21,7 +21,7 @@ impl State {
             .identity()?
             .ok_or("root ID is only available for fleet growth roots")?;
         if let Some((bytes, file)) = state.read(MEMBERS)? {
-            Fleet::decode(map.digest, &identity, &bytes)?;
+            Fleet::decode(state.base, &identity, &bytes)?;
             file.sync_all()?;
         }
         state.directory.sync_all()?;
@@ -34,12 +34,12 @@ impl State {
         let identity = state
             .identity()?
             .ok_or("local growth roots cannot join a fleet")?;
-        let expected = Fleet::bind(map.digest, &identity, entries)?;
+        let expected = Fleet::bind(state.base, &identity, entries)?;
         // An already published identical roster is safe to reread while
         // edges serve. Only the first publication needs exclusive access.
         match state.read(MEMBERS)? {
             Some((bytes, file)) => {
-                if Fleet::decode(map.digest, &identity, &bytes)? != expected {
+                if Fleet::decode(state.base, &identity, &bytes)? != expected {
                     return Err("growth root already belongs to another fleet".into());
                 }
                 file.sync_all()?;
@@ -51,7 +51,13 @@ impl State {
                 if state.open_record(STAGE)?.is_some() || state.open_record(ACTIVE)?.is_some() {
                     return Err("cannot bind a growth root with existing placement".into());
                 }
-                state.publish(MEMBERS, ".members.pending", &expected.encode(map.digest))?;
+                if state.rolling {
+                    state.bind_roster(map, &expected)?;
+                    // The exact roster is now fixed by the durable genesis.
+                    // Resume an interrupted bind under its exclusive lock.
+                    state.discard_uncommitted(".members.pending")?;
+                }
+                state.publish(MEMBERS, ".members.pending", &expected.encode(state.base))?;
             }
         }
         state.check()?;
@@ -63,7 +69,7 @@ impl State {
         let identity = if parse_seal(self.base, &bytes).ok() == Some(None) {
             None
         } else {
-            Some(Identity::decode(self.base, &bytes)?)
+            Some(Identity::decode(self.base, self.identity_body(&bytes)?)?)
         };
         file.sync_all()?;
         Ok(identity)

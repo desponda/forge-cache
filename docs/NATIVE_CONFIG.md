@@ -89,6 +89,24 @@ roots are active, supply one active report from each root to
 `disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...`. Both commands
 report the local active state. Verification leaves it unchanged.
 
+### Rolling CAS slots
+
+Use `disposable-live-init FILE ROOT --rolling COUNT` on fresh standard
+roots for [one-slot replacements](OWNER_ROTATION.md). Bind and start
+as for the fixed fleet. Status includes a generation, current and parent
+head digests, proposal root, CAS roster, change and phase. The head is the
+same for the prepared and active forms of one generation.
+
+To replace a permanently fenced slot, start a new empty pinned store. Run
+`disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...`
+on the lowest root ID first with the current active head and reports from
+all roots. Every follower adds the leader's prepared report last. For
+the optional single append use
+`disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT...` in the same
+order. Activate and verify with the **new** head and exact reports for
+that head. See the [fenced completion rules](OWNER_ROTATION.md#if-the-selected-candidate-is-lost)
+if a selected replacement disappears.
+
 ## Quorum lab
 
 See the [native CLI guide](CLI.md#shared-catalogs-for-large-files) for exact
