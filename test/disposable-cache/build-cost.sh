@@ -13,8 +13,7 @@ if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 if [[ $# != 6 ]]; then usage >&2; exit 2; fi
 forge=$1 evidence=$2 bazel=$3 scratch=$4 cache=$5 arm=$6
 case $arm in
-    one) ports=(19101) ;;
-    three) ports=(19101 19102 19103) ;;
+    one|three) ports=(19101 19102 19103) ;;
     *) fail 'expected arm one or three' ;;
 esac
 phase=setup
@@ -79,11 +78,11 @@ if [[ ${FORGE_COST_DISK_STAT+x} ]]; then
     [[ $disk_stat =~ ^/sys/class/block/vd[a-z]/stat$ && -r $disk_stat ]] ||
         fail 'FORGE_COST_DISK_STAT must name a readable /sys/class/block/vd[a-z]/stat'
     disk_path=$(realpath -e -- "${disk_stat%/stat}")
-    cache_device=$(findmnt -n -T "$cache" -o MAJ:MIN)
+    cache_device=$(stat -c '%Hd:%Ld' -- "$cache")
     cache_path=$(realpath -e -- "/sys/dev/block/$cache_device")
     [[ $cache_path == "$disk_path" || $cache_path == "$disk_path/"* ]] ||
         fail 'selected disk does not contain the cache mount'
-    scratch_device=$(findmnt -n -T "$scratch" -o MAJ:MIN)
+    scratch_device=$(stat -c '%Hd:%Ld' -- "$scratch")
     if [[ -e /sys/dev/block/$scratch_device ]]; then
         scratch_path=$(realpath -e -- "/sys/dev/block/$scratch_device")
         [[ $scratch_path != "$disk_path" && $scratch_path != "$disk_path/"* ]] ||
@@ -161,7 +160,7 @@ start_fleet() {
     if [[ $arm == one ]]; then
         if [[ $strict == 0 ]]; then
             logged "$scratch/init.log" 16384 timeout -k 2s 30s "${clean[@]}" \
-                "$forge" disposable-init "$cache/authority" "${ports[0]}"
+                "$forge" disposable-init "$cache/authority" "${ports[@]}"
         fi
         start "router-$tag" "$router" "$forge" disposable-router "$cache/authority" "$router"
     else
