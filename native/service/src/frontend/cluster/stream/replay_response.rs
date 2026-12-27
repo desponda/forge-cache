@@ -22,7 +22,7 @@ use tokio::{
 use tokio_stream::Stream;
 use tonic::{Status, codegen::BoxStream};
 
-pub(super) fn stream(
+pub(in crate::frontend::cluster) fn stream(
     spool: Arc<SpoolFile>,
     range: Range<u64>,
     transfer: Arc<OwnedSemaphorePermit>,
@@ -42,7 +42,7 @@ pub(super) fn stream(
     timed(Box::pin(frames), transfer, deadline)
 }
 
-pub(super) fn buffered(
+pub(in crate::frontend::cluster) fn buffered(
     mut data: Bytes,
     mut offset: u64,
     transfer: Arc<OwnedSemaphorePermit>,
