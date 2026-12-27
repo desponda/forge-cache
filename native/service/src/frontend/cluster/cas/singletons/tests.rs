@@ -107,3 +107,65 @@ fn epoch_lookup_expiry_only_refuses_items_out_of_time() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_stalled_epoch_read_releases_every_expired_request() {
+    let queue = Queue::default();
+    let peers = Arc::new(Vec::new());
+    let (first, mut a) = join(&queue, &peers, 1);
+    let (_second, mut b) = join(&queue, &peers, 2);
+    let mut group = first.claim(true).unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(50);
+    for w in &mut group {
+        w.until = deadline;
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        confirm_before_dispatch(&mut group, std::future::pending()),
+    )
+    .await
+    .expect("a stalled epoch lookup kept the writer seat")
+    .unwrap();
+    assert_eq!(result, None);
+    assert!(group.is_empty());
+    for receiver in [&mut a, &mut b] {
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap_err().code(),
+            Code::ResourceExhausted
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_epoch_read_expires_one_item_and_keeps_the_other() {
+    let queue = Queue::default();
+    let peers = Arc::new(Vec::new());
+    let (first, a) = join(&queue, &peers, 1);
+    let (_second, mut b) = join(&queue, &peers, 2);
+    let mut group = first.claim(true).unwrap().unwrap();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(30);
+    group[0].until = now + Duration::from_millis(50);
+    group[1].until = later;
+    // The same confirmation stays pending until caller one gets its refusal.
+    let check = async {
+        let error = a.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(error.message(), BUSY);
+        Ok(())
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        confirm_before_dispatch(&mut group, check),
+    )
+    .await
+    .expect("the first caller must not wait for the second deadline")
+    .unwrap();
+    assert_eq!(result, Some(later));
+    assert_eq!(group.len(), 1);
+    assert_eq!(group[0].blob.0, [2; 32]);
+    assert_eq!(
+        b.try_recv().unwrap_err(),
+        oneshot::error::TryRecvError::Empty
+    );
+}

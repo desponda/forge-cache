@@ -138,6 +138,24 @@ fn dispatch_cutoff(waiting: &mut Vec<Waiting>, now: Instant) -> Option<Instant> 
     waiting.iter().map(|w| w.until).min()
 }
 
+async fn confirm_before_dispatch(
+    waiting: &mut Vec<Waiting>,
+    confirmation: impl Future<Output = Result<(), Status>>,
+) -> Result<Option<Instant>, Status> {
+    // A slow read must not hold a writer seat beyond every admission
+    // deadline. Poll the same read across partial expiries. It is safe to
+    // abandon here because no owner mutation has been dispatched.
+    tokio::pin!(confirmation);
+    while let Some(until) = dispatch_cutoff(waiting, Instant::now()) {
+        if let Ok(result) = tokio::time::timeout_at(until, &mut confirmation).await {
+            let remaining = dispatch_cutoff(waiting, Instant::now());
+            result?;
+            return Ok(remaining);
+        }
+    }
+    Ok(None)
+}
+
 impl Cluster {
     pub(super) async fn queued_write(
         &self,
@@ -200,13 +218,11 @@ impl Cluster {
     }
 
     async fn commit_queued(&self, waiting: &mut Vec<Waiting>) -> Result<Vec<WriteItem>, Status> {
-        if dispatch_cutoff(waiting, Instant::now()).is_none() {
-            return Ok(Vec::new());
-        }
-        let (group, revision) = (waiting[0].group, waiting[0].revision);
+        let first = waiting.first().ok_or_else(malformed)?;
+        let (group, revision) = (first.group, first.revision);
         let catalog = self.catalog().ok_or_else(unavailable)?;
-        catalog.confirm_batch_epoch(revision).await?;
-        let Some(until) = dispatch_cutoff(waiting, Instant::now()) else {
+        let check = catalog.confirm_batch_epoch(revision);
+        let Some(until) = confirm_before_dispatch(waiting, check).await? else {
             return Ok(Vec::new());
         };
         let requests = waiting

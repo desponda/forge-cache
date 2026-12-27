@@ -35,13 +35,24 @@ cancelled or a later grant runs first. At most 32 KiB of logical payload
 waits in the queue and three more groups of that size can be in flight.
 Transport copies, metadata and the existing request budgets are separate.
 
-Recheck the exact revision before sending. Drop expired items before
-and after that check, without cancelling live neighbors. From claim to
-publication a router task owns the permit even when its caller leaves.
+Recheck the exact revision before sending. Keep one read in progress
+across individual deadlines. Drop each expired item as its cutoff passes.
+Cancel the read and release the writer permit when the last deadline
+passes. Recheck the time before dispatch. A router task retains the
+permit through publication even when a caller disconnects.
 Validate the HTTP status, a single supported gRPC content type, one
 response and terminal success before accepting individual results. A
 503 with an encoded success and an OK trailer is contradictory and
 cannot count toward replication.
+
+After the last owner reply, reserve an exclusive turn in the existing
+local publication queue even if all three owners acknowledged the group.
+Dispatching an independent healthy commit from each writer had allowed
+three local writers to race for the same receipt counter. Keep owner I/O
+outside that turn. A full queue of 16 waiters or a 250 ms wait expiry
+refuses the group. Owners can already have data, but an expired group
+cannot acquire a turn later. Other routers still contend for the counter.
+
 Decide quotas in group order. Commit any degraded items with their
 own tickets, receipts and counters in the same transaction. Require
 ordered pins and a current CONFIG at publication. Retry only a definite
