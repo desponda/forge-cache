@@ -8,16 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
-The [partial workspace canary](../test/team-workspace/MIGRATION.md)
-served four of 13 actions from a newly seeded cache and all 13 after
-routing back to the source. Repeat with active writers and independent
-storage hosts before recommending a rollout.
-
-For a migration, compare [remote reuse on the same measured actions](../test/team-workspace/PAIRED.md)
-alongside [spend per successful build](CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
-Keep log coverage, interrupted attempts and verified downloads visible.
-The local workspace replay covers one edit. Broader cost claims need
-matched production traces and measured spend.
+A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
+published a new 16 MiB output and action with the large file opt-in.
+The installed strict pool served the hit, the recovered owner served it
+alone and a cold restart preserved it. Keep the default strict. Measure
+failed publications and repair pressure across independent hosts before
+recommending this option for shared builds.
 
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
@@ -105,6 +101,17 @@ A separate guest
 refused a missing mount and a mismatched volume marker. The installed
 kit keeps voters and owners together. Keep it on persistent storage
 while qualifying replaceable data disks with separate voters.
+
+The [partial workspace canary](../test/team-workspace/MIGRATION.md)
+served four of 13 actions from a newly seeded cache and all 13 after
+routing back to the source. Repeat with active writers and independent
+storage hosts before recommending a rollout.
+
+For a migration, compare [remote reuse on the same measured actions](../test/team-workspace/PAIRED.md)
+alongside [spend per successful build](CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
+Keep log coverage, interrupted attempts and verified downloads visible.
+The local workspace replay covers one edit. Broader cost claims need
+matched production traces and measured spend.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.
