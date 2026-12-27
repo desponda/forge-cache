@@ -3980,8 +3980,12 @@ The tonic fixture recognizes the HTTP/2 `NO_ERROR` reset through the transport c
 
 The historical Node fixture at `96596a1` recognized only the exact grpc-js diagnostic when the client received an HTTP/2 `NO_ERROR` reset without status trailers.
 
-The Linux job has a 35-minute outer deadline. On `cd0dc476` the 25-minute
-limit interrupted live growth replay before the final rebuild check. The
-Rust service step passed in 20 minutes 48 seconds. A cancelled run leaves
-the release gate open. Per-command deadlines, coverage and the ten-minute
-Windows job limit remain unchanged.
+## CI time budget
+
+The Linux job allows 45 minutes for a clean build, the Rust suites and
+the Bazel replays. At `231edf21` two runs reached the 35-minute limit
+during Bazel verification. Their Rust service steps passed in 29 minutes
+31 seconds and 28 minutes 55 seconds. An earlier 25-minute run at
+`cd0dc476` also ended during replay. The individual command deadlines,
+test coverage and ten-minute Windows limit are unchanged. A cancelled
+run leaves the release gate open.
