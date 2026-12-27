@@ -5,6 +5,8 @@
 #[allow(dead_code, unsafe_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[allow(dead_code)]
 mod support;
 #[allow(dead_code, clippy::doc_lazy_continuation)]
@@ -22,7 +24,7 @@ use prost::Message as _;
 use std::{
     fs::OpenOptions,
     io::{ErrorKind, Read},
-    net::{Ipv4Addr, TcpListener},
+    net::TcpListener,
     os::unix::{fs::FileExt as _, process::ExitStatusExt as _},
     path::{Path, PathBuf},
     process::Command,
@@ -184,8 +186,7 @@ fn start_shards() -> Shards {
 
     // Hold all four sockets through layout and bind, then release each just
     // before starting the process that owns its port.
-    let reserve = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let [cas_left, cas_right, ac_left, ac_right] = std::array::from_fn(|_| reserve());
+    let [cas_left, cas_right, ac_left, ac_right] = restart_ports::reserve().unwrap();
     let port = |socket: &TcpListener| socket.local_addr().unwrap().port();
     let cas_ports = [&cas_left, &cas_right].map(port);
     let action_ports = [&ac_left, &ac_right].map(port);
@@ -206,13 +207,13 @@ fn start_shards() -> Shards {
         );
     }
 
-    drop(cas_left);
+    assert_eq!(restart_ports::release(cas_left), cas_ports[0]);
     let cas_left = owner(&root, &cas_dirs[0], cas_ports[0]);
-    drop(cas_right);
+    assert_eq!(restart_ports::release(cas_right), cas_ports[1]);
     let cas_right = owner(&root, &cas_dirs[1], cas_ports[1]);
-    drop(ac_left);
+    assert_eq!(restart_ports::release(ac_left), action_ports[0]);
     let ac_left = authority(&root, &layout, action_ports[0], &action_dirs[0]);
-    drop(ac_right);
+    assert_eq!(restart_ports::release(ac_right), action_ports[1]);
     let ac_right = authority(&root, &layout, action_ports[1], &action_dirs[1]);
     Shards {
         root,
