@@ -4,6 +4,7 @@ set -euo pipefail
 [[ $(uname -s) == Linux ]] || { echo 'test-kit.sh requires Linux' >&2; exit 1; }
 umask 077
 kit=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/forge-team-cache
+bash "$(dirname -- "$kit")/test-installed-volume-identity.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 root=$tmp/state

@@ -8,11 +8,15 @@ unset CDPATH
 usage() {
     printf '%s\n' \
         'Usage: rolling.sh [--with-uploads] [--with-traffic ABS_PROBE EMPTY_CANDIDATE_VOLUME] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
+        '       rolling.sh --with-growth ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
         '       rolling.sh --with-uploads --measure-device DEVICE EMPTY_OWNER_VOLUME ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'
 }
 fail() { printf 'disposable rolling: %s\n' "$*" >&2; exit 1; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-with_uploads=0 traffic_probe= candidate_root=
+with_uploads=0 with_growth=0 traffic_probe= candidate_root=
+if [[ ${1:-} == --with-growth ]]; then
+    with_growth=1; shift
+fi
 if [[ ${1:-} == --with-uploads ]]; then with_uploads=1; shift; fi
 cost_device= cost_volume= cost_window=
 if [[ ${1:-} == --with-traffic ]]; then
@@ -25,6 +29,9 @@ elif [[ ${1:-} == --measure-device ]]; then
     cost_device=$2 cost_volume=$3
     shift 3
 fi
+if ((with_growth)) && ((with_uploads || ${#traffic_probe} || ${#cost_device})); then
+    fail '--with-growth uses a separate two-owner workload'
+fi
 if [[ $# != 3 && $# != 4 ]]; then usage >&2; exit 2; fi
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'requires unprivileged Linux'
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -33,6 +40,7 @@ source "$here/child.sh"
 source "$here/rolling-uploads.sh"
 source "$here/rolling-traffic.sh"
 if [[ -n $cost_device ]]; then source "$here/rolling-cost.sh"; fi
+if ((with_growth)); then source "$here/rolling-growth.sh"; fi
 forge=$1 bazel=$2 scratch=$3 base=${4:-19000}
 for bin in "$forge" "$bazel"; do
     [[ $bin == /* && -f $bin && -x $bin ]] || fail 'use absolute executable paths'
@@ -300,7 +308,12 @@ build() {
     local out output_base=$run/base-$1 slot size sha name grep_rc=0
     local -a targets=(//:affected //:healthy)
     if [[ $selection != both ]]; then targets=("//:$selection"); fi
-    local records=${#targets[@]}
+    local records=${#targets[@]} reference=seed before_records=2 expected=$run/expected.tsv
+    if [[ $selection == middle ]]; then
+        before_records=1
+        reference=middle-seed
+        expected=$run/expected-middle.tsv
+    fi
     phase=$label
     [[ ! -e $output_base && ! -L $output_base ]] || fail "$label would reuse an output base"
     if [[ -n $cost_device ]]; then rolling_cost_begin "$label"; fi
@@ -327,14 +340,14 @@ build() {
         [[ $selection == both || $name == "$selection-"* ]] || continue
         check_bytes "$out/$name.bin" "$size" "$sha" || fail "$label wrong bytes for $name"
         printf '%s\t%s\t%s\t%s.bin\n' "$slot" "$size" "$sha" "$name"
-    done <"$run/expected.tsv" >"$run/$label.outputs.tsv"
+    done <"$expected" >"$run/$label.outputs.tsv"
     [[ $(wc -l <"$run/$label.outputs.tsv") == "$((2 * records))" ]] ||
         fail "$label missing output evidence"
-    operator "$label-explain" explain "$run/seed.json" "$run/$label.json"
+    operator "$label-explain" explain "$run/$reference.json" "$run/$label.json"
     out=$run/$label-explain.out
-    grep -Fxq "Records before/after: 2/$records | unkeyed: 0/0 | explicitly noncacheable: 0/0" "$out" &&
+    grep -Fxq "Records before/after: $before_records/$records | unkeyed: 0/0 | explicitly noncacheable: 0/0" "$out" &&
         grep -Fxq "After outcomes | remote hits: $hits | disk hits: 0 | local executions: $locals | remote executions: 0 | unknown outcomes: 0" "$out" &&
-        grep -Fxq "Keys matched: $records | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: $((2 - records)) | after only: 0" "$out" ||
+        grep -Fxq "Keys matched: $records | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: $((before_records - records)) | after only: 0" "$out" ||
         fail "$label action outcomes or identities differed"
     if [[ -n $cost_window ]]; then
         # Derive compute weights outside the measured device window.
@@ -356,10 +369,17 @@ write_fixture "$workspace"
 expected_outputs >"$run/expected.tsv"
 [[ $(wc -l <"$run/expected.tsv") == 4 ]] || fail 'expected four output digests'
 check_fixture "$workspace" || fail 'fixture digests or slot assignments differ'
-for i in 2 3 4 5 6 7; do prepare "$i"; done
-operator layout disposable-layout "$layout" "$(member 2),$(member 3),$(member 4),$(member 5)" "$(member 6),$(member 7)"
+base_cas=(2 3 4 5)
+if ((with_growth)); then
+    base_cas=(2 3)
+    rolling_growth_fixture
+fi
+for i in "${base_cas[@]}" 6 7; do prepare "$i"; done
+cas_members=$(member "${base_cas[0]}")
+for i in "${base_cas[@]:1}"; do cas_members+=",$(member "$i")"; done
+operator layout disposable-layout "$layout" "$cas_members" "$(member 6),$(member 7)"
 sha256sum -- "$layout" >"$run/layout.sha256"
-for i in 2 3 4 5; do start_cas "$i"; done
+for i in "${base_cas[@]}"; do start_cas "$i"; done
 for i in 6 7; do
     operator "bind-${actors[i]}" disposable-bind "$layout" "$((base + i))" "$owner_home/${actors[i]}"
     start "$i" "$forge" disposable-actions "$layout" "$((base + i))" "$owner_home/${actors[i]}"
@@ -391,7 +411,7 @@ if ((with_uploads)); then
     rolling_upload_loss
 else
     phase=owner-loss
-    still_live 0 1 2 3 4 5 6 7
+    still_live 0 1 "${base_cas[@]}" 6 7
     stop_jobs 2 || fail 'original CAS owner did not stop cleanly'
     closed "$((base + 2))"
     rolling_traffic_checkpoint outage
@@ -440,21 +460,24 @@ rolling_traffic_finish
 if [[ $traffic_probe ]]; then
     [[ $(stat -c '%d:%i' -- "$candidate_root") == "$candidate_identity" ]] || fail 'candidate volume changed'
 fi
-still_live 0 1 3 4 5 6 7 8
+still_live 0 1 "${base_cas[@]:1}" 6 7 8
 closed "$((base + 2))"
-
-phase=reopen
-stop_jobs 0 1 || fail 'edges did not stop cleanly'
-if [[ -n $cost_device ]]; then
-    stop_jobs 8 || fail 'replacement owner did not stop cleanly'
-    start_cas 8
+if ((with_growth)); then
+    rolling_growth_run
+else
+    phase=reopen
+    stop_jobs 0 1 || fail 'edges did not stop cleanly'
+    if [[ -n $cost_device ]]; then
+        stop_jobs 8 || fail 'replacement owner did not stop cleanly'
+        start_cas 8
+    fi
+    start_edges
+    observe_active reopened 1 "$head"
+    build reopen-a 0 --noremote_upload_local_results 2 0
+    build reopen-b 1 --noremote_upload_local_results 2 0
+    still_live 0 1 3 4 5 6 7 8
+    closed "$((base + 2))"
 fi
-start_edges
-observe_active reopened 1 "$head"
-build reopen-a 0 --noremote_upload_local_results 2 0
-build reopen-b 1 --noremote_upload_local_results 2 0
-still_live 0 1 3 4 5 6 7 8
-closed "$((base + 2))"
 sha256sum -c -- "$run/layout.sha256" "$run/binaries.sha256" >"$run/final.check"
 if [[ -n $cost_device ]]; then
     [[ $(wc -l <"$run/outage.tsv") -eq 5 ]] || fail 'expected four measured build windows'

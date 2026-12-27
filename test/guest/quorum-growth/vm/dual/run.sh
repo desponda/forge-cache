@@ -3,14 +3,16 @@
 set -euo pipefail
 umask 077
 extra_phase=
+bazel_live_repair=
 case "${1:-}" in
+    --bazel-live-repair) extra_phase=live-repair; bazel_live_repair=1; shift ;;
     --disk-loss) extra_phase=disk-loss; shift ;;
     --live-loss) extra_phase=live-loss; shift ;;
     --live-repair) extra_phase=live-repair; shift ;;
 esac
 here=${0:A:h}
 [[ $# == 2 && -d "$1" && ! -L "$1" && -f "$2" && ! -L "$2" ]] || {
-    print -u2 -- "usage: $0 [--disk-loss|--live-loss|--live-repair] STAGED_TRIAL SHARED_WORKER_LOCK"
+    print -u2 -- "usage: $0 [--disk-loss|--live-loss|--live-repair|--bazel-live-repair] STAGED_TRIAL SHARED_WORKER_LOCK"
     exit 2
 }
 root=${1:A}
@@ -18,8 +20,15 @@ zmodload zsh/system
 zsystem flock -t 720 -f worker "${2:A}"
 set -o noclobber
 check() {
-    (cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
+    if [[ -n "$bazel_live_repair" ]]; then
+        bash "$here/large/bazel-live-repair-stage.sh" check "$root"
+    else
+        (cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
+    fi
 }
+if [[ -z "$bazel_live_repair" ]]; then
+    bash "$here/large/bazel-live-repair-stage.sh" absent "$root"
+fi
 check
 launch_verb=launch
 if [[ -e "$root/inputs/profile" || -L "$root/inputs/profile" ]]; then
@@ -54,7 +63,9 @@ check_extra() {
             printf 'live-repair\n' | cmp -s - "$root/live-repair/bin/settings" || exit 2
         awk '$2 == "live-repair/bin/settings" {n++} END {exit n != 1}' "$root/live-repair-inputs.sha256"
     fi
-    (cd "$root" && shasum -a 256 -c "$extra_phase-inputs.sha256" --quiet)
+    if [[ -z "$bazel_live_repair" ]]; then
+        (cd "$root" && shasum -a 256 -c "$extra_phase-inputs.sha256" --quiet)
+    fi
 }
 phases=(fresh reopen)
 if [[ -n "$extra_phase" ]]; then
@@ -63,7 +74,14 @@ if [[ -n "$extra_phase" ]]; then
 fi
 for phase in "${phases[@]}"; do
     if [[ "$phase" == "$extra_phase" ]]; then
-        "$here/verify.sh" "$root"
+        if [[ -n "$bazel_live_repair" ]]; then
+            # The two standard boots precede the pilot. Their profiles and
+            # manifests were checked on entry to each phase.
+            check
+            "$root/dual-host" verify-large "$root"
+        else
+            "$here/verify.sh" "$root"
+        fi
         check_extra
     fi
     check
@@ -81,7 +99,10 @@ for phase in "${phases[@]}"; do
     fi
     [[ ! -e "$dir/host.log" && ! -L "$dir/host.log" && ! -e "$dir/host.running" && ! -L "$dir/host.running" ]] || exit 2
     phase_limit=325
-    if [[ "$phase" == live-repair ]]; then phase_limit=240; fi
+    if [[ "$phase" == live-repair ]]; then
+        phase_limit=240
+        if [[ -n "$bazel_live_repair" ]]; then phase_limit=980; fi
+    fi
     if /usr/bin/timeout -k 5 "$phase_limit" "$root/dual-host" "$launch_verb" "$root" "$phase" >"$dir/host.running" 2>"$dir/host.err"; then
         mv -n -- "$dir/host.running" "$dir/host.log"
         [[ ! -e "$dir/host.running" ]] || exit 1
@@ -91,7 +112,9 @@ for phase in "${phases[@]}"; do
         exit "$result"
     fi
 done
-if [[ -n "$extra_phase" ]]; then
+if [[ -n "$bazel_live_repair" ]]; then
+    "$here/verify.sh" --bazel-live-repair "$root"
+elif [[ -n "$extra_phase" ]]; then
     "$here/verify.sh" "--$extra_phase" "$root"
 else
     "$here/verify.sh" "$root"

@@ -11,8 +11,8 @@ Usage: ./try-forge [--rust-workspace | --rolling | --help]
 
 Run the live-recovery Bazel trial on Linux with three Bazel jobs by default.
 Use --rust-workspace to run the Rust workspace cache trial.
-Use --rolling to rehearse one-copy CAS replacement with Bazel in fresh
-scratch. The trial stops its listeners and keeps evidence (docs/TRY_ROLLING.md).
+Use --rolling to lose a disk, replace it and grow twice with Bazel in
+fresh scratch. The trial stops and keeps evidence (docs/TRY_ROLLING.md).
 Use --new-cache or --resume-cache to run a persistent cache in the foreground.
 The parent of a new cache directory must already exist.
 The large modes accept files up to 128 MiB. SPOOL must be an existing,
@@ -210,7 +210,7 @@ if [ "$mode" = rolling ]; then
         fail 'cannot create private rolling trial scratch'
     progress "Starting the rolling Bazel trial. Evidence will stay under $rolling_scratch"
     exec env -i PATH=/usr/bin:/bin LC_ALL=C /bin/bash \
-        "$rolling_runner" "$service" "$bazel" "$rolling_scratch"
+        "$rolling_runner" --with-growth "$service" "$bazel" "$rolling_scratch"
 fi
 
 shell_word() {

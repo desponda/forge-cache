@@ -11,9 +11,10 @@ record what individual configurations have demonstrated.
 Make [local and cluster](../README.md#choose-a-deployment) the two ways
 to start. Keep the same client address as a cluster grows. The
 [rolling trial](TRY_ROLLING.md) checks a rebuild on disk loss and reuse
-after a replacement. Next prove successive online additions, mixed file
-sizes and bounded storage turnover together. A single append or a larger
-catalog limit alone cannot establish scalability.
+after a replacement. It adds storage twice and checks outputs written
+between additions after a full restart. Next combine mixed file sizes
+with storage turnover near capacity. Compare reads per miss, spool use
+and builds completed per second as disks fill.
 
 The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
@@ -44,8 +45,14 @@ returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
 
-[Live growth](DISPOSABLE_GROWTH.md) adds CAS slots to a standard multi-edge
-layout once. Two local edges expanded from one to three owners without
+[Rolling clusters](OWNER_ROTATION.md#add-capacity) can add CAS slots
+repeatedly, up to eight. [Two frontends](VERIFICATION.md#successive-online-additions)
+preserved reads across additions, replacement and cold reopen. A separate
+run reached every width through eight and rejected a ninth owner.
+Measure historical lookup costs and skewed misses on independent hosts.
+
+[Live growth on ordinary roots](DISPOSABLE_GROWTH.md) adds CAS slots
+once. Two local edges expanded from one to three owners without
 rebinding their listeners. A [Bazel trial](VERIFICATION.md#grow-live-disposable-edges)
 added a second owner with zero uploads on warm reads. An edit put two
 files on that new owner. [Independent groups of edges](DISPOSABLE_FLEET.md)
@@ -62,13 +69,20 @@ A fresh store received the missing objects. Verify the same behavior
 with independent physical hosts, simultaneous builds and no spare disk.
 Measure the rebuild cost and effect of an outage after a reported hit.
 
-[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) use
-a fixed roster and support files through 128 MiB. A Linux transfer test
-covered the maximum and a separate Bazel workload crossed the 16 MiB
-boundary. Losing one owner forced the affected action to run locally while
-the other still hit.
+[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) support
+files through 128 MiB. A Linux transfer test covered the maximum.
+Losing one owner forced the affected action to run locally while the
+other still hit. [Live expansion on ordinary roots](VERIFICATION.md#expand-while-serving-large-outputs)
+adds CAS capacity once. Two Bazel trials served existing outputs through
+activation and cold reopen, then placed a new file above 16 MiB on the
+added store. They used one Linux host and a fixed set of action shards.
 Measure scratch I/O and the cost of full-file proofs under mixed builds.
 Qualify owner loss between a hit and its download before wider use.
+The [mixed-size rolling tests](VERIFICATION.md#replace-and-expand-a-large-rolling-fleet)
+verified a 128 MiB file and its sidecar through replacement, one addition
+and cold reopen. A separate test preserved downloads at two, three and
+four owners. Next measure lookup time and scratch use when the only copy
+is on the oldest eligible disk.
 
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier
@@ -105,7 +119,9 @@ In a [separate live repair run](VERIFICATION.md#rejoin-during-an-upload-and-repa
 both router sessions completed held downloads through an owner stop.
 They returned the same action before, during and after the outage.
 The team accepted a new file on two owners, tracked one repair, then
-restored the third copy on the original disk. Exercise prolonged loss
+restored the third copy on the original disk. In the [Bazel variant](VERIFICATION.md#bazel-during-live-repair),
+a fresh client fetched the exact output with its uploads disabled
+before the owner could restart. Exercise prolonged loss
 with continued writes and verify recovery under disk pressure.
 
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)

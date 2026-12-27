@@ -19,7 +19,7 @@ use tonic::{Code, Request, Response, Status};
 impl Routes {
     // Slot numbers survive both expansion and replacement. An append keeps
     // existing pins, but a different pin invalidates evidence from that
-    // slot. During dual reads either owner could have supplied the bytes.
+    // slot. Any earlier home could have supplied the verified bytes.
     fn still_covers(&self, earlier: &Self, closure: &Closure) -> bool {
         if Arc::ptr_eq(&self.owners, &earlier.owners) {
             return true;
@@ -33,7 +33,7 @@ impl Routes {
             .payloads()
             .chain(closure.descriptors())
             .all(|(key, _)| {
-                unchanged(earlier.index(&key)) && earlier.other(&key).is_none_or(unchanged)
+                unchanged(earlier.index(&key)) && earlier.other_slots(&key).all(unchanged)
             })
     }
 }
@@ -66,7 +66,7 @@ impl Disposable {
                 |edge, retain| {
                     read_dependency_with_fallback(
                         routes.primary(&edge.0),
-                        routes.secondary(&edge.0),
+                        routes.alternatives(&edge.0),
                         edge,
                         retain,
                         deadline,
@@ -85,9 +85,9 @@ impl Disposable {
     }
 }
 
-async fn read_dependency_with_fallback(
+async fn read_dependency_with_fallback<'a>(
     primary: &Frontend,
-    secondary: Option<&Frontend>,
+    alternatives: impl IntoIterator<Item = &'a Frontend>,
     (key, size): Edge,
     retain: bool,
     deadline: Instant,
@@ -97,7 +97,7 @@ async fn read_dependency_with_fallback(
     } else {
         Plan::verify_only(key, size, false)
     };
-    match super::stream::read_verified_pair(primary, secondary, &plan, deadline).await {
+    match super::stream::read_verified_sources(primary, alternatives, &plan, deadline).await {
         Err(error) if error.code() == Code::NotFound => Ok(None),
         result => result.map(Some),
     }
