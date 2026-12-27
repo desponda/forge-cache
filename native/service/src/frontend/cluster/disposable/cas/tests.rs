@@ -161,3 +161,293 @@ fn only_typed_transport_failure_can_become_a_missing_shard() {
         Code::DeadlineExceeded
     );
 }
+
+#[tokio::test]
+async fn disposable_batch_read_requests_each_digest_once_and_keeps_all_positions() {
+    use crate::{
+        Cache, Store,
+        cas_dir::Dir,
+        frontend::cluster::{Placement, connect_owner},
+        incoming::{AdmissionLayer, REPLICA, member_header},
+    };
+    use api::content_addressable_storage_server::ContentAddressableStorageServer;
+    use std::{
+        net::Ipv4Addr,
+        sync::{Arc, Mutex},
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    const PIN: [u8; 32] = [19; 32];
+    const DATA: &[u8] = b"verified bytes";
+    const OTHER: &[u8] = b"other blob";
+
+    struct Owner {
+        batches: Arc<Mutex<Vec<Vec<api::Digest>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl ContentAddressableStorage for Owner {
+        async fn find_missing_blobs(
+            &self,
+            _: Request<api::FindMissingBlobsRequest>,
+        ) -> Result<Response<api::FindMissingBlobsResponse>, Status> {
+            panic!("read issued a presence query")
+        }
+
+        async fn batch_update_blobs(
+            &self,
+            _: Request<api::BatchUpdateBlobsRequest>,
+        ) -> Result<Response<api::BatchUpdateBlobsResponse>, Status> {
+            panic!("read issued a write")
+        }
+
+        async fn batch_read_blobs(
+            &self,
+            request: Request<api::BatchReadBlobsRequest>,
+        ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
+            let pin = member_header(&PIN);
+            assert_eq!(
+                request.metadata().get(REPLICA).unwrap().as_bytes(),
+                pin.as_bytes()
+            );
+            assert_eq!(request.metadata().get_all(REPLICA).iter().count(), 1);
+
+            let digests = request.into_inner().digests;
+            let call = {
+                let mut batches = self.batches.lock().unwrap();
+                assert!(batches.len() < 4, "unexpected owner read");
+                batches.push(digests.clone());
+                batches.len()
+            };
+            let (good, _) = digest(DATA);
+            let (busy, _) = digest(b"busy");
+            let (other, _) = digest(OTHER);
+            let responses = digests
+                .iter()
+                .map(|requested| {
+                    if *requested == good {
+                        // A later RPC must go back to the owner and reject a
+                        // same-length corrupt reply, even when all keys repeat.
+                        return read(requested, if call == 2 { b"corrupt bytes!" } else { DATA });
+                    }
+                    if *requested == other {
+                        return read(requested, if call == 4 { b"wrong blob" } else { OTHER });
+                    }
+                    let code = if *requested == busy {
+                        Code::ResourceExhausted
+                    } else {
+                        Code::NotFound
+                    };
+                    ReadItem {
+                        status: item_status(code),
+                        ..read(requested, b"")
+                    }
+                })
+                .collect();
+            Ok(Response::new(api::BatchReadBlobsResponse { responses }))
+        }
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut peer = Frontend::new(
+        connect_owner(listener.local_addr().unwrap().port()).unwrap(),
+        false,
+    );
+    peer.replica = Some(member_header(&PIN));
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let owner = Owner {
+        batches: batches.clone(),
+    };
+    let task = tokio::spawn(async move {
+        Server::builder()
+            .layer(AdmissionLayer::new(Some(member_header(&PIN))))
+            .add_service(ContentAddressableStorageServer::new(owner))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let dir = Dir::new();
+    let router = Disposable {
+        owners: Arc::from([peer]),
+        placement: Arc::new(Placement::initial(1).unwrap()),
+        actions: Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap()),
+        handoff: None,
+    };
+    let (good, _) = digest(DATA);
+    let wrong_size = api::Digest {
+        size_bytes: good.size_bytes + 1,
+        ..good.clone()
+    };
+    let (busy, _) = digest(b"busy");
+    let invalid = api::Digest {
+        hash: "invalid".into(),
+        size_bytes: 1,
+    };
+    let original = [
+        &good,
+        &wrong_size,
+        &invalid,
+        &good,
+        &busy,
+        &wrong_size,
+        &busy,
+    ];
+    for (call, codes) in [
+        [
+            Code::Ok,
+            Code::NotFound,
+            Code::InvalidArgument,
+            Code::Ok,
+            Code::ResourceExhausted,
+            Code::NotFound,
+            Code::ResourceExhausted,
+        ],
+        [
+            Code::DataLoss,
+            Code::DataLoss,
+            Code::InvalidArgument,
+            Code::DataLoss,
+            Code::DataLoss,
+            Code::DataLoss,
+            Code::DataLoss,
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = router
+            .batch_read_blobs(Request::new(api::BatchReadBlobsRequest {
+                digests: original.into_iter().cloned().collect(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let recorded = batches.lock().unwrap();
+        assert_eq!(recorded.len(), call + 1);
+        assert_eq!(
+            recorded[call],
+            [good.clone(), wrong_size.clone(), busy.clone()]
+        );
+        assert_eq!(reply.responses.len(), original.len());
+        for ((item, requested), code) in reply.responses.into_iter().zip(original).zip(codes) {
+            assert_eq!(item.digest.as_ref(), Some(requested));
+            assert_eq!(item.compressor, 0);
+            assert_eq!(reply_code(item.status.as_ref()).unwrap(), code);
+            assert_eq!(&item.data[..], if code == Code::Ok { DATA } else { b"" });
+        }
+    }
+
+    let (other, other_key) = digest(OTHER);
+    let good_key = parse(&good).unwrap();
+    let wrong_key = parse(&wrong_size).unwrap();
+    let mixed = [
+        &good,
+        &other,
+        &wrong_size,
+        &good,
+        &other,
+        &wrong_size,
+        &invalid,
+    ];
+    for (call, good_owner_reply) in [true, false].into_iter().enumerate() {
+        let mut inquiries = Vec::new();
+        let reply = router
+            .read_batch(
+                Request::new(api::BatchReadBlobsRequest {
+                    digests: mixed.into_iter().cloned().collect(),
+                    ..Default::default()
+                }),
+                |blob| {
+                    inquiries.push(blob);
+                    (blob == good_key).then(|| Bytes::from_static(DATA))
+                },
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        // One exact RAM lookup per valid pair. The same hash at the wrong
+        // size still goes to the owner with the other miss on the same shard.
+        assert_eq!(inquiries, [good_key, other_key, wrong_key]);
+        let recorded = batches.lock().unwrap();
+        assert_eq!(recorded.len(), call + 3);
+        assert_eq!(recorded[call + 2], [other.clone(), wrong_size.clone()]);
+        assert_eq!(reply.responses.len(), mixed.len());
+        let (other_code, wrong_code, other_bytes) = if good_owner_reply {
+            (Code::Ok, Code::NotFound, OTHER)
+        } else {
+            (Code::DataLoss, Code::DataLoss, &[][..])
+        };
+        let expected = [
+            (Code::Ok, DATA),
+            (other_code, other_bytes),
+            (wrong_code, &[]),
+            (Code::Ok, DATA),
+            (other_code, other_bytes),
+            (wrong_code, &[]),
+            (Code::InvalidArgument, &[]),
+        ];
+        for ((item, requested), (code, bytes)) in
+            reply.responses.into_iter().zip(mixed).zip(expected)
+        {
+            assert_eq!(item.digest.as_ref(), Some(requested));
+            assert_eq!(reply_code(item.status.as_ref()).unwrap(), code);
+            assert_eq!(&item.data[..], bytes);
+        }
+    }
+
+    for (handoff_bytes, code, expected) in [
+        (DATA, Code::Ok, DATA),
+        (b"truncated".as_slice(), Code::DataLoss, &[]),
+    ] {
+        let memory_only = router
+            .read_batch(
+                Request::new(api::BatchReadBlobsRequest {
+                    digests: vec![good.clone(), good.clone()],
+                    ..Default::default()
+                }),
+                |blob| {
+                    assert_eq!(blob, good_key);
+                    Some(Bytes::from_static(handoff_bytes))
+                },
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(memory_only.responses.len(), 2);
+        for item in memory_only.responses {
+            assert_eq!(reply_code(item.status.as_ref()).unwrap(), code);
+            assert_eq!(&item.data[..], expected);
+        }
+    }
+    assert_eq!(
+        batches.lock().unwrap().len(),
+        4,
+        "all-RAM read reached owner"
+    );
+
+    let large = api::Digest {
+        size_bytes: 2 << 20,
+        ..good
+    };
+    let error = router
+        .read_batch(
+            Request::new(api::BatchReadBlobsRequest {
+                digests: vec![large.clone(), large],
+                ..Default::default()
+            }),
+            |_| panic!("oversize request reached the handoff"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(
+        batches.lock().unwrap().len(),
+        4,
+        "oversize request reached owner"
+    );
+    task.abort();
+}

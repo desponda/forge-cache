@@ -12,7 +12,10 @@ use crate::{
 };
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    time::Duration,
+};
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 
@@ -59,6 +62,118 @@ impl Disposable {
             .iter()
             .zip(assign(self.owners.len(), |key| self.index(key), entries))
             .filter(|(_, positions)| !positions.is_empty())
+    }
+
+    async fn read_batch(
+        &self,
+        request: Request<api::BatchReadBlobsRequest>,
+        mut lookup: impl FnMut(Blob) -> Option<Bytes> + Send,
+    ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
+        let request = request.into_inner();
+        scope(
+            &request.instance_name,
+            request.digest_function,
+            request.digests.len(),
+        )?;
+        batch(request.digests.iter())?;
+        let blobs = request
+            .digests
+            .iter()
+            .map(|d| parse(d).ok())
+            .collect::<Vec<_>>();
+        // Admission above charges every response position. Share only exact
+        // pairs in this request, and send only unique RAM misses to owners.
+        let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
+        let mut duplicates = Vec::new();
+        let groups = {
+            let mut first = HashMap::new();
+            let entries = blobs.iter().copied().enumerate().filter_map(|(i, blob)| {
+                let blob = blob?;
+                if blobs.len() > 1 {
+                    match first.entry(blob) {
+                        Entry::Occupied(entry) => {
+                            duplicates.push((i, *entry.get()));
+                            return None;
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(i);
+                        }
+                    }
+                }
+                if let Some(data) = lookup(blob) {
+                    outcomes[i] = if data.len() as u64 == blob.1 {
+                        Ok(data)
+                    } else {
+                        Err(Code::DataLoss)
+                    };
+                    return None;
+                }
+                Some((i, blob.0))
+            });
+            assign(self.owners.len(), |key| self.index(key), entries)
+        };
+        for (peer, positions) in self.owners.iter().zip(groups) {
+            if positions.is_empty() {
+                continue;
+            }
+            let query = api::BatchReadBlobsRequest {
+                digest_function: 1,
+                digests: positions
+                    .iter()
+                    .map(|&i| request.digests[i].clone())
+                    .collect(),
+                ..Default::default()
+            };
+            let result = owner_reply(
+                peer,
+                query,
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            )
+            .await
+            .map_err(read_rpc_failure)
+            .and_then(|reply: api::BatchReadBlobsResponse| {
+                let expected = positions.iter().map(|&i| {
+                    (
+                        &request.digests[i],
+                        blobs[i].expect("validated read digest"),
+                    )
+                });
+                checked_reads(expected, reply.responses).map_err(|error| error.code())
+            });
+            match result {
+                Ok(reads) => {
+                    for (position, read) in positions.into_iter().zip(reads) {
+                        outcomes[position] = read;
+                    }
+                }
+                Err(code) => {
+                    for position in positions {
+                        outcomes[position] = Err(code);
+                    }
+                }
+            }
+        }
+        for (position, source) in duplicates {
+            outcomes[position] = outcomes[source].clone();
+        }
+        let responses = request
+            .digests
+            .into_iter()
+            .zip(outcomes)
+            .map(|(digest, read)| {
+                let (data, code) = match read {
+                    Ok(data) => (data, Code::Ok),
+                    Err(code) => (Bytes::new(), code),
+                };
+                ReadItem {
+                    digest: Some(digest),
+                    data,
+                    compressor: 0,
+                    status: item_status(code),
+                }
+            })
+            .collect();
+        Ok(Response::new(api::BatchReadBlobsResponse { responses }))
     }
 }
 
@@ -242,80 +357,8 @@ impl ContentAddressableStorage for Disposable {
         &self,
         request: Request<api::BatchReadBlobsRequest>,
     ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
-        let request = request.into_inner();
-        scope(
-            &request.instance_name,
-            request.digest_function,
-            request.digests.len(),
-        )?;
-        batch(request.digests.iter())?;
-        let blobs = request
-            .digests
-            .iter()
-            .map(|d| parse(d).ok())
-            .collect::<Vec<_>>();
-        let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
-        for (peer, positions) in self.batch_groups(
-            blobs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, blob)| blob.map(|(key, _)| (i, key))),
-        ) {
-            let query = api::BatchReadBlobsRequest {
-                digest_function: 1,
-                digests: positions
-                    .iter()
-                    .map(|&i| request.digests[i].clone())
-                    .collect(),
-                ..Default::default()
-            };
-            let result = owner_reply(
-                peer,
-                query,
-                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
-            )
+        self.read_batch(request, |blob| self.handoff.as_ref()?.lookup(blob))
             .await
-            .map_err(read_rpc_failure)
-            .and_then(|reply: api::BatchReadBlobsResponse| {
-                let expected = positions.iter().map(|&i| {
-                    (
-                        &request.digests[i],
-                        blobs[i].expect("validated read digest"),
-                    )
-                });
-                checked_reads(expected, reply.responses).map_err(|error| error.code())
-            });
-            match result {
-                Ok(reads) => {
-                    for (position, read) in positions.into_iter().zip(reads) {
-                        outcomes[position] = read;
-                    }
-                }
-                Err(code) => {
-                    for position in positions {
-                        outcomes[position] = Err(code);
-                    }
-                }
-            }
-        }
-        let responses = request
-            .digests
-            .into_iter()
-            .zip(outcomes)
-            .map(|(digest, read)| {
-                let (data, code) = match read {
-                    Ok(data) => (data, Code::Ok),
-                    Err(code) => (Bytes::new(), code),
-                };
-                ReadItem {
-                    digest: Some(digest),
-                    data,
-                    compressor: 0,
-                    status: item_status(code),
-                }
-            })
-            .collect();
-        Ok(Response::new(api::BatchReadBlobsResponse { responses }))
     }
 
     async fn batch_update_blobs(

@@ -130,6 +130,7 @@ fn router(peer: Frontend, dir: &Dir) -> Disposable {
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),
         actions: Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap()),
+        handoff: None,
     }
 }
 
@@ -219,7 +220,7 @@ async fn rf1_response_keeps_its_transfer_slot_until_the_last_slice_drops() {
     let slots = Arc::new(Semaphore::new(1));
     let permit = slots.clone().try_acquire_owned().unwrap();
     let mut frames = response_frames(
-        vec![42; FRAME + 1],
+        Bytes::from(vec![42; FRAME + 1]),
         permit,
         Instant::now() + Duration::from_secs(1),
     );
@@ -228,6 +229,46 @@ async fn rf1_response_keeps_its_transfer_slot_until_the_last_slice_drops() {
     drop(frames);
     assert_eq!(slots.available_permits(), 0);
     drop(prefix);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn rf1_handoff_range_keeps_the_original_byte_lease_without_copying() {
+    struct HandoffBytes {
+        data: Vec<u8>,
+        _keep: Arc<()>,
+    }
+    impl AsRef<[u8]> for HandoffBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    let keep = Arc::new(());
+    let full = Bytes::from_owner(HandoffBytes {
+        data: vec![7; FRAME + 8],
+        _keep: keep.clone(),
+    });
+    let range = full.slice(3..FRAME + 5);
+    let start = range.as_ptr();
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = slots.clone().try_acquire_owned().unwrap();
+    let mut frames = response_frames(range, permit, Instant::now() + Duration::from_secs(1));
+    let first = frames.next().await.unwrap().unwrap().data;
+    let last = frames.next().await.unwrap().unwrap().data;
+    assert!(frames.next().await.is_none());
+    assert_eq!(first.len(), FRAME);
+    assert_eq!(first.as_ptr(), start);
+    assert_eq!(last.as_ref(), &[7; 2]);
+    assert_eq!(last.as_ptr(), start.wrapping_add(FRAME));
+
+    drop(full);
+    drop(first);
+    drop(frames);
+    assert_eq!(Arc::strong_count(&keep), 2);
+    assert_eq!(slots.available_permits(), 0);
+    drop(last);
+    assert_eq!(Arc::strong_count(&keep), 1);
     assert_eq!(slots.available_permits(), 1);
 }
 

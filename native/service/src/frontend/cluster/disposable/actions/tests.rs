@@ -62,10 +62,15 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
     };
     let tree_edge = edge(&tree);
     let calls = RefCell::new(Vec::new());
-    let closure = verify_closure(Closure::new(&result).unwrap(), None, |item, descriptor| {
-        calls.borrow_mut().push((item, descriptor));
-        ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
-    })
+    let closure = verify_closure(
+        Closure::new(&result).unwrap(),
+        None,
+        None,
+        |item, descriptor| {
+            calls.borrow_mut().push((item, descriptor));
+            ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
+        },
+    )
     .await
     .unwrap()
     .unwrap();
@@ -85,6 +90,7 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
     let proof = verify_closure(
         Closure::new(&result).unwrap(),
         edges.as_deref(),
+        None,
         |item, descriptor| {
             calls.push((item, descriptor));
             ready(if descriptor {
@@ -192,6 +198,7 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     let router = Disposable {
         owners: owners.into(),
         placement,
+        handoff: None,
         actions: Cache::new(Store::open(&dir.0, 1 << 20, 16, 32).unwrap()),
     };
     let absent_blob = (0u8..=255)

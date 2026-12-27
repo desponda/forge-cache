@@ -1,5 +1,5 @@
 //! A disposable action is usable only while its whole closure verifies.
-use super::{super::ranges::Plan, Disposable};
+use super::{super::ranges::Plan, Disposable, handoff::Stage};
 use crate::{
     action_record::Edge,
     actions::{Closure, Stored, action_key, stored_dependencies, validate_publication},
@@ -21,13 +21,14 @@ impl Disposable {
         &self,
         closure: Closure,
         recorded: Option<&[Edge]>,
+        stage: Option<&mut Stage>,
     ) -> Result<Option<Closure>, Status> {
         let deadline = Instant::now() + OWNER_TIMEOUT;
         timeout_at(deadline, async {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
-            verify_closure(closure, recorded, |edge, tree| {
-                read_dependency(self.peer(&edge.0), edge, tree)
+            verify_closure(closure, recorded, stage, |edge, retain| {
+                read_dependency(self.peer(&edge.0), edge, retain)
             })
             .await
         })
@@ -39,14 +40,14 @@ impl Disposable {
 async fn read_dependency(
     peer: &Frontend,
     (key, size): Edge,
-    tree: bool,
+    retain: bool,
 ) -> Result<Option<Vec<u8>>, Status> {
     if peer.replica.is_none() {
         return Err(Status::failed_precondition(
             "disposable action requires a pinned owner",
         ));
     }
-    let plan = if tree {
+    let plan = if retain {
         Plan::whole(key, size)
     } else {
         Plan::verify_only(key, size, false)
@@ -69,6 +70,7 @@ fn owner_size((_, size): Edge) -> Result<(), Status> {
 async fn verify_closure<F, Read>(
     mut closure: Closure,
     recorded: Option<&[Edge]>,
+    mut stage: Option<&mut Stage>,
     mut read: F,
 ) -> Result<Option<Closure>, Status>
 where
@@ -85,6 +87,11 @@ where
     for edge in closure.descriptors() {
         if let Some(bytes) = read(edge, true).await? {
             closure.expand(edge, &bytes)?;
+            if let Some(stage) = stage.as_deref_mut()
+                && stage.needs(edge)
+            {
+                stage.accept(edge, bytes);
+            }
         } else {
             missing_tree = true;
         }
@@ -113,7 +120,17 @@ where
     };
     for edge in payloads {
         owner_size(edge)?;
-        missing |= read(edge, false).await?.is_none();
+        // An existing RAM lease saves a second buffer, never a proof.
+        // A failed read still invalidates this action even if RAM has it.
+        let pending = stage.as_deref_mut().filter(|s| s.needs(edge));
+        match read(edge, pending.is_some()).await? {
+            Some(bytes) => {
+                if let Some(stage) = pending {
+                    stage.accept(edge, bytes);
+                }
+            }
+            None => missing = true,
+        }
     }
     Ok((!missing).then_some(closure))
 }
@@ -155,12 +172,21 @@ impl ActionCache for Disposable {
             None
         };
         drop(bytes);
+        let mut stage = self.handoff.as_ref().and_then(|handoff| match &recorded {
+            Some(edges) => handoff.begin(edges),
+            None => handoff.begin_direct(closure.payloads()),
+        });
+        // Even if reservation failed, finish the ordinary proof so that
+        // pressure cannot turn a corrupt owner response into a cache miss.
         if self
-            .prove_action(closure, recorded.as_deref())
+            .prove_action(closure, recorded.as_deref(), stage.as_mut())
             .await?
             .is_none()
         {
             return Err(Status::not_found("disposable action output unavailable"));
+        }
+        if self.handoff.is_some() && !stage.is_some_and(Stage::publish) {
+            return Err(Status::not_found("disposable handoff unavailable"));
         }
         Ok(Response::new(stored.result))
     }
@@ -184,7 +210,7 @@ impl ActionCache for Disposable {
             }
         })?;
         let closure = self
-            .prove_action(closure, None)
+            .prove_action(closure, None, None)
             .await?
             .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
         let bytes = closure.encode(&result)?;

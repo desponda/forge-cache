@@ -571,6 +571,11 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if std::env::var_os("FORGE_DISPOSABLE_HANDOFF").is_some()
+        && !matches!(args.as_slice(), [_, command, _, _] if command == "disposable-router")
+    {
+        return Err("FORGE_DISPOSABLE_HANDOFF requires disposable-router".into());
+    }
     if !matches!(args.as_slice(), [_, command, _, _]
             if matches!(command.as_str(), "quorum-router" | "quorum-pool"))
         && !matches!(args.as_slice(), [_, command, _, _, _, _, _] if command == "quorum-pool-worker")
