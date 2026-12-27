@@ -46,7 +46,9 @@ read counts. This healthy-owner hot-set trial does not measure outage
 behavior, cold-cache savings, mixed writes, sustained load or independent
 machines. Preserve the printed evidence directory for review.
 
-## Historical results with immediate admission
+## Results
+
+### Historical results with immediate admission
 
 These measurements predate [bounded public read admission](READ_PRESSURE.md).
 The current standard frontends can wait up to 50 ms before decoding a read.
