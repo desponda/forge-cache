@@ -74,6 +74,8 @@ grep -Eq '^host: .+-linux-.+$' "$evidence/rustc-version" || fail "expected a dir
 cd -- "$run/workspace"
 cp -- "$fixture/"{WORKSPACE,BUILD.bazel,onboard.bzl} .
 cp -- "$repo/"{native/examples/capacity.rs,native/examples/cutover_oracle.rs,native/service/examples/disk-deltas.rs} .
+mkdir disk-deltas
+cp -- "$repo/native/service/examples/disk-deltas/"{builds,saved}.rs disk-deltas/
 cat /proc/sys/kernel/random/uuid > run-id
 {
     cat "$evidence/rustc-version"

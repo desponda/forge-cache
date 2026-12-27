@@ -100,13 +100,19 @@ head -n 1 "$evidence/warm.hashes" | cmp -s - "$scratch/hash"
 # A build definition can change without changing any comparable action.
 # Keep the staged inputs tied to a receipt taken before the reference build.
 inputs="$scratch/input workspace"
-mkdir -p -- "$inputs/fixtures"
+mkdir -p -- "$inputs/fixtures" "$inputs/disk-deltas"
 for path in WORKSPACE BUILD.bazel onboard.bzl capacity.rs cutover_oracle.rs disk-deltas.rs \
-    run-id toolchain.receipt fixtures/before.stat fixtures/after.stat; do
+    disk-deltas/builds.rs disk-deltas/saved.rs run-id toolchain.receipt fixtures/before.stat fixtures/after.stat; do
     printf '%s\n' "$path" >"$inputs/$path"
 done
 manifest="$scratch/inputs.sha256"
 workspace_inputs "$inputs" >"$manifest"
+check_workspace_inputs "$inputs" "$manifest"
+for module in builds saved; do
+    printf 'edited\n' > "$inputs/disk-deltas/$module.rs"
+    reject 'staged workspace inputs differ' check_workspace_inputs "$inputs" "$manifest"
+    printf '%s\n' "disk-deltas/$module.rs" > "$inputs/disk-deltas/$module.rs"
+done
 check_workspace_inputs "$inputs" "$manifest"
 sed '$d' "$manifest" >"$scratch/incomplete.sha256"
 reject 'staged workspace inputs differ' check_workspace_inputs "$inputs" "$scratch/incomplete.sha256"

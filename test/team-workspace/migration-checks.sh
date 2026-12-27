@@ -11,10 +11,12 @@ workspace_inputs() (
     local path
     local -a inputs=(
         WORKSPACE BUILD.bazel onboard.bzl capacity.rs cutover_oracle.rs disk-deltas.rs
+        disk-deltas/builds.rs disk-deltas/saved.rs
         run-id toolchain.receipt fixtures/before.stat fixtures/after.stat
     )
     [[ -d $1 && ! -L $1 ]] && cd -- "$1" || fail 'missing or linked staged workspace'
     [[ -d fixtures && ! -L fixtures ]] || fail 'missing or linked fixture directory'
+    [[ -d disk-deltas && ! -L disk-deltas ]] || fail 'missing or linked disk-deltas directory'
     for path in "${inputs[@]}"; do
         bounded "$path" $((1024 * 1024))
     done

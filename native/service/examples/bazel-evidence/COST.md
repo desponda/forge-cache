@@ -1,5 +1,9 @@
 # Bazel storage cost replay
 
+For the same build sequence through a router with **one or three copies**,
+use the [dedicated-disk runner](../../../../docs/BAZEL_BUILD_COST.md).
+The single-owner procedure below is a direct service control.
+
 Run on an isolated Linux host or guest with only loopback connectivity and a
 local standalone Bazel 7.6.1 binary. The replay uses one Forge owner. The
 shell manages the owner separately from `bazel-evidence`, which creates
