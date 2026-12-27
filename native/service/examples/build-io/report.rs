@@ -1,0 +1,133 @@
+//! Aggregate the validated device windows from one disposable-owner trial.
+
+use super::{PHASES, Window};
+use forge_service::io_window::IoCounts;
+use serde_json::{Map, Value, json};
+
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    io: IoCounts,
+    device_ms: u64,
+}
+
+impl Totals {
+    fn checked_add(self, other: Self) -> Result<Self, &'static str> {
+        Ok(Self {
+            io: self.io.checked_add(other.io)?,
+            device_ms: self
+                .device_ms
+                .checked_add(other.device_ms)
+                .ok_or("elapsed device milliseconds overflow u64")?,
+        })
+    }
+
+    fn fields(self, builds: u64) -> Result<Map<String, Value>, &'static str> {
+        let io = self.io;
+        let data_ops = io
+            .reads
+            .checked_add(io.writes)
+            .ok_or("data I/O count overflows u64")?;
+        Ok([
+            ("reads", Value::from(io.reads)),
+            ("writes", Value::from(io.writes)),
+            ("flushes", Value::from(io.flushes)),
+            ("read_bytes", Value::from(io.read_bytes)),
+            ("write_bytes", Value::from(io.write_bytes)),
+            ("read_ms", Value::from(io.read_ms)),
+            ("write_ms", Value::from(io.write_ms)),
+            ("busy_ms", Value::from(io.busy_ms)),
+            ("weighted_ms", Value::from(io.weighted_ms)),
+            ("device_ms", Value::from(self.device_ms)),
+            ("data_ops_per_build", ratio(data_ops, builds)),
+            ("busy_fraction", ratio(io.busy_ms, self.device_ms)),
+            ("mean_in_flight", ratio(io.weighted_ms, self.device_ms)),
+            ("mean_read_ms", ratio(io.read_ms, io.reads)),
+            ("mean_write_ms", ratio(io.write_ms, io.writes)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect())
+    }
+}
+
+fn ratio(numerator: u64, denominator: u64) -> Value {
+    if denominator == 0 {
+        Value::Null
+    } else {
+        Value::from(numerator as f64 / denominator as f64)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot<'a> {
+    device: Option<&'a str>,
+    builds: u64,
+    totals: Totals,
+}
+
+pub(super) fn report(windows: &[Window]) -> Result<Value, String> {
+    let mut owners = Totals::default();
+    let mut stable = Totals::default();
+    let mut slots = [Slot::default(); 5];
+    let mut phases = Vec::with_capacity(PHASES.len());
+
+    for phase in PHASES {
+        let mut phase_owners = Totals::default();
+        let mut phase_stable = Totals::default();
+        for window in windows.iter().filter(|window| window.phase == phase) {
+            let context = |why| format!("{phase} slot {}: {why}", window.slot);
+            let delta = Totals {
+                io: IoCounts::between(window.before, window.after).map_err(context)?,
+                device_ms: window
+                    .end_ms
+                    .checked_sub(window.begin_ms)
+                    .ok_or_else(|| context("elapsed time regressed"))?,
+            };
+            let slot = slots
+                .get_mut(usize::from(window.slot))
+                .ok_or_else(|| context("unexpected device slot"))?;
+            slot.device = Some(&window.device);
+            slot.builds += 1;
+            slot.totals = slot.totals.checked_add(delta).map_err(context)?;
+
+            let role = if window.slot == 0 {
+                &mut phase_stable
+            } else {
+                &mut phase_owners
+            };
+            *role = role.checked_add(delta).map_err(context)?;
+        }
+
+        stable = stable.checked_add(phase_stable)?;
+        owners = owners.checked_add(phase_owners)?;
+        // Multiple device windows contribute elapsed device time to one build.
+        phases.push(json!({
+            "phase": phase,
+            "owners": phase_owners.fields(1)?,
+            "stable": phase_stable.fields(1)?,
+        }));
+    }
+
+    let slots = slots
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            let mut fields = slot.totals.fields(slot.builds)?;
+            let device = slot.device.ok_or("missing observed device slot")?;
+            fields.insert("slot".to_owned(), Value::from(index as u64));
+            fields.insert("device".to_owned(), Value::from(device));
+            fields.insert("builds".to_owned(), Value::from(slot.builds));
+            Ok::<_, &'static str>(Value::Object(fields))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let builds = PHASES.len() as u64;
+    Ok(json!({
+        "schema": "forge-build-io-v1",
+        "successful_builds": builds,
+        "owners": owners.fields(builds)?,
+        "stable": stable.fields(builds)?,
+        "slots": slots,
+        "phases": phases,
+    }))
+}

@@ -110,19 +110,44 @@ zero denominator.
 
 ## Compare contention and cost
 
-Data IOPS counts completed reads and writes. Flushes and discards are
-separate kernel operations and neither contributes to Data IOPS. Writes per
-success divides the entire window's writes, including failed attempts'
-traffic, by successful builds. Compare it alongside actual spend per success
-using [matched economics reports](CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
+Start with actual spend per successful build from [matched economics
+reports](CACHE_COST.md#read-paired-hit-coverage-alongside-cost). Keep failed
+attempts and retries in the cost and I/O windows. Compare writes, bytes and
+flushes per successful build alongside success rate and verified hit coverage.
+Data IOPS counts completed reads and writes. Report flushes separately.
+Guest operations cannot establish billed operations or physical media writes.
 
-Await is mean elapsed time per completed read or write, including queueing
-and service. Mean in flight uses weighted time and can exceed one for
-concurrent I/O. Busy fraction uses the device's busy-time counter, which
-does not measure queue depth or capacity. The report preserves the ratio
-without clamping. Treat the device measurements as window averages. To
-inspect peaks, take shorter aligned windows and compare against client
-latency percentiles, throughput, refusals and repair activity. Rising write
-await and mean in flight at similar throughput warrant examining device
-contention alongside those signals. The report supplies no extrapolated
-IOPS, provider prices or billed operation counts.
+For a build that slows down during owner loss or recovery, run the
+[disposable-owner capture](BAZEL_DEVICE_IO.md) and decode the saved receipt
+with `build-io`. Keep the raw capture and runner exit status. A complete
+report covers 12 builds and 50 positive-duration device windows. Compare
+the same phase and slots across runs. Read `phases[].owners` for owner I/O
+and `phases[].stable` for the shared Bazel, voter, scratch and evidence disk.
+Use each slot's `builds` count when comparing its per-build figures. Slot 2
+has two observed builds before withdrawal. Its later activity is unobserved.
+Use `owners.data_ops_per_build` for owner read and write completions per build.
+The build receipt supplies no spend figure and leaves I/O between builds outside
+its scope. Recovery and delayed writeback can contribute inside a build window.
+
+## Find where latency accumulates
+
+Repeat matched read-only, write-only and mixed windows on disposable storage.
+Keep the offered request rate, concurrency, workload and drain policy fixed.
+Record read and write RPC p99 separately, with all refusal and timeout counts.
+Collect queue wait and service time using the [upload timing
+counters](decisions/0004-rust-reapi.md#upload-queue-timing). Compare shorter
+aligned windows around the slow periods to look for bursts. The build receipt
+provides averages over each invocation. Mean read and write duration include
+queueing and service. Mean in flight uses weighted time over sampled device
+time and can exceed one. For a group, device time sums each sampled device's
+elapsed time. Busy fraction alone cannot establish the device's capacity.
+
+| What moves with p99 | What to check next |
+| --- | --- |
+| Owner write bytes or flushes per success rise, with higher write duration and mean in flight | Separate fresh writes, duplicates and recovery. Check writeback and sync windows on a dedicated owner device. Compare acknowledged work and exact reopen checks. |
+| Several devices slow together, including the stable disk | Check concurrent guest and host load, CPU scheduling, and host storage telemetry. Repeat with other workloads idle and the same guest resources. |
+| RPC p99 or refusals rise while device activity stays flat | Check upload queue wait versus service time, then inspect admission limits, the writer lock, verification CPU and router or voter delays. Compare the same offered load and check client scheduling delay. |
+
+Use the [direct-owner cost driver](STREAMED_OWNER_COST.md) to isolate storage
+phases and keep the raw process and device counters with each paired result.
+Device averages cannot locate a software stall or give a latency percentile.

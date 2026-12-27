@@ -71,6 +71,9 @@ workspace_build() (
 
     cd -- "$run/project" || die 'cannot enter staged Bazel workspace'
     printf '%s\n' "$variant" >variant || die "$phase cannot stage the Bazel input"
+    if [[ ${FORGE_BUILD_IO-} == 1 ]]; then
+        build_io_sample "$phase" before
+    fi
     (
         ulimit -f 262144 || exit 125
         exec timeout -k 2s 150s env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$run/bazel-home" \
@@ -83,6 +86,9 @@ workspace_build() (
             --execution_log_json_file="$run/$phase.json" //:fixture
     ) 2>&1 | head -c "$((log_limit + 1))" >"$run/$phase.log" ||
         die "$phase Bazel build or transcript capture failed"
+    if [[ ${FORGE_BUILD_IO-} == 1 ]]; then
+        build_io_sample "$phase" after
+    fi
     [[ -s $run/$phase.log && $(stat -c %s -- "$run/$phase.log") -le $log_limit &&
        -f $run/$phase.json && ! -L $run/$phase.json && -s $run/$phase.json &&
        $(stat -c %s -- "$run/$phase.json") -le $log_limit ]] ||
