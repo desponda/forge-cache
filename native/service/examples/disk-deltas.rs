@@ -1,12 +1,24 @@
 //! Compare saved Linux whole-device `/sys/class/block/<device>/stat` rows.
 //! Usage: disk-deltas BEFORE AFTER LOGICAL_BYTES
 //!        disk-deltas --builds BEFORE AFTER VERIFIED_BUILDS
+//!        disk-deltas --outage CAPTURE.tsv
 //! Build windows require zero I/O in flight at both sample boundaries.
 //! Both snapshots must come from the same device without a reset in between.
 //! The result aggregates traffic at that block device, including unrelated I/O.
 //! Linux accounts sectors in 512-byte units regardless of device block size.
 //! It cannot establish per-process attribution, media writes or durability.
 //! A zero logical byte denominator reports null write amplification.
+//!
+//! For --outage, save a tab-separated header "forge-disk-outage-v1", boot
+//! UUID, device basename. Follow it with warm, outage, rebuild and refill
+//! rows, each with phase, outcome, elapsed ms, artifact SHA-256, before stat
+//! and after stat. Keep each stat row in one field with space separators.
+//! Record one attempted build per row. Outcomes are verified, failed or
+//! unavailable, with "-" in place of the digest for an unverified build.
+//! End with the LF-terminated row "trial<TAB>passed" or "trial<TAB>failed".
+//! A passed trial needs four verified builds. A failed trial reports raw
+//! counters without per-build values or comparisons.
+//! The operator establishes the matched workload and device provenance.
 
 use std::{
     env,
@@ -48,7 +60,7 @@ const FIELDS: [&str; 17] = [
     "flush_ms",
 ];
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct Snapshot {
     count: usize,
     counters: [u64; FIELDS.len()],
@@ -185,6 +197,7 @@ fn optional_number(value: Option<impl ToString>) -> String {
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).take(5).collect();
     match args.as_slice() {
+        [flag, capture] if flag == "--outage" => builds::outage::run(Path::new(capture)),
         [before, after, logical] => {
             let logical = logical.to_str().and_then(decimal).ok_or_else(|| {
                 io::Error::new(
@@ -210,7 +223,7 @@ fn run() -> io::Result<()> {
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: disk-deltas BEFORE AFTER LOGICAL_BYTES\n       disk-deltas --builds BEFORE AFTER VERIFIED_BUILDS",
+            "usage: disk-deltas BEFORE AFTER LOGICAL_BYTES\n       disk-deltas --builds BEFORE AFTER VERIFIED_BUILDS\n       disk-deltas --outage CAPTURE.tsv",
         )),
     }
 }

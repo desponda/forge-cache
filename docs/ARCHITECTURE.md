@@ -309,9 +309,13 @@ opening connection refusal or reset into an affected miss. After response
 evidence, faults stay errors.
 
 Proof of an action hit checks its output graph anew. It shares the four
-transfer slots with ordinary ByteStream calls and streams verified leaf
-data without retaining it. A range request verifies the full object and
-retains the requested slice. The permit follows the returned bytes.
+transfer slots with ordinary ByteStream calls. By default it discards
+verified leaf data. The [optional download window](decisions/0039-action-handoff.md)
+reserves a complete small closure and publishes it in RAM for five seconds
+before returning a hit. It cannot serve an action lookup. Only exact
+batch and ByteStream downloads can use the verified copy. Each distinct
+batch miss goes to storage once per request. A range miss verifies the full
+object and retains the requested slice. The permit follows the returned bytes.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and fixed shard assignment.
 
@@ -362,6 +366,11 @@ a blocked slot the edge refuses the write before allocating the body.
 It checks the slot again at dispatch. When a dependency check completes,
 the edge checks that its possible sources still have the same pins.
 This does not protect the time between a hit and the client's downloads.
+
+The [cluster trial](TRY_ROLLING.md) observes the change from outside
+the control plane. Its optional readers check a separate action and
+three payloads through each frontend. Device accounting runs separately
+so probe traffic does not inflate the measured build windows.
 
 ## Static cluster mode
 
