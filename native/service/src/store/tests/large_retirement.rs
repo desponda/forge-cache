@@ -36,7 +36,11 @@ fn item(data: &[u8]) -> ([u8; 32], u64) {
 // the same live extent and half repeat a chunk private to the large blob.
 fn repeated(tail: usize) -> Vec<u8> {
     let mut bytes = vec![9; OBJECT_LIMIT + tail];
-    for pair in bytes[..OBJECT_LIMIT].chunks_exact_mut(2 * CHUNK) {
+    for pair in bytes[..OBJECT_LIMIT]
+        .as_chunks_mut::<{ 2 * CHUNK }>()
+        .0
+        .iter_mut()
+    {
         pair[..CHUNK].fill(7);
     }
     let lengths: Vec<_> = forge_storage::split(&bytes).map(<[u8]>::len).collect();
