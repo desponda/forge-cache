@@ -1,5 +1,28 @@
 # Verification and benchmark protocol
 
+## Protected large receipt retirement
+
+On a trusted Linux host use fresh disposable directories, with
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` set to the absolute paths of
+etcd and etcdctl 3.7.5. Run from `native/service`.
+
+```sh
+cargo test --offline --locked --bin forge-service -- \
+  frontend::cluster::catalog:: frontend::cluster::stream:: frontend::cluster::cas::
+cargo test --offline --locked --test quorum_pool -- --ignored --test-threads=1 --nocapture \
+  large_turnover_fences large_turnover_race large_turnover_rebuild large_protected_turnover_withdraws
+```
+
+Require four real-voter checks. A buffered duplicate paused across
+activation must lose its old acknowledgement. Exercise a protected mark
+with a live action on two routers. The action misses, direct CAS reads
+still work, and cancellation restores the hit. A mark also blocks owner
+replacement until cancellation. For an unreferenced large object, check
+the exact revision fence, at least 60 seconds of grace, unchanged owner
+data, one fewer receipt, a routed miss and successful republication.
+See [the operator procedure](LARGE_RECEIPT_PRESSURE.md). These runs
+exercise catalog headroom only.
+
 ## Repeated large uploads
 
 From `native/service` on Linux with anonymous scratch support, run
