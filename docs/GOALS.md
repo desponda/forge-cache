@@ -8,6 +8,43 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
+cache spend one payload copy per digest. In an isolated Linux guest an
+unavailable owner forced one of two actions to run locally. The second
+remained a remote hit, including with uploads enabled. Both hit again
+after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+keeps the other shards and the action index. In a four-owner Bazel
+trial the first combined build with an empty replacement reused one
+action and rebuilt one. Both actions hit after cold reopen. Measure
+device I/O and cost per completed build under repeated loss. An outage between a hit and its
+download remains a client-visible risk.
+
+[Independent action shards](VERIFICATION.md#one-copy-action-shards)
+separate public edges from fixed one-copy metadata and payload stores.
+After a cold restart in [six guests](../test/guest/disposable/README.md),
+both edges returned four hits each. With one action guest stopped each
+returned two hits and two misses. All four payloads survived. Measure
+the extra metadata hop, skew and recomputation on separate hosts before
+recommending this layout for shared use.
+
+[Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
+1,024 objects accounted for in eight short runs on one guest. Earlier
+limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)
+reduced guest write counts in both orders of an additional eight-run
+comparison. Recovery took longer. Repeat on separate devices, including
+single-client traffic, mixed request sizes and a stalled owner.
+
+[Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
+one catalog slot after a real 60-second wait. Four voter-backed fixtures
+also exercised action and publication fences, rebuild exclusion and
+cancellation. At most 16 receipts can retire per minute before scan time.
+The [stopped-owner sweep](LARGE_VOLUME_REUSE.md) also refilled an
+interior gap on a dedicated v5 large owner without extending its segment.
+A public 8 KiB buffered refill also reused the full owner's interior
+after withdrawal. An interrupted mixed write preserved the live data.
+The next gates are faster withdrawal, persistent
+storage interruption tests and sustained service during maintenance.
+
 A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
 published a new 16 MiB output and action with the large file opt-in.
 The installed strict pool served the hit, the recovered owner served it
@@ -119,6 +156,10 @@ refused a missing mount and a mismatched volume marker. The installed
 kit keeps voters and owners together. Keep it on persistent storage
 while qualifying replaceable data disks with separate voters.
 
+The [bounded large-owner rebuild copy path](REBUILD_WRITES.md) groups
+verified small survivor copies within fixed item and byte limits. Its
+device-cost effect remains unmeasured.
+
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.
 The separate [deferred download test](VERIFICATION.md#deferred-bazel-downloads)
@@ -167,7 +208,7 @@ disks. Sustained metadata growth remains a separate qualification gate.
 
 [Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for
 receipt and action audits. At the 64 MiB action limit,
-[retiring one revision](QUORUM_ACTION_RETIRE.md) let a second router
+[standard action retirement](QUORUM_ACTION_RETIRE.md) let a second router
 publish the refused result. The original receipt and three copies stayed
 intact. [After an append](QUORUM_RECLAIM.md), verified historical
 copies can be removed one owner at a time. A capped standard owner
@@ -187,8 +228,10 @@ at 16,384 actions. These caps remain. [Plan a batch](QUORUM_TURNOVER.md#plan-a-b
 to distinguish protected rows from repair obligations before retiring
 anything. The [repeat and refill checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
 cover three small cycles and an owner at a fixed segment length.
-Next measure sustained foreground latency and repair backlog as the
-working set changes. Full scans and manually stopping each owner for a
+The [small-action trial](VERIFICATION.md#bounded-action-scan) reduced
+historical page requests from 2,048 to 256 for a balanced 16,384-action
+catalog. Next measure sustained foreground latency and repair backlog as
+the working set changes, including catalogs above 4 MiB. Full scans and manually stopping each owner for a
 physical sweep still limit routine reclamation.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
@@ -338,6 +381,12 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 
 [Owner-local automatic repair](REPAIR_COST.md) halved loopback bytes in two five-pair trials. Measure CPU and disk reads on persistent owners before enabling the option broadly.
 
+[Large owner-local repair](LARGE_REPAIR_COST.md#measured-transfer) used
+33.59 MB of router–owner traffic versus 67.18 MB for a single missing
+16 MiB + 37 B object in two matched pairs. All copies verified after reopen.
+Keep the setting opt-in. Measure foreground interference, time to clear a
+backlog, CPU and physical I/O on separate devices before broader rollout.
+
 [Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 
 [Repair isolation](REJOIN_ISOLATION.md) covers separately returning groups. In the [connected-stall replay](STALL_COST.md#replay-after-helper-admission-and-retirement-changes), the unrelated group showed a committed repair before release in all six development-candidate runs. Measure repair and foreground latency under sustained load on persistent storage. Establish independent-host recovery once membership fencing and remote routing support it.
@@ -411,6 +460,16 @@ The [optional RAM cache](FRONTEND_RAM.md) reduced owner calls from 11 to 2 for a
 Local operators can inspect [capacity](CAPACITY.md) and [mirror availability](HEALTH.md). Next exercise [volume recovery](OPERATIONS.md) with a persistent Linux volume and validate sustained pressure on real storage.
 
 M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. These milestones describe the Node reference. The Rust service uses a different storage format and quota contract.
+
+The [matched replica trial](REPLICA_COST.md) recorded 191 owner write
+completions for one copy and 573 for three in both orders. Include loss
+and rebuild cost in the next comparison. The four guests measured a
+small CAS-only workload.
+
+The [mixed upload trial](MIXED_UPLOADS.md) measures how often both upload
+methods share an immediate commit, including the single-client control.
+Repeat on independent storage hosts under turnover and check the effect
+on whole builds, failure isolation and disk queueing.
 
 ## Engineering targets
 

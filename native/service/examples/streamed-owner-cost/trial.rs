@@ -30,7 +30,9 @@ const USAGE: &str = "[FORGE_COST_BLOCK_STAT=1] streamed-owner-cost FORGE_SERVICE
                     FORGE_COST_BLOCK_STAT=1 streamed-owner-cost writeback FORGE_SERVICE --dedicated-volume\n\
                     streamed-owner-cost duplicate FORGE_SERVICE 4|128 1|4 hot|disjoint\n\
                     streamed-owner-cost fresh FORGE_SERVICE 1|4|8\n\
-                    streamed-owner-cost audit-fresh BASE_JSON BASE_OWNER_SHA256 CANDIDATE_JSON CANDIDATE_OWNER_SHA256 KERNEL";
+                    streamed-owner-cost mixed FORGE_SERVICE 1|4|8\n\
+                    streamed-owner-cost audit-fresh BASE_JSON BASE_OWNER_SHA256 CANDIDATE_JSON CANDIDATE_OWNER_SHA256 KERNEL\n\
+                    streamed-owner-cost cache-device-cost BASE_JSON BASE_OWNER_SHA256 CANDIDATE_JSON CANDIDATE_OWNER_SHA256 PAIR_ID";
 const MIB: usize = 1 << 20;
 const MAX_BLOB: usize = 128 * MIB;
 const MAX_SEGMENT: usize = 256 * MIB;
@@ -381,10 +383,13 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     if args.next_if(|arg| arg == "audit-fresh").is_some() {
         return crate::audit_fresh::run(args);
     }
+    if args.next_if(|arg| arg == "cache-device-cost").is_some() {
+        return crate::audit_fresh::cost(args);
+    }
     let profile = args.next_if(|arg| {
         matches!(
             arg.to_str(),
-            Some("contention" | "writeback" | "duplicate" | "fresh")
+            Some("contention" | "writeback" | "duplicate" | "fresh" | "mixed")
         )
     });
     let work = async {
@@ -392,7 +397,8 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
             Some("contention") => crate::contention::run(args).await,
             Some("writeback") => crate::writeback::run(args).await,
             Some("duplicate") => crate::duplicate::run(args).await,
-            Some("fresh") => crate::fresh::run(args).await,
+            Some("fresh") => crate::fresh::run(crate::fresh::Mode::Fresh, args).await,
+            Some("mixed") => crate::fresh::run(crate::fresh::Mode::Mixed, args).await,
             _ => execute(Options::parse(args)?).await,
         }
     };

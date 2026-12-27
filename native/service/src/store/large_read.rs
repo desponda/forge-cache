@@ -195,7 +195,7 @@ impl ReadSource<'_> {
                 else {
                     return Ok(None);
                 };
-                (store.payload.committed_reader(end)?, locations)
+                (store.payload.indexed_reader(end)?, locations)
             }
             Self::Snapshot(snapshot) => {
                 let end = committed_end(&snapshot.tx)?;

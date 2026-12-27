@@ -2,7 +2,7 @@
 //! receipts, mutable repair tickets, quota and the queue length. Retirements
 //! delete only the same revision that was read before verification.
 use super::{
-    super::{client::valid_debt_size, routing::Epoch},
+    super::{client::valid_receipt_size, routing::Epoch},
     *,
 };
 use crate::{
@@ -10,6 +10,8 @@ use crate::{
     incoming::{large_member_pin, member_header},
 };
 use hyper::header::HeaderValue;
+
+mod group;
 
 const PAIRS: usize = (LIMIT - 4) / 2;
 
@@ -163,7 +165,7 @@ impl Catalog {
         for page in items.chunks(PAIRS) {
             let mut keys = vec![record::DEBT_COUNT.to_vec()];
             for &(key, size) in page {
-                if !valid_debt_size(size, self.large()) {
+                if !valid_receipt_size(size, self.large()) {
                     return Err(invalid());
                 }
                 keys.extend([record::object_key(key, size), record::ticket(key, size)]);
@@ -332,7 +334,7 @@ impl Catalog {
                 .ok_or_else(invalid)?;
             let (k, n) = raw.split_first_chunk::<32>().ok_or_else(invalid)?;
             let size = u64::from_be_bytes(n.try_into().map_err(|_| invalid())?);
-            if !valid_debt_size(size, self.large()) {
+            if !valid_receipt_size(size, self.large()) {
                 return Err(invalid());
             }
             self.authenticate_ticket(&s.epoch, row)?;

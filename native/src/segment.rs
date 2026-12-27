@@ -25,9 +25,16 @@ pub struct Segment {
     file: Arc<File>,
     max_bytes: u64,
     end: u64,
-    // A failed append can reserve a tail beyond the last known intact
-    // prefix. In-place failures do not establish any safe snapshot.
-    fenced_prefix: Option<u64>,
+    fence: Option<WriteFence>,
+}
+
+#[derive(Clone, Copy)]
+enum WriteFence {
+    // The prefix is empty for a destructive operation of uncertain extent.
+    Prefix(u64),
+    // Only an audited free interval can be reused. Failure cannot change
+    // the length or any of the committed extents on either side.
+    Gap { start: u64, end: u64 },
 }
 
 impl Segment {
@@ -77,7 +84,7 @@ impl Segment {
             file: Arc::new(file),
             max_bytes,
             end,
-            fenced_prefix: None,
+            fence: None,
         })
     }
 
@@ -86,7 +93,7 @@ impl Segment {
     /// A failed mutation can leave the handle fenced until reopening. Direct
     /// verified reads of previously published locations can still succeed.
     pub fn ensure_writable(&self) -> io::Result<()> {
-        if self.fenced_prefix.is_some() {
+        if self.fence.is_some() {
             return Err(Error::other("segment requires recovery"));
         }
         Ok(())
@@ -182,7 +189,7 @@ impl Segment {
             offset += u64::from(len);
         }
 
-        self.fenced_prefix = Some(0);
+        self.fence = Some(WriteFence::Prefix(0));
         for ((_, data), target) in chunks.iter().zip(&targets) {
             self.file.write_all_at(data, target.offset)?;
         }
@@ -190,7 +197,7 @@ impl Segment {
         for target in &targets {
             self.read(target)?;
         }
-        self.fenced_prefix = None;
+        self.fence = None;
         Ok(())
     }
 
@@ -226,7 +233,7 @@ impl Segment {
             }
             targets.push((*offset, end));
         }
-        self.fenced_prefix = Some(0);
+        self.fence = Some(WriteFence::Prefix(0));
         for (src, offset) in moves {
             let data = self.read(src)?;
             self.file.write_all_at(&data, *offset)?;
@@ -238,7 +245,7 @@ impl Segment {
                 ..src.clone()
             })?;
         }
-        self.fenced_prefix = None;
+        self.fence = None;
         Ok(())
     }
 
@@ -253,11 +260,11 @@ impl Segment {
             )
         })?;
         if reclaimed != 0 {
-            self.fenced_prefix = Some(0);
+            self.fence = Some(WriteFence::Prefix(0));
             self.file.set_len(verified_end)?;
             self.file.sync_all()?;
             self.end = verified_end;
-            self.fenced_prefix = None;
+            self.fence = None;
         }
         Ok(reclaimed)
     }
@@ -331,7 +338,12 @@ impl Segment {
     /// A failed append fences all writes and unrestricted snapshots. Allow
     /// verified reads only up to the earlier of that prefix and the append.
     pub fn committed_reader(&self, committed_end: u64) -> io::Result<SegmentReader> {
-        if committed_end > self.fenced_prefix.unwrap_or(self.end) {
+        let available = match self.fence {
+            None => self.end,
+            Some(WriteFence::Prefix(limit)) => limit,
+            Some(WriteFence::Gap { .. }) => 0,
+        };
+        if committed_end > available {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "committed snapshot exceeds readable segment prefix",
@@ -340,6 +352,27 @@ impl Segment {
         Ok(SegmentReader {
             file: Arc::clone(&self.file),
             end: committed_end,
+            excluded: None,
+        })
+    }
+
+    /// Read verified locations from a committed manifest. After an interrupted
+    /// gap write there is no contiguous snapshot, but an existing manifest
+    /// can still refer to intact extents on both sides of the failed write.
+    pub fn indexed_reader(&self, committed_end: u64) -> io::Result<SegmentReader> {
+        let Some(WriteFence::Gap { start, end }) = self.fence else {
+            return self.committed_reader(committed_end);
+        };
+        if committed_end > self.end {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "committed end exceeds segment",
+            ));
+        }
+        Ok(SegmentReader {
+            file: Arc::clone(&self.file),
+            end: committed_end,
+            excluded: Some(start..end),
         })
     }
 }
@@ -357,6 +390,7 @@ fn location(offset: u64, data: &[u8]) -> Location {
 pub struct SegmentReader {
     file: Arc<File>,
     end: u64,
+    excluded: Option<std::ops::Range<u64>>,
 }
 
 impl SegmentReader {
@@ -364,10 +398,11 @@ impl SegmentReader {
     // The writer syncs all bytes before committing new immutable locations.
     #[cfg(feature = "reference")]
     pub(crate) fn read_committed(&self, loc: &Location) -> io::Result<Vec<u8>> {
-        if loc
-            .offset
-            .checked_add(u64::from(loc.len))
-            .is_some_and(|end| end > self.end)
+        if self.excluded.is_none()
+            && loc
+                .offset
+                .checked_add(u64::from(loc.len))
+                .is_some_and(|end| end > self.end)
         {
             return read_verified(&self.file, self.file.metadata()?.len(), loc);
         }
@@ -375,6 +410,14 @@ impl SegmentReader {
     }
 
     pub fn read(&self, loc: &Location) -> io::Result<Vec<u8>> {
+        if self.excluded.as_ref().is_some_and(|gap| {
+            loc.offset < gap.end && loc.offset.saturating_add(u64::from(loc.len)) > gap.start
+        }) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "chunk overlaps interrupted gap write",
+            ));
+        }
         read_verified(&self.file, self.end, loc)
     }
 }
@@ -775,7 +818,7 @@ mod read_many_tests {
             assert_eq!(file.file.metadata().unwrap().len(), actual);
         }
         let mut file = segment(b"data");
-        file.fenced_prefix = Some(0);
+        file.fence = Some(WriteFence::Prefix(0));
         assert!(file.committed_reader(1).is_err());
         assert!(file.validate_for_maintenance().is_err());
         assert!(file.discard_unpublished_tail(0).is_err());

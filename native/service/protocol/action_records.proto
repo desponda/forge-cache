@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package forge.actions.v1;
+
+// Private trusted loopback RPCs. A record is never permission to serve
+// an action hit. The reading edge must prove all dependencies again.
+service ActionRecords {
+  rpc Fetch(Record) returns (Record);
+  rpc Commit(Record) returns (Record);
+}
+
+// Every response echoes the complete address. Fetch carries no data or
+// checksum. A successful Fetch returns both for a hit or neither for a
+// miss. Commit carries both and returns the checksum alone after sync.
+message Record {
+  bytes layout = 1;
+  bytes member = 2;
+  bytes key = 3;
+  uint64 size = 4;
+  optional bytes data = 5; // An empty ActionResult is a valid record.
+  bytes checksum = 6;
+}

@@ -11,7 +11,10 @@ holds one of the eight unary permits.
 
 ## Decision
 
-A routed catalog batch read or update gets up to 25 ms in total to acquire
+The original limit below still applies to reads. [Decision 0038](0038-router-write-admission.md)
+updates the write path for disk-backed owners.
+
+A routed catalog batch read or update originally got up to 25 ms to acquire
 owner slots. A later group or fallback shares the deadline. This adds no
 owner permits, payload buffering or new transport retries.
 

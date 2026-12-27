@@ -11,14 +11,14 @@ use tokio::{
     time::{Instant, sleep, timeout_at},
 };
 
-pub(super) struct SweepGate {
+pub(crate) struct SweepGate {
     child: Child,
     socket: Option<AsyncSocket>,
     deadline: Instant,
 }
 
 impl SweepGate {
-    pub(super) fn start(mut command: Command) -> Result<Self> {
+    pub(crate) fn start(mut command: Command) -> Result<Self> {
         let (controller, operator) = UnixStream::pair()?;
         controller.set_nonblocking(true)?;
         let socket = AsyncSocket::from_std(controller)?;
@@ -37,14 +37,14 @@ impl SweepGate {
         })
     }
 
-    pub(super) async fn after_absence(&mut self) -> Result<i64> {
+    pub(crate) async fn after_absence(&mut self) -> Result<i64> {
         let socket = self.socket.as_mut().expect("open gate controller");
         let revision = timeout_at(self.deadline, socket.read_i64()).await??;
         assert!(revision > 0, "invalid sweep barrier revision");
         Ok(revision)
     }
 
-    pub(super) async fn release(mut self) -> Result<Vec<u8>> {
+    pub(crate) async fn release(mut self) -> Result<Vec<u8>> {
         let socket = self.socket.as_mut().expect("open gate controller");
         timeout_at(self.deadline, socket.write_all(b"R")).await??;
         let output = self.exit().await?;

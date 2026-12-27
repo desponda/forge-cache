@@ -32,8 +32,14 @@ The opt-in [action publication exception for one unavailable owner](LARGE_TEAM.m
 applies only to a narrow active-placement case. Use
 [the large-file expansion procedure](QUORUM_GROWTH.md#large-quorum-append)
 to add storage. Use [large owner recovery](QUORUM_REPLACE.md#replace-a-large-owner)
-for a lost volume. Reclaim, turnover and sweep remain unavailable in
-that profile. Its optional `FORGE_LOCAL_VERIFY=1` rollout checks file
+for a lost volume. The standard reclaim and sweep paths remain unavailable.
+Protected receipt retirement is available only as the explicit v5
+shared-large opt-in described in [large receipt pressure](LARGE_RECEIPT_PRESSURE.md).
+It releases eligible catalog receipt slots only. The separate
+[large owner sweep](LARGE_VOLUME_REUSE.md) can then remove unreferenced
+manifests on one stopped owner and enable bounded interior reuse.
+Both procedures are opt-in. Standard `quorum-turnover` commands do not
+apply to shared-large catalogs. Its optional `FORGE_LOCAL_VERIFY=1` rollout checks file
 dependencies on `GetActionResult` at pinned large owners. Start with the
 [rollout and scope](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
 before changing any owner or router. It does not alter streamed CAS
@@ -225,10 +231,15 @@ transfers and recovery on dedicated large owners.
   fence. Concurrent updates to one key can both succeed in order. Read the
   authoritative result after an ambiguous response. Blind replay could
   overwrite a newer result.
-* A routed CAS batch that has already passed unary admission can wait
-  up to 25 ms for one of four owner-transfer slots. A batch shares that
-  deadline across groups and fallbacks. This bounds waiting for a slot,
-  not the duration of a transfer.
+* A routed batch read has 25 ms to acquire slots after unary admission.
+  A nonempty routed write with valid items reserves one of three
+  [writer slots](decisions/0038-router-write-admission.md) before its
+  first owner mutation and holds it through publication. Its shared
+  one-second cutoff covers waiting for the writer slot and for any of
+  four outbound body slots across groups and fallbacks. A free slot
+  can be acquired immediately after the cutoff. A queued call that
+  resumes late must give the slot back. Dispatched work keeps its
+  existing RPC deadlines.
 * Each router has a separate [publication queue](decisions/0029-batch-publication.md).
   Up to 16 batches can wait for pickup for 250 ms. Fully acknowledged
   sets of 1–16 distinct, nonempty objects at the same placement revision

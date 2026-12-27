@@ -1,5 +1,16 @@
 # Architecture
 
+A protected shared-large catalog can [sweep one stopped owner](LARGE_VOLUME_REUSE.md)
+after receipt retirement. An exclusive audit establishes last references
+under a catalog barrier. The durable index loses those references before
+a suffix can be trimmed. Strict reopen derives one inward-aligned free
+span from authenticated live extents. Buffered objects use the span when
+the missing chunks will not fit at the end. Larger staged writes prefer
+the span. Each object's missing chunks stay together. A batch using both
+regions syncs both before publishing references in the index.
+Pinned readers never see a formerly referenced extent overwritten.
+
+
 A [team deployment](TEAM_CACHE.md) gives the client one loopback address.
 [Decision 0023](decisions/0023-team-endpoint.md) covers the listener and
 metadata admission limits. The [source installer](TEAM_CACHE.md#start-from-source)
@@ -47,10 +58,18 @@ Metadata read pages and publication pages are individually consistent.
 [Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
 ambiguous commits and usage accounting. For concurrent CAS batch writes,
 [one router can commit several sets of receipts together](decisions/0029-batch-publication.md).
+At most three [active batch writers](decisions/0038-router-write-admission.md)
+per router share the four outbound body slots with other unary calls.
 Every request retains its own quota decision and proof of owner writes.
-A batch with a missing owner publishes its repair obligations separately.
-During an
-[online append](decisions/0019-online-catalog-growth.md) the original
+When full, a router can group up to eight queued, distinct fresh
+singletons of at most 4 KiB on one initial triple. It obtains one
+complete response per responding owner. A stalled pre-dispatch placement
+check releases each expired caller while keeping a later caller eligible.
+After owner replies, each group waits up to 250 ms for an exclusive
+turn in the local publication queue. Each admitted degraded item gets
+its own repair obligation in the same transaction as its receipt.
+
+During an [online append](decisions/0019-online-catalog-growth.md) the original
 bootstrap remains unchanged. A prepared route requires moving uploads to
 reach the next triple first and the current triple second. A worker verifies
 the receipts through a fixed count and revision, then conditionally commits
@@ -86,6 +105,11 @@ with repair debt. A worker proves coverage of the affected group against
 a receipt cut. Completing the scan preserves outstanding tickets. The
 route retains up to 32 changes across the catalog. The first change
 requires all route readers to support v2, even after recovery.
+
+For shared-large replacement, verified small survivor data can be grouped
+into bounded candidate writes. Each batch is pinned, acknowledged in order
+and read back from the candidate before coverage advances. An ambiguous
+write is not replayed. See [rebuild write bounds and checks](REBUILD_WRITES.md).
 
 [Historical copies](decisions/0025-team-space-recovery.md) on an older
 group have no publication authority after growth. Reclaim requires an
@@ -137,6 +161,15 @@ debt or omit a replica from a foreground write.
 serving routers expose a bounded counter bank for the locally observed
 committed groups. Scraping never calls owners or voters. Consult
 `quorum-status` for authoritative outstanding debt.
+
+The opt-in `FORGE_LARGE_REPAIR_VERIFY=1` path is limited to the ordinary
+durable repair worker for shared-large two-ack objects above 16 MiB, on a
+router or pool using `FORGE_LOCAL_VERIFY=1` with every enrolled owner already
+enabled. It keeps the complete verified source stream and destination upload.
+Only the other-owner check and destination post-write proof use owner-local
+verification. The destination proof still rereads the object before ticket
+retirement. This [reduces transfer](LARGE_REPAIR_COST.md#measured-transfer).
+The owner still performs the full integrity check and durable commit.
 
 [Preferred reads](QUORUM.md#prefer-reads-near-a-router) project an
 operator-supplied list of nearby identities onto each pinned catalog
@@ -241,6 +274,23 @@ Streaming action lookups recheck CONFIG after the last owner proof,
 including before activation. This costs a read on the standard two-copy
 path. No hit updates persistent metadata.
 
+[Protected large receipts](LARGE_RECEIPT_PRESSURE.md) use a separate
+v5 CONFIG on shared-large two-acknowledgement catalogs. It preserves
+placement bytes and carries the serial, withdrawal mode and exact marks.
+The catalog fences publication and lookups after owner work, including
+already present buffered writes admitted before protection. Verification
+of the physical data cannot authorize a stale receipt. A new publication
+must satisfy the current placement and mark. Ordinary CAS downloads stay
+eligible during grace. See the [upgrade decision](decisions/0033-large-withdrawal.md).
+Large owners still have no sweep.
+
+During [receipt turnover](decisions/0027-receipt-retirement.md), a sealed
+action payload total of at most 4 MiB allows up to 64 rows per historical
+page. Above it the operator requests eight rows. Both plans validate
+the entire action set at one revision, including empty ranges and
+directory references. Both reconcile count and bytes before clearing
+a withdrawal. Public inventory pagination stays the same.
+
 [Pressure planning](QUORUM_TURNOVER.md#plan-a-batch) uses the same
 read-only cut as candidate selection. The operator pages through all
 receipts, tags exact digest and size pairs with action references and
@@ -256,6 +306,38 @@ sweep of the stopped owner and a strict reopen with gap reuse enabled.
 When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.
 
 The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts using retained local-path claims. The chart rolls one owner forward from initialization to strict reopen. The four-guest fixture replaces the authority and one owner while preserving repair debt and acknowledged blobs. An offline Rust verifier checks the recorded Kubernetes identities and workload reports. The four guests use one physical host. The lab does not change the stock chart or the service's normal request path.
+
+## Disposable shards
+
+The [one-copy profile](DISPOSABLE_CACHE.md) has one process serving
+the public endpoint and owning its action index. It deterministically
+routes distinct digests to one standard member each. It has no voters,
+repair tickets or spare placements. Startup and capacity inspection
+match the ordered port and identity list to a receipt in that index.
+Router startup dials owners lazily. Read operations can translate an
+opening connection refusal or reset into an affected miss. After response
+evidence, faults stay errors.
+
+Proof of an action hit checks its output graph anew. It shares the four
+transfer slots with ordinary ByteStream calls and streams verified leaf
+data without retaining it. A range request verifies the full object and
+retains the requested slice. The permit follows the returned bytes.
+[Decision 0035](decisions/0035-disposable-shards.md) covers costs,
+loss after a hit and fixed shard assignment.
+
+[Offline replacement](decisions/0037-disposable-replacement.md) preserves
+every slot and port. It changes one pin in a checksummed roster. The action
+index records the exact successor before the rename and accepts it only
+after a directory sync. A restart can recover either side of an interrupted
+change. Existing actions still have to prove their complete outputs.
+No payload moves during replacement.
+
+[Decision 0040](decisions/0040-disposable-action-shards.md) adds a
+separate static layout for multiple disposable edges. Each edge resolves
+one record shard by action digest and one CAS owner per output digest.
+The record store checks the pinned layout. The edge proves the output
+closure after the record lookup releases the index. The two placements
+can use different shard counts. Neither uses a shared quota counter.
 
 ## Static cluster mode
 
@@ -566,6 +648,13 @@ An [index commit error](VERIFICATION.md#index-sync-failures) makes the published
 Opening the segment alone cannot detect lost data. Keep the authoritative index and segment together.
 
 Run `cargo test --locked` in `native/` for the segment and HTTP fixture. Follow the [Rust service checks](VERIFICATION.md#rust-reapi-service) for redb and gRPC. These tests do not establish power-loss safety.
+
+## Mixed upload commits
+
+A [mixed upload group](MIXED_UPLOADS.md) borrows two to four waiting
+payloads from the queue on a standard owner. Only a read-only decline
+permits ordinary redispatch. Once a write is attempted, the group
+finishes together before any acknowledgement.
 
 ## Owner observation
 
