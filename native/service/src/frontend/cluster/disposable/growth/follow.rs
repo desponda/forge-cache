@@ -102,6 +102,7 @@ impl Control {
 
 pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let handoff = super::super::configured_handoff(map.large)?;
     let fixed = if state.rolling() {
         None
     } else {
@@ -122,6 +123,7 @@ pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> 
         actions,
         growth: Some(switch.clone()),
         spool: None,
+        handoff,
     };
     unchanged(path, &map)?;
     let follow: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =

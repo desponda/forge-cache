@@ -578,6 +578,17 @@ const LARGE_REPAIR_VERIFY: &str = "FORGE_LARGE_REPAIR_VERIFY";
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if std::env::var_os("FORGE_DISPOSABLE_HANDOFF").is_some()
+        && !matches!(
+            args.get(1).map(String::as_str),
+            Some("disposable-router" | "disposable-edge" | "disposable-live-edge")
+        )
+    {
+        return Err(
+            "FORGE_DISPOSABLE_HANDOFF requires disposable-router or a standard disposable edge"
+                .into(),
+        );
+    }
     if !matches!(args.as_slice(), [_, command, _, _]
             if matches!(command.as_str(), "quorum-router" | "quorum-pool"))
         && !matches!(args.as_slice(), [_, command, _, _, _, _, _] if command == "quorum-pool-worker")
