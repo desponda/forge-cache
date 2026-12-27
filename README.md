@@ -29,6 +29,9 @@ under an existing parent. The first launch compiles the service with Cargo.
 ./try-forge --new-cache "$HOME/forge-cache-data"
 ```
 
+Keep this directory on persistent local storage if it must survive a host
+reboot. Neither tmpfs nor ephemeral storage guarantees persistence.
+
 Wait for `127.0.0.1:19092 inventory=127.0.0.1:<port>`. Keep the launcher
 running, then [build one target from your Bazel workspace](docs/FIRST_BUILD.md#cache-a-build-from-your-project).
 The check uses Bazel 7.6.1, a fresh output base for each build and uploads
@@ -101,6 +104,8 @@ With [three copies](docs/TEAM_CACHE.md#start-from-source), another owner
 can serve the file. The team kit runs two routers at a single address.
 Clients may need to reconnect. Two of the three catalog voters must
 remain available. [Compare storage costs and recovery](docs/CHOOSE_A_CACHE.md).
+For independently managed storage nodes on replaceable disks, see the
+[ephemeral storage guide](docs/EPHEMERAL_STORAGE.md).
 
 ### Before sizing a cache
 
