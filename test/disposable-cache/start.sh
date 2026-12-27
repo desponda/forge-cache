@@ -199,6 +199,15 @@ launch() {
     die "service on port $port did not become ready"
 }
 
+announce_router() {
+    local slot
+    for slot in 0 1 2 3; do
+        same_child "${owner_pids[$slot]}" "${owner_births[$slot]}" || return 1
+    done
+    same_child "$router_pid" "$router_birth" || return 1
+    printf '127.0.0.1:%s\n' "$1"
+}
+
 main() {
     if [[ $# == 1 && $1 == --help ]]; then usage; return; fi
     if [[ $# != 2 && $# != 3 ]]; then usage >&2; exit 2; fi
@@ -273,7 +282,7 @@ main() {
     fi
     check_capacity "$forge" "$authority"
     launch router "$base" "$forge" disposable-router "$authority" "$base"
-    printf '127.0.0.1:%s\n' "$base"
+    announce_router "$base" || die 'service exited during startup'
 
     # If an owner exits during service, the router and surviving owners can
     # continue. The launcher never restarts a child or recreates a store.

@@ -126,6 +126,30 @@ FAKE
 [[ ! -s $scratch/failed-ready ]]
 grep -q 'enrolled writable owner pins' "$scratch/failed-ready.err"
 
+# Simulate a child exiting after its own readiness, while the router
+# was starting. Do not announce the address for a partial startup.
+(
+    launcher_pid=${BASHPID:-$}
+    router_pid=200 router_birth=200
+    owner_pids=(101 102 103 104) owner_births=(101 102 103 104)
+    child_stat() {
+        child_parent=$launcher_pid child_state=S child_birth=$1
+        case $1 in
+            "$gone") return 1 ;;
+            "$reused") child_birth=999 ;;
+        esac
+    }
+    gone= reused=
+    [[ $(announce_router 19000) == 127.0.0.1:19000 ]]
+    for pid in "${owner_pids[@]}" "$router_pid"; do
+        for state in gone reused; do
+            gone= reused=
+            printf -v "$state" '%s' "$pid"
+            refuse announce_router 19000 >"$scratch/premature"
+            [[ ! -s $scratch/premature ]]
+        done
+    done
+)
 # Exercise real child signals without starting Forge or binding any ports.
 # Trace TERM dispatch so simultaneous shutdown cannot pass by scheduler luck.
 (

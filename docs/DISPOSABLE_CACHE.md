@@ -77,8 +77,8 @@ A free byte on one owner cannot serve a write assigned to another.
 
 ```sh
 "$FORGE" disposable-capacity "$ROOT/authority"
-"$FORGE" disposable-capacity "$ROOT/authority" --require-writable
-"$FORGE" disposable-router "$ROOT/authority" 19000
+"$FORGE" disposable-capacity "$ROOT/authority" --require-writable &&
+  "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
 
 Configure Bazel with `--remote_cache=grpc://127.0.0.1:19000`. Use the
@@ -138,11 +138,15 @@ the same bytes have been rebuilt and uploaded.
    clients and other writers off the candidate. Save the returned pin.
 3. Start the replacement at the original address. The following commands
    replace slot 0 at port 19101 in the two-owner example. Set `NEW_DIR`
-   to the verified empty directory. Run the owner in a second terminal.
+   to the verified empty directory. For a launcher-managed cache, provision
+   the replacement at the original `$ROOT/owner-$slot` path. The launcher
+   always reopens that path. Stop the launcher first, start all surviving
+   owners manually on their recorded ports in strict mode, and use the
+   recorded port for the candidate. Run the owner in a second terminal.
 
 ```sh
-"$FORGE" prepare-member "$NEW_DIR"
-FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$NEW_DIR" 19101
+"$FORGE" prepare-member "$NEW_DIR" &&
+  FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$NEW_DIR" 19101
 ```
 
 4. Inspect `$ROOT/authority/placement.v1`. The original v1 header denotes

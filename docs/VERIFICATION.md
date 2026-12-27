@@ -32,9 +32,19 @@ has separate tests for two consecutive owner changes, interrupted prepares
 and renames, generation and pin rollback, incomplete observations and a
 write-fenced segment. A held candidate reply lets the path test move the
 authority and substitute a second directory. Require refusal with no
-change to the substitute and strict reopen of the original. The process test keeps the action index, restores
-only the missing CAS data, and requires the old action to hit after a
-cold restart. Synthetic on-disk states do not simulate drive power loss.
+change to the substitute and strict reopen of the original. The process
+test keeps the action index, restores only the missing CAS data, and
+requires the old action to hit after a cold restart. Synthetic on-disk
+states do not simulate drive power loss.
+
+In a local Linux guest the five-build `--replace` trial passed with
+Bazel 7.6.1 and four owners. Cold and warm builds returned zero and two
+remote hits. Slot 0 was replaced with an empty directory on the same
+guest filesystem. With uploads off the affected action ran locally.
+With uploads on the combined build executed one action locally and
+reused one. Both hit after restarting the launcher with `--resume`.
+This checks process recovery on one host. Loss of a physical device
+and replacement across hosts remain unqualified.
 
 ## Protected large receipt retirement
 
