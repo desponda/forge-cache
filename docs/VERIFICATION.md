@@ -279,6 +279,14 @@ exercise catalog headroom only.
 
 ## Storage per copy
 
+Follow the [Bazel device comparison](BAZEL_BUILD_COST.md) for four
+fresh guests running the same workload with one copy or three.
+Retain both raw snapshots per phase, including zero-byte controls.
+Require successful process shutdown and the final five-build receipt.
+Use `cargo test --offline --locked --manifest-path native/service/Cargo.toml --example disk-deltas --example build-pair`
+to check the counter arithmetic, exact receipt shape, ordering and
+rejection of partial or duplicated measurements.
+
 The [replica cost trial](REPLICA_COST.md) checks equal, bounded traffic
 against one or three owners and reads every owner after restart. Run the
 calculator and wire checks with locked dependencies cached.
