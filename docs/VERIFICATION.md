@@ -55,6 +55,17 @@ exercise directory proofs and reject malformed or incomplete record
 replies, including an applied write with a lost acknowledgement. Keep
 [layout limits](DISPOSABLE_CACHE.md#independent-action-shards) in view.
 
+The [six-guest trial](../test/guest/disposable/README.md) keeps both
+edges running across a hard stop of action shard zero. Two rehearsals
+on one physical host passed cold readback and the four affected misses
+across both edges. The trial closes both relays before the degraded
+checks. It does not qualify a slow or partitioned host. Replay the
+transcript controls without a hypervisor from the repository root.
+
+```sh
+sh test/guest/disposable/tests/verify.sh
+```
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with

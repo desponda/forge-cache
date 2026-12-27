@@ -62,7 +62,9 @@ A free byte on one owner cannot serve a write assigned to another.
 "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
 
-Configure Bazel with `--remote_cache=grpc://127.0.0.1:19000`. Use the
+For a cache-only Bazel trial set `--remote_cache=grpc://127.0.0.1:19000`,
+`--remote_instance_name=`, `--remote_executor=` and
+`--noremote_cache_compression`. Use the
 [read and write outage trial](../test/disposable-cache/README.md) to
 rehearse the tradeoff on a fresh cache. Blobs are limited to 16 MiB.
 Roster changes, online expansion, replacement, retaining volumes and
