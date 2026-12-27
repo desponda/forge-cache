@@ -99,8 +99,10 @@ and writer slots at `250 + 1000 × i` ms, with both indices starting at zero.
   device counters separately from logical payload and segment length.
 
 The schedule bounds arrivals. Completion and cleanup can extend beyond the
-eight-second arrival window. Keep in-window device samples separate from any
-later drain or strict-reopen samples.
+eight-second arrival window. The `active` counters include issued work
+through completion after the window closes. This post-work, pre-drain
+sample and the `through_drain` sample share the same starting counters.
+Both exclude strict reopen.
 
 ## Read the controls and the paired result
 
