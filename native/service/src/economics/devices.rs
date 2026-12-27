@@ -97,6 +97,12 @@ impl Devices {
         json!({"devices": devices, "total": values(self.total)})
     }
 
+    pub(super) fn busy_warning(&self) -> Option<&'static str> {
+        self.rows.iter().any(|(_, n)| n.busy_ms > self.elapsed_ms).then_some(
+            "Busy time exceeds the sampled duration on at least one device. Check the counters and timing before interpreting utilization.",
+        )
+    }
+
     pub(super) fn write_text(&self, report: &Report, out: &mut impl Write) -> io::Result<()> {
         let n = self.total;
         let per_build = |v| ratio_text(Some(v), Some(report.successes));
@@ -117,6 +123,9 @@ impl Devices {
             ratio_text(Some(n.writes), seconds),
             ratio_text(Some(n.weighted_ms), Some(self.elapsed_ms))
         )?;
+        if let Some(warning) = self.busy_warning() {
+            writeln!(out, "  {warning}")?;
+        }
         for &(slot, n) in &self.rows {
             writeln!(
                 out,

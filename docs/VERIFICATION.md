@@ -77,6 +77,22 @@ must finish while the same replacement worker holds its claim. With no
 spare, the two survivors must first publish the large output and keep the
 expected repair tickets until a verified replacement can take over.
 
+## Device operations per successful build
+
+On Linux, run the [matched window](DEVICE_IO.md) and the
+[five-volume capture](BAZEL_DEVICE_IO.md). The two fixture scripts only
+need synthetic inputs. The full build rehearsal requires disposable
+mounts. Reconcile each device's build and between-build intervals.
+Reject a partial run and preserve any reported busy-time overrun.
+
+```sh
+bash test/guest/disposable-owner/build-boundary-test.sh
+bash test/guest/disposable-owner/build-io-test.sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib io_window
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example build-io
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_pressure
+```
+
 ## Offline cache costs
 
 Run the [synthetic comparison](CACHE_COST.md) and check the signed change

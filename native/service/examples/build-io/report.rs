@@ -8,12 +8,27 @@ use serde_json::{Map, Value, json};
 struct Totals {
     io: IoCounts,
     device_ms: u64,
+    busy_overruns: u64,
 }
 
 impl Totals {
+    // Keep anomalous intervals visible even when a longer quiet interval
+    // brings the aggregate back below one. Equal uptime ticks have no rate.
+    fn interval(io: IoCounts, device_ms: u64) -> Self {
+        Self {
+            busy_overruns: u64::from(device_ms != 0 && io.busy_ms > device_ms),
+            io,
+            device_ms,
+        }
+    }
+
     fn checked_add(self, other: Self) -> Result<Self, &'static str> {
         Ok(Self {
             io: self.io.checked_add(other.io)?,
+            busy_overruns: self
+                .busy_overruns
+                .checked_add(other.busy_overruns)
+                .ok_or("interval count overflow")?,
             device_ms: self
                 .device_ms
                 .checked_add(other.device_ms)
@@ -36,6 +51,7 @@ impl Totals {
             ("read_ms", Value::from(io.read_ms)),
             ("write_ms", Value::from(io.write_ms)),
             ("busy_ms", Value::from(io.busy_ms)),
+            ("busy_overruns", Value::from(self.busy_overruns)),
             ("weighted_ms", Value::from(io.weighted_ms)),
             ("device_ms", Value::from(self.device_ms)),
             ("data_ops_per_build", ratio(data_ops, builds)),
@@ -72,13 +88,13 @@ impl Slot<'_> {
     // owner with zeroes across the unobserved portion of the drill.
     fn advance(&mut self, window: &Window) -> Result<(), &'static str> {
         if let Some((end, counters)) = self.last {
-            self.between = self.between.checked_add(Totals {
-                io: IoCounts::between(counters, window.before)?,
-                device_ms: window
+            self.between = self.between.checked_add(Totals::interval(
+                IoCounts::between(counters, window.before)?,
+                window
                     .begin_ms
                     .checked_sub(end)
                     .ok_or("device intervals overlap")?,
-            })?;
+            ))?;
         }
         self.last = Some((window.end_ms, window.after));
         Ok(())
@@ -96,13 +112,13 @@ pub(super) fn report(windows: &[Window]) -> Result<Value, String> {
         let mut phase_stable = Totals::default();
         for window in windows.iter().filter(|window| window.phase == phase) {
             let context = |why| format!("{phase} slot {}: {why}", window.slot);
-            let delta = Totals {
-                io: IoCounts::between(window.before, window.after).map_err(context)?,
-                device_ms: window
+            let delta = Totals::interval(
+                IoCounts::between(window.before, window.after).map_err(context)?,
+                window
                     .end_ms
                     .checked_sub(window.begin_ms)
                     .ok_or_else(|| context("elapsed time regressed"))?,
-            };
+            );
             let slot = slots
                 .get_mut(usize::from(window.slot))
                 .ok_or_else(|| context("unexpected device slot"))?;

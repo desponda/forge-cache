@@ -105,3 +105,74 @@ attribution, peak IOPS, queue and latency percentiles, physical media
 writes and durability unresolved. Use [cache cost accounting](CACHE_COST.md)
 for actual spend and successful build counts in a matching scope. The
 capture supplies no provider billing figures.
+
+## Three trials with a lost owner
+
+All 36 builds succeeded. Each trial recorded nine verified remote hits,
+three publications, one filesystem withdrawal, rebuild under a new identity,
+a cold service restart and zero final repair debt. The total over all three
+trials was 1,290 completed owner writes. Looking only inside the 36 build
+commands would have missed 502 of them (38.9%). This is a reason to keep
+the between-build intervals when deciding how much load a node can serve.
+
+Use the commands above and the workload and service from
+`143545864f4b8bf8c016983d27d9dcfc2bccacdb` with the current offline
+decoder. The service binary used Rust 1.101.0, locked release settings and
+`aarch64-unknown-linux-musl`. Its SHA-256 was
+`18f91ab22073c7f610c89c7e58a87ffaab6149fa424762db40e4badfb627fb4f`.
+Each run started in a fresh arm64 Linux 7.3.9-0-virt guest with Bazel
+7.6.1, three etcd 3.7.5 voters and five virtual ext4 devices. The stable
+volume was 4 GiB. Each owner and spare volume was 512 MiB. All mounts
+used noatime with inode table and journal initialization completed up front.
+
+### Owner devices
+
+There were no completed block reads in these sampled intervals. The
+guest can serve data from page cache, including after a service restart.
+Here operations per build happen to equal writes per build. Flushes are
+reported separately. The write time is cumulative write milliseconds
+divided by writes. Mean in flight is weighted milliseconds divided by
+device milliseconds.
+
+| Run | Writes in builds | Between | Observed | Ops/build | Flushes | Bytes written | Mean write ms | Mean in flight |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 260 | 169 | 429 | 35.75 | 173 | 11132928 | 2.31 | 0.0142 |
+| 2 | 268 | 164 | 432 | 36.00 | 175 | 11149312 | 2.51 | 0.0151 |
+| 3 | 260 | 169 | 429 | 35.75 | 173 | 11132928 | 2.39 | 0.0146 |
+
+The original owner in slot 2 contributed 39 writes in each run before
+its withdrawal. The spare recorded 153, 154 and 153 writes over its
+sampled life. Compare a change to rebuild batching against the same
+coverage and verification checks. Keep owner-specific totals even when
+one in-flight repair overlaps a foreground upload.
+
+### Shared stable device
+
+| Run | Writes in builds | Between | Observed | Flushes | Bytes written | Mean in flight |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2101 | 336 | 2437 | 1448 | 206831616 | 0.2769 |
+| 2 | 2134 | 331 | 2465 | 1470 | 207044608 | 0.2685 |
+| 3 | 2084 | 344 | 2428 | 1459 | 206860288 | 0.2934 |
+
+The stable disk also recorded zero completed block reads. It carried
+Bazel state, the report and the three voters together. These totals
+cannot isolate metadata overhead. A cost comparison needs dedicated
+devices for coordination, multiple hosts, identical offered load, and
+a workload large enough to force cache misses and turnover.
+
+### A busy-time anomaly
+
+In run 1, slot 3 gained 5,892 busy milliseconds in the 3,620 ms gap
+before `cold-hit`. The same gap added only 55 weighted milliseconds.
+The source of this discrepancy is unresolved. The full slot average
+would hide it. Each `busy_overruns` count identifies how many positive
+duration intervals had more busy milliseconds than elapsed milliseconds
+before aggregation. It stays one in the affected slot and owner span
+and zero in both later runs. A zero-duration gap has no usable rate.
+Keep the original counters and ratios. Do not interpret that busy-time
+sample as utilization or infer a queue from it.
+
+For sizing, compare operations per successful build under the same load,
+then check time in flight, upload wait, refusals, and end-to-end p95 and
+p99 together. The [mixed owner experiment](READ_CONTENTION.md) records
+a separate source of read delay while device work stays comparable.

@@ -8,6 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Five-device measurements](BAZEL_DEVICE_IO.md#three-trials-with-a-lost-owner)
+found 35.75–36.00 owner operations per successful build including
+between-build work. Three 12-build runs each had nine remote hits.
+Separate the client and voter disks, measure peak queueing and test
+whether grouping small rebuild copies reduces owner syncs.
+
 [Committed reads during large uploads](READ_CONTENTION.md) served
 3,196 of 3,200 scheduled reads during fresh appends in four Linux trials.
 The previous owner served 3,177. No write was lost. Four late arrivals

@@ -143,7 +143,10 @@ queueing and service. Mean in flight uses weighted time over sampled device
 time and can exceed one. The build receipt reports a mean per sampled
 device. The economics CLI uses the common wall-clock interval and reports
 combined concurrency across devices. Busy fraction alone cannot establish
-the device's capacity.
+the device's capacity. When busy time exceeds the elapsed interval, text
+and HTML show a warning. The raw ratio is preserved in JSON. Check
+sampling boundaries and device identity. Compare the [observed counter
+anomaly](BAZEL_DEVICE_IO.md#a-busy-time-anomaly) before sizing a node.
 
 | What moves with p99 | What to check next |
 | --- | --- |

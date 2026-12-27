@@ -270,7 +270,11 @@ fn device_io(out: &mut impl Write, report: &Report, devices: &Devices) -> io::Re
             device_ratio(Some(counts.weighted_ms), window_ms),
         )?;
     }
-    writeln!(out, "</tbody></table>")
+    writeln!(out, "</tbody></table>")?;
+    if let Some(warning) = devices.busy_warning() {
+        writeln!(out, "<p>{warning}</p>")?;
+    }
+    Ok(())
 }
 
 fn device_ratio(numerator: Option<u64>, denominator: Option<u64>) -> String {

@@ -65,7 +65,7 @@ stop reconstruction mid-copy and resume against the published placement.
    existing execution service separately from cache-only reuse.
 
 Use successful builds as the unit of comparison. Include an optimized
-chunking baseline, measured recomputation, storage wear, replica traffic and
+chunking baseline, measured recomputation, device operations, replica traffic and
 recovery overhead in the [cost trial](decisions/0030-replaceable-data-volumes.md#compare-equal-service-levels).
 Test clustered chunk sharing and alternate copy counts separately. A lower
 acknowledgement threshold still targets three stored copies.
@@ -122,8 +122,9 @@ working set larger than RAM, and writes during repair and growth.
 | User question | Required measurements |
 | --- | --- |
 | Is the build faster? | End-to-end wall time, verified remote hits, local fallbacks, completed bytes per second, RPC p50/p95/p99, retries and refusals. |
-| What did storage pay? | Device bytes read and written, logical bytes accepted, unique new payload, metadata, staging, replication, repair, flushes, network traffic and the shutdown drain. Count a zero-ingest warm phase in absolute bytes. |
-| Can a popular artifact wear out the disk? | Repeated verified reads with maintenance isolated. Require zero payload refresh and zero persistent recency writes. Attribute any other writes. |
+| What did storage cost per successful build? | [Device operations](BAZEL_DEVICE_IO.md) inside and between builds, bytes read and written, logical bytes accepted, unique new payload, metadata, staging, replication, repair, flushes, network traffic and the shutdown drain. Count a zero-ingest warm phase in absolute bytes. |
+| Do hot reads add writes? | Repeated verified reads with maintenance isolated. Require zero payload refresh and zero persistent recency writes. Attribute any other writes. |
+| Can a read finish while uploads compete for the disk? | [Schedule reads during uploads](READ_CONTENTION.md). Count every missed arrival. Compare lock wait, device time in flight, operations per build, tail latency and completed uploads before adding hardware. |
 | Can a larger team add capacity? | Hold load per storage host constant, then hold total load constant. Vary routers and groups independently. Report useful throughput, worst group headroom, p99, moved bytes, foreground interruptions and time to full redundancy. |
 
 The standard profile has a 16 MiB object limit and the current placement

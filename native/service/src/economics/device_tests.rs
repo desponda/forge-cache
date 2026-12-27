@@ -100,7 +100,12 @@ fn exact_device_deltas_and_ratios_use_one_window_for_all_slots() {
     super::html::write_report(&mut html, &report, None).unwrap();
     for output in [text, html] {
         let output = String::from_utf8(output).unwrap();
-        for name in ["Device I/O", "Writes per success", "Data IOPS"] {
+        for name in [
+            "Device I/O",
+            "Writes per success",
+            "Data IOPS",
+            "Busy time exceeds",
+        ] {
             assert!(output.contains(name), "missing {name}");
         }
     }
@@ -116,6 +121,27 @@ fn exact_device_deltas_and_ratios_use_one_window_for_all_slots() {
         parse(&value).unwrap().json()["device_io"]["total"]["write_bytes"],
         18_432
     );
+}
+
+#[test]
+fn a_whole_busy_window_or_parallel_io_alone_does_not_trigger_a_warning() {
+    let mut value = input();
+    let mut after = BEFORE;
+    after[9] += 2000;
+    after[10] += 5000;
+    value["device_io"] = json!([row(1, BEFORE, after)]);
+    let report = parse(&value).unwrap();
+    let mut text = Vec::new();
+    let mut html = Vec::new();
+    report.write_text(&mut text).unwrap();
+    super::html::write_report(&mut html, &report, None).unwrap();
+    for output in [text, html] {
+        assert!(
+            !String::from_utf8(output)
+                .unwrap()
+                .contains("Busy time exceeds")
+        );
+    }
 }
 
 #[test]

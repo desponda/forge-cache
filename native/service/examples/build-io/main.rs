@@ -7,6 +7,8 @@ use std::{
 };
 
 mod input;
+#[cfg(test)]
+mod overrun_tests;
 mod parse;
 #[cfg(test)]
 mod parse_tests;
