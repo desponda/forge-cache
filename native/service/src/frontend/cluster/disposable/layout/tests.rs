@@ -62,6 +62,7 @@ fn canonical_file_binds_both_ordered_rosters_and_whole_file_digest() -> Result<(
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
     assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
     let loaded = Layout::load(&path)?;
+    assert!(!loaded.large);
     assert_eq!(loaded.blobs, [(19101, [1; 32])]);
     assert_eq!(loaded.actions, [(19081, [2; 32]), (19082, [3; 32])]);
     assert_eq!(
@@ -69,19 +70,55 @@ fn canonical_file_binds_both_ordered_rosters_and_whole_file_digest() -> Result<(
         crate::parse_hash("e2635b170ecbb9384c76a75ad000acbdb5706f1438030f2668c753ccd4ec5a3a")?
     );
     let reversed = actions.rsplit(',').collect::<Vec<_>>().join(",");
-    let reversed = decode(&encode(&blobs, &reversed))?;
+    let reversed = decode(&encode(MAGIC, &blobs, &reversed))?;
     assert_eq!(reversed.blobs, loaded.blobs);
     assert_eq!(reversed.actions, [(19082, [3; 32]), (19081, [2; 32])]);
     assert_ne!(reversed.digest, loaded.digest);
 
     let blobs = list(19101, 4, 2);
     let reversed = blobs.rsplit(',').collect::<Vec<_>>().join(",");
-    let original = decode(&encode(&blobs, &actions))?;
-    let reordered = decode(&encode(&reversed, &actions))?;
-    let swapped = decode(&encode(&actions, &blobs))?;
+    let original = decode(&encode(MAGIC, &blobs, &actions))?;
+    let reordered = decode(&encode(MAGIC, &reversed, &actions))?;
+    let swapped = decode(&encode(MAGIC, &actions, &blobs))?;
     assert_eq!(reordered.blobs, [(19102, [5; 32]), (19101, [4; 32])]);
     assert_ne!(original.digest, reordered.digest);
     assert_ne!(original.digest, swapped.digest);
+    Ok(())
+}
+
+#[test]
+fn large_layout_is_sealed_separately_and_cannot_replace_standard() -> Result<()> {
+    let dir = Dir::new();
+    let standard_path = dir.0.join("layout");
+    let large_path = dir.0.join("large.layout");
+    let blobs = list(19101, 1, 1);
+    let actions = list(19081, 2, 2);
+    Layout::create(&standard_path, &blobs, &actions)?;
+    Layout::create_large(&large_path, &blobs, &actions)?;
+    assert!(Layout::create_large(&standard_path, &blobs, &actions).is_err());
+    assert!(Layout::create(&large_path, &blobs, &actions).is_err());
+
+    let expected = format!(
+        "forge-disposable-large-layout-v1\ncas {blobs}\nactions {actions}\nsha256 da42516f4ca0fd92cf723d536d560c16e7ae53fcd436b6b7ab75a94ddfc237d7\n"
+    );
+    assert_eq!(fs::read_to_string(&large_path)?, expected);
+    let standard = Layout::load(&standard_path)?;
+    let large = Layout::load(&large_path)?;
+    assert!(!standard.large);
+    assert!(large.large);
+    assert_eq!(large.blobs, standard.blobs);
+    assert_eq!(large.actions, standard.actions);
+    assert_ne!(large.digest, standard.digest);
+    assert_eq!(
+        large.digest,
+        crate::parse_hash("5b801c5061a6135a2902b7fc71362e2041395554c94b6d6ed85705b751f11efd")?
+    );
+
+    assert!(decode(&expected.replacen(LARGE_MAGIC, MAGIC, 1)).is_err());
+    let standard_bytes = fs::read_to_string(&standard_path)?;
+    assert!(decode(&standard_bytes.replacen(MAGIC, LARGE_MAGIC, 1)).is_err());
+    let unknown = encode("forge-disposable-large-layout-v2", &blobs, &actions);
+    assert!(decode(&unknown).is_err());
     Ok(())
 }
 
@@ -111,7 +148,10 @@ fn rejects_invalid_counts_aliases_and_noncanonical_values_before_creation() -> R
         (list(19101, 10, 1).to_uppercase(), list(19081, 11, 2)),
     ] {
         assert!(Layout::create(&path, &blobs, &actions).is_err());
-        assert!(decode(&encode(&blobs, &actions)).is_err());
+        assert!(Layout::create_large(&path, &blobs, &actions).is_err());
+        for magic in [MAGIC, LARGE_MAGIC] {
+            assert!(decode(&encode(magic, &blobs, &actions)).is_err());
+        }
         assert!(!path.exists());
     }
     assert_eq!(fs::read_dir(&dir.0)?.count(), 0);
@@ -124,7 +164,7 @@ fn readback_refuses_partial_tampered_and_oversized_files() -> Result<()> {
     let path = dir.0.join("layout");
     let cas = list(65001, 1, 8);
     let actions = list(65009, 9, 8);
-    let complete = encode(&cas, &actions);
+    let complete = encode(MAGIC, &cas, &actions);
     assert_eq!(complete.len(), 1247);
     Layout::create(&path, &cas, &actions)?;
     let loaded = Layout::load(&path)?;
@@ -170,7 +210,7 @@ fn preserves_existing_names_including_links_and_stale_stages() -> Result<()> {
     let link = dir.0.join("link");
     symlink(&path, &link)?;
     assert!(Layout::load(&link).is_err());
-    assert_eq!(fs::read_to_string(&path)?, encode(&cas, &actions));
+    assert_eq!(fs::read_to_string(&path)?, encode(MAGIC, &cas, &actions));
     Ok(())
 }
 
