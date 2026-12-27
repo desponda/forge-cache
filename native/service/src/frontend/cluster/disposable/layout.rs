@@ -12,13 +12,21 @@ use std::{
 
 const MAGIC: &str = "forge-disposable-layout-v1";
 const LARGE_MAGIC: &str = "forge-disposable-large-layout-v1";
+const TURNOVER_MAGIC: &str = "forge-disposable-turnover-layout-v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Profile {
+    Standard,
+    Large,
+    Turnover,
+}
 const MAX_BYTES: usize = 2 << 10;
 type Member = (u16, [u8; 32]);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     pub(super) digest: [u8; 32],
-    pub(super) large: bool,
+    pub(super) profile: Profile,
     pub(super) blobs: Vec<Member>,
     pub(super) actions: Vec<Member>,
 }
@@ -30,6 +38,10 @@ impl Layout {
 
     pub(super) fn create_large(file: &Path, blobs: &str, actions: &str) -> Result<()> {
         Self::create_with_magic(file, LARGE_MAGIC, blobs, actions)
+    }
+
+    pub(super) fn create_turnover(file: &Path, blobs: &str, actions: &str) -> Result<()> {
+        Self::create_with_magic(file, TURNOVER_MAGIC, blobs, actions)
     }
 
     fn create_with_magic(file: &Path, magic: &str, blobs: &str, actions: &str) -> Result<()> {
@@ -154,9 +166,10 @@ fn decode(text: &str) -> Result<Layout> {
         return Err("disposable layout exceeds 2 KiB".into());
     }
     let mut lines = text.lines();
-    let (magic, large) = match lines.next() {
-        Some(MAGIC) => (MAGIC, false),
-        Some(LARGE_MAGIC) => (LARGE_MAGIC, true),
+    let (magic, profile) = match lines.next() {
+        Some(MAGIC) => (MAGIC, Profile::Standard),
+        Some(LARGE_MAGIC) => (LARGE_MAGIC, Profile::Large),
+        Some(TURNOVER_MAGIC) => (TURNOVER_MAGIC, Profile::Turnover),
         _ => return Err("invalid disposable layout header".into()),
     };
     let blobs = lines
@@ -173,7 +186,7 @@ fn decode(text: &str) -> Result<Layout> {
     }
     Ok(Layout {
         digest: Sha256::digest(text.as_bytes()).into(),
-        large,
+        profile,
         blobs: blobs_members,
         actions: action_members,
     })

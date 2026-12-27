@@ -372,7 +372,10 @@ Each owner must answer for its enrolled identity. The report contains
 one row per CAS slot. Missing observations leave aggregate totals unknown.
 The strict check prints the report and exits nonzero if a slot is missing
 or write-fenced. Run a build through each edge to check action storage.
-The capacity check reads only CAS counters.
+The capacity check reads only CAS counters. Fixed turnover owners also
+support this check without enabling a separate inventory service.
+Writable means that the storage segment can accept writes. Admission
+still depends on the requested chunks and available space.
 
 For restart, repeat only the listener commands. Keep the exact layout
 and stores paired. The file is created exclusively. Changing a port, pin
@@ -407,3 +410,93 @@ listeners separately by building through one edge and repeating from a
 clean output base with uploads disabled through the other. Verify the
 remote hits and compare outputs. [Decision 0040](decisions/0040-disposable-action-shards.md)
 explains the routing and failure boundaries.
+
+## Reuse a fixed amount of CAS space
+
+Use the [pressure trial](VERIFICATION.md#one-copy-cas-turnover) to test
+eviction before enabling it. Use a dedicated turnover layout for
+rebuildable blobs on trusted Linux loopback. An action record can
+outlive its output. The edge checks dependencies again on lookup, but
+there is no download lease. Budget for misses, failed admissions and a
+strict restart after an uncertain write.
+
+Follow [independent action shards](#independent-action-shards) with
+fresh directories and these changes.
+
+1. Prepare only the CAS stores with `prepare-member --disposable DIR`.
+   Keep ordinary pins for the separate action stores.
+2. Start each CAS with `disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS`
+   before creating the layout. Use positive decimal integers. The maxima
+   are 1 TiB of segment space, 65,536 objects and 262,144 manifest parts
+   per owner. Reserve extra disk for the index and filesystem overhead.
+   Keep the same limits and pins on restart.
+3. Run `disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS`
+   once. It verifies each live CAS identity and serving profile. Bind
+   and start the action shards and edges as in the fixed layout.
+4. Keep the map and all store roots. Restart the same owners, action
+   servers and edges without preparing, enrolling or binding again.
+
+### Grow or replace turnover owners while serving
+
+Use [rolling fleet enrollment and operator receipts](OWNER_ROTATION.md)
+with the turnover layout. Initialize every root with
+`disposable-live-init FILE ROOT --rolling COUNT`, bind all roots, and
+start each edge with `disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`.
+The ordinary local and one-append fleet modes refuse turnover layouts.
+Initial turnover layouts accept 1, 2, 4 or 8 CAS owners. A rolling fleet
+can grow to 1,024 owners in steps of up to eight. Upgrade all participants
+before a second addition or before crossing eight slots.
+
+Prepare each added or replacement CAS directory with
+`prepare-member --disposable DIR` and serve it with `disposable-owner`
+before supplying its `PORT=PIN` to prepare or replace. Every reachable
+candidate must present its exact turnover identity and capacity at
+prepare and activation. Prepare requires an empty candidate. Follow the
+rolling receipt protocol for each append or replacement before starting
+another. Fence a failed owner before replacing its pin. Restart existing
+roots and owners on the original layout and enrolled identities.
+
+`disposable-live-capacity FILE ROOT --require-writable` checks the complete
+active roster and segment writability. A writable full owner can still
+refuse an upload when the bounded replacement search finds no safe fit.
+A successful write may evict the only copy of an older blob. Historical
+routes allow reads from earlier homes without copying payloads. Each
+GetActionResult requires fresh proof even when its record survives.
+Turnover edges require streamed verification and disable RAM reads and
+the post-hit download window. A hit can lose a
+dependency before a later download, so clients must be able to rebuild.
+
+An ordinary or large store cannot join this layout, and no in-place
+conversion is available. The blob limit is 16 MiB. Read [the placement
+decision](decisions/0050-disposable-turnover.md) for write and recovery limits.
+
+## Make room for new action records
+
+By default a shard at its limit refuses new records. To make room
+automatically, stop just that action listener and start it again with a
+record and encoded-byte budget. For the first action store above, this
+example allows 32,768 results and 256 MiB of encoded records.
+
+```sh
+"$FORGE" disposable-actions "$MAP" 19201 "$ROOT/ac0" --turnover 32768 268435456
+```
+
+Each shard has its own setting. Supply it on each restart. The process
+refuses limits below the existing usage without deleting anything.
+To stop automatic retirement, restart that listener without the option.
+Already retired results will need a rebuild. The option applies to
+standard, large and turnover layouts. It leaves payload storage unchanged.
+You can combine it with CAS turnover on enrolled rolling roots. The limits
+are independent. Retirement of an action does not release CAS space.
+Eviction of a blob can make an existing action miss. If the blob is
+uploaded again, a surviving action record can hit after fresh verification.
+The rolling turnover layout still refuses the RAM download window.
+
+A fetched record gets one second chance in memory. If removing small
+cold records would exceed the victim limit, the shard can retire a
+larger hot record within the same search. The next restart
+forgets recent use. When the required space exceeds the bounded search
+or available disk space, publication can still fail. The byte budget
+covers the encoded results, so reserve extra space for the database and
+its pending transaction. See the [limits](NATIVE_CONFIG.md) and
+[pressure tests](VERIFICATION.md#action-turnover-under-pressure).

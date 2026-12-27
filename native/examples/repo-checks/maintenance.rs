@@ -93,6 +93,8 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-replace",
     "disposable-layout",
     "disposable-large-layout",
+    "disposable-turnover-layout",
+    "disposable-owner",
     "disposable-bind",
     "disposable-actions",
     "disposable-edge",
@@ -305,6 +307,8 @@ impl<'a> Scan<'a> {
                 return;
             }
             index as u64
+        } else if matches!(args, ["disposable-actions", _, _, _, "--turnover", _, _]) {
+            4
         } else {
             args.len() as u64
         };
@@ -332,7 +336,9 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
-        } else if id == "prepare-member" && ((count == 3) != (args.get(1) == Some(&"--large"))) {
+        } else if id == "prepare-member"
+            && ((count == 3) != matches!(args.get(1).copied(), Some("--large" | "--disposable")))
+        {
             self.issue(file, "invalid prepare-member arguments");
         } else if invalid_option {
             self.issue(file, &format!("unsupported {id} option"));
@@ -691,11 +697,13 @@ mod tests {
             "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN",
             "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
             "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS",
             "disposable-bind FILE PORT ACTION_DIR",
-            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES]",
             "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
-            "prepare-member [--large] DIR",
+            "prepare-member [--large|--disposable] DIR",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
         }
@@ -708,10 +716,13 @@ mod tests {
         for expected in [
             "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
             "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS",
             "disposable-bind FILE PORT ACTION_DIR",
-            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES]",
             "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
+            "prepare-member [--large|--disposable] DIR",
         ] {
             assert!(matches(&config["usageCommands"], expected), "{expected}");
         }
@@ -722,10 +733,20 @@ mod tests {
             "disposable-router",
             "disposable-capacity",
             "disposable-replace",
+            "disposable-turnover-layout",
+            "disposable-owner",
             "disposable-edge-capacity",
+            "prepare-member",
         ] {
             assert!(scan.documented.contains(id), "{id}");
         }
+        scan.shell(
+            "prepare-member DIR\n\
+             prepare-member --large DIR\n\
+             prepare-member --disposable DIR",
+            DOC,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
         assert!(GUIDES.contains(&DISPOSABLE_LARGE_GUIDE));
         scan.documented.clear();
         scan.guide(
@@ -784,6 +805,12 @@ FORGE=/absolute/path/to/forge-service
             )],
         );
 
+        scan.shell(
+            "disposable-actions FILE PORT ACTION_DIR --turnover 65536 1073741824",
+            DISPOSABLE_GUIDE,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+
         for owner_count in 0..=9 {
             scan.shell(
                 &format!(
@@ -810,10 +837,21 @@ FORGE=/absolute/path/to/forge-service
              disposable-replace ACTION_DIR 1 HASH 0 OLD NEW EXTRA\n\
              disposable-layout FILE CAS_MEMBERS\n\
              disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS EXTRA\n\
+             disposable-turnover-layout FILE CAS_MEMBERS\n\
+             disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS EXTRA\n\
+             disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS\n\
+             disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS EXTRA\n\
+             prepare-member --disposable\n\
+             prepare-member DIR --disposable\n\
+             prepare-member --unknown DIR\n\
+             prepare-member --large --disposable DIR\n\
              disposable-bind FILE PORT\n\
              disposable-bind FILE PORT ACTION_DIR EXTRA\n\
              disposable-actions FILE PORT\n\
              disposable-actions FILE PORT ACTION_DIR EXTRA\n\
+             disposable-actions FILE PORT ACTION_DIR --turnover 1\n\
+             disposable-actions FILE PORT ACTION_DIR --other 1 1\n\
+             disposable-actions FILE PORT ACTION_DIR --turnover 1 1 EXTRA\n\
              disposable-edge FILE\n\
              disposable-edge FILE PORT EXTRA\n\
              disposable-edge FILE PORT --bogus DIR\n\
@@ -835,10 +873,21 @@ FORGE=/absolute/path/to/forge-service
                 "extra arguments for disposable-replace: got 8, max 7",
                 "missing arguments for disposable-layout: got 3, need 4",
                 "extra arguments for disposable-layout: got 5, max 4",
+                "missing arguments for disposable-turnover-layout: got 3, need 4",
+                "extra arguments for disposable-turnover-layout: got 5, max 4",
+                "missing arguments for disposable-owner: got 5, need 6",
+                "extra arguments for disposable-owner: got 7, max 6",
+                "invalid prepare-member arguments",
+                "invalid prepare-member arguments",
+                "invalid prepare-member arguments",
+                "extra arguments for prepare-member: got 4, max 3",
                 "missing arguments for disposable-bind: got 3, need 4",
                 "extra arguments for disposable-bind: got 5, max 4",
                 "missing arguments for disposable-actions: got 3, need 4",
                 "extra arguments for disposable-actions: got 5, max 4",
+                "extra arguments for disposable-actions: got 6, max 4",
+                "extra arguments for disposable-actions: got 7, max 4",
+                "extra arguments for disposable-actions: got 8, max 4",
                 "missing arguments for disposable-edge: got 2, need 3",
                 "unsupported argument count for disposable-edge: got 4",
                 "unsupported disposable-edge option",

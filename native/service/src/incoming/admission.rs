@@ -16,6 +16,7 @@ use tower::{Layer, Service};
 
 const REGISTER: &str =
     "/build.bazel.remote.execution.v2.ContentAddressableStorage/RegisterChunkMapping";
+const GET_CAPABILITIES: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
 const GET_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
 const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
 
@@ -47,6 +48,7 @@ pub(crate) struct AdmissionLayer {
     identity: Option<HeaderValue>,
     replica: Option<HeaderValue>,
     advertise: &'static str,
+    disposable_owner: bool,
     follower_pin: Option<tokio::sync::watch::Sender<Option<HeaderValue>>>,
     action_pin: Option<tokio::sync::watch::Sender<HeaderValue>>,
     unary: Arc<Semaphore>,
@@ -83,6 +85,7 @@ impl AdmissionLayer {
             identity: replica.clone(),
             replica,
             advertise: super::REPLICA,
+            disposable_owner: false,
             action_pin: None,
             follower_pin: None,
             unary: Arc::new(Semaphore::new(8)),
@@ -94,6 +97,13 @@ impl AdmissionLayer {
     pub(crate) fn for_large_owner(mut self) -> Self {
         self.advertise = super::LARGE_REPLICA;
         self.replica = self.identity.as_ref().map(super::large_member_pin);
+        self
+    }
+
+    pub(crate) fn for_disposable_owner(mut self) -> Self {
+        self.advertise = super::DISPOSABLE_REPLICA;
+        self.replica = self.identity.as_ref().map(super::disposable_member_pin);
+        self.disposable_owner = true;
         self
     }
 
@@ -155,6 +165,40 @@ where
     }
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        let path = request.uri().path();
+        let capabilities = path == GET_CAPABILITIES;
+        if self.limits.disposable_owner {
+            let data_path = matches!(
+                path,
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs"
+                    | "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs"
+                    | "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs"
+                    | "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree"
+                    | "/google.bytestream.ByteStream/Read"
+                    | "/google.bytestream.ByteStream/Write"
+                    | "/google.bytestream.ByteStream/QueryWriteStatus"
+                    | "/forge.migration.v1.Migration/GetCapacity"
+            );
+            if !data_path && !capabilities {
+                return Box::pin(async {
+                    Ok(Status::unavailable(crate::incoming::WRONG_MEMBER).into_http())
+                });
+            }
+            if data_path {
+                let mut pins = request.headers().get_all(super::REPLICA).iter();
+                if self
+                    .limits
+                    .replica
+                    .as_ref()
+                    .is_none_or(|expected| pins.next() != Some(expected) || pins.next().is_some())
+                {
+                    return Box::pin(async {
+                        Ok(Status::unavailable(crate::incoming::WRONG_MEMBER).into_http())
+                    });
+                }
+            }
+        }
+
         // Reject the wrong owner or action authority before acquiring capacity
         // or dispatching the request. Direct clients may omit the header.
         let mut requested = request.headers().get_all(super::REPLICA).iter();
@@ -236,9 +280,7 @@ where
                 Ok(track(response, permit, peer))
             });
         };
-        let identity = if request.uri().path()
-            == "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
-        {
+        let identity = if capabilities {
             self.limits
                 .identity
                 .clone()
@@ -551,6 +593,100 @@ mod tests {
             Some(&HeaderValue::from_static(REPLICA_PIN))
         );
         check(&large, WRITE, &[], None, None).await;
+    }
+
+    #[tokio::test]
+    async fn disposable_owner_requires_its_typed_pin_on_cas_and_capacity_paths() {
+        const DISPOSABLE_PIN: &str = "disposable-v1-storage-owner";
+        const LARGE_PIN: &str = "large-v1.storage-owner";
+        let standard = AdmissionLayer::new(Some(HeaderValue::from_static(REPLICA_PIN)));
+        let large = standard.clone().for_large_owner();
+        let disposable = standard.clone().for_disposable_owner();
+        for path in [
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+            CAS,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree",
+            "/google.bytestream.ByteStream/Read",
+            WRITE,
+            "/google.bytestream.ByteStream/QueryWriteStatus",
+            "/forge.migration.v1.Migration/GetCapacity",
+        ] {
+            check(&disposable, path, &[DISPOSABLE_PIN], None, None).await;
+            for pins in [
+                &[][..],
+                &[REPLICA_PIN][..],
+                &[LARGE_PIN][..],
+                &["disposable-v1.other-owner"][..],
+                &[DISPOSABLE_PIN, DISPOSABLE_PIN][..],
+            ] {
+                check(&disposable, path, pins, Some("14"), None).await;
+            }
+            check(&standard, path, &[DISPOSABLE_PIN], Some("14"), None).await;
+            check(&large, path, &[DISPOSABLE_PIN], Some("14"), None).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn disposable_owner_advertises_identity_but_rejects_other_routes() {
+        const DISPOSABLE_PIN: &str = "disposable-v1-storage-owner";
+        let disposable =
+            AdmissionLayer::new(Some(HeaderValue::from_static(REPLICA_PIN))).for_disposable_owner();
+        let response = check(&disposable, CAPABILITIES, &[], None, None).await;
+        assert_eq!(
+            response.headers().get(crate::incoming::DISPOSABLE_REPLICA),
+            Some(&HeaderValue::from_static(REPLICA_PIN))
+        );
+        assert!(
+            response
+                .headers()
+                .get(crate::incoming::LARGE_REPLICA)
+                .is_none()
+        );
+        assert!(response.headers().get(REPLICA).is_none());
+
+        for path in [
+            GET_ACTION,
+            UPDATE_ACTION,
+            REGISTER,
+            "/forge.migration.v1.Migration/ListCas",
+        ] {
+            check(&disposable, path, &[], Some("14"), None).await;
+            check(&disposable, path, &[DISPOSABLE_PIN], Some("14"), None).await;
+        }
+
+        let unpinned = AdmissionLayer::default().for_disposable_owner();
+        check(&unpinned, CAPABILITIES, &[], None, None).await;
+        check(&unpinned, CAS, &[DISPOSABLE_PIN], Some("14"), None).await;
+    }
+
+    #[tokio::test]
+    async fn disposable_pin_rejection_precedes_rpc_capacity() {
+        const DISPOSABLE_PIN: &str = "disposable-v1-storage-owner";
+        let layer =
+            AdmissionLayer::new(Some(HeaderValue::from_static(REPLICA_PIN))).for_disposable_owner();
+        let _held_unary = layer.unary.clone().try_acquire_many_owned(8).unwrap();
+        check(&layer, CAS, &[], Some("14"), None).await;
+        check(&layer, CAS, &[DISPOSABLE_PIN], Some("8"), None).await;
+        drop(_held_unary);
+
+        let _held_reads = layer.reads.clone().try_acquire_many_owned(8).unwrap();
+        check(
+            &layer,
+            "/google.bytestream.ByteStream/Read",
+            &[REPLICA_PIN],
+            Some("14"),
+            None,
+        )
+        .await;
+        check(
+            &layer,
+            "/google.bytestream.ByteStream/Read",
+            &[DISPOSABLE_PIN],
+            Some("8"),
+            None,
+        )
+        .await;
     }
 }
 

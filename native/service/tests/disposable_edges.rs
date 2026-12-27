@@ -2,6 +2,10 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
+#[path = "disposable_edges/action_turnover.rs"]
+mod action_turnover;
+#[path = "disposable_edges/cas_window.rs"]
+mod cas_window;
 #[path = "disposable_edges/fleet_adoption.rs"]
 mod fleet_adoption;
 #[path = "disposable_edges/fleet_partitions.rs"]
@@ -51,6 +55,8 @@ mod codec {
 #[path = "cluster_contract/wire_client.rs"]
 mod wire_client;
 
+#[path = "disposable_edges/edge_process.rs"]
+mod edge_process;
 #[path = "disposable_edges/hot_growth.rs"]
 mod hot_growth;
 #[path = "disposable_edges/hot_large.rs"]
@@ -69,6 +75,8 @@ mod large_append;
 mod large_fixture;
 #[path = "disposable_edges/large_fleet.rs"]
 mod large_fleet;
+#[path = "disposable_edges/large_handoff.rs"]
+mod large_handoff;
 #[path = "disposable_edges/large_held.rs"]
 mod large_held;
 #[path = "disposable_edges/large_live_guard.rs"]
@@ -81,9 +89,12 @@ mod large_profiles;
 mod large_roles;
 #[path = "disposable_edges/large_rolling.rs"]
 mod large_rolling;
+#[path = "disposable_edges/large_streams.rs"]
+mod large_streams;
 #[path = "disposable_edges/large_transfer.rs"]
 mod large_transfer;
 
+use edge_process::*;
 use prost::Message as _;
 use std::{
     fs::OpenOptions,
@@ -99,47 +110,6 @@ use tokio::{net::TcpStream, time::timeout};
 use tonic::Code;
 use wire::build::bazel::remote::execution::v2 as api;
 use wire_client::{Blob, Client, action_result, digest};
-
-const START: Duration = Duration::from_secs(10);
-const RPC: Duration = Duration::from_secs(6);
-
-fn command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
-    command.env_clear().env("TOKIO_WORKER_THREADS", "2");
-    command
-}
-
-fn fleet_command(verb: &str, map: &Path, root: &Path) -> Command {
-    let mut cmd = command();
-    cmd.arg(format!("disposable-live-{verb}"))
-        .arg(map)
-        .arg(root);
-    cmd
-}
-
-fn setup(command: &mut Command) -> String {
-    let result = process::output(command, START, 4096).expect("bounded setup command");
-    assert!(result.status.success(), "{command:?}: {result:?}");
-    String::from_utf8(result.stdout).unwrap()
-}
-
-fn prepare(dir: &Path) -> String {
-    prepared_pin(setup(command().arg("prepare-member").arg(dir)))
-}
-
-fn prepared_pin(output: String) -> String {
-    let pin = output.strip_suffix('\n').expect("prepared member pin");
-    assert_eq!(pin.len(), 64);
-    assert!(
-        pin.bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    );
-    pin.to_owned()
-}
-
-fn member_list(ports: [u16; 2], pins: &[String; 2]) -> String {
-    format!("{}={},{}={}", ports[0], pins[0], ports[1], pins[1])
-}
 
 fn owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
     start_owner(root, dir, port, false)
@@ -160,18 +130,6 @@ fn start_owner(root: &TestRoot, dir: &Path, port: u16, inventory: bool) -> Servi
     service
 }
 
-fn authority(root: &TestRoot, layout: &Path, port: u16, dir: &Path) -> Service {
-    let mut start = command();
-    start
-        .arg("disposable-actions")
-        .arg(layout)
-        .arg(port.to_string())
-        .arg(dir);
-    let service = root.start(start, START).expect("bound action shard");
-    assert_eq!(service.ready.address.port(), port);
-    service
-}
-
 fn edge(root: &TestRoot, layout: &Path) -> Service {
     let mut start = command();
     start
@@ -180,26 +138,6 @@ fn edge(root: &TestRoot, layout: &Path) -> Service {
         .arg("0")
         .env("FORGE_DIRECTORY_OUTPUTS", "1");
     root.start(start, START).expect("disposable edge")
-}
-
-async fn lose(mut service: Service) {
-    let addr = service.ready.address;
-    let exit = service.crash(START).expect("kill and reap member");
-    assert_eq!(exit.status.signal(), Some(9), "{exit:?}");
-    let error = timeout(RPC, TcpStream::connect(addr))
-        .await
-        .expect("fresh dial deadline")
-        .unwrap_err();
-    assert_eq!(
-        error.kind(),
-        ErrorKind::ConnectionRefused,
-        "{addr}: {error}"
-    );
-}
-
-fn stop(mut service: Service) {
-    let exit = service.terminate(START).expect("stop and reap service");
-    assert!(exit.status.success(), "{exit:?}");
 }
 
 fn on_slot(slot: u16, bytes: impl Fn(u32) -> Vec<u8>) -> Vec<u8> {
@@ -239,14 +177,6 @@ fn tree(leaf: &Blob) -> Blob {
     Blob::new(&bytes)
 }
 
-async fn miss(client: &Client, key: &api::Digest) {
-    assert_eq!(
-        client.action(key).await.unwrap_err().code(),
-        Code::NotFound,
-        "{key:?}"
-    );
-}
-
 #[path = "disposable_edges/disk_loss.rs"]
 mod disk_loss;
 #[path = "disposable_edges/rolling_expand.rs"]
@@ -271,6 +201,8 @@ mod rolling_scale;
 mod rolling_stages;
 #[path = "disposable_edges/rolling_support.rs"]
 mod rolling_support;
+#[path = "disposable_edges/rolling_turnover.rs"]
+mod rolling_turnover;
 #[path = "disposable_edges/rolling_upload.rs"]
 mod rolling_upload;
 

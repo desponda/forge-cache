@@ -20,24 +20,37 @@ pub(super) async fn get(
     }
 
     let profile = catalog.profile;
+    let turnover = catalog.turnover;
     let expected = pin.clone();
     let mut response = catalog
         .observe(move |db| {
             let (summary, paths) = {
                 let db = try_store(db)?;
-                let Backend::Standard(store) = &*db else {
-                    return Err(Status::failed_precondition(
-                        "capacity requires a standard owner",
-                    ));
+                let store = match (&*db, turnover) {
+                    (Backend::Standard(store), false) => store,
+                    (Backend::Retaining(store, _), true) if store.store().is_disposable() => {
+                        store.store()
+                    }
+                    (_, true) => {
+                        return Err(Status::failed_precondition(
+                            "capacity requires a dedicated turnover owner",
+                        ));
+                    }
+                    (_, false) => {
+                        return Err(Status::failed_precondition(
+                            "capacity requires a standard owner",
+                        ));
+                    }
                 };
                 let member = store
                     .member_id()
                     .map_err(storage_error)?
                     .ok_or_else(|| Status::unavailable(incoming::WRONG_MEMBER))?;
                 let identity = incoming::member_header(&member);
-                let actual = match profile {
-                    super::Profile::Standard => identity,
-                    super::Profile::Large => incoming::large_member_pin(&identity),
+                let actual = match (profile, turnover) {
+                    (_, true) => incoming::disposable_member_pin(&identity),
+                    (super::Profile::Standard, false) => identity,
+                    (super::Profile::Large, false) => incoming::large_member_pin(&identity),
                 };
                 if actual.as_bytes() != expected.as_encoded_bytes() {
                     return Err(Status::unavailable(incoming::WRONG_MEMBER));

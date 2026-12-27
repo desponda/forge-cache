@@ -16,7 +16,10 @@ pub(super) const ROLLING_LIMIT: usize = 1024;
 const APPEND_LIMIT: usize = 8;
 const WIDE_HEAD_BYTES: usize = 80 * 1024;
 
-use super::{Placement, Result, Roster, capacity, large, layout::Layout};
+use super::{
+    Placement, Result, Roster, capacity,
+    layout::{Layout, Profile},
+};
 use fleet::{Fleet, Identity};
 use manifest::{decode, encode, seal};
 use serde_json::{Value, json};
@@ -29,7 +32,7 @@ use tokio::time::{Instant, sleep};
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stage {
     // The sealed layout digest binds the profile. Never infer it from the new peers.
-    large: bool,
+    profile: Profile,
     id: [u8; 32],
     added: Vec<(u16, [u8; 32])>,
 }
@@ -87,10 +90,10 @@ fn unchanged(path: &Path, map: &Layout) -> Result<()> {
 
 async fn candidates(stage: &Stage) -> Result<()> {
     let peers = switch::added_owners(stage, None)?;
-    if stage.large {
-        large::check_peers(&peers).await?;
-    }
-    capacity::expanded(&peers, stage.large).await?.check(true)?;
+    stage.profile.check_peers(&peers).await?;
+    capacity::expanded(&peers, stage.profile == Profile::Large)
+        .await?
+        .check(true)?;
     Ok(())
 }
 
@@ -145,6 +148,12 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
     let path = Path::new(file);
     let root = Path::new(root);
     let map = Layout::load(path)?;
+    if map.profile == Profile::Turnover
+        && name == "disposable-live-init"
+        && !matches!(options, [flag, _] if flag == "--rolling")
+    {
+        return Err("turnover CAS growth requires --rolling enrollment".into());
+    }
     match (name, options) {
         ("disposable-live-init", []) => {
             State::create(&map, root)?;
@@ -241,11 +250,11 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
         {
             let phase = state.phase(&map)?;
             observed(&state, &phase).await?;
-            let mut owners = large::connect(&Roster::checked(map.blobs.clone())?, map.large)?;
+            let mut owners = map.profile.connect(&Roster::checked(map.blobs.clone())?)?;
             if let Phase::Active(ref stage) = phase {
                 owners.extend(switch::added_owners(stage, owners.first())?);
             }
-            let sample = capacity::expanded(&owners, map.large).await?;
+            let sample = capacity::expanded(&owners, map.profile == Profile::Large).await?;
             unchanged(path, &map)?;
             if state.phase(&map)? != phase {
                 return Err("placement changed during disposable capacity check".into());

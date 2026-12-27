@@ -40,7 +40,11 @@ fn verify_large_member(
     pin: &HeaderValue,
     response: &tonic::Response<api::ServerCapabilities>,
 ) -> std::result::Result<(), &'static str> {
-    if response.metadata().contains_key(incoming::REPLICA) {
+    if response.metadata().contains_key(incoming::REPLICA)
+        || response
+            .metadata()
+            .contains_key(incoming::DISPOSABLE_REPLICA)
+    {
         return Err("large owner advertises a conflicting standard identity");
     }
     let identities = response.metadata().get_all(incoming::LARGE_REPLICA);
@@ -113,18 +117,45 @@ async fn require_large_member(peer: &mut Frontend) -> std::result::Result<(), to
 
 // Revalidate a live destination without replacing its typed request pin.
 pub(super) async fn check_large_pin(peer: &Frontend) -> std::result::Result<(), tonic::Status> {
-    let (pin, response) = pinned_large_capabilities(peer).await?;
+    let (pin, response) = pinned_capabilities(peer).await?;
     verify_large_member(pin, &response).map_err(tonic::Status::data_loss)
+}
+
+pub(super) async fn check_disposable_pin(
+    peer: &Frontend,
+) -> std::result::Result<(), tonic::Status> {
+    let (pin, response) = pinned_capabilities(peer).await?;
+    let bad = || tonic::Status::data_loss("disposable CAS owner identity or blob limit mismatch");
+    let metadata = response.metadata();
+    let mut ids = metadata.get_all(incoming::DISPOSABLE_REPLICA).iter();
+    let id = ids
+        .next()
+        .and_then(|value| HeaderValue::from_bytes(value.as_encoded_bytes()).ok())
+        .ok_or_else(bad)?;
+    if ids.next().is_some()
+        || metadata.contains_key(incoming::REPLICA)
+        || metadata.contains_key(incoming::LARGE_REPLICA)
+        || incoming::disposable_member_pin(&id) != *pin
+        || response
+            .get_ref()
+            .cache_capabilities
+            .as_ref()
+            .map(|cas| cas.max_cas_blob_size_bytes)
+            != Some(forge_service::store::OBJECT_LIMIT as i64)
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 pub(super) async fn check_large_repair_pin(
     peer: &Frontend,
 ) -> std::result::Result<(), tonic::Status> {
-    let (pin, response) = pinned_large_capabilities(peer).await?;
+    let (pin, response) = pinned_capabilities(peer).await?;
     large_member_status(pin, &response)
 }
 
-async fn pinned_large_capabilities(
+async fn pinned_capabilities(
     peer: &Frontend,
 ) -> std::result::Result<(&HeaderValue, tonic::Response<api::ServerCapabilities>), tonic::Status> {
     let pin = peer
@@ -234,7 +265,10 @@ async fn large_capabilities(
         return Err(malformed());
     }
     let trailers = completion::finish(&mut body).await?;
-    if trailers.contains_key(incoming::REPLICA) || trailers.contains_key(incoming::LARGE_REPLICA) {
+    if trailers.contains_key(incoming::REPLICA)
+        || trailers.contains_key(incoming::LARGE_REPLICA)
+        || trailers.contains_key(incoming::DISPOSABLE_REPLICA)
+    {
         return Err(malformed());
     }
     Ok(tonic::Response::from_parts(

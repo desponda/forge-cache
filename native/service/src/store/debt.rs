@@ -216,6 +216,7 @@ impl Store {
     }
 
     pub fn repair_reader(&self) -> io::Result<RepairReader> {
+        self.require_non_disposable()?;
         self.index()?;
         Ok(RepairReader {
             db: self.db.clone(),
@@ -226,6 +227,7 @@ impl Store {
     /// Recheck after creating the snapshot outside the store lock. A
     /// concurrent failed commit could have fenced the database in between.
     pub fn confirm_repair_reader(&self, reader: &RepairReader) -> io::Result<()> {
+        self.require_non_disposable()?;
         self.index()?;
         if !Arc::ptr_eq(&self.db, &reader.db) || self.repair_policy != reader.policy {
             return Err(Error::other("repair reader belongs to a different store"));
@@ -236,6 +238,7 @@ impl Store {
     /// One immediate transaction per changed batch. On capacity, invalid
     /// input or damaged metadata, no prefix of this batch is published.
     pub fn queue_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
+        self.require_non_disposable()?;
         if self
             .repair_frozen
             .as_ref()
@@ -291,6 +294,7 @@ impl Store {
     /// A degraded upload-status reply may confirm only an acknowledged
     /// upload with a matching durable recovery obligation.
     pub fn repair_pending(&self, key: Key, size: u64) -> io::Result<bool> {
+        self.require_non_disposable()?;
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let table = match tx.open_table(REPAIRS) {
             Ok(table) => table,
@@ -306,6 +310,7 @@ impl Store {
     /// Select the keys without exact repair obligations from one consistent
     /// read transaction. Input order is irrelevant to presence aggregation.
     pub fn unrecorded_repairs(&self, mut items: Vec<(Key, u64)>) -> io::Result<Vec<(Key, u64)>> {
+        self.require_non_disposable()?;
         if items.len() > 4096 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -337,6 +342,7 @@ impl Store {
     /// Fetch at most 16 entries strictly after the last attempted digest.
     /// Wrap to None after an empty page to include earlier insertions.
     pub fn pending_repairs(&self, after: Option<Key>) -> io::Result<Vec<(Key, u64)>> {
+        self.require_non_disposable()?;
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let mut page = Vec::with_capacity(PAGE_SIZE);
         scan(
@@ -359,6 +365,7 @@ impl Store {
     /// Retire at most one verified page in one immediate transaction.
     /// Validate duplicate lengths first, even for already retired keys.
     pub fn complete_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
+        self.require_non_disposable()?;
         self.index_mutation(|store| store.remove_repairs(items))
     }
 

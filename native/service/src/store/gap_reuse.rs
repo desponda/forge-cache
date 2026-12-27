@@ -51,6 +51,39 @@ impl Store {
 
 type Chunk<'a> = (Key, &'a [u8]);
 
+/// Split a bounded disposable refill at a chunk boundary. A prefix uses
+/// one completely free, block-aligned gap. The suffix must fit at EOF.
+/// Both candidate selection and actual admission use the same rule.
+pub(super) fn split_refill(
+    gap: Option<(u64, u64)>,
+    append: u64,
+    total: u64,
+    lengths: impl Iterator<Item = u64>,
+) -> Option<(usize, u64)> {
+    let (lo, hi) = gap?;
+    let available = hi.checked_sub(lo)?;
+    if !lo.is_multiple_of(BLOCK)
+        || !hi.is_multiple_of(BLOCK)
+        || total <= append
+        || total > MAX_BYTES
+        || total.saturating_sub(append) > available
+    {
+        return None;
+    }
+    let mut bytes = 0;
+    let mut prefix = (0, 0);
+    for (index, n) in lengths.enumerate() {
+        if index >= MAX_CHUNKS || n == 0 {
+            return None;
+        }
+        bytes = u64::checked_add(bytes, n)?;
+        if bytes <= available {
+            prefix = (index + 1, bytes);
+        }
+    }
+    (bytes == total && total.checked_sub(prefix.1)? <= append).then_some(prefix)
+}
+
 /// Several items may contribute chunks to one write. A rejected item's
 /// staged chunks never enter the group or the transaction's shared proofs.
 #[derive(Default)]
@@ -96,6 +129,29 @@ impl<'a> GapWrite<'a> {
         self.chunks.extend(pending.drain(start..));
         self.bytes += bytes;
         true
+    }
+
+    /// The caller only uses this for one admitted object. Keep exactly
+    /// the suffix in pending so the usual append and accounting apply.
+    pub(super) fn stage_split(
+        &mut self,
+        gap: Option<(u64, u64)>,
+        append: u64,
+        pending: &mut Vec<Chunk<'a>>,
+        total: u64,
+    ) -> Option<u64> {
+        if !self.is_empty() {
+            return None;
+        }
+        let (count, bytes) = split_refill(
+            gap,
+            append,
+            total,
+            pending.iter().map(|(_, part)| part.len() as u64),
+        )?;
+        self.chunks.extend(pending.drain(..count));
+        self.bytes = bytes;
+        Some(total - bytes)
     }
 
     pub(super) fn is_empty(&self) -> bool {

@@ -8,7 +8,7 @@ fn interrupted_wide_head_reopens_with_exact_compact_receipts() -> Result<()> {
     let scratch = Dir::new();
     let root = scratch.0.join("root");
     let map = Layout {
-        large: false,
+        profile: Profile::Standard,
         digest: [1; 32],
         blobs: vec![(19101, [2; 32])],
         actions: vec![(19201, [3; 32]), (19202, [4; 32])],
@@ -101,7 +101,7 @@ async fn wide_acknowledgments_require_a_still_eligible_pinned_destination() -> R
     let members = (1..=10u8)
         .map(|i| (19000 + u16::from(i), [i; 32]))
         .collect::<Vec<_>>();
-    let peers = switch::connect_members(&members, None, false)?;
+    let peers = switch::connect_members(&members, None, Profile::Standard)?;
     let growth = Arc::new(Switch::default());
     let edge = Disposable {
         owners: peers[..1].into(),

@@ -112,6 +112,112 @@ miss. The growth test checks old and new placements with the verifier on
 each owner. Require an error on corrupt data or a verifier mismatch.
 The traffic table covers the local authority only.
 
+## One-copy CAS turnover
+
+Run as a regular Linux user with Bash 4.4+, standalone Bazel 7.6.1,
+1 GiB of free scratch and four unused loopback ports starting at 19000.
+Use the same release build for all four processes.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml --lib store::disposable tracked_eviction::
+cargo test --locked --manifest-path native/service/Cargo.toml --test disposable_edges cas_window:: -- --test-threads=1
+cargo build --release --locked --manifest-path native/service/Cargo.toml --bin forge-service
+scratch=$(mktemp -d)
+bash test/disposable-cache/cas-turnover.sh \
+  "$PWD/native/service/target/release/forge-service" /absolute/path/to/bazel "$scratch"
+```
+
+The [trial](../test/disposable-cache/cas-turnover.sh) uses a 1 MiB CAS
+with two object slots and 16 manifest parts, two action shards and one
+edge. It verifies three 393,216-byte outputs immediately after upload,
+checks both older revisions without uploads, then restarts every process
+with the same store identities. Inspect `builds.tsv`, `evicted-variant`
+and the per-build logs in the reported directory. Expect
+`FORGE_DISPOSABLE_CAS_TURNOVER_PASS` only after all children stop.
+
+After restart, require the newest revision to hit and at least one older
+revision to run locally with exact output. Victim order can vary with
+Bazel's metadata uploads. A separate Linux test forces a short append after
+731 bytes, checks raw segment contents and requires recovery and retry
+without evicting another object. These checks establish neither a hit
+rate nor a device cost advantage.
+
+The `both_ends_` store tests fill a 640 KiB segment. A shared 256 KiB
+chunk must stay in place while one eviction releases a 256 KiB gap
+before it and 128 KiB at the end. Refill those regions together and in
+two separate calls. Check exact bytes, references and quota usage
+before and after strict reopen. No other manifest may be retired.
+
+A matched pair of tests uses identical bytes before retirement. At
+two slots the old prefix is already dead, so the entire upload fits
+without appending. At three slots the prefix remains live. Require
+the first block to remain unchanged and only the final 128 KiB to append.
+
+The small-object case writes 64 distinct 127-byte blobs to two slots
+in an 8 KiB segment. A 4 KiB upload must reuse the dead prefix before
+restart and leave the surviving blob intact. The tracked-eviction test
+compares 19,683 extent patterns against a bitmap of free half-blocks.
+The fixed-edge fixture queries the owner's capacity before starting action
+services.
+
+## Rolling one-copy CAS turnover
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_turnover
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable_owner_requires_its_typed_pin
+```
+
+The Linux fixture starts two enrolled edges and two separate action shards.
+Its 4 KiB and 8 KiB owners have one or two slots. It refuses an ordinary
+or large successor and an ordinary process substituted at activation.
+After replacing the failed owner, it appends twice with the edges live,
+checks exact bytes at the original, intermediate and current homes, and
+refills an intermediate owner without extending its segment. The
+removed output's action misses on both edges. A second loss and
+replacement preserve the surviving actions and restore the affected
+one after refill. A cold reopen verifies pins, roster, exact bytes and
+misses. This loopback trial leaves long-running pressure and I/O cost
+unmeasured.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_scale::typed::
+```
+
+The wide cases enroll eight real owners of each dedicated profile, then
+append a ninth turnover owner with both edges serving on their original
+addresses. Check that a wrong pin prevents layout publication and that
+a wrong profile at the intended port prevents activation. Verify compact
+receipts, both eligible homes, an absent digest and exact action
+dependencies after strict reopen. These cases use loopback only.
+
+## Rolling CAS and action turnover together
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_turnover_under_combined_pressure
+```
+
+On Linux the fixture keeps two enrolled edges serving while a third
+one-block CAS owner joins after 33 distinct uploads. It publishes 33
+more outputs and action records across the same endpoints. Alternating
+ByteStream and singleton batch updates complete 66 writes and 64 total
+replacements. Each churn owner takes 33 writes at a 4 KiB limit.
+One shard keeps a hot record and at most one other record under a 4 KiB
+encoded limit. The other keeps a witness whose payload is evicted.
+The trace offers more than eight times the encoded action byte limit. It checks metadata-only and
+CAS-only misses, failed publication with a missing dependency, refusal
+of an oversized action update, and restart refusal below existing usage.
+Cold reopening both edges and all stores preserves the exact survivors.
+Reuploading the witness restores its hit without republishing the action.
+
+The capacity report is reconciled against one 4 KiB payload per active
+owner and sampled file allocation. Index overhead, filesystem allocation,
+logical bytes and durable write traffic are different quantities.
+This trial measures neither flushed device writes nor client retry cost.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free
@@ -478,6 +584,53 @@ transcript controls without a hypervisor from the repository root.
 sh test/guest/disposable/tests/verify.sh
 ```
 
+## Action turnover under pressure
+
+Run on Linux with the locked dependencies available offline.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib store::action_pressure
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service action_turnover
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test disposable_edges action_turnover::
+```
+
+The storage test also starts a 4 KiB window with one fetched 2 KiB row
+and sixteen cold 64-byte rows. Inserting 2,049 bytes requires one byte
+more than the cold rows can release. Only the large row should retire.
+Check inventory totals and exact records again after reopen.
+
+Write A and B to the same two-record shard. Fetch A over the other
+edge, publish C, and require B to miss through both edges. Verify the
+same results after cold reopen, including after a refused startup
+below current usage. Compare both payload segments byte for byte.
+
+The storage checks include a 16-victim transaction, refusal of a
+17-victim admission, corruption of a later victim, and a failed sync
+before or after writing the new revision. Reopen must recover a complete
+old or new set. A separate run made 4,096 verified reads and 64 duplicate
+writes without a write or sync at the redb backend. An admission that
+retired a row advanced both counters. These are index calls. Use a
+dedicated disk to measure device I/O.
+
+Run the end-to-end pressure trial on an isolated Linux machine as an
+unprivileged user with Bash 4.4+, a standalone Bazel 7.6.1 binary and at
+least 1 GiB free. Supply absolute paths. Keep ports 19000–19005 free.
+
+```sh
+scratch=$(mktemp -d)
+bash test/disposable-cache/action-turnover.sh "$FORGE" "$BAZEL" "$scratch"
+```
+
+The trial uses two edges, two ordinary CAS owners and two action shards
+limited to one record each. Each of three edits seeds a distinct action
+and hits through the other edge. Derive the survivors from the recorded
+action digests and the last insertion on each shard. With uploads off,
+build all three again, stop all six processes, reopen and repeat. Require the first revision to rebuild locally and the
+other two to hit both before and after reopen. Compare the CAS segment
+hashes throughout these last six builds.
+This checks content and placement. It cannot detect same-byte rewrites.
+Keep the run directory with its `builds.tsv` and execution logs.
+
 ## One-copy large outputs
 
 Run on Linux as an unprivileged user with standalone Bazel 7.6.1. Use
@@ -575,8 +728,16 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges fixed_large_handoff -- --show-output
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test disposable_edges live_large_handoff_at_128_mib
+  --test disposable_max_handoff -- --show-output
 ```
+
+The maximum-size case has its own default Cargo target. Cargo finishes
+one target before starting the next, so the 128 MiB proof does not
+compete with the other large edge fixtures in the same test harness.
+The fixture still reads the full output, range and companion batch
+concurrently after killing the owner. Check the reported update and
+lookup times separately. Both still use the service's ordinary proof
+deadlines.
 
 In the healthy comparison both lookups require two owner streams
 because owner-local verification is off. The default full download

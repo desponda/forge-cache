@@ -265,6 +265,9 @@ pub(crate) const REPLICA: &str = "x-forge-static-replica-v1";
 // Capability responses from dedicated large stores must never let legacy
 // routers enroll them into a placement with a smaller object limit.
 pub(crate) const LARGE_REPLICA: &str = "x-forge-large-replica-v1";
+// One-copy disposable owners use a separate typed role so ordinary and large
+// replica profiles cannot authenticate against the same route by accident.
+pub(crate) const DISPOSABLE_REPLICA: &str = "x-forge-disposable-replica-v1";
 
 /// Bind a pinned request to the large storage profile. Discovery still
 /// advertises the raw identity under LARGE_REPLICA.
@@ -272,6 +275,15 @@ pub(crate) fn large_member_pin(
     identity: &hyper::header::HeaderValue,
 ) -> hyper::header::HeaderValue {
     let mut pin = b"large-v1.".to_vec();
+    pin.extend_from_slice(identity.as_bytes());
+    hyper::header::HeaderValue::from_bytes(&pin).expect("valid profile and identity header")
+}
+
+/// Bind a pinned request to the one-copy disposable storage profile.
+pub(crate) fn disposable_member_pin(
+    identity: &hyper::header::HeaderValue,
+) -> hyper::header::HeaderValue {
+    let mut pin = b"disposable-v1-".to_vec();
     pin.extend_from_slice(identity.as_bytes());
     hyper::header::HeaderValue::from_bytes(&pin).expect("valid profile and identity header")
 }

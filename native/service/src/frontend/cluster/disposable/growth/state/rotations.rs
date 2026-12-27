@@ -1,7 +1,7 @@
 //! Rolling fleets have a separate identity domain. An older binary cannot
 //! open their roots. HEAD is the only mutable record and is never edited
 //! in place. Its inode doubles as a cheap notification for idle edges.
-use super::super::{Identity, rolling::Epoch};
+use super::super::{Identity, Profile, rolling::Epoch};
 use super::*;
 use sha2::{Digest, Sha256};
 
@@ -33,6 +33,8 @@ impl State {
         if bytes.starts_with(MARK) {
             self.base = domain(map);
             self.rolling = true;
+        } else if map.profile == Profile::Turnover {
+            return Err("turnover CAS growth requires a rolling root".into());
         }
         Ok(())
     }

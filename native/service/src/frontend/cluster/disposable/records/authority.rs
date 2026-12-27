@@ -145,7 +145,7 @@ mod tests {
     fn layout(pin: [u8; 32]) -> Layout {
         Layout {
             digest: [7; 32],
-            large: false,
+            profile: crate::frontend::cluster::disposable::layout::Profile::Standard,
             blobs: vec![(19101, [5; 32])],
             actions: vec![(PORT, pin), (19202, [6; 32])],
         }

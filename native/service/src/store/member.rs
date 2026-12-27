@@ -28,10 +28,19 @@ pub(super) fn checksum(id: Key) -> Key {
 // There is deliberately no ordinary member record on a mapping volume.
 const MAPPING: u8 = 2;
 const SPARSE_LARGE: u8 = 3;
+const DISPOSABLE: u8 = 4;
 
 fn mapping_checksum(id: Key) -> Key {
     Sha256::new()
         .chain_update(b"forge-mapping-volume-v1\0")
+        .chain_update(id)
+        .finalize()
+        .into()
+}
+
+fn disposable_checksum(id: Key) -> Key {
+    Sha256::new()
+        .chain_update(b"forge-disposable-owner-v1\0")
         .chain_update(id)
         .finalize()
         .into()
@@ -63,10 +72,22 @@ fn fresh_id() -> io::Result<Key> {
 }
 
 pub(super) fn initialize_mapping(tx: &redb::WriteTransaction) -> io::Result<()> {
+    initialize_dedicated(tx, MAPPING, mapping_checksum)
+}
+
+pub(super) fn initialize_disposable(tx: &redb::WriteTransaction) -> io::Result<()> {
+    initialize_dedicated(tx, DISPOSABLE, disposable_checksum)
+}
+
+fn initialize_dedicated(
+    tx: &redb::WriteTransaction,
+    key: u8,
+    checksum: fn(Key) -> Key,
+) -> io::Result<()> {
     let id = fresh_id()?;
     tx.open_table(MEMBER)
         .map_err(Error::other)?
-        .insert(MAPPING, (&id, &mapping_checksum(id)))
+        .insert(key, (&id, &checksum(id)))
         .map_err(Error::other)?;
     Ok(())
 }
@@ -77,22 +98,28 @@ pub(super) fn read_for(tx: &redb::ReadTransaction, format: StoreFormat) -> io::R
     {
         return Ok(Some(id));
     }
-    if format != StoreFormat::Mapping {
-        return read(tx);
+    match format {
+        StoreFormat::Mapping => read_dedicated(tx, MAPPING, mapping_checksum).map(Some),
+        StoreFormat::Disposable => read_dedicated(tx, DISPOSABLE, disposable_checksum).map(Some),
+        _ => read(tx),
     }
+}
+
+fn read_dedicated(
+    tx: &redb::ReadTransaction,
+    key: u8,
+    checksum: fn(Key) -> Key,
+) -> io::Result<Key> {
     let table = tx.open_table(MEMBER).map_err(|_| corrupt())?;
     if table.len().map_err(Error::other)? != 1 {
         return Err(corrupt());
     }
-    let row = table
-        .get(MAPPING)
-        .map_err(Error::other)?
-        .ok_or_else(corrupt)?;
+    let row = table.get(key).map_err(Error::other)?.ok_or_else(corrupt)?;
     let (id, expected) = row.value();
-    if *id == [0; 32] || mapping_checksum(*id) != *expected {
+    if *id == [0; 32] || checksum(*id) != *expected {
         return Err(corrupt());
     }
-    Ok(Some(*id))
+    Ok(*id)
 }
 
 fn sparse_row(
@@ -267,7 +294,7 @@ impl Store {
                 "large repair authority cannot enroll as an owner",
             ));
         }
-        if self.format == StoreFormat::Mapping {
+        if matches!(self.format, StoreFormat::Mapping | StoreFormat::Disposable) {
             return self.member_id()?.ok_or_else(corrupt);
         }
         let tx = self.index()?.begin_read().map_err(Error::other)?;

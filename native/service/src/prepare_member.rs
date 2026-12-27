@@ -1,7 +1,7 @@
 //! Offline provisioning for dedicated owner volumes.
 
 use crate::{OwnerProfile, Store, open_owner_store};
-use forge_service::store::LARGE_INDEX_FILE;
+use forge_service::store::{DISPOSABLE_INDEX_FILE, LARGE_INDEX_FILE};
 use rustix::{
     fs::{AtFlags, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with, unlinkat},
     process::geteuid,
@@ -79,42 +79,78 @@ pub(super) fn run(path: &str) -> Result<()> {
 /// startup, even if they are empty. An interrupted provision is left for
 /// inspection rather than being adopted or overwritten.
 pub(super) fn run_large(path: &str) -> Result<()> {
+    provision(path, "--large", LARGE_STAGE, LARGE_INDEX_FILE, |dir| {
+        open_owner_store(dir, false, OwnerProfile::Large, None)
+    })
+}
+
+pub(super) fn run_disposable(path: &str) -> Result<()> {
+    provision(
+        path,
+        "--disposable",
+        ".prepare-disposable-member",
+        DISPOSABLE_INDEX_FILE,
+        |dir| {
+            Ok(Store::open_disposable(
+                Path::new(dir),
+                1 << 30,
+                65536,
+                262144,
+                false,
+            )?)
+        },
+    )
+}
+
+fn provision(
+    path: &str,
+    profile: &str,
+    staging: &str,
+    index: &str,
+    create: impl FnOnce(&str) -> Result<Store>,
+) -> Result<()> {
     let path = path.trim_end_matches('/');
     if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
-        return Err("prepare-member --large requires a named directory leaf".into());
+        return Err(format!("prepare-member {profile} requires a named directory leaf").into());
     }
     let (directory, metadata) = open_directory(path)?;
     let pinned = fd_path(&directory);
     if fs::read_dir(&pinned)?.next().transpose()?.is_some() {
-        return Err("prepare-member --large requires an empty dedicated directory".into());
+        return Err(
+            format!("prepare-member {profile} requires an empty dedicated directory").into(),
+        );
     }
-    // Check the same staging prerequisites as the serving large owner.
-    // With "." as the final component, O_NOFOLLOW can still protect the
-    // directory open without treating the procfs descriptor as the leaf.
-    drop(crate::bytestream::Budget::open_with_floor(
-        &Path::new(&pinned).join("."),
-        0,
-    )?);
+
+    if index == LARGE_INDEX_FILE {
+        // Check serving prerequisites before creating any files. A final
+        // dot allows the pinned procfs directory while rejecting leaf links.
+        drop(crate::bytestream::Budget::open_with_floor(
+            &Path::new(&pinned).join("."),
+            0,
+        )?);
+    }
 
     // Create the pair and its identity in a private child. A direct owner
     // may not take this command's directory lock, so CreateOrOpen in the
     // destination could otherwise adopt a concurrently initialized pair.
-    mkdirat(&directory, LARGE_STAGE, Mode::from_raw_mode(0o700))?;
+    mkdirat(&directory, staging, Mode::from_raw_mode(0o700))?;
     let stage = File::from(openat(
         &directory,
-        LARGE_STAGE,
+        staging,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    let mut store = open_owner_store(&fd_path(&stage), false, OwnerProfile::Large, None)?;
+    let mut store = create(&fd_path(&stage))?;
     let id = store.ensure_member_id()?;
-    publish_large_pair(&directory, &stage, || {})?;
+    publish_pair(&directory, &stage, staging, index, || {})?;
     finish(path, &metadata, store, id)
 }
 
-fn publish_large_pair(
+fn publish_pair(
     directory: &File,
     stage: &File,
+    staging: &str,
+    index: &str,
     before_index: impl FnOnce(),
 ) -> io::Result<()> {
     // Publish the shared segment first. Either store opener refuses a
@@ -122,14 +158,8 @@ fn publish_large_pair(
     renameat_with(stage, PAYLOAD, directory, PAYLOAD, RenameFlags::NOREPLACE)?;
     directory.sync_all()?;
     before_index();
-    renameat_with(
-        stage,
-        LARGE_INDEX_FILE,
-        directory,
-        LARGE_INDEX_FILE,
-        RenameFlags::NOREPLACE,
-    )?;
-    unlinkat(directory, LARGE_STAGE, AtFlags::REMOVEDIR)?;
+    renameat_with(stage, index, directory, index, RenameFlags::NOREPLACE)?;
+    unlinkat(directory, staging, AtFlags::REMOVEDIR)?;
     directory.sync_all()
 }
 
@@ -224,7 +254,7 @@ mod tests {
         let competitor_bytes = b"independent competing index";
         let mut competitor_inode = None;
 
-        let error = publish_large_pair(&directory, &stage, || {
+        let error = publish_pair(&directory, &stage, LARGE_STAGE, LARGE_INDEX_FILE, || {
             assert_eq!(fs::metadata(&payload).unwrap().ino(), segment_inode);
             assert!(!index.try_exists().unwrap());
             assert!(!stage_path.join(PAYLOAD).try_exists().unwrap());

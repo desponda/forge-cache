@@ -4,7 +4,9 @@ use super::*;
 mod admission;
 use admission::Demand;
 
+#[derive(Clone, Copy)]
 enum Target<'a> {
+    Disposable(&'a Demand),
     Admission(&'a Demand, bool),
     Historical,
     Tail,
@@ -48,6 +50,59 @@ fn released_gap(
         .max_by_key(|&span| rank(span))
 }
 
+// The audited extent map is ordered by exclusive end. Removing even a
+// sub-block chunk can join two older holes. Find the surviving neighbors
+// before rounding inward. A run can span old holes but never a live chunk.
+// victim_plan already checked and sorted every reference by end, so each
+// distinct released extent costs at most two tree lookups. Exclude the
+// truncated suffix, which is already available in the append budget.
+fn disposable_gap(
+    owners: &Owners,
+    references: &[(u64, Key, u32)],
+    victim: &Victim,
+) -> io::Result<Option<(u64, u64)>> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let mut best = owners.gap.filter(|&(_, hi)| hi <= victim.remaining_end);
+    let mut start = None;
+    let released = |key: &Key| victim.exclusive.binary_search(key).is_ok();
+    for group in references.chunk_by(|a, b| a.0 == b.0) {
+        let (stop, digest, _) = group[0];
+        if stop >= victim.remaining_end {
+            break;
+        }
+        if !released(&digest) {
+            continue;
+        }
+        let lo = *start.get_or_insert_with(|| {
+            owners
+                .refs
+                .range(..stop)
+                .next_back()
+                .map_or(0, |(&end, _)| end)
+        });
+        let (&end, next) = owners
+            .refs
+            .range((Excluded(stop), Unbounded))
+            .next()
+            .ok_or_else(corrupt)?;
+        if released(&next.digest) {
+            continue;
+        }
+        start = None;
+        let hi = end
+            .checked_sub(u64::from(next.len))
+            .filter(|&n| n >= stop)
+            .ok_or_else(corrupt)?;
+        if let Some(span) = whole_blocks(lo, hi) {
+            let rank = |(a, b)| (b - a, std::cmp::Reverse(a));
+            if best.is_none_or(|old| rank(span) > rank(old)) {
+                best = Some(span);
+            }
+        }
+    }
+    Ok(best)
+}
+
 impl Store {
     /// Evict one explicitly chosen blob only if its removal frees at least
     /// min_bytes at the tail. Requires exclusive ownership and complete action
@@ -83,7 +138,7 @@ impl Store {
         min_bytes: u64,
         target: Target<'_>,
     ) -> io::Result<Option<(u64, Placement)>> {
-        if min_bytes == 0 {
+        if min_bytes == 0 && !matches!(target, Target::Disposable(_)) {
             return Err(ErrorKind::InvalidInput.into());
         }
         let owners = self.owners.as_ref().ok_or(ErrorKind::Unsupported)?;
@@ -150,7 +205,7 @@ impl Store {
         let victim = victim_plan(&owners.refs, &mut references)?;
         let remaining_end = victim.remaining_end;
         let remaining_parts = parts.checked_sub(victim.parts).ok_or_else(corrupt)?;
-        let needed = if let Target::Admission(demand, _) = target {
+        let needed = if let Target::Admission(demand, _) | Target::Disposable(demand) = target {
             let free_parts = self.max_parts - actions - remaining_parts;
             let Some(bytes) = demand.after_removal(&victim, free_parts) else {
                 return Ok(None);
@@ -159,9 +214,30 @@ impl Store {
         } else {
             min_bytes
         };
-        // A reservation may use either release, but never combines holes
-        // or counts space that was already available at the tail.
-        let gap = if historical {
+        // A disposable owner can replace metadata at its slot cap even
+        // with room to append. For byte pressure, prove a whole-chunk split
+        // *before* removing anything. Keep a cursor only below the surviving
+        // end. A tail release must still truncate after the durable removal.
+        let mut retained_gap = None;
+        let gap = if let Target::Disposable(demand) = target {
+            if self.format != StoreFormat::Disposable || remaining_actions != (0, 0) {
+                return Err(corrupt());
+            }
+            let append = self
+                .max_bytes
+                .checked_sub(remaining_end)
+                .ok_or_else(corrupt)?;
+            let span = disposable_gap(owners, &references, &victim)?;
+            if needed > append && !demand.fits_released_gap(&victim, span, append, needed) {
+                return Ok(None);
+            }
+            if end == remaining_end && needed > append {
+                span
+            } else {
+                retained_gap = span;
+                None
+            }
+        } else if historical {
             // No physical reuse is authorized by a placement change.
             None
         } else if end == remaining_end {
@@ -204,7 +280,7 @@ impl Store {
         let mut owners = self.owners.take().unwrap();
         self.indexed_bytes = None;
         self.commit(tx)?;
-        owners.gap = gap;
+        owners.gap = retained_gap.or(gap);
         owners.parts = remaining_parts;
         for (stop, _, _) in references {
             let extent = owners
@@ -217,7 +293,7 @@ impl Store {
             }
         }
         let freed = match gap {
-            None if historical => 0,
+            None if historical || end == remaining_end => 0,
             Some((lo, hi)) => hi - lo,
             None => self.payload.discard_unpublished_tail(remaining_end)?,
         };
@@ -237,6 +313,75 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disposable_gap_matches_all_surviving_half_block_masks() {
+        // Five blocks. The final half-block stays live to separate
+        // interior reclamation from tail trim. Use one bit per 2 KiB
+        // slice as an oracle independent of the ordered extent map.
+        fn longest(free: u16) -> Option<(u64, u64)> {
+            for blocks in (1..=5).rev() {
+                let mask = (1 << (2 * blocks)) - 1;
+                for i in 0..=5 - blocks {
+                    let bits = mask << (2 * i);
+                    if free & bits == bits {
+                        return Some((i * 4096, (i + blocks) * 4096));
+                    }
+                }
+            }
+            None
+        }
+
+        for pattern in 0..3u32.pow(9) {
+            let mut owners = Owners {
+                action_bytes: 0,
+                gap: None,
+                parts: 0,
+                refs: Extents::new(),
+                actions: None,
+            };
+            let (mut holes, mut removed) = (0, 0);
+            let mut references = Vec::new();
+            for i in 0..10 {
+                let state = if i == 9 { 2 } else { pattern / 3u32.pow(i) % 3 };
+                if state == 0 {
+                    holes |= 1 << i;
+                    continue;
+                }
+                let digest = [i as u8; 32];
+                let end = u64::from(i + 1) * 2048;
+                // Some live chunks are shared with the victim and others
+                // are absent from it. Duplicate a reference on even slices.
+                let copies = if state == 1 || i % 2 == 1 {
+                    2 - i % 2
+                } else {
+                    0
+                };
+                if state == 1 {
+                    removed |= 1 << i;
+                }
+                for _ in 0..copies {
+                    references.push((end, digest, 2048));
+                }
+                owners.refs.insert(
+                    end,
+                    Extent {
+                        digest,
+                        len: 2048,
+                        count: copies + u32::from(state == 2),
+                    },
+                );
+            }
+            owners.gap = longest(holes);
+            references.reverse();
+            let victim = victim_plan(&owners.refs, &mut references).unwrap();
+            assert_eq!(
+                disposable_gap(&owners, &references, &victim).unwrap(),
+                longest(holes | removed),
+                "pattern {pattern}"
+            );
+        }
+    }
 
     #[test]
     fn exclusive_half_blocks_match_a_bitmap_in_reverse_manifest_order() {

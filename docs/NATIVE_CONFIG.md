@@ -37,7 +37,8 @@ their own standard configuration.
 
 The mapped one-copy profile adds `disposable-layout FILE CAS_MEMBERS
 ACTION_MEMBERS`, `disposable-bind FILE PORT ACTION_DIR`,
-`disposable-actions FILE PORT ACTION_DIR` and `disposable-edge FILE PORT [--spool DIR]`.
+`disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES]`
+and `disposable-edge FILE PORT [--spool DIR]`.
 For [fixed-roster large outputs](DISPOSABLE_LARGE.md), enroll the dedicated
 stores with `disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS`.
 Each large edge requires `--spool DIR` with its own canonical absolute path
@@ -48,14 +49,30 @@ The layout lists are ordered comma-separated `PORT=LOWERCASE_SHA256`
 members. Only `disposable-edge` accepts the directory-output, local
 verification and RAM read settings. Enable local verification on every
 CAS owner first. Action stores do not verify file contents.
-Both fixed layouts accept `FORGE_DISPOSABLE_HANDOFF=1`.
+Standard and large layouts accept `FORGE_DISPOSABLE_HANDOFF=1`.
 Each edge has its own RAM read budget.
+
+On standard, large and turnover layouts, starting an action shard with
+`--turnover MAX_ACTIONS MAX_BYTES` opts it into pressure-based retirement of
+action records. Use decimal integers without leading zeroes, from 1 through
+65,536 records and 1 through 1,073,741,824 bytes. The shard refuses to start if
+either limit is below its existing usage. Supply the option again on restart.
+
+A successful private fetch of a saved action record gives it one volatile
+second chance. After a restart the shard starts cold in key order. Under
+pressure, an admission examines at most 64 records and can retire at most
+16 verified victims. The shard prefers cold rows. If this plan needs
+more victims, it retries with the largest records in the same prefix.
+Equal sizes favor cold records and then queue order. The incoming key
+is never a victim. Turnover removes action records only. Their CAS
+payloads remain subject to the existing CAS policy.
 
 `disposable-edge-capacity FILE [--require-writable]` reads the same layout
 without opening an action store or stopping the edges. It reports pinned
 CAS owner capacity only, using `forge-disposable-capacity-v1`. Enable
 `FORGE_PREFILL_SOURCE=1` on standard owners or `FORGE_LARGE_INVENTORY=1`
-on dedicated large owners for capacity sampling. Large layout enrollment
+on dedicated large owners for capacity sampling. Turnover owners expose
+typed capacity directly without exposing inventory pages. Large layout enrollment
 and serving work without inventory. Run the inspection with all
 `FORGE_*` variables unset. Missing samples leave aggregate capacity
 unknown. The optional flag prints the same report and exits nonzero if
@@ -114,10 +131,37 @@ roots are active, supply one active report from each root to
 `disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...`. Both commands
 report the local active state. Verification leaves it unchanged.
 
+### Fixed turnover CAS owners
+
+On trusted Linux loopback, prepare each dedicated CAS store with
+`prepare-member --disposable DIR` in an existing empty private directory.
+Record the member pin it prints. The dedicated index is
+`index.disposable.v1.redb`. Start that prepared store with
+`disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS`. Unset all
+`FORGE_*` settings for preparation and owner startup. The owner uses
+second-chance retention and accepts the inclusive ranges below.
+
+| Argument | Accepted range |
+| --- | ---: |
+| `MAX_BYTES` | 1–1099511627776 bytes |
+| `MAX_OBJECTS` | 1–65536 objects |
+| `MAX_PARTS` | 1–262144 parts |
+
+Enroll these pinned CAS owners with
+`disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS`. The
+dedicated owner format serves CAS only. Use separate standard action
+stores with the existing `disposable-bind` and `disposable-actions`
+commands. Start a fixed edge with `disposable-edge FILE PORT` or use
+[rolling enrollment](DISPOSABLE_CACHE.md#grow-or-replace-turnover-owners-while-serving).
+Turnover edges leave owner-local verification, RAM reads and the download window off.
+The limit is 16 MiB per blob. Turnover edges reject `--spool` and
+`FORGE_DISPOSABLE_HANDOFF=1`. Both capacity commands require the exact typed pin.
+Turnover owners do not serve inventory pages.
+
 ### Rolling CAS slots
 
-Use `disposable-live-init FILE ROOT --rolling COUNT` with a standard or
-large layout and fresh roots for [one-slot replacements](OWNER_ROTATION.md).
+Use `disposable-live-init FILE ROOT --rolling COUNT` with a standard,
+large or turnover layout and fresh roots for [one-slot replacements](OWNER_ROTATION.md).
 Bind and start as for the fixed fleet. For a large layout, append
 `--spool DIR` after `--fleet FLEET_SHA256` on each edge and use dedicated
 large owners with inventory enabled for new slots. Status includes a
@@ -497,7 +541,7 @@ The owner opens its local CAS store. A cluster router opens a local action store
 | `FORGE_MAX_OBJECTS` | `65536` | Unsigned count | Owner store or router action store. Counts each stored CAS object and action result. Frontend rejects it. |
 | `FORGE_MAX_PARTS` | `262144` | Unsigned count | Owner store or router action store. Counts every manifest reference, including repeats, and one part per action result. Frontend rejects it. Keep at or below `262144` when using bounded offline reclaim or ownership tracking. |
 | `FORGE_MIN_FREE_BYTES` | `0` (disabled) | Unsigned byte count | Storage owner only. Samples free space for foreground writes and refuses if it cannot measure the available bytes. The dedicated large profile also charges staged uploads. Frontend and cluster router reject it. |
-| `FORGE_DISPOSABLE_HANDOFF` | Unset (`0`) | `0` or `1` | Can be enabled on `disposable-router` and `disposable-edge` or `disposable-live-edge`. A hit retains up to 32 digests and 16 MiB for five seconds from publication. Each process holds at most 256 reservations and 64 MiB of buffered payload. A [large edge](DISPOSABLE_LARGE.md#keep-a-large-output-for-immediate-download) can also retain one payload up to 128 MiB within its existing scratch budget. Closures that cannot fit miss. |
+| `FORGE_DISPOSABLE_HANDOFF` | Unset (`0`) | `0` or `1` | Can be enabled on `disposable-router` and `disposable-edge` or `disposable-live-edge`. A hit retains up to 32 digests and 16 MiB for five seconds from publication. Each process holds at most 256 reservations and 64 MiB of buffered payload. A [large edge](DISPOSABLE_LARGE.md#keep-a-large-output-for-immediate-download) can also retain one payload up to 128 MiB within its existing scratch budget. Closures that cannot fit miss. Turnover layouts refuse enablement. |
 | `FORGE_DIRECTORY_OUTPUTS` | Unset (`0`) | `0` or `1` | Enables new Tree action records at the writing owner or action authority. Upgrade all writers, readers and offline tools before enabling. Existing directory actions remain readable when disabled. The first directory record changes storage compatibility. |
 | `FORGE_LOCAL_CREATE_NEW` | `0` | `0` or `1` | Supervised local cluster. Claim a fresh private directory after all ports are reserved. Mutually exclusive with strict reopen. |
 | `FORGE_REQUIRE_EXISTING_STORE` | Unset (`0`) | `0` or `1` | Serving owner and cluster authority. `1` requires the regular file pair for the selected profile. A non-retaining owner requires its persisted member ID. An authority requires the committed layout, membership and a matching receipt in the action index. |
@@ -792,13 +836,13 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR [--require-writable]", "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-bind FILE PORT ACTION_DIR", "disposable-actions FILE PORT ACTION_DIR", "disposable-edge FILE PORT [--spool DIR]", "disposable-edge-capacity FILE [--require-writable]", "disposable-live-init FILE ROOT", "disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR]", "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "disposable-live-activate FILE ROOT STAGE_SHA256", "disposable-live-status FILE ROOT [--roster]", "disposable-live-capacity FILE ROOT [--require-writable]", "disposable-live-init FILE ROOT --fleet COUNT", "disposable-live-init FILE ROOT --rolling COUNT", "disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...", "disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT...", "disposable-live-id FILE ROOT", "disposable-live-bind FILE ROOT ROOT_IDS", "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR [--require-writable]", "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS", "disposable-bind FILE PORT ACTION_DIR", "disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES]", "disposable-edge FILE PORT [--spool DIR]", "disposable-edge-capacity FILE [--require-writable]", "disposable-live-init FILE ROOT", "disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR]", "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "disposable-live-activate FILE ROOT STAGE_SHA256", "disposable-live-status FILE ROOT [--roster]", "disposable-live-capacity FILE ROOT [--require-writable]", "disposable-live-init FILE ROOT --fleet COUNT", "disposable-live-init FILE ROOT --rolling COUNT", "disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...", "disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT...", "disposable-live-id FILE ROOT", "disposable-live-bind FILE ROOT ROOT_IDS", "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member [--large|--disposable] DIR", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_PARTS", "role": "owner and cluster router local stores", "default": "262144", "accepted": "unsigned count", "restrictions": "frontend rejects it; reclaim and tracking require at most 262144", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write; large scratch admission includes outstanding unwritten reservations", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_DISPOSABLE_HANDOFF", "role": "disposable-router and fixed or live disposable edges", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "One process and five seconds from publication. Owner eviction can leave verified bytes accessible.", "source": "native/service/src/frontend/cluster/disposable.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DISPOSABLE_HANDOFF requires disposable-router or a disposable edge" }, { "file": "native/service/src/frontend/cluster/disposable.rs", "text": "FORGE_DISPOSABLE_HANDOFF must be 0 or 1" }] },
+    { "name": "FORGE_DISPOSABLE_HANDOFF", "role": "disposable-router and fixed or live disposable edges", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "One process and five seconds from publication. Owner eviction can leave verified bytes accessible. Turnover layouts refuse enablement.", "source": "native/service/src/frontend/cluster/disposable.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DISPOSABLE_HANDOFF requires disposable-router or a disposable edge" }, { "file": "native/service/src/frontend/cluster/disposable.rs", "text": "FORGE_DISPOSABLE_HANDOFF must be 0 or 1" }, { "file": "native/service/src/frontend/cluster/disposable.rs", "text": "FORGE_DISPOSABLE_HANDOFF is unsupported on turnover layouts" }] },
     { "name": "FORGE_DIRECTORY_OUTPUTS", "role": "owner or action authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "Upgrade all participants before enabling new directory publications. Old binaries cannot open upgraded action stores.", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DIRECTORY_OUTPUTS must be 0 or 1" }] },
     { "name": "FORGE_LOCAL_CREATE_NEW", "role": "supervised local cluster", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires a new private directory after port checks and is incompatible with strict reopen", "source": "native/service/src/local_cluster.rs" },
     { "name": "FORGE_REQUIRE_EXISTING_STORE", "role": "serving owner and cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires the regular file pair for the selected profile, a persisted member identity on a non-retaining owner, and a matching membership receipt on an authority; frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

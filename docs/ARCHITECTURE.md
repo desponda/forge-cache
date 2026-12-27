@@ -332,6 +332,15 @@ The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts us
 
 ## Disposable shards
 
+[Dedicated turnover owners](decisions/0050-disposable-turnover.md)
+isolate the right to evict behind a distinct CAS identity, index, layout
+and RPC pin. Fixed edges and enrolled rolling fleets revalidate output
+coverage on every action lookup. Rolling append and replacement require
+an exact typed capability and a writable capacity sample from the new
+owner. Turnover owners expose that point observation without an inventory
+walk. Each owner can retire one verified victim at a time and refill an
+aligned gap plus the append tail without copying the live neighbours.
+
 The [Bazel device comparison](BAZEL_BUILD_COST.md) charges the local
 action authority and the selected owners to one guest disk. It measures
 both complete profiles, including the extra work of publication.
@@ -388,6 +397,10 @@ closure after the record lookup releases the index. Each edge can opt in
 to fresh file proofs on the CAS owners. The action shard returns only the
 stored record and closure. The two placements
 can use different shard counts. Neither uses a shared quota counter.
+[Action turnover](decisions/0054-action-turnover.md) gives each record
+shard an optional local bound. The shard removes verified victims in
+the same durable transaction as a new record. A read only sets a bit
+in RAM. The CAS owner sees no eviction request.
 
 [Ordinary live roots](decisions/0044-edge-growth.md) support one
 CAS append on a standard or large layout. Two local file locks coordinate edges
@@ -414,7 +427,7 @@ successive additions. Opening misses can try earlier owners, one at a
 time, within the same transfer budget and deadline. The edge seals a ByteStream
 upload before choosing its single write destination. It checks the
 complete owner reply and terminal status
-before serving a range. File proofs stream and discard payload bytes.
+before serving a range. By default, file proofs stream and discard payload bytes.
 Directory proofs keep a bounded Tree to expand the closure. A confirmed
 absence or opening disconnect can yield a miss. Wrong pins, integrity
 failures and errors after positive response evidence remain errors.

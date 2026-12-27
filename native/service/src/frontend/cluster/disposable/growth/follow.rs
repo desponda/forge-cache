@@ -3,7 +3,7 @@
 //! other edges from serving. It can prevent an unobserved promotion.
 use super::{
     super::{Disposable, large, records::Records},
-    Layout, Phase, Placement, Result, Roster, Routes, State, Switch, unchanged,
+    Layout, Phase, Placement, Profile, Result, Roster, Routes, State, Switch, unchanged,
 };
 use std::{
     fs::File,
@@ -109,9 +109,11 @@ pub(super) async fn serve(
 ) -> Result<()> {
     let local_verify = crate::local_verification()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
+    map.profile
+        .check_read_options(local_verify, ram.is_some())?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
-    let handoff = super::super::configured_handoff()?;
-    let spool = large::scratch(map.large, scratch)?;
+    let handoff = super::super::configured_handoff(map.profile)?;
+    let spool = large::scratch(map.profile == Profile::Large, scratch)?;
     let handoff = handoff.then(|| super::super::handoff::Handoff::with_spool(spool.clone()));
     let fixed = if state.rolling() {
         None
@@ -128,7 +130,7 @@ pub(super) async fn serve(
     }
     let switch = Arc::new(Switch::default());
     let service = Disposable {
-        owners: large::connect(&blobs, map.large)?.into(),
+        owners: map.profile.connect(&blobs)?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
         growth: Some(switch.clone()),

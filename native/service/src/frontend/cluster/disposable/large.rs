@@ -1,44 +1,7 @@
-//! A large layout is an explicit storage contract. Bind the profile as
-//! well as the volume identity on every RPC, even after a cold restart.
-use super::{Frontend, Result, Roster, incoming, layout, members};
+//! Private scratch for large disposable edges.
+use super::Result;
 use crate::frontend::spool_lease::SpoolLease;
 use std::path::Path;
-use tokio::task::JoinSet;
-
-pub(super) fn connect(roster: &Roster, large: bool) -> Result<Vec<Frontend>> {
-    let mut owners = roster.connect()?;
-    if large {
-        for peer in &mut owners {
-            let identity = peer
-                .replica
-                .as_ref()
-                .ok_or("missing disposable owner identity")?;
-            peer.replica = Some(incoming::large_member_pin(identity));
-        }
-    }
-    Ok(owners)
-}
-
-pub(super) async fn create(file: &Path, blobs: &str, actions: &str) -> Result<()> {
-    let (entries, _) = layout::members(blobs, actions)?;
-    let roster = Roster::checked(entries)?;
-    // At most eight independently timed probes. Do this before publishing
-    // a new layout. Restarting an existing edge needs no live owner quorum.
-    check_peers(&connect(&roster, true)?).await?;
-    layout::Layout::create_large(file, blobs, actions)
-}
-
-pub(super) async fn check_peers(peers: &[Frontend]) -> Result<()> {
-    let mut checks = JoinSet::new();
-    for peer in peers {
-        let peer = peer.clone();
-        checks.spawn(async move { members::check_large_pin(&peer).await });
-    }
-    while let Some(result) = checks.join_next().await {
-        result??;
-    }
-    Ok(())
-}
 
 pub(super) fn scratch(large: bool, path: Option<&Path>) -> Result<Option<SpoolLease>> {
     let path = match (large, path) {

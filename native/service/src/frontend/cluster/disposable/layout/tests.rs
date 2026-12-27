@@ -62,7 +62,7 @@ fn canonical_file_binds_both_ordered_rosters_and_whole_file_digest() -> Result<(
     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
     assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
     let loaded = Layout::load(&path)?;
-    assert!(!loaded.large);
+    assert_eq!(loaded.profile, Profile::Standard);
     assert_eq!(loaded.blobs, [(19101, [1; 32])]);
     assert_eq!(loaded.actions, [(19081, [2; 32]), (19082, [3; 32])]);
     assert_eq!(
@@ -104,8 +104,8 @@ fn large_layout_is_sealed_separately_and_cannot_replace_standard() -> Result<()>
     assert_eq!(fs::read_to_string(&large_path)?, expected);
     let standard = Layout::load(&standard_path)?;
     let large = Layout::load(&large_path)?;
-    assert!(!standard.large);
-    assert!(large.large);
+    assert_eq!(standard.profile, Profile::Standard);
+    assert_eq!(large.profile, Profile::Large);
     assert_eq!(large.blobs, standard.blobs);
     assert_eq!(large.actions, standard.actions);
     assert_ne!(large.digest, standard.digest);

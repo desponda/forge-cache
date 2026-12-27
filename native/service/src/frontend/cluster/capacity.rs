@@ -235,7 +235,9 @@ where
         .await
         .map_err(refusal)?;
     check_pin(reply.metadata(), &expected)?;
-    if reply.metadata().contains_key(incoming::LARGE_REPLICA) || !profile.accepts(reply.metadata())
+    if reply.metadata().contains_key(incoming::LARGE_REPLICA)
+        || reply.metadata().contains_key(incoming::DISPOSABLE_REPLICA)
+        || !profile.accepts(reply.metadata())
     {
         return Err("invalid_response");
     }
@@ -258,6 +260,7 @@ where
         .map_err(|_| "invalid_response")?;
     if trailers.contains_key(incoming::REPLICA)
         || trailers.contains_key(incoming::LARGE_REPLICA)
+        || trailers.contains_key(incoming::DISPOSABLE_REPLICA)
         || trailers.contains_key(LARGE_INVENTORY)
         || !valid(&capacity)
     {
