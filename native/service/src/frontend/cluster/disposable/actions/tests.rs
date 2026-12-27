@@ -153,7 +153,7 @@ impl ByteStream for Reply {
     }
 }
 
-async fn peer(reply: Reply) -> (Frontend, tokio::task::JoinHandle<()>) {
+async fn peer(reply: impl ByteStream) -> (Frontend, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut peer = Frontend::new(
         connect_owner(listener.local_addr().unwrap().port()).unwrap(),
@@ -269,3 +269,6 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     serving.abort();
     absent.abort();
 }
+
+#[path = "atomic_tests.rs"]
+mod atomic_tests;

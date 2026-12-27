@@ -135,6 +135,12 @@ owner under concurrent traffic. Demand correct surviving hits and zero
 false write acknowledgements. Evaluate the cost per successful build
 including lost compute, traffic, service time and storage.
 
+Qualify the [optional five-second handoff](VERIFICATION.md#download-after-a-hit)
+separately. Count extra lookup misses from its size and memory limits,
+downloads delayed beyond the window and downloads sent to another router.
+Measure peak RSS with stalled responses. Disable it where owner access
+changes must take effect immediately.
+
 ## Data contract
 
 Enable [directory publication](DIRECTORY_OUTPUTS.md) only after upgrading

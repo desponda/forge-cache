@@ -12,9 +12,11 @@ The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
-after the original store returned. Measure device I/O and cost per
-completed build under repeated loss. An outage between a hit and its
-download remains a client-visible risk.
+after the original store returned. With the [optional download window](VERIFICATION.md#download-after-a-hit),
+Bazel also materialized an output after its sole owner stopped between
+hit and download. Measure cost per completed build under pressure,
+including misses when small-output reservations run out. Loss of
+the router or a delayed download remains a client-visible risk.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures

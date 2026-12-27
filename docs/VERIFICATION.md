@@ -24,6 +24,35 @@ local action and one remote hit. Accept upload warnings only for the
 stopped slot and require the failed output digest. Check all four
 materialized outputs by length and hash.
 
+## Download after a hit
+
+The following commands use an isolated unprivileged Linux account,
+writable executable scratch and a standalone Bazel 7.6.1 binary.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_handoff --test disposable_handoff_limits
+FORGE_TEST_BAZEL=/absolute/path/to/bazel \
+  cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_bazel_deferred -- --ignored --nocapture
+```
+
+In a Linux ARM64 guest, Bazel seeded the output and then used a fresh
+output base with uploads disabled. A relay observed the expected remote
+action hit through its successful trailers and held the exact download.
+The trial killed and reaped the sole owner, required a fresh connection
+refusal and released the read. Bazel recorded a remote hit and produced
+the expected 8,215 bytes. A fresh default-off router returned
+`NOT_FOUND` during that same outage. The five-second window runs in
+real time. Repeat on the intended machines under load.
+
+Wire tests separately cover ranges, mixed batches, unavailable outputs,
+fresh lookup during an outage, expiry and admission limits. Unit tests
+exercise held slices, partial and duplicate reservations and cancellation.
+The default profile has no download guarantee after a hit.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with
