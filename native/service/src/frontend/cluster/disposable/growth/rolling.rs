@@ -3,7 +3,10 @@
 //! There is no consensus service or remote dependency in the request path.
 mod epoch;
 pub(super) mod watch;
-use super::{Fleet, Layout, Result, State, capacity, receipts, switch, unchanged, wait_guard};
+use super::{
+    Fleet, Layout, Result, State, capacity, large, receipts, switch, unchanged, wait_guard,
+};
+use crate::migration::Profile;
 pub(super) use epoch::Epoch;
 use epoch::{Change, Id, hex};
 use serde_json::{Value, json};
@@ -103,7 +106,7 @@ impl Control<'_> {
     async fn transition(&self, current: &Epoch, next: &Epoch, fenced: Option<&str>) -> Result<()> {
         let candidates = match next.change {
             Change::Initial => return Err("cannot stage the initial roster".into()),
-            Change::Append => &next.owners[self.map.blobs.len()..],
+            Change::Append => &next.owners[next.before_append()..],
             Change::Replace { slot, .. } => &next.owners[slot..=slot],
         };
         let mut reachable = candidates.to_vec();
@@ -134,16 +137,26 @@ impl Control<'_> {
             }
         }
         if !reachable.is_empty() {
-            verify_destinations(&reachable, next.prepared).await?;
+            verify_destinations(&reachable, next.prepared, self.map.large).await?;
         }
         unchanged(self.path, self.map)?;
         self.state.commit(self.map, current, next)
     }
 }
 
-async fn verify_destinations(members: &[epoch::Member], require_empty: bool) -> Result<()> {
-    let candidates = switch::connect_members(members, None)?;
-    for reading in capacity::probe(&candidates, crate::migration::Profile::Standard).await? {
+async fn verify_destinations(
+    members: &[epoch::Member],
+    require_empty: bool,
+    large: bool,
+) -> Result<()> {
+    let candidates = switch::connect_members(members, None, large)?;
+    let profile = if large {
+        large::check_peers(&candidates).await?;
+        Profile::Large
+    } else {
+        Profile::Standard
+    };
+    for reading in capacity::probe(&candidates, profile).await? {
         let sample = reading.map_err(|_| "could not confirm pinned CAS candidate")?;
         if !sample.segment_writable {
             return Err("CAS candidate is not writable".into());
@@ -230,8 +243,8 @@ pub(super) async fn command(
             control.observed(&current).await?;
             // Include candidates in the read inventory. Never claim full
             // write readiness while a slot is blocked or routing is split.
-            let peers = switch::connect_members(&current.owners, None)?;
-            let sample = capacity::expanded(&peers).await?;
+            let peers = switch::connect_members(&current.owners, None, map.large)?;
+            let sample = capacity::expanded(&peers, map.large).await?;
             control.confirm(&current)?;
             println!(
                 "{}",

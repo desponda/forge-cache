@@ -87,8 +87,9 @@ while the cache serves builds. Use the output selector for a private,
 digest-based report. [Collect and compare logs](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
 
 `disposable-edge-capacity` reads the immutable layout and samples its
-pinned CAS owners while edges can keep serving. Start those owners with
-`FORGE_PREFILL_SOURCE=1` and unset all `FORGE_*` variables for the inspection
+pinned CAS owners while edges can keep serving. Set
+`FORGE_PREFILL_SOURCE=1` on standard owners or `FORGE_LARGE_INVENTORY=1`
+on dedicated large owners. Unset all `FORGE_*` variables for the inspection
 command. The `forge-disposable-capacity-v1` report covers CAS owners only.
 With `--require-writable`, the command prints the report before exiting
 nonzero if any CAS owner cannot be sampled or reports a write fence.
@@ -114,6 +115,18 @@ service=native/service/target/release/forge-service
 "$service" disposable-live-verify "$LAYOUT_FILE" "$FLEET_ROOT" "$STAGE_SHA256" "$ACTIVE_A" "$ACTIVE_B"
 ```
 
+The same expansion procedure supports large layouts in both root modes.
+Enable `FORGE_LARGE_INVENTORY=1` on the dedicated large CAS owners,
+including additions. Give each large edge its own existing, empty,
+private spool directory at a canonical absolute path. Standard layouts
+reject `--spool`. With a fleet root, put `--fleet` before `--spool`.
+
+```bash
+service=native/service/target/release/forge-service
+"$service" disposable-live-edge "$LARGE_LAYOUT_FILE" "$LIVE_ROOT" "$PORT" --spool "$SCRATCH_DIR"
+"$service" disposable-live-edge "$LARGE_LAYOUT_FILE" "$FLEET_ROOT" "$PORT" --fleet "$FLEET_SHA256" --spool "$SCRATCH_DIR"
+```
+
 If the initializer reply was lost, recover the root ID from the existing
 fleet root before or after binding.
 
@@ -123,10 +136,11 @@ service=native/service/target/release/forge-service
 ```
 
 The [rolling procedure](OWNER_ROTATION.md) uses a separate initializer
-and fresh durable roots. It supports replacing a single fenced CAS slot
-and one capacity append. Keep the prior active reports until every group
-has adopted the same successor. The procedure shows both commands in
-order and covers loss of a selected replacement.
+and fresh durable roots on a standard or large layout. It supports
+replacing one fenced CAS slot at a time and adding storage repeatedly
+up to eight CAS slots. Keep the prior active reports until every group
+has adopted the same successor. [Upgrade all participants](OWNER_ROTATION.md#add-capacity)
+before preparing a second addition.
 
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
@@ -372,12 +386,14 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "disposable-actions", "usage": "disposable-actions FILE PORT ACTION_DIR", "prefix": ["disposable-actions"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-edge", "usage": "disposable-edge FILE PORT [--spool DIR]", "prefix": ["disposable-edge"], "minArgs": 3, "maxArgs": 5, "argCounts": [3, 5], "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-edge-capacity", "usage": "disposable-edge-capacity FILE [--require-writable]", "prefix": ["disposable-edge-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-live-init-rolling", "usage": "disposable-live-init FILE ROOT --rolling COUNT", "prefix": ["disposable-live-init"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_rolling_checks_cli_and_fenced_receipts()" }] },
     { "id": "disposable-live-init-fleet", "usage": "disposable-live-init FILE ROOT --fleet COUNT", "prefix": ["disposable-live-init"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
     { "id": "disposable-live-init", "usage": "disposable-live-init FILE ROOT", "prefix": ["disposable-live-init"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
     { "id": "disposable-live-id", "usage": "disposable-live-id FILE ROOT", "prefix": ["disposable-live-id"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/disposable_edges/fleet_refusals.rs", "text": "fleet_recovers_root_id_without_mutating_enrollment" }] },
     { "id": "disposable-live-bind", "usage": "disposable-live-bind FILE ROOT ROOT_IDS", "prefix": ["disposable-live-bind"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
-    { "id": "disposable-live-edge-fleet", "usage": "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256", "prefix": ["disposable-live-edge"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
-    { "id": "disposable-live-edge", "usage": "disposable-live-edge FILE ROOT PORT", "prefix": ["disposable-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-edge", "usage": "disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR]", "prefix": ["disposable-live-edge"], "minArgs": 4, "maxArgs": 8, "argCounts": [4, 6, 8], "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_live_edge_checks_spool_and_fleet_options()" }] },
+    { "id": "disposable-live-replace", "usage": "disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...", "prefix": ["disposable-live-replace"], "minArgs": 9, "maxArgs": 16, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_rolling_checks_cli_and_fenced_receipts()" }] },
+    { "id": "disposable-live-prepare-rolling", "usage": "disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT...", "prefix": ["disposable-live-prepare"], "minArgs": 7, "maxArgs": 14, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_rolling_checks_cli_and_fenced_receipts()" }] },
     { "id": "disposable-live-prepare", "usage": "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "prefix": ["disposable-live-prepare"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
     { "id": "disposable-live-activate-fleet", "usage": "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "prefix": ["disposable-live-activate"], "minArgs": 6, "maxArgs": 12, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
     { "id": "disposable-live-activate", "usage": "disposable-live-activate FILE ROOT STAGE_SHA256", "prefix": ["disposable-live-activate"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },

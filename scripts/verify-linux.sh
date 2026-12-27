@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Run from the repository root on a fresh Linux runner. Cargo's target
+# directories stay local to the job, including the guest-lab builds.
+set -euo pipefail
+
+native() {
+    # Populate locked Cargo caches for offline verification
+    cargo fetch --locked --manifest-path native/Cargo.toml
+    cargo fetch --locked --manifest-path native/service/Cargo.toml
+
+    # Capacity planning arithmetic
+    cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example capacity
+
+    # Repository documentation and configuration contracts
+    cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+    cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+
+    # Check the Linux trial and persistent service launchers
+    sh test/try-forge/smoke.sh
+    bash deploy/team/test-kit.sh
+    sh test/team-entry/smoke.sh
+
+    # Verify the service image fixtures and render the chart offline
+    opts=(--locked --offline --manifest-path native/Cargo.toml --no-default-features)
+    cargo test "${opts[@]}" --example service-context --example service-image --example helm-check
+    cargo run "${opts[@]}" --example service-context
+    cargo run "${opts[@]}" --example service-image -- --self-test
+    helm version
+    cargo run "${opts[@]}" --example helm-check -- chart
+
+    # Native storage compatibility
+    cd native
+    rustc --version
+    # The reference suite includes native_replay and builds forge-cas for it.
+    cargo test --locked --offline --features reference
+    cargo test --locked --no-default-features --example bazel-http
+    cargo build --locked --no-default-features --example bazel-http
+    cargo run --release --locked --no-default-features --example chunk_bench
+    cargo test --locked --offline --no-default-features
+}
+
+bazel_replay() {
+    local suite=$1
+    : "${RUNNER_TEMP:?set RUNNER_TEMP to a private temporary directory}"
+    df -Pk "$RUNNER_TEMP"
+    if [[ $suite == bazel-smoke ]]; then
+        cargo fetch --locked --manifest-path native/Cargo.toml
+        cargo build --manifest-path native/Cargo.toml --locked --offline --no-default-features --example bazel-http
+    fi
+    cargo build --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --example bazel-evidence
+    curl -fsSL https://releases.bazel.build/7.6.1/release/bazel-7.6.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
+    echo "ac6249d1192aea9feaf49dfee2ab50c38cee2454b00cf29bbec985a11795c025  $RUNNER_TEMP/bazel" | sha256sum -c -
+    chmod +x "$RUNNER_TEMP/bazel"
+    replay=(native/service/target/debug/examples/bazel-evidence run native/service/target/debug/forge-service "$RUNNER_TEMP/bazel")
+    case $suite in
+        bazel-smoke)
+            bash test/team-workspace/test-diagnostics.sh
+            bash scripts/test-linux-smoke.sh
+            PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh --http
+            PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
+            "${replay[@]}"
+            ;;
+        bazel-cluster)
+            "${replay[@]}" --cluster
+            "${replay[@]}" --rolling-restart
+            "${replay[@]}" --weighted-growth
+            ;;
+        bazel-recovery)
+            "${replay[@]}" --live-growth
+            "${replay[@]}" --rebuild
+            native/service/target/debug/examples/bazel-evidence workspace \
+              native/service/target/debug/forge-service "$RUNNER_TEMP/bazel" \
+              "$(rustc --print sysroot)/bin/rustc" test/team-workspace/run.sh
+            ;;
+    esac
+}
+
+guest_tools() {
+    cd native/service
+    cargo test --locked --offline --features guest-lab --test guest_cli --example guest-load --example guest-k3s --example disk-reopen --example disk-deltas --example build-pair --example disk-receipts --example pressure-reopen --example guest-usage --example guest-summary --example guest-cost --example guest-cost-replay --example guest-expansion-cost --example pod-traffic
+    # libtest returns success even if the filter stops matching.
+    cargo test --locked --offline --example guest-load -- verify_owner_is_unavailable_without_guest_lab |
+        awk '{print} $0 == "test tests::verify_owner_is_unavailable_without_guest_lab ... ok" {seen++}
+             END {exit seen != 1}'
+    cargo build --locked --offline --example guest-k3s
+    PATH="$PWD/target/debug/examples:$PATH" sh ../../test/k3s/traffic/test-ledger.sh
+    sh ../../test/k3s/traffic/test-status.sh
+    sh ../../test/k3s/traffic/test-direct.sh
+    cargo test --locked --offline --features guest-lab --test quorum_cli_lab \
+      --example quorum-growth-probe
+    cargo test --locked --offline --example quorum-load --example quorum-pressure --example quorum-probe \
+      --example quorum-audit --example quorum-guests --example quorum-drill \
+      --example quorum-growth-probe
+    sh ../../test/guest/quorum/test-restart.sh
+    sh ../../test/guest/quorum/test-voter.sh
+    for fixture in ../../test/guest/quorum-growth/*.sh ../../test/guest/quorum-growth/vm/*.sh; do
+      sh -n "$fixture"
+    done
+    sh ../../test/guest/quorum-growth/test-outage-evidence.sh
+    sh ../../test/guest/quorum-growth/vm/outage-test.sh
+    cargo test --locked --offline --example growth-trials
+    sh ../../test/guest/growth-trials/test-run-pairs.sh
+    cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
+    timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
+    cargo run --locked --offline --example guest-k3s-audit
+}
+
+examples() {
+    cd native/service
+    cargo test --locked --offline --example bazel-evidence --example ram-load \
+      --example replica-reads --example retention-replay --example retention-model \
+      --example prefill-replay --example reclaim-replay \
+      --example writer-wait-replay --example streamed-owner-cost --example large-trials --example verify-load \
+      --example forge-verify --example image-contract --example dependency-check
+    cargo test --locked --offline --example admission-trial --example rpc-replay \
+      --example allocation-replay --example restart-replay --example growth-replay \
+      --example rolling-replay --example reconcile-replay --example scrub-replay
+    cargo run --locked --offline --example dependency-check -- Cargo.toml
+}
+
+service_contracts() {
+    cd native/service
+    cargo build --locked --offline
+    cargo build --locked --offline --example bazel-evidence --example forge-verify
+    target/debug/examples/forge-verify context --check-only
+    target/debug/examples/forge-verify context
+    target/debug/examples/forge-verify native-config target/debug/forge-service
+    target/debug/examples/forge-verify native-maintenance-fences target/debug/forge-service
+    target/debug/examples/forge-verify native-shutdown target/debug/forge-service
+    target/debug/examples/forge-verify native-health target/debug/forge-service
+    target/debug/examples/forge-verify native-space target/debug/forge-service
+    target/debug/examples/forge-verify native-cli target/debug/forge-service
+    cargo build --locked --offline --example retention_bench --example retention-model \
+      --example writer_wait --example writer-wait-replay
+    target/debug/examples/retention-model target/debug/examples/retention_bench
+    timeout 120 target/debug/examples/writer_wait 1 continuous > "$RUNNER_TEMP/writer.jsonl"
+    target/debug/examples/writer-wait-replay < "$RUNNER_TEMP/writer.jsonl"
+}
+
+[[ $# == 1 ]] || { echo 'One verification suite is required' >&2; exit 2; }
+case $1 in
+    native) native; exit ;;
+    tests-[1-9]|tests-10|guest-unit|guest-tools|examples|service-contracts|bazel-smoke|bazel-cluster|bazel-recovery) ;;
+    *) echo "Unknown verification suite: $1" >&2; exit 2 ;;
+esac
+cargo fetch --locked --manifest-path native/service/Cargo.toml
+case $1 in
+    tests-[1-9]|tests-10) bash test/ci/service.sh "${1#tests-}" ;;
+    guest-unit)
+        cd native/service
+        cargo test --locked --offline --features guest-lab --bin forge-service
+        ;;
+    guest-tools) guest_tools ;;
+    examples) examples ;;
+    service-contracts) service_contracts ;;
+    bazel-smoke|bazel-cluster|bazel-recovery) bazel_replay "$1" ;;
+    *) echo "Unknown verification suite: $1" >&2; exit 2 ;;
+esac

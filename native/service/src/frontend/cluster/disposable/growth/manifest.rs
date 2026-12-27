@@ -29,6 +29,7 @@ pub(super) fn decode(map: &Layout, bytes: &[u8]) -> Result<Stage> {
         .and_then(|line| line.strip_prefix("add "))
         .ok_or("missing disposable live stage additions")?;
     Ok(Stage {
+        large: map.large,
         added: additions(map, entries)?,
         id: Sha256::digest(bytes).into(),
     })

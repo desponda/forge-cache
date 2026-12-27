@@ -110,6 +110,7 @@ mod tests {
             actions: vec![(19201, [3; 32])],
         };
         let stage = Stage {
+            large: map.large,
             id: [4; 32],
             added: vec![(19102, [5; 32])],
         };

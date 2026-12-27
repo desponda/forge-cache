@@ -145,8 +145,8 @@ each commit boundary, rollback of either file, candidate reuse and lost
 client reads. Keep other writers out until the new pin is committed.
 
 The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
-has one authority per action shard. [Live growth](DISPOSABLE_GROWTH.md)
-allows one CAS append. Each group of edges needs one local lock domain.
+has one authority per action shard. [Ordinary live roots](DISPOSABLE_GROWTH.md)
+allow one CAS append. Rolling roots support repeated additions. Each group of edges needs one local lock domain.
 A [fixed fleet](DISPOSABLE_FLEET.md) coordinates groups using trusted
 operator transfers. This assumes all serving edges participate, control
 state survives and no root is cloned or rolled back. An absent member
@@ -156,6 +156,12 @@ alternate reads, duplicate uploads and client latency during mixed
 placement. Prove safe replacement of a permanently lost root before
 relying on this path for unattended operation.
 The layout cannot use the local router's replacement procedure.
+[Successive additions](OWNER_ROTATION.md#add-capacity) need tests with
+a lagging old binary, repeated crashes on both sides of the v2 rename
+and a missing historical owner under load. Require bounded probe counts,
+one deadline per lookup, exact earlier files and explicit recovery of
+a stalled adoption. Measure tail latency and CAS traffic per build.
+
 The [rolling trial](TRY_ROLLING.md#measure-outage-and-refill) samples a
 healthy action while a client rebuilds. Repeat with simultaneous clients,
 uneven shard load and near-full disks. Count failed builds, upload
@@ -167,6 +173,8 @@ permanently fenced CAS slot while other slots serve. The operator must
 keep every control root and all action stores. Rehearse loss of a
 candidate between preparation and activation and require a clean refusal
 on every fenced route. Verify no stale hit during dependency checks.
+Repeat with typed large owners, small sidecars and outputs above 16 MiB.
+Measure transfer and spool pressure while a replacement is prepared.
 Test stalled uploads before and after admission and also after a hit.
 Independent host and storage failures, root replacement and continuous
 operation through an interrupted download remain open. Verify both action and payload loss, including
@@ -190,8 +198,11 @@ busy time on edge scratch and owner disks separately. Exercise full
 scratch, slow receivers, cancellation and simultaneous 128 MiB transfers.
 Verify that held files stay charged through outstanding I/O. Include
 short range reads and large action hits in read amplification measurements.
-The fixed large layout requires fresh stores and has no live growth
-or in-place conversion path.
+Large layouts require fresh stores. Exercise a live append on ordinary
+roots and repeated additions on rolling roots. Include a staged upload,
+mixed fleet phases, cold restart and an unavailable owner. Verify the
+aggregate spool limit during fallback.
+There is no in-place conversion between storage profiles.
 
 ## Data contract
 
