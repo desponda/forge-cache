@@ -65,6 +65,8 @@ mod shared_sealed_tests;
 mod spool_pressure;
 #[cfg(test)]
 mod status_tests;
+#[cfg(test)]
+mod verify_completion_tests;
 
 #[derive(Clone)]
 enum VerifiedUpload {
@@ -250,11 +252,42 @@ pub(super) async fn check_peer(
 async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
     use crate::incoming::{LARGE_REPLICA, REPLICA};
     use crate::wire::forge::migration::v1::Entry;
+    use tower::ServiceExt as _;
+    let invalid = || Status::data_loss("invalid owner verification receipt");
+    let refusal = |error: Status| {
+        // Tonic extracts grpc-status before returning an error, but retains
+        // custom metadata. The owner only attaches a pin to a success.
+        let metadata = error.metadata();
+        if metadata.contains_key(REPLICA) || metadata.contains_key(LARGE_REPLICA) {
+            invalid()
+        } else {
+            error
+        }
+    };
+    let interrupted = |error| after_evidence(refusal(error));
     let expected = peer
         .replica
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
-    let mut client = tonic::client::Grpc::new(peer.unary_channel()?)
+    let channel =
+        peer.unary_channel()?
+            .map_response(|reply: hyper::Response<tonic::body::Body>| {
+                // The completion layer checks END_STREAM and status
+                // cardinality. Both a proof and a miss also require the
+                // canonical envelope emitted by our pinned gRPC owners.
+                let mut types = reply.headers().get_all(hyper::header::CONTENT_TYPE).iter();
+                if reply.status() != hyper::StatusCode::OK
+                    || !types
+                        .next()
+                        .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
+                    || types.next().is_some()
+                {
+                    invalid().into_http()
+                } else {
+                    reply
+                }
+            });
+    let mut client = tonic::client::Grpc::new(channel)
         .max_decoding_message_size(64)
         .max_encoding_message_size(64);
     let request = Entry {
@@ -276,8 +309,8 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
                 ),
                 tonic_prost::ProstCodec::<Entry, Entry>::default(),
             )
-            .await?;
-        let invalid = || Status::data_loss("invalid owner verification receipt");
+            .await
+            .map_err(refusal)?;
         let pins = reply.metadata().get_all(REPLICA);
         let mut ids = pins.iter();
         if ids.next().map(|v| v.as_encoded_bytes()) != Some(expected.as_bytes())
@@ -287,16 +320,20 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
             return Err(invalid());
         }
         let mut body = completion::body(reply)?;
-        let entry = body.message().await?.ok_or_else(invalid)?;
+        // After success-form headers, even a status before the first
+        // receipt is an incomplete response, never evidence of absence.
+        let entry = body
+            .message()
+            .await
+            .map_err(interrupted)?
+            .ok_or_else(invalid)?;
         if entry.digest != plan.key
             || entry.size != plan.size as u64
-            || body.message().await.map_err(after_evidence)?.is_some()
+            || body.message().await.map_err(interrupted)?.is_some()
         {
             return Err(invalid());
         }
-        let trailers = completion::finish(&mut body)
-            .await
-            .map_err(after_evidence)?;
+        let trailers = completion::finish(&mut body).await.map_err(interrupted)?;
         if trailers.contains_key(REPLICA) || trailers.contains_key(LARGE_REPLICA) {
             return Err(invalid());
         }

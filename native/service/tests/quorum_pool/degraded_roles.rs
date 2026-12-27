@@ -2,6 +2,8 @@
 #[path = "../support/catalog_rpc.rs"]
 #[allow(dead_code)]
 mod catalog_wire;
+#[path = "compact_repair_roles.rs"]
+mod compact_repair_roles;
 
 use super::{TestRoot, refusal, service, triple};
 use sha2::{Digest, Sha256};
