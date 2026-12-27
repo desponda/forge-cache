@@ -20,10 +20,11 @@ mod wire_client;
 
 use prost::Message as _;
 use std::{
-    io::ErrorKind,
+    fs::OpenOptions,
+    io::{ErrorKind, Read},
     net::{Ipv4Addr, TcpListener},
-    os::unix::process::ExitStatusExt as _,
-    path::Path,
+    os::unix::{fs::FileExt as _, process::ExitStatusExt as _},
+    path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
@@ -162,7 +163,18 @@ async fn miss(client: &Client, key: &api::Digest) {
     );
 }
 
-async fn exercise() {
+struct Shards {
+    root: TestRoot,
+    layout: PathBuf,
+    cas_dirs: [PathBuf; 2],
+    action_dirs: [PathBuf; 2],
+    cas_ports: [u16; 2],
+    action_ports: [u16; 2],
+    cas: [Service; 2],
+    actions: [Service; 2],
+}
+
+fn start_shards() -> Shards {
     let root = TestRoot::new().unwrap();
     let layout = root.path().join("layout");
     let cas_dirs = ["cas-a", "cas-b"].map(|name| root.store(name).unwrap());
@@ -202,6 +214,29 @@ async fn exercise() {
     let ac_left = authority(&root, &layout, action_ports[0], &action_dirs[0]);
     drop(ac_right);
     let ac_right = authority(&root, &layout, action_ports[1], &action_dirs[1]);
+    Shards {
+        root,
+        layout,
+        cas_dirs,
+        action_dirs,
+        cas_ports,
+        action_ports,
+        cas: [cas_left, cas_right],
+        actions: [ac_left, ac_right],
+    }
+}
+
+async fn exercise() {
+    let Shards {
+        root,
+        layout,
+        cas_dirs,
+        action_dirs,
+        cas_ports,
+        action_ports,
+        cas: [cas_left, cas_right],
+        actions: [ac_left, ac_right],
+    } = start_shards();
     let left = edge(&root, &layout);
     let right = edge(&root, &layout);
     let a = Client::new(&left);
@@ -305,4 +340,130 @@ async fn disposable_edges_isolate_action_and_cas_loss() {
     timeout(Duration::from_secs(120), exercise())
         .await
         .expect("disposable edge fixture deadline");
+}
+
+fn replace_leaf(dir: &Path, previous: &[u8], next: &[u8]) {
+    assert_eq!(previous.len(), next.len());
+    let mut segment = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("payload.v1.seg"))
+        .expect("stopped fixture owner segment");
+    assert_eq!(segment.metadata().unwrap().len(), previous.len() as u64);
+    let mut actual = vec![0; previous.len()];
+    segment.read_exact(&mut actual).unwrap();
+    assert_eq!(actual, previous, "the leaf is the entire segment");
+    segment.write_all_at(next, 0).unwrap();
+    segment.sync_all().unwrap();
+}
+
+async fn exercise_missing_tree_with_corrupt_leaf() {
+    let Shards {
+        root,
+        layout,
+        cas_dirs,
+        action_dirs,
+        cas_ports,
+        action_ports,
+        cas: [descriptor_owner, leaf_owner],
+        actions: [records, other_records],
+    } = start_shards();
+
+    let leaf = Blob::new(&on_slot(1, |n| format!("surviving leaf {n}").into_bytes()));
+    let descriptor = tree(&leaf);
+    let key = digest(&on_slot(0, |n| {
+        format!("saved tree action {n}").into_bytes()
+    }));
+    // Keep a graph-free record on the same action shard to witness its
+    // original index after reopen, even while closure checks fail.
+    let control_key = digest(&on_slot(0, |n| {
+        format!("saved control action {n}").into_bytes()
+    }));
+    let action = api::ActionResult {
+        output_directories: vec![api::OutputDirectory {
+            path: "out".into(),
+            tree_digest: Some(digest(&descriptor.data)),
+            is_topologically_sorted: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let control = api::ActionResult {
+        exit_code: 19,
+        ..Default::default()
+    };
+    let seed = edge(&root, &layout);
+    let client = Client::new(&seed);
+    client.put(&[&descriptor, &leaf]).await;
+    assert_eq!(client.update(&key, &action).await.unwrap(), action);
+    assert_eq!(
+        client.update(&control_key, &control).await.unwrap(),
+        control
+    );
+    assert_eq!(client.action(&key).await.unwrap(), action);
+    drop(client);
+    stop(seed);
+    stop(records);
+    lose(descriptor_owner).await;
+
+    let records = authority(&root, &layout, action_ports[0], &action_dirs[0]);
+    let cold = edge(&root, &layout);
+    let client = Client::new(&cold);
+    assert_eq!(client.action(&control_key).await.unwrap(), control);
+    client.stream(&descriptor, 0, 0, Code::NotFound).await;
+    client.stream(&leaf, 0, 0, Code::Ok).await;
+    miss(&client, &key).await;
+    drop(client);
+    stop(cold);
+    stop(leaf_owner);
+
+    // Preserve the pin and index. Damage exactly one stored payload byte,
+    // then start a fresh process so no previous integrity proof can survive.
+    let mut damaged = leaf.data.clone();
+    damaged[0] ^= 1;
+    replace_leaf(&cas_dirs[1], &leaf.data, &damaged);
+    let leaf_owner = owner(&root, &cas_dirs[1], cas_ports[1]);
+    let cold = edge(&root, &layout);
+    let client = Client::new(&cold);
+    assert_eq!(client.action(&control_key).await.unwrap(), control);
+    client.stream(&descriptor, 0, 0, Code::NotFound).await;
+    client.stream(&leaf, 0, 0, Code::DataLoss).await;
+    assert_eq!(
+        client.action(&key).await.unwrap_err().code(),
+        Code::DataLoss
+    );
+    drop(client);
+    stop(cold);
+    stop(leaf_owner);
+
+    replace_leaf(&cas_dirs[1], &damaged, &leaf.data);
+    let leaf_owner = owner(&root, &cas_dirs[1], cas_ports[1]);
+    let descriptor_owner = owner(&root, &cas_dirs[0], cas_ports[0]);
+    let recovered = edge(&root, &layout);
+    let client = Client::new(&recovered);
+    // No publication after the initial seed. This is the durable row with
+    // its original closure, now independently verified again.
+    assert_eq!(client.action(&key).await.unwrap(), action);
+    client.stream(&descriptor, 0, 0, Code::Ok).await;
+    client.stream(&leaf, 0, 0, Code::Ok).await;
+    drop(client);
+    for service in [
+        recovered,
+        records,
+        other_records,
+        descriptor_owner,
+        leaf_owner,
+    ] {
+        stop(service);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disposable_edges_missing_tree_preserves_saved_leaf_integrity_error() {
+    timeout(
+        Duration::from_secs(120),
+        exercise_missing_tree_with_corrupt_leaf(),
+    )
+    .await
+    .expect("missing Tree fixture deadline");
 }

@@ -88,6 +88,7 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-bind",
     "disposable-actions",
     "disposable-edge",
+    "disposable-edge-capacity",
     "grow",
     "finish-growth",
     "enroll",
@@ -271,8 +272,11 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
-        } else if id == "disposable-capacity" && count == 3 && args[2] != "--require-writable" {
-            self.issue(file, "unsupported disposable-capacity option");
+        } else if matches!(id, "disposable-capacity" | "disposable-edge-capacity")
+            && count == 3
+            && args[2] != "--require-writable"
+        {
+            self.issue(file, &format!("unsupported {id} option"));
         } else if let Some(counts) = form["argCounts"].as_array()
             && !counts.iter().any(|allowed| allowed.as_u64() == Some(count))
         {
@@ -626,6 +630,7 @@ mod tests {
             "disposable-bind FILE PORT ACTION_DIR",
             "disposable-actions FILE PORT ACTION_DIR",
             "disposable-edge FILE PORT",
+            "disposable-edge-capacity FILE [--require-writable]",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
         }
@@ -640,6 +645,7 @@ mod tests {
             "disposable-bind FILE PORT ACTION_DIR",
             "disposable-actions FILE PORT ACTION_DIR",
             "disposable-edge FILE PORT",
+            "disposable-edge-capacity FILE [--require-writable]",
         ] {
             assert!(matches(&config["usageCommands"], expected), "{expected}");
         }
@@ -650,6 +656,7 @@ mod tests {
             "disposable-router",
             "disposable-capacity",
             "disposable-replace",
+            "disposable-edge-capacity",
         ] {
             assert!(scan.documented.contains(id), "{id}");
         }
@@ -713,7 +720,10 @@ mod tests {
              disposable-actions FILE PORT\n\
              disposable-actions FILE PORT ACTION_DIR EXTRA\n\
              disposable-edge FILE\n\
-             disposable-edge FILE PORT EXTRA",
+             disposable-edge FILE PORT EXTRA\n\
+             disposable-edge-capacity\n\
+             disposable-edge-capacity FILE --writable\n\
+             disposable-edge-capacity FILE --require-writable EXTRA",
             DISPOSABLE_GUIDE,
         );
         assert_eq!(
@@ -734,6 +744,9 @@ mod tests {
                 "extra arguments for disposable-actions: got 5, max 4",
                 "missing arguments for disposable-edge: got 2, need 3",
                 "extra arguments for disposable-edge: got 4, max 3",
+                "missing arguments for disposable-edge-capacity: got 1, need 2",
+                "unsupported disposable-edge-capacity option",
+                "extra arguments for disposable-edge-capacity: got 4, max 3",
             ]
             .map(|error| format!("{DISPOSABLE_GUIDE}: {error}")),
         );

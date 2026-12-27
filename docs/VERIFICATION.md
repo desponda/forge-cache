@@ -60,7 +60,8 @@ target layout, or substitute the absolute paths of both built binaries.
 
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test disposable_edges --test disposable_bind \
+  --test disposable_edges --test disposable_bind --test disposable_roles \
+  --test disposable_edge_capacity \
   --test disposable_record_completion --test disposable_proof_isolation \
   --test disposable_shared_outputs
 cargo build --locked --offline --manifest-path native/service/Cargo.toml \
@@ -69,6 +70,14 @@ bin="$PWD/native/service/target/debug"
 bash test/disposable-cache/action-shards.sh \
   "$bin/forge-service" "$bin/examples/quorum-probe" "$(mktemp -d)"
 ```
+
+Query `disposable-edge-capacity` with both edges serving. Require a pinned
+sample from each CAS owner and no connections to action stores. A wrong
+identity or offline CAS owner leaves the report incomplete and aggregate
+totals unknown. The strict option must still print a partial report before
+returning failure. With a cold edge and a missing Tree, require a miss
+for healthy surviving leaves and `DATA_LOSS` for a damaged saved leaf.
+Restore the exact bytes and confirm the action returns without a new update.
 
 The single-router shared-output test checks twelve action results, one
 8 KiB blob and a cold reopening. Both pinned owners together must still

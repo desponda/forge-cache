@@ -244,13 +244,26 @@ values. Both edges serve Bazel. Keep all four storage listeners private.
 Their startup lines indicate bound ports, not end-to-end readiness.
 
 ```sh
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/cas0" 19101
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/cas1" 19102
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/cas0" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/cas1" 19102
 "$FORGE" disposable-actions "$MAP" 19201 "$ROOT/ac0"
 "$FORGE" disposable-actions "$MAP" 19202 "$ROOT/ac1"
 "$FORGE" disposable-edge "$MAP" 19000
 "$FORGE" disposable-edge "$MAP" 19001
 ```
+
+Check CAS storage while both edges are live. Use a shell with the owner
+options unset.
+
+```sh
+"$FORGE" disposable-edge-capacity "$MAP" --require-writable
+```
+
+Each owner must answer for its enrolled identity. The report contains
+one row per CAS slot. Missing observations leave aggregate totals unknown.
+The strict check prints the report and exits nonzero if a slot is missing
+or write-fenced. Run a build through each edge to check action storage.
+The capacity check reads only CAS counters.
 
 For restart, repeat only the listener commands. Keep the exact layout
 and stores paired. The file is created exclusively. Changing a port, pin

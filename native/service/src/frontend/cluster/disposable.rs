@@ -82,6 +82,22 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
                 .apply(dir)
                 .await
         }
+        ("disposable-edge-capacity", [file, options @ ..])
+            if options.is_empty() || matches!(options, [flag] if flag == "--require-writable") =>
+        {
+            let path = Path::new(file);
+            let map = layout::Layout::load(path)?;
+            let peers = Roster::checked(map.blobs)?.connect()?;
+            let report = capacity::report(&peers).await?;
+            // Edges retain their original binding. Refuse a sample taken
+            // across a change to the operator's supposedly immutable map.
+            if layout::Layout::load(path)?.digest != map.digest {
+                return Err("disposable layout changed during capacity check".into());
+            }
+            println!("{}", report.json);
+            report.check(!options.is_empty())?;
+            Ok(())
+        }
         ("disposable-capacity", [dir, options @ ..])
             if options.is_empty() || matches!(options, [flag] if flag == "--require-writable") =>
         {
@@ -93,7 +109,7 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             report.check(!options.is_empty())?;
             Ok(())
         }
-        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT".into()),
+        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT | disposable-edge-capacity FILE [--require-writable]".into()),
     }
 }
 
