@@ -8,7 +8,14 @@ pub(super) fn prepare_large(dir: &Path) -> String {
 }
 
 pub(super) fn large_owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
+    configured_owner(root, dir, port, false)
+}
+
+pub(super) fn configured_owner(root: &TestRoot, dir: &Path, port: u16, verify: bool) -> Service {
     let mut cli = command();
+    if verify {
+        cli.env("FORGE_LOCAL_VERIFY", "1");
+    }
     cli.arg(dir)
         .arg(port.to_string())
         .env("FORGE_LARGE_BLOBS", "1")

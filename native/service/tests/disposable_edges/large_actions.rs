@@ -45,9 +45,9 @@ fn large_layout(root: &TestRoot) -> LargeShards {
     let action_ports = [&ac_left, &ac_right].map(port);
 
     assert_eq!(restart_ports::release(cas_left), cas_ports[0]);
-    let cas_left = large_owner(root, &cas_dirs[0], cas_ports[0]);
+    let cas_left = configured_owner(root, &cas_dirs[0], cas_ports[0], true);
     assert_eq!(restart_ports::release(cas_right), cas_ports[1]);
-    let cas_right = large_owner(root, &cas_dirs[1], cas_ports[1]);
+    let cas_right = configured_owner(root, &cas_dirs[1], cas_ports[1], true);
 
     setup(
         command()
@@ -82,9 +82,12 @@ fn large_layout(root: &TestRoot) -> LargeShards {
     }
 }
 
-fn large_edge(root: &TestRoot, layout: &Path, spool: &Path) -> Service {
+fn large_edge(root: &TestRoot, layout: &Path, spool: &Path, verify: bool) -> Service {
     let mut start = edge_command(layout, Some(spool));
     start.env("FORGE_DIRECTORY_OUTPUTS", "1");
+    if verify {
+        start.env("FORGE_LOCAL_VERIFY", "1");
+    }
     root.start(start, START).expect("large disposable edge")
 }
 
@@ -100,8 +103,9 @@ async fn exercise_large_action_closure() {
         cas: [cas_zero, cas_one],
         actions: [ac_zero, ac_one],
     } = large_layout(&root);
-    let left = large_edge(&root, &layout, &spool_dirs[0]);
-    let right = large_edge(&root, &layout, &spool_dirs[1]);
+    // Publish through the streaming edge. The other edge checks receipts, including after restart.
+    let left = large_edge(&root, &layout, &spool_dirs[0], false);
+    let right = large_edge(&root, &layout, &spool_dirs[1], true);
     let a = Client::new(&left);
     let b = Client::new(&right);
 
@@ -163,12 +167,32 @@ async fn exercise_large_action_closure() {
     assert!(a.update(&oversized_key, &oversized).await.is_err());
     miss(&b, &oversized_key).await;
 
-    lose(cas_zero).await;
     drop((a, b, cas_zero_client, cas_one_client));
     stop(left);
     stop(right);
-    let offline_left = large_edge(&root, &layout, &spool_dirs[0]);
-    let offline_right = large_edge(&root, &layout, &spool_dirs[1]);
+    stop(cas_zero);
+
+    // Reopen the same pinned data without its verifier. Fresh edges dial
+    // the restarted owner, so the refusal cannot come from a stale channel.
+    let cas_zero = configured_owner(&root, &cas_dirs[0], cas_ports[0], false);
+    let left = large_edge(&root, &layout, &spool_dirs[0], false);
+    let right = large_edge(&root, &layout, &spool_dirs[1], true);
+    let streaming = Client::new(&left);
+    let proof = Client::new(&right);
+    assert_eq!(streaming.action(&large_key).await.unwrap(), large_result);
+    assert_eq!(
+        proof.action(&large_key).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+    proof.stream(&large, 0, 0, Code::Ok).await;
+    assert_eq!(proof.action(&small_key).await.unwrap(), small_result);
+
+    lose(cas_zero).await;
+    drop((streaming, proof));
+    stop(left);
+    stop(right);
+    let offline_left = large_edge(&root, &layout, &spool_dirs[0], false);
+    let offline_right = large_edge(&root, &layout, &spool_dirs[1], true);
     let offline = Client::new(&offline_right);
     miss(&offline, &large_key).await;
     assert_eq!(offline.action(&small_key).await.unwrap(), small_result);
@@ -180,12 +204,12 @@ async fn exercise_large_action_closure() {
     stop(ac_zero);
     stop(ac_one);
     stop(cas_one);
-    let cas_zero = large_owner(&root, &cas_dirs[0], cas_ports[0]);
-    let cas_one = large_owner(&root, &cas_dirs[1], cas_ports[1]);
+    let cas_zero = configured_owner(&root, &cas_dirs[0], cas_ports[0], true);
+    let cas_one = configured_owner(&root, &cas_dirs[1], cas_ports[1], true);
     let ac_zero = authority(&root, &layout, action_ports[0], &action_dirs[0]);
     let ac_one = authority(&root, &layout, action_ports[1], &action_dirs[1]);
-    let left = large_edge(&root, &layout, &spool_dirs[0]);
-    let right = large_edge(&root, &layout, &spool_dirs[1]);
+    let left = large_edge(&root, &layout, &spool_dirs[0], false);
+    let right = large_edge(&root, &layout, &spool_dirs[1], true);
     let cold = Client::new(&right);
     assert_eq!(cold.action(&large_key).await.unwrap(), large_result);
     cold.stream(&large, 0, 0, Code::Ok).await;

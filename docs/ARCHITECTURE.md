@@ -346,13 +346,30 @@ opening connection refusal or reset into an affected miss. After response
 evidence, faults stay errors.
 
 Proof of an action hit checks its output graph anew. It shares the four
-transfer slots with ordinary ByteStream calls. By default it discards
-verified leaf data. The [optional download window](decisions/0039-action-handoff.md)
-reserves a complete small closure and publishes it in RAM for five seconds
-before returning a hit. It cannot serve an action lookup. Only exact
-batch and ByteStream downloads can use the verified copy. Each distinct
-batch miss goes to storage once per request. A range miss verifies the full
-object and retains the requested slice. The permit follows the returned bytes.
+transfer slots with ordinary ByteStream calls. By default a lookup discards
+verified file data. With `FORGE_LOCAL_VERIFY=1` a pinned owner can instead
+check a file and return its exact digest and size. The router requires one
+receipt, a matching pin and successful completion within the same bounded
+walk. Only absence allows fallback. Tree expansion, publication and filling
+a [download window](decisions/0039-action-handoff.md) still require bytes.
+A window holds a complete small closure in RAM for five seconds for batch
+and ByteStream downloads. A new action lookup always checks storage, even
+when the file is already held. Each distinct batch miss goes to storage once
+per request. A range miss verifies the full object and retains the requested
+slice. The permit follows the returned bytes.
+
+One-copy routers and edges can also use a
+[process-local recency cache](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+Only verified public CAS reads can populate it. Downloads consult the
+action window before the recency cache or owner. The two budgets remain
+independent. Neither store participates in presence, upload status,
+mutations, or fresh action proofs. ByteStream permits follow the last
+slice and recency-backed batch hits copy each distinct item once. Both
+options default off and verified bytes can outlive their owner.
+A cold coalesced live read captures one routing view for its entire
+proof. Its sharing key includes every eligible pinned source in order,
+so changing even the oldest eligible pin prevents sharing a pending fill.
+
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and fixed shard assignment.
 
@@ -367,7 +384,9 @@ No payload moves during replacement.
 separate static layout for multiple disposable edges. Each edge resolves
 one record shard by action digest and one CAS owner per output digest.
 The record store checks the pinned layout. The edge proves the output
-closure after the record lookup releases the index. The two placements
+closure after the record lookup releases the index. Each edge can opt in
+to fresh file proofs on the CAS owners. The action shard returns only the
+stored record and closure. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
 [Ordinary live roots](decisions/0044-edge-growth.md) support one
@@ -840,6 +859,13 @@ segments. A two-ack write policy does not relax this reporting rule.
 [Mirror](MIRROR_METRICS.md) and [frontend](RAM_METRICS.md) counters share one loopback HTTP implementation with four connections per listener, fixed series and a 16 KiB response ceiling. A router must leave all configured member ports available during restarts.
 
 ## Read concurrency
+
+[Public read admission](decisions/0047-public-read-admission.md) on
+standard one-copy routers, fixed edges and live edges queues up to eight ByteStream reads and thirteen batch reads before
+decoding for at most 50 ms. Three batch slots and five other unary
+slots share an eight-response ceiling. Other unary calls can take
+idle batch slots. Streaming writes retain separate transfer admission.
+Large edges keep immediate admission because they also reserve scratch space.
 
 The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full read across eligible callers and retains a transfer permit per reader. [Router fallback](READ_FALLBACK.md) bounds the first-frame wait without simultaneous peer reads. [Parallel scrub](SCRUB_LOAD.md) works one digest at a time and falls back to serial verification when three buffers exceed 16 MiB.
 

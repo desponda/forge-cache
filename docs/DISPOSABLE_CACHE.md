@@ -101,9 +101,11 @@ answer or reports a write fence. It cannot reserve quota or guarantee a
 subsequent write. Owners must expose the capacity method through
 `FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
 
-The local authority uses fixed slots and ports. Retaining volumes and
-router RAM caching are unavailable here. To add storage online, start
-with [live edges](DISPOSABLE_GROWTH.md) and independent action shards.
+The local authority uses fixed slots and ports. To add storage online,
+start with [live edges](DISPOSABLE_GROWTH.md) and independent action
+shards. The router, fixed edges and live edges can each
+[cache verified reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+Reserve a separate budget for each serving process.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -127,6 +129,12 @@ finish a cache-only build with a failed-upload warning. A write must
 receive the selected owner's exact successful acknowledgement before it
 can be acknowledged. An unavailable owner is not a successful write and
 must not produce a published ActionResult.
+
+The optional router RAM cache affects eligible CAS read responses only. It
+does not bypass ActionCache output-closure verification, change
+`FindMissingBlobs`, `QueryWriteStatus` or mutations, or populate from an
+upload. A warm byte read may survive an owner outage while resident, but an
+ActionResult lookup still follows its normal proof path.
 
 Bazel may download outputs after accepting an ActionResult. The lookup
 checks the referenced bytes at that time. By default it reserves no
@@ -156,6 +164,12 @@ An additional download does not extend the window. Another fully
 verified action hit can renew it. A fresh action lookup must still
 contact storage, and `FindMissingBlobs` still describes owner availability.
 
+You can also enable the [recency cache](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+Downloads check the action window first. Its bytes do not enter the
+recency cache, and recency pressure cannot shorten the window. After it
+expires, a digest already resident in the recency cache may still be read.
+Plan memory for both budgets when enabled together.
+
 Each action must fit **32 distinct digests and 16 MiB** in total,
 including Tree records, files and logs. Repeated references count once.
 Each frontend has **256 slots and 64 MiB** for these buffers combined,
@@ -165,11 +179,12 @@ complete action cannot fit, the lookup returns a miss. The router
 still checks the owners and reports hard errors. Large actions and
 slow consumers can therefore increase local execution.
 
-Keep this option off if owner eviction or access changes must immediately
-prevent new downloads. Any client of the same trusted frontend can read a
-retained digest. A restart clears all reservations. A delayed download,
-a different router or a lost router can still leave the build without
-its output. See the [Bazel check](VERIFICATION.md#download-after-a-hit)
+If owner eviction or access changes must immediately prevent new downloads
+through a frontend, leave both `FORGE_DISPOSABLE_HANDOFF` and
+`FORGE_FRONTEND_RAM_BYTES` disabled there. Any client of the same trusted
+frontend can read a retained digest. A restart clears both caches. A
+delayed download, a different router or a lost router can still leave the
+build without its output. See the [Bazel check](VERIFICATION.md#download-after-a-hit)
 and the [design limits](decisions/0039-action-handoff.md).
 
 ## Replace a lost owner
@@ -229,6 +244,51 @@ investigation. Never repair a mismatch by editing the roster. Even a
 failed command may first resolve a prepared change on strict open.
 The [replacement decision](decisions/0037-disposable-replacement.md)
 describes the 256-change limit and recovery boundaries.
+
+## Avoid fetching outputs twice on a hit
+
+By default, the router streams each dependency before returning an action.
+Downloading the result later can send those bytes through the router a
+second time. To check file contents at the storage process, start **every**
+pinned CAS owner with `FORGE_LOCAL_VERIFY=1`. This includes dedicated
+large owners for [large layouts](DISPOSABLE_LARGE.md). Use the same flag
+on `disposable-router`, `disposable-edge` or `disposable-live-edge`.
+For live growth, also enable it on every new owner before preparation.
+On a confirmed opening miss the edge checks only the key’s enrolled
+historical homes, once each, under one deadline. The edge forwards the
+remaining time to each verifier. It discards a reply at or after the
+deadline, even if a receipt or a miss arrived while the edge was busy.
+A retired pin cannot contribute to a fresh proof. Unsupported verification,
+identity errors and failed terminal status stop the lookup.
+Keep the action stores unchanged. For a local authority, run the following in
+separate terminals after preparing the stores and initializing the authority.
+
+```sh
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_LOCAL_VERIFY=1 "$FORGE" "$ROOT/owner-1" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_LOCAL_VERIFY=1 "$FORGE" "$ROOT/owner-2" 19102
+FORGE_LOCAL_VERIFY=1 "$FORGE" disposable-router "$ROOT/authority" 19000
+```
+
+An action lookup checks each distinct file, including output tree leaves,
+with a fresh digest and size receipt from its owner. The router still reads
+Tree descriptors and streams bytes when publishing an action. Verification
+alone cannot protect the interval between a hit and its download.
+
+With the [download window](#keep-outputs-for-immediate-download) enabled,
+the first reservation for a file needs a verified full read to fill RAM.
+A later action lookup can use an owner receipt while those bytes are held.
+It must still prove every file against storage. A retained file can serve
+a download even if the next action lookup fails.
+
+A router can start while a peer is offline. If a reachable owner lacks the
+verifier, a lookup that needs it returns an error. There is no silent retry
+as a full read. A pin mismatch, invalid proof or interrupted response also
+fails the lookup. The [outage rules](#misses-writes-and-downloads) still
+apply before the owner responds. To roll back, first restart the router or edges
+with the flag unset or `0`. Then disable the verifier on the owners.
+
+See [measuring lookup traffic](VERIFICATION.md#one-copy-action-lookup-traffic)
+for a controlled test and the limits of these measurements.
 
 ## Restart and cost
 

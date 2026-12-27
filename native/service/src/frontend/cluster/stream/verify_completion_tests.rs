@@ -130,6 +130,10 @@ fn response(wire: Wire) -> HttpResponse<Body> {
 }
 
 async fn check(wire: Wire) -> Result<(), Status> {
+    check_route(wire, false).await
+}
+
+async fn check_route(wire: Wire, disposable: bool) -> Result<(), Status> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let mut server = JoinSet::new();
@@ -144,6 +148,7 @@ async fn check(wire: Wire) -> Result<(), Status> {
                         "/forge.migration.v1.ContentVerifier/Verify"
                     );
                     assert_eq!(request.headers().get(REPLICA), Some(&pin()));
+                    assert_eq!(request.headers().contains_key("grpc-timeout"), disposable);
                     let raw = Limited::new(request.into_body(), 80)
                         .collect()
                         .await
@@ -161,9 +166,30 @@ async fn check(wire: Wire) -> Result<(), Status> {
     let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
     let mut peer = Frontend::new(Owner::new(endpoint, address.port()), false);
     peer.replica = Some(pin());
-    timeout(WAIT, check_peer(&peer, KEY, SIZE, true))
-        .await
-        .expect("Verify wire fixture deadline")
+    timeout(WAIT, async {
+        if disposable {
+            check_disposable_sources(&peer, [], (KEY, SIZE), Instant::now() + WAIT).await
+        } else {
+            check_peer(&peer, KEY, SIZE, true).await
+        }
+    })
+    .await
+    .expect("Verify wire fixture deadline")
+}
+
+#[tokio::test]
+async fn verify_disposable_forwards_the_shared_timeout_to_the_owner() {
+    check_route(
+        Wire::Body {
+            receipt: true,
+            status: "0",
+            duplicate_pin: false,
+            trailer_pin: false,
+        },
+        true,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

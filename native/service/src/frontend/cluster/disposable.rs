@@ -1,6 +1,6 @@
 //! One write destination per digest for rebuildable data. Edges check the
-//! full closure on reads. An opt-in growth plan adds a second read location
-//! only for moved keys. It never retries a write on another owner.
+//! full closure on reads. During growth, only moved keys have historical
+//! read locations. Edges never retry a write on another owner.
 mod actions;
 mod authority;
 mod capacity;
@@ -30,15 +30,47 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 #[derive(Clone)]
 struct Disposable {
+    // One resident budget per public process, independent of owner count.
+    ram: Option<Arc<crate::frontend::ram::Cache>>,
     owners: Arc<[Frontend]>,
     placement: Arc<Placement>,
     actions: records::Records,
     growth: Option<Arc<growth::Switch>>,
+    local_verify: bool,
     spool: Option<crate::frontend::spool_lease::SpoolLease>,
     handoff: Option<handoff::Handoff>,
 }
 
+pub(super) async fn proof_until<T>(
+    deadline: tokio::time::Instant,
+    check: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    let expired = || Status::deadline_exceeded("owner timed out");
+    if tokio::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let result = tokio::time::timeout_at(deadline, check)
+        .await
+        .map_err(|_| expired())?;
+    // timeout_at polls the inner future first. A late receipt must not
+    // authorize a hit, nor may late absence select a historical owner.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    result
+}
+
 impl Disposable {
+    fn admission(&self) -> incoming::AdmissionLayer {
+        // A large edge always owns a spool. Keep its transfer limits and
+        // immediate refusal policy separate from the standard read queues.
+        if self.spool.is_some() {
+            incoming::AdmissionLayer::default()
+        } else {
+            incoming::AdmissionLayer::public_reads()
+        }
+    }
+
     fn routes(&self) -> Routes {
         if let Some(switch) = &self.growth
             && let Some(routes) = switch.routes()
@@ -46,6 +78,19 @@ impl Disposable {
             return routes;
         }
         Routes::base(self.owners.clone(), self.placement.clone())
+    }
+
+    // A protected download cannot wait for a recency fill. Keep leases
+    // separate and never publish handoff bytes to the recency cache.
+    fn cached_read(
+        &self,
+        edge: crate::action_record::Edge,
+        hot: impl FnOnce(prost::bytes::Bytes) -> prost::bytes::Bytes,
+    ) -> Option<prost::bytes::Bytes> {
+        self.handoff
+            .as_ref()
+            .and_then(|hold| hold.lookup(edge))
+            .or_else(|| self.ram.as_ref()?.lookup(edge).map(hot))
     }
 
     fn transport(&self) -> &Frontend {
@@ -71,6 +116,17 @@ impl Capabilities for Disposable {
     }
 }
 
+fn ram_setting(setting: &std::ffi::OsStr) -> bool {
+    matches!(
+        setting.to_str(),
+        Some(
+            "FORGE_FRONTEND_RAM_BYTES"
+                | "FORGE_FRONTEND_RAM_ADMISSION"
+                | "FORGE_FRONTEND_RAM_COALESCE"
+        )
+    )
+}
+
 pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
     // Do not silently reinterpret a replicated or retaining configuration
     // as a disposable one. Directory output parsing is configured in main.
@@ -80,7 +136,9 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
                 name,
                 "disposable-router" | "disposable-edge" | "disposable-live-edge"
             ) && (setting == "FORGE_DIRECTORY_OUTPUTS"
-                || setting == "FORGE_DISPOSABLE_HANDOFF"))
+                || setting == "FORGE_LOCAL_VERIFY"
+                || setting == "FORGE_DISPOSABLE_HANDOFF"
+                || ram_setting(&setting)))
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
@@ -164,7 +222,9 @@ fn configured_handoff(large: bool) -> Result<Option<handoff::Handoff>> {
 // An edge owns no mutable authority. It can start with any subset of
 // shards reachable. Never rebuild the route from that subset.
 async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<()> {
+    let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let handoff = configured_handoff(map.large)?;
     let spool = large::scratch(map.large, scratch)?;
     let actions = records::Records::remote(&map)?;
@@ -176,22 +236,27 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
         return Err("edge cannot listen on a storage or action port".into());
     }
     let service = Disposable {
+        ram,
         growth: None,
         spool,
         handoff,
         owners: large::connect(&blobs, map.large)?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
+        local_verify,
     };
     if shutdown.requested().await {
         return Ok(());
     }
+    let admission = service.admission();
     println!("{addr}");
-    crate::serve(shutdown, listener, service, Default::default(), None).await
+    crate::serve(shutdown, listener, service, admission, None).await
 }
 
 async fn run(dir: &str, port: u16) -> Result<()> {
+    let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let handoff = configured_handoff(false)?;
     let (roster, mut store, authority) = Authority::open(dir)?;
     let placement = Placement::initial(roster.len())?;
@@ -207,20 +272,23 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     // Dial lazily on restart so an absent volume cannot block healthy shards.
     // Every data request carries the identity enrolled for its exact slot.
     let service = Disposable {
+        ram,
         growth: None,
         spool: None,
         owners: roster.connect()?.into(),
         placement: Arc::new(placement),
         actions: records::Records::Local(Cache::new(store)),
+        local_verify,
         handoff,
     };
     if shutdown.requested().await {
         return Ok(());
     }
     authority.check_name()?;
+    let admission = service.admission();
     println!("{address}");
     tokio::select! {
-        result = crate::serve(shutdown, listener, service, Default::default(), None) => result,
+        result = crate::serve(shutdown, listener, service, admission, None) => result,
         Ok(()) = failed => Err("uncertain disposable action commit, restart required".into()),
     }
 }

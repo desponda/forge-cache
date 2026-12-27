@@ -10,6 +10,7 @@ use crate::{
     frontend::{
         Frontend, OWNER_TIMEOUT,
         completion::{self, after_evidence},
+        ram,
         stream::Upload,
     },
     wire::google::bytestream::{
@@ -77,14 +78,10 @@ async fn read_verified_until(
     plan: &Plan,
     deadline: Instant,
 ) -> Result<Vec<u8>, Status> {
-    if Instant::now() >= deadline {
-        return Err(Status::deadline_exceeded("owner timed out"));
-    }
-    // The strict opener validates the pin and HTTP/gRPC opening evidence.
-    // Only absence at that boundary may select the alternate.
-    let mut body =
-        replay_fetch::open_disposable(peer, plan.key, plan.size as u64, deadline).await?;
-    timeout_at(deadline, async {
+    super::proof_until(deadline, async {
+        // Only absence at the strict opener may select another owner.
+        let mut body =
+            replay_fetch::open_disposable(peer, plan.key, plan.size as u64, deadline).await?;
         let mut bytes = Vec::with_capacity(plan.retain.len());
         // Once the owner accepted the read, a late miss contradicts that
         // evidence even if the response carried no data frames.
@@ -97,24 +94,23 @@ async fn read_verified_until(
         Ok(bytes)
     })
     .await
-    .map_err(|_| Status::deadline_exceeded("owner timed out"))?
 }
 
 // Protobuf slices can outlive their source stream. Keep the reservation
 // with the retained bytes until the final slice is dropped.
-struct ReadBuffer {
-    bytes: Bytes,
+struct ReadBuffer<B> {
+    bytes: B,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
-impl AsRef<[u8]> for ReadBuffer {
+impl<B: AsRef<[u8]>> AsRef<[u8]> for ReadBuffer<B> {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 }
 
 fn response_frames(
-    bytes: Bytes,
+    bytes: impl AsRef<[u8]> + Send + 'static,
     permit: OwnedSemaphorePermit,
     deadline: Instant,
 ) -> BoxStream<ReadResponse> {
@@ -131,6 +127,56 @@ fn response_frames(
         })
     }));
     timed(Box::pin(frames), permit, deadline)
+}
+
+// Only public reads use RAM. Publication, action validation, presence
+// and upload status still need direct confirmation from the pinned owner.
+async fn fill_hot(
+    cache: &Arc<ram::Cache>,
+    routes: &super::Routes,
+    range: &ReadRange,
+    deadline: Instant,
+) -> Result<Option<Bytes>, Status> {
+    if !cache.can_fill(range) {
+        return Ok(None);
+    }
+
+    let bytes = if cache.coalesces() {
+        let mut sources =
+            std::iter::once(routes.primary(&range.key)).chain(routes.alternatives(&range.key));
+        let pins = std::array::from_fn(|_| sources.next().and_then(|peer| peer.replica.clone()));
+        assert!(
+            sources.next().is_none(),
+            "disposable read path exceeds the owner bound"
+        );
+        let routes = routes.clone();
+        let shared = cache.clone();
+        cache
+            .coalesce_from(range, deadline, pins, move |range| async move {
+                fill_resident(&shared, &routes, &range, deadline).await
+            })
+            .await?
+    } else {
+        fill_resident(cache, routes, range, deadline).await?
+    };
+    Ok(Some(bytes))
+}
+
+// A shared fill must use the complete pinned path from the initiating read.
+async fn fill_resident(
+    cache: &ram::Cache,
+    routes: &super::Routes,
+    range: &ReadRange,
+    deadline: Instant,
+) -> Result<Bytes, Status> {
+    let plan = Plan::whole(range.key, range.size);
+    let proof = read_verified_sources(
+        routes.primary(&range.key),
+        routes.alternatives(&range.key),
+        &plan,
+        deadline,
+    );
+    cache.fill_verified(range, deadline, proof).await
 }
 
 impl Disposable {
@@ -179,20 +225,21 @@ impl ByteStream for Disposable {
             )
             .await;
         }
+        if let Some(bytes) = self.cached_read((range.key, range.size), |bytes| bytes) {
+            let bytes = bytes.slice(range.start as usize..range.end as usize);
+            return Ok(Response::new(response_frames(bytes, permit, deadline)));
+        }
+        if let Some(cache) = &self.ram
+            && let Some(bytes) = fill_hot(cache, &routes, &range, deadline).await?
+        {
+            return Ok(Response::new(response_frames(bytes, permit, deadline)));
+        }
         let ReadRange {
             key,
             size,
             start,
             end,
         } = range;
-        if let Some(bytes) = self
-            .handoff
-            .as_ref()
-            .and_then(|hold| hold.lookup((key, size)))
-        {
-            let bytes = bytes.slice(start as usize..end as usize);
-            return Ok(Response::new(response_frames(bytes, permit, deadline)));
-        }
         let mut plan = Plan::whole(key, size);
         plan.retain = start as usize..end as usize;
         let bytes = read_verified_sources(
@@ -201,8 +248,7 @@ impl ByteStream for Disposable {
             &plan,
             deadline,
         )
-        .await?
-        .into();
+        .await?;
         Ok(Response::new(response_frames(bytes, permit, deadline)))
     }
 

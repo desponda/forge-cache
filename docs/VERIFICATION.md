@@ -35,11 +35,82 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --exampl
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_pressure
 ```
 
+## Public read pressure
+
+Run the [paired replay](READ_PRESSURE.md#reproduce) and compare all
+cells including refusals. Then exercise cancellation, saturated reads,
+deadline handoff, uploads and retained response frames on Linux.
+
+```sh
+cd native/service
+cargo test --locked --bin forge-service incoming::
+cargo test --locked --test disposable_router --test disposable_edges \
+  --test router_ram_backpressure --test transport_pressure --test disposable_integrity
+```
+
 ## Mixed upload replay
 
 Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
 volumes. Save the full attempts, per-method tails, guest block counters,
 owner counters and cold reopen audit for both executable hashes.
+
+## One-copy action lookup traffic
+
+Run on a quiet, unprivileged Linux guest with loopback only. Use Bash
+4.4 or newer and GNU coreutils. Supply a private scratch directory with
+at least 128 MiB free and a readable loopback TX counter.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edge_verify --test disposable_edge_verify_cli --test disposable_edges \
+  --test disposable_local_receipt --test disposable_local_proof --example quorum-probe
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service -- proof_rejects_a_ready_receipt verify_completion_tests
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example quorum-probe
+bin=$PWD/native/service/target/release
+bash test/disposable-cache/proof-cost.sh "$bin/forge-service" \
+  "$bin/examples/quorum-probe" "$SCRATCH"
+```
+
+The [runner](../test/disposable-cache/proof-cost.sh) seeds 32 records
+once. It keeps the same pinned owner, reopens the authority with each
+router, checks a warmup request and measures `quorum-probe action-hit`
+with a fresh client connection. Each sample requires all 32 exact action
+results and zero client blob downloads. A separate direct read checks
+all 96 original payloads and the same owner pin afterward. The fixture
+also tests a missing dependency, an unavailable verifier, malformed
+receipts and a reset after success headers. The service tests check the
+forwarded timeout and pause the clock while a proof is pending. When the
+timer and the reply are both ready, neither a hit nor a miss may survive
+the deadline.
+
+Two fresh Linux ARM64 guests on one machine ran `639be7be`. The four
+windows in each row ran left to right. Values are aggregate loopback
+transmit bytes from `/sys/class/net/lo/statistics/tx_bytes`.
+
+| Guest | Default | Owner proof | Owner proof | Default |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 5,570,817 | 58,772 | 58,772 | 5,570,609 |
+| 2 | 5,570,713 | 58,772 | 58,772 | 5,570,557 |
+
+A fresh run at `18fc24bd` with the forwarded deadline measured 5,569,613,
+58,875, 58,868 and 5,569,686 bytes in the same order. All 32 lookups in
+each window verified, with no client blob downloads during the samples.
+
+This corpus transferred about 99% fewer bytes during lookup. The counter
+includes connections, framing, acknowledgements and other loopback traffic.
+The result excludes subsequent artifact downloads. It says nothing about
+the bytes read on disk, CPU cost, network latency or build speed. See the
+[owner-first rollout](DISPOSABLE_CACHE.md#avoid-fetching-outputs-twice-on-a-hit)
+for setup and rollback.
+
+The fixed-layout tests run two edges against the same action and CAS
+shards. Compare the default file read with the opt-in proof on a real
+owner. Check download bytes and stop one owner. Only affected hits should
+miss. The growth test checks old and new placements with the verifier on
+each owner. Require an error on corrupt data or a verifier mismatch.
+The traffic table covers the local authority only.
 
 ## One-copy outage
 
@@ -87,6 +158,30 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## One-copy RAM reads
+
+Run the [fixed router and edge comparison](DISPOSABLE_RAM.md#paired-hot-read-trial)
+with two independent stores. Retain all cells and verify owner counters
+separately during warm-up and measurement.
+
+Exercise verified full, range and batch reads before and after stopping
+the owner. Check that the other edge starts cold, a digest at the wrong
+size misses, duplicate batch positions count once for second-hit admission,
+and incomplete replies never become resident. Cancel the first reader of
+a shared fetch and retain a response slice after dropping the stream.
+After expansion, fill from the previous owner and repeat after losing it.
+Hold a miss from the original owner across activation. A new read after
+an acknowledged upload must get the added owner's bytes, even while the
+old miss remains pending. Only coalesce requests with the same ordered
+list of eligible owners. On a large edge, verify a small object and require
+a miss on a file larger than 16 MiB even with a 32 MiB RAM budget.
+
+```sh
+cd native/service
+cargo test --locked --offline --bin forge-service -- disposable::
+cargo test --locked --offline --test disposable_router --test disposable_edges -- hot_reads hot_owner_loss hot_growth hot_large hot_phase
+```
+
 ## Download after a hit
 
 The following commands use an isolated unprivileged Linux account,
@@ -129,6 +224,11 @@ to check an old-only payload after live expansion. Stop its only owner
 after the lookup. A fresh connection to the same process can still
 read the file. Another edge misses and a new action lookup misses.
 The default profile has no download guarantee after a hit.
+The same filter includes a combined-cache arm that checks eligible whole
+reads after owner loss. Fresh action proofs must still miss. The unit
+tests check independent pressure and held sidecar slices. The
+`disposable_edges rolling_hot` filter checks that both features together
+still require a fresh copy at the replacement pin for a new action hit.
 
 ## Grow live disposable edges
 
@@ -469,6 +569,38 @@ The last command checks that a late miss or an unclassified server
 failure on the middle owner stops the lookup. The oldest copy must
 receive no request, and the spool reservation must be available again.
 These cases use loopback processes on one host.
+
+The repeated standard and mixed-size append cases also warm RAM through
+an intermediate owner, then compare RAM-enabled and RAM-disabled edges
+after losing it. Require fresh action verification to miss and preserve
+the other files. The mixed-size case checks a 1 KiB RAM budget under
+pressure, a large stream miss and refusal of an oversized RAM setting.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact rolling_expand::rolling_fleet_repeated_appends_preserve_historical_placements
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service coalescing_keys_include_the_last_historical_pin
+```
+
+## Verify owner-local proofs across repeated append
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::repeated::large_rolling_second_append_retains_distinct_historical_homes
+```
+
+Run on Linux with the large spool prerequisites. The fixture records
+ordered Verify attempts for an output above 16 MiB and a small sidecar
+through 2, 3 and 4 owners. On the proof-enabled edge each lookup must
+complete with zero payload Read calls. Compare the distinct copies,
+a terminal error after a valid receipt, actual intermediate-owner loss
+and fresh proofs after strict reopen. The same edge enables RAM with a
+1 KiB payload budget. A verified download can survive intermediate-owner
+loss while the action misses. A failed terminal status during Verify
+still fails a lookup for a RAM-resident output. Check exact bytes after
+eviction and confirm a CAS refill restores the action with a fresh proof.
+The test measures RPC counts and integrity on loopback.
 
 ## Protected large receipt retirement
 

@@ -247,12 +247,42 @@ pub(super) async fn check_peer(
     Ok(())
 }
 
+pub(super) async fn check_disposable_sources<'a>(
+    primary: &'a Frontend,
+    alternatives: impl IntoIterator<Item = &'a Frontend>,
+    (key, size): crate::action_record::Edge,
+    request_deadline: Instant,
+) -> Result<(), Status> {
+    let deadline = request_deadline.min(Instant::now() + payload_peer_timeout(size));
+    let plan = Plan::verify_only(key, size, true);
+    // The roster yields only actual homes, at most one attempt per slot.
+    // Every attempt spends the remainder of the same dependency budget.
+    for peer in std::iter::once(primary).chain(alternatives) {
+        match verify_at_owner(peer, &plan, Some(deadline)).await {
+            Err(error) if error.code() == Code::NotFound => continue,
+            result => return result.map(|_| ()),
+        }
+    }
+    Err(Status::not_found(
+        "blob missing from disposable CAS placement",
+    ))
+}
+
 // The trusted owner performs a fresh whole-object verification. A compact
 // receipt is valid for this one dependency only. Never use it for blob data.
-async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
+async fn verify_at_owner(
+    peer: &Frontend,
+    plan: &Plan,
+    disposable_deadline: Option<Instant>,
+) -> Result<ReadAttempt, Status> {
     use crate::incoming::{LARGE_REPLICA, REPLICA};
     use crate::wire::forge::migration::v1::Entry;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tower::ServiceExt as _;
+    let disposable = disposable_deadline.is_some();
+    if disposable_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(Status::deadline_exceeded("owner timed out"));
+    }
     let invalid = || Status::data_loss("invalid owner verification receipt");
     let refusal = |error: Status| {
         // Tonic extracts grpc-status before returning an error, but retains
@@ -269,9 +299,19 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         .replica
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
-    let channel = peer
-        .unary_channel()?
-        .map_response(crate::frontend::completion::receipt);
+    let received_headers = AtomicBool::new(false);
+    let channel = if disposable {
+        peer.request_channel(&peer.read_bodies, "owner read queue full")?
+    } else {
+        peer.unary_channel()?
+    };
+    let channel = channel.map_response(|reply: hyper::Response<tonic::body::Body>| {
+        // Observe the opening before the gRPC decoder separates status from headers.
+        if disposable {
+            received_headers.store(true, Ordering::Relaxed);
+        }
+        completion::receipt(reply)
+    });
     let mut client = tonic::client::Grpc::new(channel)
         .max_decoding_message_size(64)
         .max_encoding_message_size(64);
@@ -282,13 +322,24 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
     // A unary decoder drains extra messages and merges headers with trailers.
     // Read the same RPC as a stream so neither can mask a malformed receipt.
     let check = async {
-        client
-            .ready()
-            .await
-            .map_err(|_| Status::unavailable("owner unavailable"))?;
+        client.ready().await.map_err(|error| {
+            if disposable {
+                Status::from_error(Box::new(error))
+            } else {
+                Status::unavailable("owner unavailable")
+            }
+        })?;
+        let mut request = Request::new(request);
+        if let Some(deadline) = disposable_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Status::deadline_exceeded("owner timed out"));
+            }
+            request.set_timeout(remaining);
+        }
         let reply = client
             .server_streaming(
-                Request::new(request),
+                request,
                 hyper::http::uri::PathAndQuery::from_static(
                     "/forge.migration.v1.ContentVerifier/Verify",
                 ),
@@ -324,11 +375,25 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         }
         Ok(Response::new(()))
     };
-    forward_until(
-        check,
-        Instant::now() + payload_peer_timeout(plan.size as u64),
-    )
-    .await?;
+    let outcome = if let Some(deadline) = disposable_deadline {
+        crate::frontend::owner_response(super::disposable::proof_until(deadline, check).await)
+    } else {
+        forward_until(
+            check,
+            Instant::now() + payload_peer_timeout(plan.size as u64),
+        )
+        .await
+    };
+    if disposable
+        && !received_headers.load(Ordering::Relaxed)
+        && outcome
+            .as_ref()
+            .err()
+            .is_some_and(crate::frontend::disconnected)
+    {
+        return Err(Status::not_found("storage owner absent"));
+    }
+    outcome?;
     Ok(ReadAttempt::Verified)
 }
 
@@ -339,7 +404,7 @@ async fn read_attempt(
     first_budget: Option<Duration>,
 ) -> Result<ReadAttempt, Status> {
     if plan.at_owner {
-        return verify_at_owner(peer, plan).await;
+        return verify_at_owner(peer, plan, None).await;
     }
     let now = Instant::now();
     let cutoff = first_budget.map(|budget| now + budget);
@@ -375,7 +440,11 @@ pub(super) async fn open_replica(
     peer: &Frontend,
     plan: &Plan,
 ) -> Result<Streaming<ReadResponse>, Status> {
-    let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
+    // A successful trailer cannot turn a gateway error into a verified read.
+    use tower::ServiceExt as _;
+    let channel = peer
+        .request_channel(&peer.read_bodies, "owner read queue full")?
+        .map_response(completion::receipt);
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
     let input = client
         .read(ReadRequest {

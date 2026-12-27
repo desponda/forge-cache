@@ -1,5 +1,9 @@
 //! A disposable action is usable only while its whole closure verifies.
-use super::{super::ranges::Plan, Disposable, Routes, handoff::Stage};
+use super::{
+    super::{ranges::Plan, stream::check_disposable_sources},
+    Disposable, Routes,
+    handoff::Stage,
+};
 use crate::{
     action_record::Edge,
     actions::{Closure, OutputProfile, Stored, action_key, validate_publication},
@@ -13,7 +17,7 @@ use crate::{
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use std::{future::Future, sync::Arc};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status};
 
 impl Routes {
@@ -52,9 +56,10 @@ impl Disposable {
         closure: Closure,
         recorded: Option<&[Edge]>,
         stage: Option<&mut Stage>,
+        local_verify: bool,
     ) -> Result<Option<Closure>, Status> {
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        timeout_at(deadline, async {
+        super::proof_until(deadline, async {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
             let routes = self.routes();
@@ -69,6 +74,7 @@ impl Disposable {
                         routes.alternatives(&edge.0),
                         edge,
                         retain,
+                        local_verify,
                         deadline,
                     )
                 },
@@ -81,23 +87,30 @@ impl Disposable {
             }))
         })
         .await
-        .map_err(|_| Status::deadline_exceeded("disposable action proof timed out"))?
     }
 }
 
 async fn read_dependency_with_fallback<'a>(
-    primary: &Frontend,
+    primary: &'a Frontend,
     alternatives: impl IntoIterator<Item = &'a Frontend>,
     (key, size): Edge,
     retain: bool,
+    local_verify: bool,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, Status> {
-    let plan = if retain {
-        Plan::whole(key, size)
+    let result = if local_verify && !retain {
+        check_disposable_sources(primary, alternatives, (key, size), deadline)
+            .await
+            .map(|()| Vec::new())
     } else {
-        Plan::verify_only(key, size, false)
+        let plan = if retain {
+            Plan::whole(key, size)
+        } else {
+            Plan::verify_only(key, size, false)
+        };
+        super::stream::read_verified_sources(primary, alternatives, &plan, deadline).await
     };
-    match super::stream::read_verified_sources(primary, alternatives, &plan, deadline).await {
+    match result {
         Err(error) if error.code() == Code::NotFound => Ok(None),
         result => result.map(Some),
     }
@@ -218,7 +231,12 @@ impl ActionCache for Disposable {
         // Even if reservation failed, finish the ordinary proof so that
         // pressure cannot turn a corrupt owner response into a cache miss.
         if self
-            .prove_action(closure, stored.edges.as_deref(), stage.as_mut())
+            .prove_action(
+                closure,
+                stored.edges.as_deref(),
+                stage.as_mut(),
+                self.local_verify,
+            )
             .await?
             .is_none()
         {
@@ -249,7 +267,7 @@ impl ActionCache for Disposable {
             }
         })?;
         let closure = self
-            .prove_action(closure, None, None)
+            .prove_action(closure, None, None, false)
             .await?
             .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
         let bytes = closure.encode(&result)?;

@@ -108,8 +108,10 @@ impl Fixture {
         let (frontend, owner) = peer(Script(send)).await;
         let dir = Dir::new();
         let router = Disposable {
+            ram: None,
             owners: vec![frontend].into(),
             placement: Arc::new(Placement::initial(1).unwrap()),
+            local_verify: false,
             handoff: Some(Handoff::new()),
             growth: None,
             spool: None,
@@ -322,4 +324,92 @@ async fn disposable_handoff_atomic_reservation_refusal_preserves_corrupt_proof_e
 
     drop(held);
     fixture.publish_control().await;
+}
+
+#[tokio::test]
+async fn disposable_handoff_and_hot_cache_keep_independent_pressure_and_proofs() {
+    use crate::{ContentAddressableStorage, frontend::ram};
+    use tokio_stream::StreamExt as _;
+
+    let mut fixture = Fixture::new().await;
+    let sidecar = BLOBS[1];
+    let cache = ram::Cache::with_policy(sidecar.len() as u64, ram::Admission::FirstHit, true, true)
+        .unwrap()
+        .unwrap();
+    fixture.router.ram = Some(cache.clone());
+    cache.admit_batch(edge(sidecar), &Bytes::from_static(sidecar));
+    fixture.publish_control().await;
+
+    let reserved = pressure(
+        fixture.handoff(),
+        BLOBS.iter().map(|bytes| bytes.len() as u64).sum(),
+    );
+    assert!(fixture.handoff().begin(&[([9; 32], 1)]).is_none());
+    let other = b"spare";
+    cache.admit_batch(edge(other), &Bytes::from_static(other));
+    assert!(cache.lookup(edge(sidecar)).is_none());
+    let snapshot = cache.snapshot().unwrap();
+    assert_eq!(
+        (snapshot.resident_keys, snapshot.resident_bytes),
+        (1, other.len())
+    );
+
+    // A whole download is eligible for a hot fill. A handoff must
+    // satisfy it first, without consulting the owner or evicting 'other'.
+    let digest = digest(sidecar);
+    let slots = &fixture.router.transport().transfers;
+    let free = slots.available_permits();
+    let mut stream = fixture
+        .router
+        .read(Request::new(ReadRequest {
+            resource_name: format!("blobs/{}/{}", digest.hash, digest.size_bytes),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let slice = stream.next().await.unwrap().unwrap().data.slice(1..);
+    assert!(stream.next().await.is_none());
+    drop(stream);
+    assert_eq!(slice.as_ref(), &sidecar[1..]);
+    assert_eq!(slots.available_permits(), free - 1);
+
+    let reply = fixture
+        .router
+        .batch_read_blobs(Request::new(api::BatchReadBlobsRequest {
+            digests: vec![digest.clone(), digest],
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.responses.len(), 2);
+    for item in &reply.responses {
+        assert_eq!(item.status.as_ref().map_or(0, |status| status.code), 0);
+        assert_eq!(item.data.as_ref(), sidecar);
+        assert_eq!(item.data.as_ptr().wrapping_add(1), slice.as_ptr());
+    }
+    assert_eq!(cache.lookup(edge(other)).unwrap().as_ref(), other);
+    assert!(cache.lookup(edge(sidecar)).is_none());
+    assert!(fixture.requested.try_recv().is_err());
+
+    // Stale, verified bytes can deliver an old result. They cannot
+    // authorize a new hit when the only owner reports a missing sidecar.
+    let mut lookup = fixture.lookup();
+    for _ in 0..2 {
+        let read = fixture.receipt(&mut lookup).await;
+        let answer = if slot(&read.request) == 1 {
+            Answer::Missing
+        } else {
+            Answer::Exact
+        };
+        assert!(read.reply.send(answer).is_ok());
+    }
+    assert_eq!(finish(lookup).await.unwrap_err().code(), Code::NotFound);
+    assert_eq!(slice.as_ref(), &sidecar[1..]);
+    drop((slice, reply, reserved));
+    assert_eq!(
+        fixture.router.transport().transfers.available_permits(),
+        free
+    );
 }

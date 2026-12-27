@@ -159,6 +159,19 @@ Without inventory or while an owner is offline, expect a partial
 report and a failing exit status in this strict mode. The command
 does not check action shard capacity or edge scratch space.
 
+## Verify action outputs at the owners
+
+Optionally enable `FORGE_LOCAL_VERIFY=1` on every dedicated CAS owner,
+including earlier homes, added owners and replacements, before enabling
+it on the edges. Keep the normal large owner and edge spool settings.
+The edge requests a fresh typed digest-and-size proof for each file and
+small sidecar without fetching their payloads. Tree expansion and action
+publication still read bytes. Verified downloads retain the existing
+spool rules. A confirmed opening miss may advance to an eligible
+historical home. The attempts share one deadline. A wrong pin, corrupt
+receipt or failed terminal status ends that proof. Preserve an owner’s
+verifier when restarting or adding it to a live fleet.
+
 ## Limits and operating cost
 
 Use SHA-256 and the default REAPI instance. The maximum blob is **128 MiB**

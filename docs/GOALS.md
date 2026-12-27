@@ -30,12 +30,27 @@ keeps small verified outputs in one frontend for five seconds from
 publication. Measure the effect of reservation misses on completed
 builds. A late read or change of frontend can still lose the output.
 
+[Fresh owner verification](VERIFICATION.md#one-copy-action-lookup-traffic)
+reduced loopback traffic on 32 action lookups from about 5.57 MB to
+58.8 kB in two Linux guests. Check end-to-end builds with output
+downloads, real network latency and competing verification work.
+
 In a [four-boot Bazel trial](BAZEL_BUILD_COST.md#four-fresh-boots-with-version-2),
 each cold plus edited build pair averaged 2,173.5 guest device writes
 and 1,979 busy ms with one copy versus 6,901 and 5,353 with three.
 The profiles have different failure behavior and routing. Repeat with
 concurrent builds, loss and turnover, counting queue latency,
 recomputation and unsuccessful builds.
+
+A one-copy router or edge can [retain repeated CAS reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+In a local [owner outage test](VERIFICATION.md#one-copy-ram-reads) the
+warm edge served resident bytes. The cold edge missed. Action hits still
+required direct evidence. In a [rolling 1 MiB hot-set replay](DISPOSABLE_RAM.md#rolling-edge),
+all 61,440 timed RAM-on calls verified with zero owner reads. With RAM
+off and 16 clients, the edge refused one of 24,576 calls with bounded
+waiting and 20,318 with immediate admission. Successful batch p99 rose
+from 6.26 to 10.68 ms. Qualify mixed traffic, eviction and independent
+hardware before estimating production savings.
 
 [Independent action shards](VERIFICATION.md#one-copy-action-shards)
 separate public edges from fixed one-copy metadata and payload stores.
@@ -44,6 +59,12 @@ both edges returned four hits each. With one action guest stopped each
 returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
+
+[Public read bursts](READ_PRESSURE.md) on one-copy routers refused
+one call in 61,440 with bounded waiting. The immediate baseline
+refused 40,530. Successful batch p99 at 16 clients rose from 5.54 to
+10.36 ms. Verify mixed build deadlines with slow owners and larger
+working sets before tuning the queue for sustained load.
 
 [Rolling clusters](OWNER_ROTATION.md#add-capacity) can add CAS slots
 repeatedly, up to eight. [Two frontends](VERIFICATION.md#successive-online-additions)

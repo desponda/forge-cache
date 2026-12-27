@@ -107,6 +107,8 @@ pub(super) async fn serve(
     port: u16,
     scratch: Option<&Path>,
 ) -> Result<()> {
+    let local_verify = crate::local_verification()?;
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let handoff = super::super::configured_handoff(map.large)?;
     let spool = large::scratch(map.large, scratch)?;
@@ -129,7 +131,9 @@ pub(super) async fn serve(
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
         growth: Some(switch.clone()),
+        local_verify,
         spool,
+        ram,
         handoff,
     };
     unchanged(path, &map)?;
@@ -162,9 +166,10 @@ pub(super) async fn serve(
     if shutdown.requested().await {
         return Ok(());
     }
+    let admission = service.admission();
     println!("{addr}");
     tokio::select! {
-        result = crate::serve(shutdown, listener, service, Default::default(), None) => result,
+        result = crate::serve(shutdown, listener, service, admission, None) => result,
         () = follow => unreachable!("the edge watcher never terminates"),
     }
 }
