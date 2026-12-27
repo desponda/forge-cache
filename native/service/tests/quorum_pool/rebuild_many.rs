@@ -114,9 +114,14 @@ fn verify_active(report: &Value, ports: [u16; 3], generation: u64, count: usize)
     assert_eq!(report["objects"], count);
     assert_eq!(report["actions"], 0);
     assert_eq!(report["repairs"], 0);
-    assert_eq!(report["receipt_serial"], 1);
-    assert_eq!(report["retirement_grace_seconds"], 60);
-    assert_eq!(report["marked_receipts"], json!([]));
+    // Replacing an owner must not silently change the receipt lifecycle.
+    for key in [
+        "receipt_serial",
+        "retirement_grace_seconds",
+        "marked_receipts",
+    ] {
+        assert!(report.get(key).is_none(), "unexpected {key}: {report}");
+    }
     assert!(report["worker_revision"].is_null());
     assert!(report.get("rebuilding_slot").is_none());
 }
@@ -211,18 +216,7 @@ async fn exercise() -> Result<()> {
     )?;
 
     let initial = inspect(&config, "quorum-status", &[])?;
-    assert_eq!(initial["generation"], 1);
-    assert!(initial.get("retirement_grace_seconds").is_none());
-    assert_eq!(
-        run(
-            operator("quorum-large-turnover")
-                .arg("protect")
-                .arg(&config)
-                .args(["1", &initial["revision"].as_i64().unwrap().to_string()]),
-            START
-        )?,
-        b"protected grace_seconds=60\n"
-    );
+    verify_active(&initial, ports, 1, 0);
 
     let mut corpus: Vec<_> = (0..SMALL)
         .map(|i| Blob::new(vec![i as u8; 1024 + i]))
@@ -234,9 +228,10 @@ async fn exercise() -> Result<()> {
     ));
     let blobs: Vec<_> = corpus.iter().collect();
     Client::connect(&router).await?.put(&blobs).await?;
-    let protected = inspect(&config, "quorum-status", &[])?;
-    verify_active(&protected, ports, 1, corpus.len());
-    let before = receipts(&config, &protected, &corpus)?;
+    let uploaded = inspect(&config, "quorum-status", &[])?;
+    verify_active(&uploaded, ports, 1, corpus.len());
+    assert_eq!(uploaded["revision"], initial["revision"]);
+    let before = receipts(&config, &uploaded, &corpus)?;
 
     stop(&mut owners[SLOT])?;
     assert_eq!(
@@ -274,7 +269,7 @@ async fn exercise() -> Result<()> {
     assert!(rebuild_spool.read_dir()?.next().is_none());
     let recovered = inspect(&config, "quorum-status", &[])?;
     verify_active(&recovered, ports, 2, count);
-    assert!(recovered["revision"].as_i64().unwrap() > protected["revision"].as_i64().unwrap());
+    assert!(recovered["revision"].as_i64().unwrap() > uploaded["revision"].as_i64().unwrap());
     assert_eq!(receipts(&config, &recovered, &corpus)?, before);
 
     assert_eq!(pin(&candidate).await?, new);

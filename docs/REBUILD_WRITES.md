@@ -38,7 +38,9 @@ cargo test --locked --offline --features guest-lab --test quorum_pool \
   -- --ignored --test-threads=1 rebuild_many::
 ```
 
-The live fixture covers 33 small blobs and one above the group budget.
+The live fixture uses the initial two-acknowledgement catalog. It checks
+that replacement leaves its receipt policy unchanged. The corpus includes
+33 small blobs and one above the group budget.
 It compares exact receipts across owner loss and verifies restored
 payloads against the new pin before and after strict reopen. Measure
 whole-device work across an isolated rebuild before estimating cost.
