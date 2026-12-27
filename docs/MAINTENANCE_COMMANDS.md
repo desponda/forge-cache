@@ -29,8 +29,17 @@ service=native/service/target/release/forge-service
 "$service" disposable-bind "$LAYOUT_FILE" "$ACTION_PORT" "$ACTION_DIR"
 "$service" disposable-actions "$LAYOUT_FILE" "$PORT" "$ACTION_DIR"
 FORGE_DIRECTORY_OUTPUTS=1 "$service" disposable-edge "$LAYOUT_FILE" 0
+# Separate large profile with dedicated owners and a private scratch directory
+"$service" disposable-large-layout "$LARGE_LAYOUT_FILE" "$LARGE_CAS_MEMBERS" "$LARGE_ACTION_MEMBERS"
+"$service" disposable-edge "$LARGE_LAYOUT_FILE" 0 --spool "$SCRATCH_DIR"
 "$service" disposable-edge-capacity "$LAYOUT_FILE"
 "$service" disposable-edge-capacity "$LAYOUT_FILE" --require-writable
+"$service" disposable-live-init "$LAYOUT_FILE" "$LIVE_ROOT"
+"$service" disposable-live-edge "$LAYOUT_FILE" "$LIVE_ROOT" "$PORT"
+"$service" disposable-live-prepare "$LAYOUT_FILE" "$LIVE_ROOT" "$NEW_PORT=$NEW_PIN"
+"$service" disposable-live-status "$LAYOUT_FILE" "$LIVE_ROOT"
+"$service" disposable-live-activate "$LAYOUT_FILE" "$LIVE_ROOT" "$STAGE_SHA256"
+"$service" disposable-live-capacity "$LAYOUT_FILE" "$LIVE_ROOT" --require-writable
 "$service" team-copy capture "$ROOT" "$COPY"
 "$service" team-copy verify "$COPY" "$EXPECTED"
 "$service" team-copy restore "$COPY" "$EXPECTED" "$NEW_ROOT"
@@ -82,6 +91,35 @@ pinned CAS owners while edges can keep serving. Start those owners with
 command. The `forge-disposable-capacity-v1` report covers CAS owners only.
 With `--require-writable`, the command prints the report before exiting
 nonzero if any CAS owner cannot be sampled or reports a write fence.
+
+Follow the [live disposable CAS procedure](DISPOSABLE_GROWTH.md) for the
+order of commands and the shared local Linux state directory. Use the
+exact stage digest returned by prepare to activate. The live capacity
+command reports the current write owners.
+
+For a two-root fleet, run each command on the intended root. Transfer one
+prepared or active report for each enrolled root to the operator running
+activation. Verification requires all active reports. See the
+[fleet configuration](NATIVE_CONFIG.md#live-disposable-edge-fleet) for enrollment and recovery.
+
+```bash
+service=native/service/target/release/forge-service
+"$service" disposable-live-init "$LAYOUT_FILE" "$FLEET_ROOT" --fleet 2
+"$service" disposable-live-bind "$LAYOUT_FILE" "$FLEET_ROOT" "$ROOT_IDS"
+"$service" disposable-live-edge "$LAYOUT_FILE" "$FLEET_ROOT" "$PORT" --fleet "$FLEET_SHA256"
+"$service" disposable-live-prepare "$LAYOUT_FILE" "$FLEET_ROOT" "$NEW_PORT=$NEW_PIN"
+"$service" disposable-live-status "$LAYOUT_FILE" "$FLEET_ROOT"
+"$service" disposable-live-activate "$LAYOUT_FILE" "$FLEET_ROOT" "$STAGE_SHA256" "$RECEIPT_A" "$RECEIPT_B"
+"$service" disposable-live-verify "$LAYOUT_FILE" "$FLEET_ROOT" "$STAGE_SHA256" "$ACTIVE_A" "$ACTIVE_B"
+```
+
+If the initializer reply was lost, recover the root ID from the existing
+fleet root before or after binding.
+
+```bash
+service=native/service/target/release/forge-service
+"$service" disposable-live-id "$LAYOUT_FILE" "$FLEET_ROOT"
+```
 
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
@@ -321,10 +359,23 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "disposable-capacity", "usage": "disposable-capacity ACTION_DIR [--require-writable]", "prefix": ["disposable-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-replace", "usage": "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "prefix": ["disposable-replace"], "minArgs": 7, "maxArgs": 7, "evidence": [{ "file": "native/service/tests/disposable_replace_cli.rs", "text": "fn disposable_replace_rejects_noncanonical_arguments_before_open()" }] },
     { "id": "disposable-layout", "usage": "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "prefix": ["disposable-layout"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-large-layout", "usage": "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS", "prefix": ["disposable-large-layout"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-bind", "usage": "disposable-bind FILE PORT ACTION_DIR", "prefix": ["disposable-bind"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-actions", "usage": "disposable-actions FILE PORT ACTION_DIR", "prefix": ["disposable-actions"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
-    { "id": "disposable-edge", "usage": "disposable-edge FILE PORT", "prefix": ["disposable-edge"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-edge", "usage": "disposable-edge FILE PORT [--spool DIR]", "prefix": ["disposable-edge"], "minArgs": 3, "maxArgs": 5, "argCounts": [3, 5], "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-edge-capacity", "usage": "disposable-edge-capacity FILE [--require-writable]", "prefix": ["disposable-edge-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-live-init-fleet", "usage": "disposable-live-init FILE ROOT --fleet COUNT", "prefix": ["disposable-live-init"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
+    { "id": "disposable-live-init", "usage": "disposable-live-init FILE ROOT", "prefix": ["disposable-live-init"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-id", "usage": "disposable-live-id FILE ROOT", "prefix": ["disposable-live-id"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/disposable_edges/fleet_refusals.rs", "text": "fleet_recovers_root_id_without_mutating_enrollment" }] },
+    { "id": "disposable-live-bind", "usage": "disposable-live-bind FILE ROOT ROOT_IDS", "prefix": ["disposable-live-bind"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
+    { "id": "disposable-live-edge-fleet", "usage": "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256", "prefix": ["disposable-live-edge"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
+    { "id": "disposable-live-edge", "usage": "disposable-live-edge FILE ROOT PORT", "prefix": ["disposable-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-prepare", "usage": "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "prefix": ["disposable-live-prepare"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-activate-fleet", "usage": "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "prefix": ["disposable-live-activate"], "minArgs": 6, "maxArgs": 12, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
+    { "id": "disposable-live-activate", "usage": "disposable-live-activate FILE ROOT STAGE_SHA256", "prefix": ["disposable-live-activate"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-verify", "usage": "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "prefix": ["disposable-live-verify"], "minArgs": 6, "maxArgs": 12, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
+    { "id": "disposable-live-status", "usage": "disposable-live-status FILE ROOT", "prefix": ["disposable-live-status"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-capacity", "usage": "disposable-live-capacity FILE ROOT [--require-writable]", "prefix": ["disposable-live-capacity"], "minArgs": 3, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "cluster-capacity", "usage": "cluster-capacity ACTION_DIR", "prefix": ["cluster-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/support/capacity_report.rs", "text": ".arg(\"cluster-capacity\")" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/repair_contracts/cli.rs", "text": ".arg(\"repair-status\")" }] },
@@ -358,7 +409,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-large-turnover-retire", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "retire"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "run(&mut mutation(&config, \"retire\", marked), RETIRE_LIMIT)?" }] },
     { "id": "quorum-sweep", "usage": "quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/retired_disk.rs", "text": "success(&mut sweep(config, before_sweep, port, &dir, &[&retired]));" }] },
     { "id": "quorum-large-sweep", "usage": "quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-large-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover/sweep.rs", "text": "operator(\"quorum-large-sweep\")" }] },
-    { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
+    { "id": "prepare-member", "usage": "prepare-member [--large] DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },
     { "id": "quorum-action-pressure-preview", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "preview"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_action_pressure.rs", "text": "pressure(&config, revision, \"preview\", \"candidate\", FIRST_HIGH)?" }] },

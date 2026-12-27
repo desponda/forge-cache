@@ -479,6 +479,9 @@ fn invalid(message: &'static str) -> io::Error {
 mod background_tests;
 
 #[cfg(test)]
+pub(crate) mod isolation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cas_dir::Dir;
@@ -570,6 +573,14 @@ mod tests {
 
     #[test]
     fn limits_cover_live_spools_and_release_only_after_the_last_arc() {
+        isolation::run(
+            module_path!(),
+            "limits_cover_live_spools_and_release_only_after_the_last_arc",
+            exercise_last_reference,
+        );
+    }
+
+    fn exercise_last_reference() {
         let dir = Dir::new();
         let lease = SpoolLease::open(&dir.0, 2, 8).unwrap();
         let spool = lease
