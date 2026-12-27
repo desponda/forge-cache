@@ -7,9 +7,9 @@ Replies remain in request order. A fallback round groups only eligible
 misses from the previous round. Validation, admission and deadlines
 apply as before.
 
-The supported serving roster still has at most eight owners. It uses
-direct indexing. The grouping helper can also be exercised at larger
-synthetic widths. A single destination needs one group. A sparse batch
+Through eight owners, the original serving limit, the edge uses
+direct indexing. Above eight, [rolling fleets](OWNER_ROTATION.md#add-capacity)
+can reach 1,024 slots. A single destination needs one group. A sparse batch
 uses an ordered map. At sufficient observed density, direct indexing
 avoids a map lookup for the remaining items. The dense allocation is
 at most eight slots per observed destination on this path. A request
@@ -51,5 +51,5 @@ rustc --edition 2024 -O \
 
 This isolates grouping and iteration. It excludes placement lookup,
 hashing request bytes, owner RPCs, verification and disk activity.
-Synthetic widths above eight are a grouping model. They do not exercise
+All widths in this microbenchmark are synthetic. They do not exercise
 additional service members or measure build throughput.

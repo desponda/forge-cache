@@ -35,9 +35,10 @@ The large team kit has no supported backup or restore workflow.
 
 For one-copy storage, enroll [rolling roots](OWNER_ROTATION.md) at setup
 to add capacity repeatedly or replace a failed disk. Both file sizes
-support up to eight CAS stores. Each addition can increase the number of
-stores checked on a miss. [Check the upgrade boundary](OWNER_ROTATION.md#add-capacity)
-before a second addition. Existing [ordinary roots](DISPOSABLE_GROWTH.md)
+still use one writer per digest. Above eight CAS slots (limit 1,024), a miss
+can check at most two stores. Growth can then make old copies unreachable.
+[Check the upgrade boundary](OWNER_ROTATION.md#add-capacity)
+before a second addition or crossing eight. Existing [ordinary roots](DISPOSABLE_GROWTH.md)
 and [fixed fleets](DISPOSABLE_FLEET.md) allow only one addition and
 cannot switch to rolling roots in place.
 The team kit can grow once, from three to six owners, for

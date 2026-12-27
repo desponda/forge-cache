@@ -12,7 +12,20 @@ pub(super) fn large_owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
 }
 
 pub(super) fn configured_owner(root: &TestRoot, dir: &Path, port: u16, verify: bool) -> Service {
+    start_large(root, dir, port, verify, false)
+}
+
+pub(super) fn start_large(
+    root: &TestRoot,
+    dir: &Path,
+    port: u16,
+    verify: bool,
+    inventory: bool,
+) -> Service {
     let mut cli = command();
+    if inventory {
+        cli.env("FORGE_LARGE_INVENTORY", "1");
+    }
     if verify {
         cli.env("FORGE_LOCAL_VERIFY", "1");
     }
@@ -62,19 +75,7 @@ pub(super) fn live_edge(map: &Path, state: &Path, spool: Option<&Path>) -> Comma
 }
 
 pub(super) fn inventory_owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
-    let mut child = command();
-    child
-        .arg(dir)
-        .arg(port.to_string())
-        .env("FORGE_LARGE_BLOBS", "1")
-        .env("FORGE_LARGE_INVENTORY", "1")
-        .env("FORGE_REQUIRE_EXISTING_STORE", "1")
-        .env("FORGE_MAX_BYTES", (129 << 20).to_string());
-    let service = root
-        .start(child, START)
-        .expect("strict inventory-enabled large owner");
-    assert_eq!(service.ready.address.port(), port);
-    service
+    start_large(root, dir, port, false, true)
 }
 
 pub(super) fn live_report(cmd: &mut Command) -> serde_json::Value {

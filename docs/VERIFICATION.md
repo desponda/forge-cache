@@ -285,6 +285,33 @@ reopened the same seven disks and repeated all ten lookups and the
 direct owner checks. This measured functional behavior with synthetic
 requests. It did not measure throughput or loss of a control disk.
 
+## Wide rolling placement
+
+On Linux, compare every bucket in both phases at selected widths through
+1,024 against the [independent model](../native/service/tests/disposable_edges/rolling_scale/model.rs).
+Run the two opt-in process cases separately from the default suite. Each
+uses eleven loopback stores, two action stores and two frontends.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::growth
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_scale::rolling_scale_ -- --ignored --test-threads=2
+```
+
+The process cases grow 2 → 8 → 9 → 11 and hold action proofs across the
+first wide prepare. Require a miss and refusal of publication when an
+unchanged pin loses eligibility. Verify a two-owner cold miss without a
+probe to a skipped width, rejoin a prepared frontend, reopen both roots
+and all owner stores, inspect pins with CAS stopped, check inventory and
+replace slot 10. Hold real successful stream and batch replies until the
+slot changes. Check the prior bytes directly, refuse stale acknowledgements
+and preserve the unaffected batch result. See the [operator limits](OWNER_ROTATION.md#add-capacity).
+Both profiles passed at 11 stores on one ARM64 Linux guest. The
+large case included a 16 MiB + 2 byte upload. The delayed write
+acknowledgements used small files in both cases. The placement model
+reaches 1,024 slots without qualifying that many processes or hosts.
+
 ## Successive online additions
 
 The [rolling trial](TRY_ROLLING.md) ran 15 Bazel 7.6.1 builds on one

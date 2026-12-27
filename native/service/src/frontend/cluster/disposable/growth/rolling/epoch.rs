@@ -1,15 +1,20 @@
 //! One bounded CAS roster. The parent digest identifies the exact previous
 //! active roster. A prepared and an active copy share an operation digest,
 //! while their durable checksums and adoption reports are distinct.
-use super::super::{super::layout::parse_members, Fleet, Layout, Result, manifest};
+use super::super::{
+    super::layout::parse_members, APPEND_LIMIT, Fleet, Layout, ROLLING_LIMIT, Result,
+    WIDE_HEAD_BYTES, manifest,
+};
+use crate::frontend::cluster::placement::MAX_GROUPS;
 use sha2::{Digest, Sha256, digest::Output};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 pub(super) type Id = [u8; 32];
 pub(super) type Member = (u16, Id);
 const V1: &str = "forge-disposable-roster-v1";
 const V2: &str = "forge-disposable-roster-v2";
-use crate::frontend::cluster::placement::MAX_GROUPS as MAX_SLOTS;
+const V3: &str = "forge-disposable-roster-v3";
 const ZERO: Id = [0; 32];
 
 pub(super) fn hex(id: Id) -> String {
@@ -59,7 +64,8 @@ impl Epoch {
 
     pub(super) fn append(&self, map: &Layout, fleet: &Fleet, entries: &str) -> Result<Self> {
         if entries.len() > manifest::MAX_BYTES
-            || self.owners.len() + entries.split(',').count() > MAX_SLOTS
+            || entries.split(',').count() > APPEND_LIMIT
+            || self.owners.len() + entries.split(',').count() > ROLLING_LIMIT
         {
             return Err("invalid rolling CAS size or oversized CAS additions".into());
         }
@@ -165,20 +171,24 @@ impl Epoch {
 
     fn validate(&self, map: &Layout, fleet: &Fleet) -> Result<()> {
         let n = map.blobs.len();
-        if !(n..=MAX_SLOTS).contains(&self.owners.len()) {
+        if !(n..=ROLLING_LIMIT).contains(&self.owners.len()) {
             return Err("invalid rolling CAS size".into());
         }
         if self.widths.first() != Some(&n)
             || self.widths.last() != Some(&self.owners.len())
-            || self.widths.windows(2).any(|pair| pair[0] >= pair[1])
+            || self
+                .widths
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1] || pair[1] - pair[0] > APPEND_LIMIT)
         {
             return Err("invalid rolling CAS append widths".into());
         }
+        let mut ports = HashSet::new();
+        let mut pins = HashSet::new();
         for (i, &member) in self.owners.iter().enumerate() {
-            if self.owners[..i]
-                .iter()
-                .chain(&map.actions)
-                .any(|&other| conflicts(member, other))
+            if !ports.insert(member.0)
+                || !pins.insert(member.1)
+                || map.actions.iter().any(|&other| conflicts(member, other))
                 || (map.blobs.get(i) != Some(&member)
                     && map.blobs.iter().any(|&other| conflicts(member, other)))
             {
@@ -234,7 +244,13 @@ impl Epoch {
 
     fn body(&self, map: &Layout, fleet: &Fleet) -> String {
         // The old record already implies its sole append (if any).
-        let magic = if self.widths.len() > 2 { V2 } else { V1 };
+        let magic = if self.owners.len() > MAX_GROUPS {
+            V3
+        } else if self.widths.len() > 2 {
+            V2
+        } else {
+            V1
+        };
         let mut text = format!(
             "{magic}\n{} {} {} {}\n",
             hex(map.digest),
@@ -250,7 +266,7 @@ impl Epoch {
                 old: (port, pin),
             } => writeln!(text, "replace {slot} {port}={}", hex(pin)).unwrap(),
         }
-        if magic == V2 {
+        if magic != V1 {
             text.push_str("widths");
             for width in &self.widths {
                 write!(text, " {width}").unwrap();
@@ -282,20 +298,25 @@ impl Epoch {
     }
 
     pub(in super::super) fn decode(map: &Layout, fleet: &Fleet, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > manifest::MAX_BYTES {
+        if bytes.len() > WIDE_HEAD_BYTES {
             return Err("CAS roster too large".into());
         }
         let mut lines = std::str::from_utf8(bytes)?.lines();
         let mut line = || lines.next().ok_or("truncated CAS roster");
         let magic = line()?;
-        if !matches!(magic, V1 | V2) {
+        if !matches!(magic, V1 | V2 | V3) || (magic != V3 && bytes.len() > manifest::MAX_BYTES) {
             return Err("unsupported rolling CAS roster format".into());
         }
-        let header: Vec<_> = line()?.split(' ').collect();
+        let limit = if magic == V3 {
+            ROLLING_LIMIT
+        } else {
+            MAX_GROUPS
+        };
+        let header: Vec<_> = line()?.splitn(5, ' ').collect();
         let [_, _, generation, parent] = header.as_slice() else {
             return Err("invalid CAS roster header".into());
         };
-        let operation: Vec<_> = line()?.split(' ').collect();
+        let operation: Vec<_> = line()?.splitn(4, ' ').collect();
         let change = match operation.as_slice() {
             ["initial"] => Change::Initial,
             ["append"] => Change::Append,
@@ -306,11 +327,11 @@ impl Epoch {
             _ => return Err("invalid CAS operation".into()),
         };
         let mut widths = Vec::new();
-        if magic == V2 {
+        if magic != V1 {
             let row = line()?
                 .strip_prefix("widths ")
                 .ok_or("missing CAS append widths")?;
-            if !(3..=MAX_SLOTS).contains(&row.split(' ').count()) {
+            if !(2..=limit).contains(&row.split(' ').count()) {
                 return Err("invalid number of CAS append widths".into());
             }
             for entry in row.split(' ') {
@@ -318,7 +339,7 @@ impl Epoch {
             }
         }
         let row = line()?;
-        if row.split(',').count() > MAX_SLOTS {
+        if row.split(',').count() > limit {
             return Err("too many CAS slots".into());
         }
         let owners = parse_members(row)?;

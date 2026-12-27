@@ -33,7 +33,7 @@ impl Routes {
     }
 
     pub(in super::super) fn index(&self, key: &[u8; 32]) -> usize {
-        self.paths.writes.route(key)
+        self.paths.index(key)
     }
 
     pub(in super::super) fn other_slots(
@@ -41,6 +41,28 @@ impl Routes {
         key: &[u8; 32],
     ) -> impl Iterator<Item = usize> + use<> {
         self.paths.alternatives(key)
+    }
+
+    pub(in super::super) fn same_sources(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owners, &other.owners) && self.paths.same_map(&other.paths)
+    }
+
+    // A wide append can drop an earlier home without changing any pin.
+    // An ordinal still in the roster need not be a source for this bucket.
+    pub(in super::super) fn covers_sources(&self, earlier: &Self, key: &[u8; 32]) -> bool {
+        std::iter::once(earlier.index(key))
+            .chain(earlier.other_slots(key))
+            .all(|slot| self.covers_slot(earlier, key, slot))
+    }
+
+    pub(in super::super) fn covers_slot(
+        &self,
+        earlier: &Self,
+        key: &[u8; 32],
+        slot: usize,
+    ) -> bool {
+        (self.index(key) == slot || self.other_slots(key).any(|s| s == slot))
+            && self.owners[slot].replica == earlier.owners[slot].replica
     }
 
     pub(in super::super) fn primary(&self, key: &[u8; 32]) -> &Frontend {
@@ -120,8 +142,9 @@ impl Switch {
                 Err("cannot replace a prepared live growth plan".into())
             };
         }
-        let next = Arc::new(placement(&base.paths.writes, stage)?);
-        let [before, after] = Paths::pair(base.paths.writes.clone(), next);
+        let original = base.paths.base()?;
+        let next = Arc::new(placement(&original, stage)?);
+        let [before, after] = Paths::pair(original, next);
         let mut owners = base.owners.to_vec();
         owners.extend(added_owners(stage, base.owners.first())?);
         let owners: Arc<[Frontend]> = owners.into();

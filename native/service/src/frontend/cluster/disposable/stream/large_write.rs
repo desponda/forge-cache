@@ -57,6 +57,7 @@ pub(super) async fn write(
                     _transfer: permit,
                 });
                 write_peer(routes.primary(&key), name, &payload).await?;
+                edge.fence_upload(&routes, &key)?;
                 size
             }
             RouterUpload::Sealed(key, name, spool) => {
@@ -67,6 +68,7 @@ pub(super) async fn write(
                 let size = spool.len();
                 let channel = peer.dispatch(peer.upload_slot()?)?;
                 replay_upload::send(channel, &name, spool, Arc::new(permit), until).await?;
+                edge.fence_upload(&routes, &key)?;
                 size
             }
         };

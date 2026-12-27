@@ -312,10 +312,10 @@ async fn exercise() {
         assert_eq!(report(&text), row.row);
     }
 
-    // Three current owners + six proposed owners exceed eight. The same
-    // request fits under eight if counted against the original layout.
-    // Assert a structural refusal, so an unreachable probe cannot pass.
-    let extras = restart_ports::reserve::<6>().unwrap();
+    // A ninth addition in one proposal must fail before probing. The
+    // accumulated 1,024-slot limit is exercised by the maximum-head codec
+    // test without starting a thousand processes.
+    let extras = restart_ports::reserve::<9>().unwrap();
     let excess = extras
         .iter()
         .enumerate()

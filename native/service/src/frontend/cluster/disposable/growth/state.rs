@@ -210,9 +210,17 @@ impl State {
         Ok(())
     }
 
+    fn record_limit(&self, name: &str) -> usize {
+        if self.rolling && name == rotations::HEAD {
+            super::WIDE_HEAD_BYTES
+        } else {
+            MAX_RECORD
+        }
+    }
+
     fn publish(&self, name: &str, pending: &str, bytes: &[u8]) -> Result<()> {
         self.check()?;
-        if bytes.is_empty() || bytes.len() > MAX_RECORD {
+        if bytes.is_empty() || bytes.len() > self.record_limit(name) {
             return Err("invalid disposable growth record length".into());
         }
         // Only the exclusive creator can publish this temporary name. A
@@ -241,9 +249,7 @@ impl State {
             return Ok(None);
         };
         let mut bytes = Vec::new();
-        (&file)
-            .take(MAX_RECORD as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        (&file).take(length as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() != length {
             return Err("growth record changed during read".into());
         }
@@ -257,7 +263,7 @@ impl State {
         };
         let length = usize::try_from(before.st_size)
             .ok()
-            .filter(|size| (1..=MAX_RECORD).contains(size))
+            .filter(|size| (1..=self.record_limit(name)).contains(size))
             .ok_or("invalid disposable growth record length")?;
         if !FileType::from_raw_mode(before.st_mode).is_file() || before.st_nlink != 1 {
             return Err("expected a private regular growth record".into());

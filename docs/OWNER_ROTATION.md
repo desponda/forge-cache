@@ -56,9 +56,28 @@ mkdir -m 700 "$RECEIPTS"
 "$FORGE" disposable-live-status "$MAP" "$ROOT_B" > "$RECEIPTS/b-before.json"
 ```
 
+Before proposing any change, keep durable copies of all prior active reports
+on every root host outside the managed state directories. After prepare,
+status can reissue the current receipt, never the previous one. Stop if
+required evidence is lost.
+
 Both reports must be active, identify the expected root and fleet, and agree on `generation` and `head_sha256`.
-Confirm the failed slot and old pin in `cas` (slots are zero-based). Stop if a root is unavailable or the
+Confirm the failed slot and old pin in `cas` through eight slots (zero-based). Stop if a root is unavailable or the
 reported placements differ.
+
+Above eight slots the compact reports have `cas_count` instead. To recover
+the ordered pins even with every CAS process offline, run on both roots:
+
+```sh
+"$FORGE" disposable-live-status "$MAP" "$ROOT_A" --roster
+"$FORGE" disposable-live-status "$MAP" "$ROOT_B" --roster
+```
+
+Check each `roster.head_sha256`, phase, fleet and root ID against that
+root’s active report. Require identical `roster.cas` arrays. Read
+`OLD_PIN` after the equals sign in `roster.cas[SLOT]`. This rolling-only
+diagnostic reads the durable head, including unreachable slots. It cannot
+confirm availability or substitute for an adoption receipt.
 
 **Fence the old disk and stop its writers before proposing a replacement.**
 Confirm isolation on every route. An in-flight request may still use its earlier
@@ -150,18 +169,27 @@ replica and runs no background repair.
 
 ## Add capacity
 
-Add storage more than once, up to **eight CAS owners total**. A standard or large
+Add storage more than once, in batches of **one to eight owners**, up to **1,024 CAS slots total**. A standard or large
 rolling fleet can grow from one to two, then four, then five stores at
 the original client addresses. Its action stores and control roots stay
 fixed. There is no automatic copy or disk drain.
 
 > [!IMPORTANT]
 > Before a second addition, upgrade every running frontend and every
-> copy of the operator CLI. The second prepare writes a v2 roster before
+> copy of the operator CLI. Through eight slots, the second prepare
+> writes a v2 roster before
 > waiting for listeners to adopt it. Earlier binaries cannot open it.
 > If an older listener delays adoption, upgrade it against its original
 > control root, check status again and finish the selected proposal.
 > Preserve the root. Rolling back the roster can lose access to uploads.
+>
+> **Before crossing eight**, even on the first addition, upgrade all
+> participants to a version supporting v3. Check unique reachable ports on
+> each host, including relays and frontend listeners, and budget descriptors
+> and memory for all peers. The first wide prepare persists v3. It can make
+> older cached artifacts unreachable immediately. Check every root after
+> interruption and finish the selected plan using its original reports.
+> After publication recover forward only. Earlier binaries refuse v3.
 
 1. Collect fresh active reports at the **current** head from all roots.
    Use a new receipts directory for each operation. Keep the original
@@ -186,11 +214,19 @@ ADDITIONS="$NEW_PORT=$NEW_PIN"
 [Activate and verify](#activate-the-proposal-on-every-root) this head
 on every root before another change. During preparation, uploads go to
 the most recent active placement. After activation, new writes go to
-the expanded placement. Reads can still find content at earlier homes.
-Keep the disks from every stage. An old slot can still be replaced
-after fencing, at the cost of the files found only there.
+the expanded placement. Keep earlier disks for the buckets they still own.
+An old slot can be replaced after fencing, at the cost of its unique files.
 
-Adding several stores together can reduce the number of probes for a
+Above eight, [each digest has at most two homes](decisions/0053-wide-rolling-cas.md).
+During prepare a moving bucket reads the active writer then the candidate.
+After activation it reads the new writer then the previous one. Other
+buckets keep at most the most recent distinct previous writer as fallback.
+Earlier copies can therefore miss on one edge while another still finds
+them. Rebuild on a miss. If a successful owner upload loses its eligible
+destination before the local acknowledgement check, the edge can report
+unavailable despite stored bytes. It never resends the write.
+
+Through eight, adding several stores together can reduce probes on a
 cold miss. For example, growing from two to four to eight stores allows
 at most three possible homes per key. Adding one store at a time from
 one to eight allows up to eight. [See the placement costs](decisions/0052-repeated-growth.md#cost-and-alternatives).

@@ -71,8 +71,7 @@ fn rolling_path_cost_covers_every_bucket_in_active_and_prepared_views() {
                     }
                 }
 
-                let mut probes =
-                    iter::once(paths.writes.route(&key)).chain(paths.alternatives(&key));
+                let mut probes = iter::once(paths.index(&key)).chain(paths.alternatives(&key));
                 for (attempt, &slot) in order[..len].iter().enumerate() {
                     assert_eq!(
                         probes.next(),

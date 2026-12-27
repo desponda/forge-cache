@@ -72,12 +72,20 @@ pub(super) async fn probe(
     owners: &[Frontend],
     profile: Profile,
 ) -> Result<Vec<Reading>, Box<dyn Error>> {
-    if owners.is_empty() || owners.len() > MAX_GROUPS {
-        return Err("expected one to eight disposable owners".into());
+    if owners.is_empty() || owners.len() > super::growth::ROLLING_LIMIT {
+        return Err("invalid disposable capacity roster".into());
     }
     let deadline = Instant::now() + PROBE_LIMIT;
     let mut pending = JoinSet::new();
+    let mut readings = vec![Err("timeout"); owners.len()];
     for (slot, owner) in owners.iter().cloned().enumerate() {
+        if pending.len() == MAX_GROUPS {
+            let (index, reading) = pending.join_next().await.expect("full probe window")?;
+            readings[index] = reading;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
         pending.spawn(async move {
             let reading = timeout_at(deadline, async {
                 let pin = owner.replica.as_ref().ok_or("identity_mismatch")?;
@@ -98,7 +106,6 @@ pub(super) async fn probe(
         });
     }
 
-    let mut readings = vec![Err("timeout"); owners.len()];
     while let Some(result) = pending.join_next().await {
         let (slot, reading) = result?;
         readings[slot] = reading;

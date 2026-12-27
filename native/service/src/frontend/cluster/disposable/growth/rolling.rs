@@ -21,7 +21,11 @@ struct Control<'a> {
 
 impl Control<'_> {
     fn receipt(&self, epoch: &Epoch, root: Id) -> Value {
-        json!({
+        self.describe(epoch, root, false)
+    }
+
+    fn describe(&self, epoch: &Epoch, root: Id, include_roster: bool) -> Value {
+        let mut value = json!({
             "base_sha256":hex(self.map.digest),
             "fleet_sha256":hex(self.fleet.digest),
             "root_id":hex(root),
@@ -30,7 +34,6 @@ impl Control<'_> {
             "generation":epoch.generation,
             "parent_sha256":hex(epoch.parent),
             "head_sha256":hex(epoch.id(self.map,self.fleet)),
-            "cas":epoch.owners.iter().map(|&(port,pin)|format!("{port}={}",hex(pin))).collect::<Vec<_>>(),
             "change":match epoch.change {
                 Change::Initial=>"initial",
                 Change::Append=>"append",
@@ -40,7 +43,20 @@ impl Control<'_> {
                 Change::Replace {slot,..}=>Some(slot),
                 _=>None,
             },
-        })
+        });
+        if !include_roster && epoch.owners.len() > crate::frontend::cluster::placement::MAX_GROUPS {
+            // HEAD already binds the ordered roster and served widths.
+            value["cas_count"] = json!(epoch.owners.len());
+        } else {
+            value["cas"] = json!(
+                epoch
+                    .owners
+                    .iter()
+                    .map(|&(port, pin)| format!("{port}={}", hex(pin)))
+                    .collect::<Vec<_>>()
+            );
+        }
+        value
     }
 
     fn require(&self, epoch: &Epoch, head: &str, reports: &[String]) -> Result<()> {
@@ -151,7 +167,19 @@ async fn verify_destinations(
 ) -> Result<()> {
     let candidates = switch::connect_members(members, None, large)?;
     let profile = if large {
-        large::check_peers(&candidates).await?;
+        // These fresh CLI peers share one unary pool. Capabilities take
+        // a permit immediately, so do not race a whole append against
+        // that smaller pool. Queue time counts toward the probe budget.
+        let width = candidates
+            .first()
+            .ok_or("missing CAS candidate")?
+            .unary
+            .available_permits()
+            .max(1);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        for group in candidates.chunks(width) {
+            tokio::time::timeout_at(deadline, large::check_peers(group)).await??;
+        }
         Profile::Large
     } else {
         Profile::Standard
@@ -210,6 +238,14 @@ pub(super) async fn command(
     };
     let next = match (name, args) {
         ("disposable-live-status", []) => None,
+        ("disposable-live-status", [flag]) if flag == "--roster" => {
+            // The diagnostic is local even when a failed owner cannot be probed.
+            // A distinct envelope prevents accidental use as an adoption receipt.
+            control.confirm(&current)?;
+            let row = control.describe(&current, fleet.local, true);
+            println!("{}", json!({"roster":row}));
+            return Ok(());
+        }
         ("disposable-live-verify", [head, reports @ ..]) if !current.prepared => {
             control.require(&current, head, reports)?;
             None
@@ -268,3 +304,6 @@ pub(super) async fn command(
     println!("{}", control.receipt(&expected, fleet.local));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
