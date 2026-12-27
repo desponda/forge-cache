@@ -160,6 +160,8 @@ cargo test --locked --manifest-path native/service/Cargo.toml \
   --test disposable_edges rolling_
 cargo test --locked --manifest-path native/service/Cargo.toml \
   --bin forge-service frontend::cluster::disposable::
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_fleet_reaches_eight_and_reopens_every_cohort -- --ignored
 ```
 
 Two active frontends in an ARM64 Linux guest expanded the same one-copy
@@ -168,9 +170,20 @@ fleet from one to two, then four, then five storage processes. The
 selects digests that move at every step. It verifies old and new bytes
 during staggered adoption, holds a read across activation, replaces the
 first added slot and checks surviving results after reopening both
-frontends. An independent test reopens a prepared second addition,
+frontends. The action that lost its sole historical copy returned a miss
+before and after reopen. Refilling CAS at the current destination made
+the original action record usable again. An independent test reopens a prepared second addition,
 rejects stale proposals and refuses a nonempty candidate and a ninth
 slot. The first implementation rejected the second prepare.
+
+The opt-in eight-owner test passed in 8.70 seconds in one ARM64 Linux
+guest. Two active frontends served eight tiny CAS cohorts, one written at
+each width from one through eight. A ninth addition returned a refusal and
+kept both exact active receipts. After strict reopen of all eight owners and
+both frontends, every cohort had its original bytes on exactly its original
+owner. The busiest witness moved through slots 0, 1, 3 and 7 in the route
+table. The test uses an independent placement oracle and covers CAS only.
+The runtime is the fixture duration, with no latency or throughput target.
 
 The [placement test](../native/service/src/frontend/cluster/disposable/growth/path_cost.rs)
 checks probe order over all 65,536 buckets against published placements.

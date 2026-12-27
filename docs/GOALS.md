@@ -39,9 +39,9 @@ recommending this layout for shared use.
 
 [Rolling clusters](OWNER_ROTATION.md#add-capacity) can add CAS slots
 repeatedly, up to eight. [Two frontends](VERIFICATION.md#successive-online-additions)
-preserved reads across three additions, replacement and cold reopen.
-Test skewed misses and staggered releases on independent hosts, then
-bound growth in historical lookups before increasing the limit.
+preserved reads across additions, replacement and cold reopen. A separate
+run reached every width through eight and rejected a ninth owner.
+Measure historical lookup costs and skewed misses on independent hosts.
 
 [Live growth on ordinary roots](DISPOSABLE_GROWTH.md) adds CAS slots
 once. Two local edges expanded from one to three owners without
