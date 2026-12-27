@@ -1,0 +1,9 @@
+[package]
+name = "example-guard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

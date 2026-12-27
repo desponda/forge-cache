@@ -30,6 +30,7 @@ cat >"$tmp/cargo" <<'MOCK'
 #!/bin/sh
 case $1 in
     fetch) ;;
+    run) case "$*" in *"/example-guard/Cargo.toml "*) ;; *) exit 42 ;; esac ;;
     test) echo "$FILTER_RESULT" ;;
     *) exit 42 ;;
 esac

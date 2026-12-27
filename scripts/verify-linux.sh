@@ -76,9 +76,12 @@ bazel_replay() {
     esac
 }
 
+source test/ci/examples.sh
+
 guest_tools() {
     cd native/service
-    cargo test --locked --offline --features guest-lab --test guest_cli --example guest-load --example guest-k3s --example disk-reopen --example disk-deltas --example build-pair --example disk-receipts --example pressure-reopen --example guest-usage --example guest-summary --example guest-cost --example guest-cost-replay --example guest-expansion-cost --example pod-traffic
+    check_example_harnesses Cargo.toml
+    test_examples --features guest-lab --test guest_cli -- "${guest_lab_examples[@]}"
     # libtest returns success even if the filter stops matching.
     cargo test --locked --offline --example guest-load -- verify_owner_is_unavailable_without_guest_lab |
         awk '{print} $0 == "test tests::verify_owner_is_unavailable_without_guest_lab ... ok" {seen++}
@@ -89,9 +92,7 @@ guest_tools() {
     sh ../../test/k3s/traffic/test-direct.sh
     cargo test --locked --offline --features guest-lab --test quorum_cli_lab \
       --example quorum-growth-probe
-    cargo test --locked --offline --example quorum-load --example quorum-pressure --example quorum-probe \
-      --example quorum-audit --example quorum-guests --example quorum-drill \
-      --example quorum-growth-probe
+    test_examples -- "${guest_quorum_examples[@]}"
     sh ../../test/guest/quorum/test-restart.sh
     sh ../../test/guest/quorum/test-voter.sh
     for fixture in ../../test/guest/quorum-growth/*.sh ../../test/guest/quorum-growth/vm/*.sh; do
@@ -110,7 +111,7 @@ guest_tools() {
     sh "$dual/tests/repair-relay.sh"
     sh "$dual/tests/bazel-repair-shell.sh"
     bash "$dual/tests/bazel-stage.sh"
-    cargo test --locked --offline --example growth-trials
+    test_examples -- "$growth_example"
     sh ../../test/guest/growth-trials/test-run-pairs.sh
     cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
     timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
@@ -118,15 +119,9 @@ guest_tools() {
 }
 
 examples() {
+    bash test/ci/examples-test.sh
     cd native/service
-    cargo test --locked --offline --example bazel-evidence --example build-io --example ram-load \
-      --example replica-reads --example retention-replay --example retention-model \
-      --example prefill-replay --example reclaim-replay \
-      --example writer-wait-replay --example streamed-owner-cost --example large-trials --example verify-load \
-      --example forge-verify --example image-contract --example dependency-check
-    cargo test --locked --offline --example admission-trial --example rpc-replay \
-      --example allocation-replay --example restart-replay --example growth-replay \
-      --example rolling-replay --example reconcile-replay --example scrub-replay --example router-hot
+    run_default_examples
     cargo run --locked --offline --example dependency-check -- Cargo.toml
 }
 
@@ -158,6 +153,9 @@ case $1 in
     *) echo "Unknown verification suite: $1" >&2; exit 2 ;;
 esac
 cargo fetch --locked --manifest-path native/service/Cargo.toml
+case $1 in
+    guest-tools|examples) cargo fetch --locked --manifest-path test/ci/example-guard/Cargo.toml ;;
+esac
 case $1 in
     tests-[1-9]|tests-10) bash test/ci/service.sh "${1#tests-}" ;;
     guest-unit)
