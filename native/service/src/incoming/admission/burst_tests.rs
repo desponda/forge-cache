@@ -70,7 +70,7 @@ fn refused(result: Poll<Result<Response<Body>, Infallible>>) {
     assert_eq!(response.headers()["grpc-status"], "8");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_reads_bound_pending_work_and_reuse_cancelled_slots() {
     for (path, active, waiters) in [(READ, ACTIVE, 8), (BATCH_READ, ACTIVE_BATCH, 13)] {
         let layer = AdmissionLayer::public_reads();
@@ -118,7 +118,7 @@ async fn public_reads_bound_pending_work_and_reuse_cancelled_slots() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_read_wait_times_out_without_dispatching_or_decoding() {
     let layer = AdmissionLayer::public_reads();
     let _reads = layer.reads.clone().try_acquire_many_owned(ACTIVE).unwrap();
@@ -154,7 +154,7 @@ async fn public_read_wait_times_out_without_dispatching_or_decoding() {
     assert_eq!(polls.load(Relaxed), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unrelated_methods_and_standard_layers_keep_their_admission() {
     let layer = AdmissionLayer::public_reads();
     let _reads = layer.reads.clone().try_acquire_many_owned(ACTIVE).unwrap();
@@ -215,7 +215,7 @@ fn accepted(result: Poll<Result<Response<Body>, Infallible>>, method: &str) -> R
     response
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn full_batch_backlog_does_not_consume_progress_for_writes_or_lookups() {
     let layer = AdmissionLayer::public_reads();
     let polls = Arc::new(AtomicUsize::new(0));

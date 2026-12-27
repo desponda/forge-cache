@@ -88,7 +88,7 @@ where
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn public_read_backlogs_are_independent() {
     let layer = AdmissionLayer::public_reads();
     let reads = hold(&layer, READ);
@@ -124,7 +124,7 @@ async fn public_read_backlogs_are_independent() {
     assert!(poll(queued[1][0].as_mut()).is_pending());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn saturated_public_reads_time_out_without_dispatch() {
     for path in [READ, BATCH] {
         let layer = AdmissionLayer::public_reads();
@@ -141,7 +141,7 @@ async fn saturated_public_reads_time_out_without_dispatch() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn expired_public_reads_cannot_dispatch_into_a_newly_free_slot() {
     for path in [READ, BATCH] {
         for first_poll_before_expiry in [true, false] {
@@ -170,7 +170,7 @@ async fn expired_public_reads_cannot_dispatch_into_a_newly_free_slot() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn default_reads_and_unrelated_public_calls_keep_existing_admission() {
     let default = AdmissionLayer::default();
     let _default_read = hold(&default, READ);
