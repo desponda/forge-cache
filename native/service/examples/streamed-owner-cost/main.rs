@@ -6,6 +6,8 @@ mod audit_fresh;
 #[cfg(target_os = "linux")]
 mod block;
 #[cfg(target_os = "linux")]
+mod contention;
+#[cfg(target_os = "linux")]
 mod duplicate;
 #[cfg(target_os = "linux")]
 mod fresh;
