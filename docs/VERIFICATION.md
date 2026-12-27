@@ -897,15 +897,21 @@ parallel process launches.
 
 ```sh
 cargo test --locked --offline --bin forge-service -- --test-threads=8 \
-  worker_slot limits_cover_live_spools frontend::cluster::catalog::pool::process::handoff_tests::
+  frontend::cluster::catalog::pool::scratch::tests:: limits_cover_live_spools \
+  frontend::cluster::catalog::pool::process::handoff_tests::
 ```
 
 A concurrent process launch can briefly inherit an open file description.
 An Ubuntu run at `96d8fb56` reported a busy worker slot immediately after
-the test dropped its lease. The log did not identify the holder. Reproduce
-the lifetime deterministically by keeping the descriptor open in a child.
-Require a busy result while it lives and immediate reuse after exit. Run
-the last-close assertions in their own bounded process. A timeout, a
+the test dropped its lease. At `07639895`, the valid worker pin check
+also failed on Ubuntu. Its assertion discarded the error. Neither run
+identified a holder. Startup probes both worker slots, so run the whole
+scratch fixture in a bounded process for each case.
+
+Exercise the lifetime deterministically by keeping a lease descriptor open
+in a child. Malformed pins must fail validation even under contention.
+The valid ticket must report a busy slot while the child holds it and
+succeed on the first attempt after the child exits. A timeout, a
 missing completion marker or any failed first lock attempt after release
 fails the check. Production lock behavior is unchanged.
 
