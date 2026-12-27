@@ -5,7 +5,7 @@ umask 077
 export LC_ALL=C PATH=/usr/bin:/bin
 
 usage() {
-    printf '%s\n' 'Usage: hot-reads.sh ABS_FORGE_SERVICE ABS_ROUTER_HOT ABS_SCRATCH router|edge [BASE_PORT]'
+    printf '%s\n' 'Usage: hot-reads.sh ABS_FORGE_SERVICE ABS_ROUTER_HOT ABS_SCRATCH router|edge|rolling [BASE_PORT]'
     printf '%s\n' 'Run on unprivileged Linux with ten free loopback ports (default 19000–19009).'
 }
 
@@ -16,7 +16,7 @@ if [[ $# != 4 && $# != 5 ]]; then usage >&2; exit 2; fi
     fail 'requires Bash 4.4 or later'
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'requires unprivileged Linux'
 forge=$1 driver=$2 scratch=$3 role=$4 base=${5:-19000}
-[[ $role == router || $role == edge ]] || fail 'choose router or edge'
+[[ $role == router || $role == edge || $role == rolling ]] || fail 'choose router, edge or rolling'
 for executable in "$forge" "$driver"; do
     [[ $executable == /* && -f $executable && -x $executable ]] || fail 'use absolute executable paths'
 done
@@ -145,6 +145,29 @@ start() {
     fail "$actor readiness expired"
 }
 
+# Both roots enroll, but only one frontend carries client traffic in each
+# arm. Keep placement fixed for the duration of the measurement.
+rolling_fleet() {
+    local dir=$1 id fleet i
+    local -a ids=()
+    for i in 0 1; do
+        control disposable-live-init "$dir/layout" "$dir/root-$i" --rolling 2 \
+            >"$dir/root-$i.id" 2>"$dir/init-$i.err"
+        id=$(<"$dir/root-$i.id")
+        [[ $(wc -l <"$dir/root-$i.id") == 1 && $id =~ ^[0-9a-f]{64}$ ]] || fail 'invalid rolling root ID'
+        ids+=("$id")
+    done
+    [[ ${ids[0]} != "${ids[1]}" ]] || fail 'rolling root IDs agree'
+    if [[ ${ids[0]} > ${ids[1]} ]]; then ids=("${ids[1]}" "${ids[0]}"); fi
+    for i in 0 1; do
+        control disposable-live-bind "$dir/layout" "$dir/root-$i" "${ids[0]},${ids[1]}" \
+            >"$dir/fleet-$i" 2>"$dir/bind-$i.err"
+    done
+    fleet=$(<"$dir/fleet-0")
+    [[ $(wc -l <"$dir/fleet-0") == 1 && $fleet =~ ^[0-9a-f]{64}$ ]] &&
+        cmp -s -- "$dir/fleet-0" "$dir/fleet-1" || fail 'rolling root bindings disagree'
+}
+
 start_arm() {
     local arm=$1 slot=$2 dir=$run/$1 owner_port metrics_port front_port cas_pin ac_a ac_b ac_pin_a ac_pin_b
     local -a ram=()
@@ -176,7 +199,15 @@ start_arm() {
     control disposable-bind "$dir/layout" "$ac_b" "$dir/action-b" >>"$dir/setup.out" 2>>"$dir/setup.err"
     start "$arm-action-a" "127.0.0.1:$ac_a" "$forge" disposable-actions "$dir/layout" "$ac_a" "$dir/action-a"
     start "$arm-action-b" "127.0.0.1:$ac_b" "$forge" disposable-actions "$dir/layout" "$ac_b" "$dir/action-b"
-    start "$arm-front" "127.0.0.1:$front_port" "${ram[@]}" "$forge" disposable-edge "$dir/layout" "$front_port"
+    if [[ $role == rolling ]]; then
+        local fleet
+        rolling_fleet "$dir"
+        fleet=$(<"$dir/fleet-0")
+        start "$arm-front" "127.0.0.1:$front_port" "${ram[@]}" \
+            "$forge" disposable-live-edge "$dir/layout" "$dir/root-0" "$front_port" --fleet "$fleet"
+    else
+        start "$arm-front" "127.0.0.1:$front_port" "${ram[@]}" "$forge" disposable-edge "$dir/layout" "$front_port"
+    fi
 }
 
 start_arm off 0
