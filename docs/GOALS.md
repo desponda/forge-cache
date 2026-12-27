@@ -8,6 +8,11 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Packed scratch replay](PACKED_UPLOADS.md) reduced owner read calls from
+14,880 to 8,343 in four write-only pairs. All eight trials recorded 250
+device writes. Measure the combined read view and packed replay under
+sustained mixed traffic before extrapolating to build costs.
+
 [Five-device measurements](BAZEL_DEVICE_IO.md#three-trials-with-a-lost-owner)
 found 35.75–36.00 owner operations per successful build including
 between-build work. Three 12-build runs each had nine remote hits.

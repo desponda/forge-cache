@@ -1,5 +1,20 @@
 # Verification and benchmark protocol
 
+## Packed upload replay
+
+Run from the repository root on Linux.
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --lib -- packed_tests
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib -- packed_replay
+```
+
+Check the 64-chunk and 4 MiB limits, short scratch reads, repeated
+chunks, altered bytes, length mismatch, transaction failure and adjacent
+live data. Use the [paired trial](PACKED_UPLOADS.md#reproduce) for owner
+call counts, device writes, skipped reads and strict reopen. Preserve
+failed arrivals when comparing mixed-load latency.
+
 ## Committed reads during admission
 
 From `native/service` on Linux, run the storage, RPC and trial fixtures.

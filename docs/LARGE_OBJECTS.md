@@ -11,6 +11,9 @@ SHA-256 digest and the default instance.
 
 [Reads during a staged upload](OWNER_READ_CONCURRENCY.md) can use the
 previous committed revision. They still authenticate the requested bytes.
+[Packed uploads](PACKED_UPLOADS.md) combine verified scratch runs into
+bounded segment writes. The paired results distinguish owner calls
+from device requests.
 The [contention trial](READ_CONTENTION.md) measures delay and missed arrivals.
 
 The direct owner applies an ActionCache limit of **64 MiB total** across distinct file, stdout, stderr and supported
