@@ -157,7 +157,11 @@ elif [ "${DUAL_PHASE:-}" = live-repair ]; then
     repair_relay_reopen
 fi
 if [ "$DUAL_PROFILE" = standard ] && [ "$phase" = reopen ]; then probe routed verify 254 10; fi
-bounded_marker stop 282
+if [ "${DUAL_BAZEL_LIVE_REPAIR:-0}" = 1 ]; then
+    bounded_marker stop 950
+else
+    bounded_marker stop 282
+fi
 if [ "$DUAL_PROFILE" = shared-large-append-v1 ]; then
     live "$parent" "$parent_birth" && [ "$(pool_children)" = "$original" ] ||
         fail 'large router pool roster changed'

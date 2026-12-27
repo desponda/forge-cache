@@ -216,8 +216,11 @@ private func placement(_ row: String) throws -> [String: String] {
 }
 
 func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole],
-                 large: Bool = false, rejoin: GuestConsole? = nil) throws -> ([String], Int) {
+                 large: Bool = false, rejoin: GuestConsole? = nil, bazel: Bool = false) throws -> ([String], Int) {
     let repairing = phase == "live-repair"
+    try require(!bazel || repairing, "unexpected Bazel timing profile")
+    let phaseLimit = bazel ? bazelRepairPhaseSeconds * 1000 : (repairing ? 240000 : 315000)
+    let repairLimit = bazel ? bazelRepairRecoverySeconds * 1000 : 68000
     try require(consoles.count == slots && repairing == (rejoin != nil) && (!repairing || large),
                 "host receipt has the wrong console set")
     let marks = repairing ? liveRepairMarks : phase == "live-loss" ? liveLossMarks : phase == "disk-loss" ? diskLossMarks :
@@ -245,7 +248,7 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole],
     for (line, want) in zip(rows, expected) {
         let f = try words(line)
         guard let timestamp = f["ms"], let ms = Int(timestamp), String(ms) == timestamp,
-              ms >= previous, ms <= (repairing ? 240000 : 315000), line.hasSuffix(" ms=\(ms)") else {
+              ms >= previous, ms <= phaseLimit, line.hasSuffix(" ms=\(ms)") else {
             throw Failure("out of order or unbounded host clock")
         }
         previous = ms
@@ -279,7 +282,7 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole],
             if want == "HOST_DEGRADED " { degraded = ms }
         } else {
             if want == "HOST_MARK name=owner4-repair-complete" {
-                try require(degraded.map { ms - $0 <= 68000 } == true, "late owner4 repair")
+                try require(degraded.map { ms - $0 <= repairLimit } == true, "late owner4 repair")
             }
             try require(record == want, "expected host row \(want)")
             if record.hasPrefix("HOST_CUT_REQUEST ") { requested = ms }

@@ -76,8 +76,17 @@ elif [ "$phase" = live-repair ]; then
     unset DUAL_OWNER4_REJOIN
     if [ "$owner4_rejoin" = 1 ]; then export DUAL_OWNER4_REJOIN=1; fi
 fi
+DUAL_BAZEL_LIVE_REPAIR=0
+bazel_plan=/host/bazel-live-repair-plan
+if [ -e "$bazel_plan" ] || [ -L "$bazel_plan" ]; then
+    [ "$phase" = live-repair ] && [ "$DUAL_PROFILE" = shared-large-append-v1 ] &&
+        [ -f "$bazel_plan" ] && [ ! -L "$bazel_plan" ] &&
+        printf 'shared-large-bazel-live-repair-v1 owner=4\n' | cmp -s - "$bazel_plan" ||
+        fail 'invalid Bazel live-repair selector'
+    DUAL_BAZEL_LIVE_REPAIR=1
+fi
 DUAL_PHASE=$phase
-export DUAL_PHASE
+export DUAL_PHASE DUAL_BAZEL_LIVE_REPAIR
 for mod in virtio_blk virtio_net ext4; do timeout -k 1 8 modprobe "$mod"; done
 timeout -k 1 12 mount -t ext4 -o rw,noatime /dev/vda /data
 printf 'DUAL_BOOT slot=%s phase=%s boot=%s\n' "$id" "$phase" "$boot"

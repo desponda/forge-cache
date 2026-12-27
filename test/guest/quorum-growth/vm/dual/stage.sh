@@ -6,14 +6,22 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 vm=$here/..
 growth=$vm/..
 fail() { echo "dual stage: $*" >&2; exit 1; }
-profile= disk_loss= live_loss= live_repair=
+profile= disk_loss= live_loss= live_repair= bazel_live_repair= kit=
+usage() {
+    fail 'usage: stage.sh [--large|--large-disk-loss|--large-live-loss|--large-live-repair|--large-bazel-live-repair KIT_BIN] NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
+}
 case "${1:-}" in
+    --large-bazel-live-repair)
+        [ "$#" = 8 ] && [ -n "$2" ] || usage
+        profile=shared-large-append-v1; live_repair=1; bazel_live_repair=1; kit=$2
+        shift 2
+        ;;
     --large-live-repair) profile=shared-large-append-v1; live_repair=1; shift ;;
     --large-live-loss) profile=shared-large-append-v1; live_loss=1; shift ;;
     --large-disk-loss) profile=shared-large-append-v1; disk_loss=1; shift ;;
     --large) profile=shared-large-append-v1; shift ;;
 esac
-[ "$#" = 6 ] || fail 'usage: stage.sh [--large|--large-disk-loss|--large-live-loss|--large-live-repair] NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
+[ "$#" = 6 ] || usage
 state=$1 stock=$2 boot=$3 etcd=$4 templates=$5 tools=$6
 [ ! -e "$state" ] && [ ! -L "$state" ] || fail 'trial already exists'
 bytes() { stat -f '%z' "$1"; }
@@ -46,6 +54,9 @@ elf "$tools/dual-relay" 4194304
 elf "$tools/dual-client" 8388608
 input "$tools/dual-host" 4194304
 codesign --verify --strict "$tools/dual-host"
+if [ -n "$bazel_live_repair" ]; then
+    bash "$here/large/bazel-live-repair-stage.sh" check-kit "$kit"
+fi
 
 parent=$(cd -- "$(dirname -- "$state")" && pwd -P)
 available=$(df -Pk "$parent" | awk 'NR==2 {print $4}')
@@ -129,6 +140,9 @@ if [ -n "$live_repair" ]; then
     install -m 0444 "$here/large/live-repair.sh" "$here/large/repair-relay.sh" "$state/inputs/"
     printf 'shared-large-live-repair-v1 owner=4\n' >"$state/inputs/live-repair-plan"
     chmod 0444 "$state/inputs/live-repair-plan"
+    if [ -n "$bazel_live_repair" ]; then
+        bash "$here/large/bazel-live-repair-stage.sh" stage "$kit" "$state"
+    fi
 fi
 chmod 0444 "$state/inputs/"{owner,voter}.sh
 for tool in forge-service quorum-growth-probe etcd etcdctl client relay; do
@@ -156,7 +170,7 @@ for phase in "${phases[@]}"; do
     for item in "$state/inputs/"*; do
         case "$phase:${item##*/}" in
             live-repair:*) ;;
-            *:live-repair-plan|*:live-repair.sh|*:repair-relay.sh) continue ;;
+            *:live-repair-plan|*:live-repair.sh|*:repair-relay.sh|*:bazel-*) continue ;;
         esac
         ln -- "$item" "$state/$phase/bin/"
     done
