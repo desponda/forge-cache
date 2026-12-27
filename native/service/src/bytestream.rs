@@ -127,14 +127,10 @@ pub(crate) async fn router_upload(
     input: Streaming<WriteRequest>,
     lease: &SpoolLease,
     permit: &mut Option<OwnedSemaphorePermit>,
+    admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
 ) -> Result<RouterUpload, Status> {
     let Upload::Routed(upload) =
-        receive(
-            input,
-            Some(ScratchTarget::Router(lease, permit)),
-            |_| Ok(()),
-        )
-        .await?
+        receive(input, Some(ScratchTarget::Router(lease, permit)), admit).await?
     else {
         return Err(Status::internal("unexpected owner upload"));
     };
@@ -162,7 +158,7 @@ enum ScratchWriter {
 async fn receive(
     mut input: Streaming<WriteRequest>,
     target: Option<ScratchTarget<'_>>,
-    admit_buffered: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
+    admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
 ) -> Result<Upload, Status> {
     let mut frame = input
         .message()
@@ -196,6 +192,7 @@ async fn receive(
                 if size > LARGE_OBJECT_LIMIT as u64 {
                     return Err(Status::invalid_argument("blob exceeds 128 MiB"));
                 }
+                admit(&key)?;
                 let lease = lease.clone();
                 let writer = large::blocking(permit, move || lease.create(size)).await?;
                 (ScratchWriter::Router(writer), permit)
@@ -204,7 +201,7 @@ async fn receive(
         };
         Some(scratch)
     } else {
-        admit_buffered(&key)?;
+        admit(&key)?;
         bytes.reserve_exact(size as usize);
         None
     };
