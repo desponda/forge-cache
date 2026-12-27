@@ -85,6 +85,12 @@ exists, an action is usable, or a replacement is ready.
 For a disposable router or edge, the RAM cache does not replace the
 ActionCache's output-closure proof. A `GetActionResult` can still miss when
 its assigned owner is unavailable even if some output bytes remain resident.
+
+Standard one-copy edges and routers can also enable the
+[five-second action download window](DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download).
+Downloads use that window first when both options are enabled. The window
+has its own 64 MiB payload budget and does not fill this cache. Size the
+process for both budgets plus in-flight work and protocol overhead.
 After an action hit, a later eligible CAS download can use those bytes.
 
 ## Budget and observation

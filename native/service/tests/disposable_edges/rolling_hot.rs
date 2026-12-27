@@ -80,7 +80,8 @@ async fn exercise() {
     let [hot, cold] = [0, 1].map(|index| {
         let mut cmd = fleet.edge_command(index, 0);
         if index == 0 {
-            cmd.env("FORGE_FRONTEND_RAM_BYTES", "65536")
+            cmd.env("FORGE_DISPOSABLE_HANDOFF", "1")
+                .env("FORGE_FRONTEND_RAM_BYTES", "65536")
                 .env("FORGE_FRONTEND_RAM_ADMISSION", "second-hit")
                 .env("FORGE_FRONTEND_RAM_COALESCE", "1");
         }
@@ -183,6 +184,17 @@ async fn exercise() {
         client.missing(&[&resident, &fresh], &[&resident]).await;
         miss(client, &key).await;
     }
+    assert_eq!(
+        hot_rpc.action(&key).await.unwrap_err().code(),
+        Code::NotFound
+    );
+    // Same digest and action metadata only recover with a fresh copy at
+    // the current pin. The retired disk's bytes never authorize another hit.
+    cold_rpc.put(&[&resident]).await;
+    for client in [&hot_rpc, &cold_rpc] {
+        assert_eq!(client.action(&key).await.unwrap(), result);
+    }
+    Client::new(&newest).read(&[&resident], &[Code::Ok]).await;
     assert_eq!(gate.reads(), 1, "a request revisited the first replacement");
     drop((hot_rpc, cold_rpc));
     for service in [hot, cold, survivor, retired, newest]

@@ -76,6 +76,53 @@ cargo test --locked --offline --bin forge-service -- disposable::
 cargo test --locked --offline --test disposable_router --test disposable_edges -- hot_reads hot_owner_loss hot_growth hot_large hot_phase
 ```
 
+## Download after a hit
+
+The following commands use an isolated unprivileged Linux account,
+writable executable scratch and a standalone Bazel 7.6.1 binary.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_handoff --test disposable_handoff_limits
+FORGE_TEST_BAZEL=/absolute/path/to/bazel \
+  cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_bazel_deferred --test disposable_deferred \
+  -- --ignored --nocapture --test-threads=1
+```
+
+In a Linux ARM64 guest, Bazel seeded the output and then used a fresh
+output base with uploads disabled. A relay observed the expected remote
+action hit through its successful trailers and held the exact download.
+The trial killed and reaped the sole owner, required a fresh connection
+refusal and released the read. Bazel recorded a remote hit and produced
+the expected 8,215 bytes. A fresh default-off router returned
+`NOT_FOUND` during that same outage.
+
+The second test uses a fixed edge, two action shards and a noncacheable
+consumer of an 8,192-byte intermediate. The consumer waits until the
+hit has been observed and the only payload owner has stopped. A fresh
+connection to the same edge must deliver the exact file. With the window
+off, the edge reported the file missing. Bazel 7.6.1 exited 39 naming
+that digest. With the window enabled, the consumer completed using the
+remote hit. The test also accepts a verified local rebuild in the control
+run. Repeat under load on the intended machines. The five-second window
+starts at publication, before the client sees the hit.
+
+Wire tests separately cover ranges, mixed batches, unavailable outputs,
+fresh lookup during an outage, expiry and admission limits. Unit tests
+exercise held slices, partial and duplicate reservations and cancellation.
+Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test disposable_edges handoff::`
+to check an old-only payload after live expansion. Stop its only owner
+after the lookup. A fresh connection to the same process can still
+read the file. Another edge misses and a new action lookup misses.
+The default profile has no download guarantee after a hit.
+The same filter includes a combined-cache arm that checks eligible whole
+reads after owner loss. Fresh action proofs must still miss. The unit
+tests check independent pressure and held sidecar slices. The
+`disposable_edges rolling_hot` filter checks that both features together
+still require a fresh copy at the replacement pin for a new action hit.
 
 ## Grow live disposable edges
 

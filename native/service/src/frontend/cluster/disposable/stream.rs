@@ -137,15 +137,12 @@ fn response_frames(
 
 // Only public reads use RAM. Publication, action validation, presence
 // and upload status still need direct confirmation from the pinned owner.
-async fn read_resident(
+async fn fill_hot(
     cache: &Arc<ram::Cache>,
     routes: &super::Routes,
     range: &ReadRange,
     deadline: Instant,
 ) -> Result<Option<Bytes>, Status> {
-    if let Some(bytes) = cache.get(range) {
-        return Ok(Some(bytes.slice(range.start as usize..range.end as usize)));
-    }
     if !cache.can_fill(range) {
         return Ok(None);
     }
@@ -225,8 +222,12 @@ impl ByteStream for Disposable {
         {
             return large::read(routes.primary(&range.key), range, permit, lease, deadline).await;
         }
+        if let Some(bytes) = self.cached_read((range.key, range.size), |bytes| bytes) {
+            let bytes = bytes.slice(range.start as usize..range.end as usize);
+            return Ok(Response::new(response_frames(bytes, permit, deadline)));
+        }
         if let Some(cache) = &self.ram
-            && let Some(bytes) = read_resident(cache, &routes, &range, deadline).await?
+            && let Some(bytes) = fill_hot(cache, &routes, &range, deadline).await?
         {
             return Ok(Response::new(response_frames(bytes, permit, deadline)));
         }

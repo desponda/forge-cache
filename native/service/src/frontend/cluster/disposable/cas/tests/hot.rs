@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     Cache, Store,
     cas_dir::Dir,
-    frontend::cluster::{Placement, connect_owner, disposable::records::Records},
+    frontend::{
+        cluster::{Placement, connect_owner, disposable::records::Records},
+        ram,
+    },
     incoming::{REPLICA, member_header},
 };
 use http_body_util::{BodyExt, Limited, StreamBody};
@@ -86,6 +89,7 @@ async fn fixture(http_status: StatusCode, expected: Code, resident: usize) {
 
     let dir = Dir::new();
     let router = Disposable {
+        handoff: None,
         growth: None,
         spool: None,
         ram: ram::Cache::with_policy(1 << 20, ram::Admission::FirstHit, true, false).unwrap(),
