@@ -16,29 +16,21 @@ use crate::{
     scope,
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
-use std::{future::Future, sync::Arc};
+use std::future::Future;
 use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status};
 
 impl Routes {
-    // Slot numbers survive both expansion and replacement. An append keeps
-    // existing pins, but a different pin invalidates evidence from that
-    // slot. Any earlier home could have supplied the verified bytes.
+    // Either proof path can succeed on any earlier home. Take one final
+    // snapshot and conservatively require coverage of the whole prior set.
     fn still_covers(&self, earlier: &Self, closure: &Closure) -> bool {
-        if Arc::ptr_eq(&self.owners, &earlier.owners) {
+        if self.same_sources(earlier) {
             return true;
         }
-        let unchanged = |slot: usize| {
-            self.owners
-                .get(slot)
-                .is_some_and(|peer| peer.replica == earlier.owners[slot].replica)
-        };
         closure
             .payloads()
             .chain(closure.descriptors())
-            .all(|(key, _)| {
-                unchanged(earlier.index(&key)) && earlier.other_slots(&key).all(unchanged)
-            })
+            .all(|(key, _)| self.covers_sources(earlier, &key))
     }
 }
 

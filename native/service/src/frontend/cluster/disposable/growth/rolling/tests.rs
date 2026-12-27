@@ -1,0 +1,147 @@
+use super::super::{Identity, WIDE_HEAD_BYTES};
+use super::*;
+use crate::cas_dir::Dir;
+use std::fs;
+
+#[test]
+fn interrupted_wide_head_reopens_with_exact_compact_receipts() -> Result<()> {
+    let scratch = Dir::new();
+    let root = scratch.0.join("root");
+    let map = Layout {
+        large: false,
+        digest: [1; 32],
+        blobs: vec![(19101, [2; 32])],
+        actions: vec![(19201, [3; 32]), (19202, [4; 32])],
+    };
+    State::create_rolling(
+        &map,
+        &root,
+        &Identity {
+            local: [5; 32],
+            count: 2,
+        },
+    )?;
+    State::bind(&map, &root, &format!("{},{}", hex([5; 32]), hex([6; 32])))?;
+    let state = State::open(&map, &root)?;
+    let fleet = state.fleet().unwrap();
+    let pending = root.join(".head.pending");
+    for start in [10u8, 18, 26, 34] {
+        let entries = (start..start + 8)
+            .map(|i| format!("{}={}", 20000 + u16::from(i), hex([i; 32])))
+            .collect::<Vec<_>>()
+            .join(",");
+        let (current, _) = state.current(&map)?;
+        let prepared = current.append(&map, fleet, &entries)?;
+        if start == 34 {
+            fs::write(&pending, vec![0; WIDE_HEAD_BYTES + 1])?;
+            assert!(state.commit(&map, &current, &prepared).is_err());
+            assert_eq!(state.current(&map)?.0, current);
+            assert!(pending.exists());
+            // Simulate a torn, unpublished prefix of a valid long record.
+            fs::write(&pending, &prepared.encode(&map, fleet)[..2100])?;
+        }
+        state.commit(&map, &current, &prepared)?;
+        assert!(!pending.exists());
+        let reopened = State::open(&map, &root)?;
+        assert_eq!(reopened.current(&map)?.0, prepared);
+        let control = Control {
+            map: &map,
+            path: &root,
+            state: &reopened,
+            fleet,
+        };
+        let mut reports = vec![];
+        for &id in &fleet.roots {
+            let receipt = control.receipt(&prepared, id);
+            assert!(receipt.get("cas").is_none());
+            assert_eq!(receipt["cas_count"], prepared.owners.len());
+            let file = scratch.0.join(hex(id));
+            let line = format!("{receipt}\n");
+            assert!(line.len() <= 2048);
+            fs::write(&file, line)?;
+            reports.push(file.to_str().unwrap().to_owned());
+        }
+        let diagnostic = control.describe(&prepared, fleet.local, true);
+        assert_eq!(diagnostic["head_sha256"], hex(prepared.id(&map, fleet)));
+        let slots = diagnostic["cas"].as_array().unwrap();
+        assert_eq!(slots.len(), prepared.owners.len());
+        for (slot, &(port, pin)) in slots.iter().zip(&prepared.owners) {
+            assert_eq!(*slot, format!("{port}={}", hex(pin)));
+        }
+        let head = hex(prepared.id(&map, fleet));
+        control.require(&prepared, &head, &reports)?;
+        let mut active = prepared.clone();
+        active.prepared = false;
+        assert!(control.require(&active, &head, &reports).is_err());
+        let guard = state.guard(false)?;
+        guard.try_lock_shared()?;
+        assert!(reopened.commit(&map, &prepared, &active).is_err());
+        drop(guard);
+        reopened.commit(&map, &prepared, &active)?;
+        assert_eq!(state.current(&map)?.0, active);
+    }
+    let head = root.join("head");
+    assert!(fs::metadata(&head)?.len() > 2048);
+    fs::write(head, vec![0; WIDE_HEAD_BYTES + 1])?;
+    assert!(state.current(&map).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wide_acknowledgments_require_a_still_eligible_pinned_destination() -> Result<()> {
+    use super::super::{
+        super::{Disposable, records::Records},
+        Placement, Switch,
+        paths::Paths,
+    };
+    use crate::{Cache, Store, api};
+    use std::sync::Arc;
+    use tonic::Code::{DataLoss, Ok as Success, Unavailable};
+    let scratch = Dir::new();
+    let members = (1..=10u8)
+        .map(|i| (19000 + u16::from(i), [i; 32]))
+        .collect::<Vec<_>>();
+    let peers = switch::connect_members(&members, None, false)?;
+    let growth = Arc::new(Switch::default());
+    let edge = Disposable {
+        owners: peers[..1].into(),
+        placement: Arc::new(Placement::initial(1)?),
+        actions: Records::Local(Cache::new(Store::open(&scratch.0, 4096, 8, 16)?)),
+        growth: Some(growth.clone()),
+        ram: None,
+        handoff: None,
+        local_verify: false,
+        spool: None,
+    };
+    let original = edge.routes();
+    let paths = Paths::replay(edge.placement.clone(), &[1, 9, 10], true)?;
+    growth.install_roster(peers, paths, None)?;
+    let current = edge.routes();
+    // A reply from slot zero may cross two preparations. Distinguish
+    // dropping that home from keeping it as the second read choice.
+    let witness = |retained: bool| {
+        let key = (0..=u16::MAX)
+            .map(|i| {
+                let mut key = [0; 32];
+                key[..2].copy_from_slice(&i.to_le_bytes());
+                key
+            })
+            .find(|key| current.index(key) != 0 && current.other_slots(key).eq([0]) == retained)
+            .unwrap();
+        api::batch_update_blobs_request::Request {
+            digest: Some(api::Digest {
+                hash: hex(key),
+                size_bytes: 1,
+            }),
+            ..Default::default()
+        }
+    };
+    let request = api::BatchUpdateBlobsRequest {
+        requests: vec![witness(true), witness(false), witness(false)],
+        ..Default::default()
+    };
+    let mut outcomes = [Success, Success, DataLoss];
+    edge.fence_batch(&original, &request, &mut outcomes);
+    assert_eq!(outcomes, [Success, Unavailable, DataLoss]);
+    Ok(())
+}

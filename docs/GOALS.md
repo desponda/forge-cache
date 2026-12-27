@@ -16,6 +16,11 @@ between additions after a full restart. Next combine mixed file sizes
 with storage turnover near capacity. Compare reads per miss, spool use
 and builds completed per second as disks fill.
 
+[Wide rolling growth](decisions/0053-wide-rolling-cas.md) bounds reads to
+two eligible homes above eight slots. The 1,024-slot placement model needs
+separate qualification for open connections, resource pressure and hit loss
+on multiple hosts.
+
 The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second

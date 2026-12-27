@@ -417,10 +417,12 @@ failures and errors after positive response evidence remain errors.
 An action hit leaves the following download exposed to owner loss.
 
 A [rolling fleet](decisions/0048-rolling-cas.md) on a standard or large layout supports
-[repeated additions](decisions/0052-repeated-growth.md) up to eight CAS
+[repeated additions](decisions/0052-repeated-growth.md) and a
+[wide roster](decisions/0053-wide-rolling-cas.md) up to 1,024 CAS
 owners. Each digest still has a single write destination. An extra
-64 KiB per expanded routing view records all eligible read slots across
-successive additions. A lookup tries the primary first. Eligible misses
+64 KiB per expanded routing view through eight slots records all eligible read slots across
+successive additions. Above eight a 256 KiB table keeps only the current
+writer and one alternate per bucket. A lookup tries the primary first. Eligible misses
 can continue to earlier homes under the original deadline. A root can
 also replace one fenced slot at a time. Each group keeps one
 bounded roster with its parent digest and phase. The lowest enrolled
@@ -432,7 +434,7 @@ a blocked slot the edge refuses the write before allocating the body.
 It checks the slot again at dispatch, after verifying the buffered or
 spooled upload. Large rosters keep the typed owner pin on all read routes
 and require writable large inventory on each candidate. When a dependency
-check completes, the edge checks that its possible sources still have the
+check completes, the edge checks that its possible sources remain eligible with the
 same pins.
 This does not protect the time between a hit and the client's downloads.
 

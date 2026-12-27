@@ -257,3 +257,83 @@ fn decoding_rejects_resealed_wrong_widths_domains_and_impossible_generations() -
     assert!(Epoch::decode(&map, &fleet, &vec![0; manifest::MAX_BYTES + 1]).is_err());
     Ok(())
 }
+
+#[test]
+fn wide_heads_bind_widths_and_reject_resealed_downgrades() -> Result<()> {
+    let (map, fleet) = fixture();
+    let genesis = Epoch::initial(&map);
+    let additions = (12u8..=19)
+        .map(|i| member(19100 + u16::from(i), i))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(
+        genesis
+            .append(&map, &fleet, &format!("{additions},{}", member(19210, 22)))
+            .is_err()
+    );
+    let prepared = genesis.append(&map, &fleet, &additions)?;
+    assert_eq!(prepared.widths, [1, 9]);
+    assert!(prepared.follows(&genesis, &map, &fleet));
+    let bytes = prepared.encode(&map, &fleet);
+    assert_eq!(Epoch::decode(&map, &fleet, &bytes)?, prepared);
+    assert!(bytes.starts_with(b"forge-disposable-roster-v3\n"));
+    let active = activate(&prepared, &map, &fleet);
+    let replaced = active.replace(&map, &fleet, "8", &"13".repeat(32), &member(19876, 21))?;
+    assert!(replaced.follows(&active, &map, &fleet));
+    activate(&replaced, &map, &fleet);
+    let text = std::str::from_utf8(&bytes)?;
+    let (body, _) = text.rsplit_once("sha256 ").unwrap();
+    for bad in [
+        body.replace(V3, V2),
+        body.replace(V3, V1),
+        body.replace("widths 1 9", "widths 1 8 9"),
+        body.replace("widths 1 9", "widths 1 09"),
+        body.replace("widths 1 9", "widths 1 10"),
+    ] {
+        assert!(Epoch::decode(&map, &fleet, &manifest::finish(bad)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn maximum_rolling_record_fits_without_relaxing_legacy_limits() -> Result<()> {
+    let (map, fleet) = fixture();
+    let mut epoch = Epoch::initial(&map);
+    epoch.owners.extend((1..ROLLING_LIMIT).map(|i| {
+        let mut pin = [0; 32];
+        pin[..2].copy_from_slice(&(i as u16).to_le_bytes());
+        (20000 + i as u16, pin)
+    }));
+    epoch.widths = (1..=ROLLING_LIMIT).collect();
+    epoch.parent = [1; 32];
+    epoch.generation = u64::MAX - 1;
+    epoch.change = Change::Append;
+    assert!(epoch.append(&map, &fleet, &member(19999, 19)).is_err());
+    let last = ROLLING_LIMIT - 1;
+    let next = epoch.replace(
+        &map,
+        &fleet,
+        &last.to_string(),
+        &hex(epoch.owners[last].1),
+        &member(19999, 19),
+    )?;
+    let bytes = next.encode(&map, &fleet);
+    assert!((manifest::MAX_BYTES + 1..=WIDE_HEAD_BYTES).contains(&bytes.len()));
+    assert_eq!(Epoch::decode(&map, &fleet, &bytes)?, next);
+    for pos in [0, bytes.len() / 2, bytes.len() - 2] {
+        let mut corrupt = bytes.clone();
+        corrupt[pos] ^= 1;
+        assert!(Epoch::decode(&map, &fleet, &corrupt).is_err());
+    }
+    let mut invalid = epoch.clone();
+    invalid.owners[256] = invalid.owners[last];
+    assert!(Epoch::decode(&map, &fleet, &invalid.encode(&map, &fleet)).is_err());
+    invalid = epoch.clone();
+    invalid.widths.drain(1..=8);
+    assert!(Epoch::decode(&map, &fleet, &invalid.encode(&map, &fleet)).is_err());
+    invalid = epoch;
+    invalid.owners.push((19999, [19; 32]));
+    invalid.widths.push(ROLLING_LIMIT + 1);
+    assert!(Epoch::decode(&map, &fleet, &invalid.encode(&map, &fleet)).is_err());
+    Ok(())
+}

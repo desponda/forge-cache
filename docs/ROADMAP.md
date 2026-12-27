@@ -28,10 +28,11 @@ requires a [fresh destination](CACHE_MIGRATION.md).
 The next cluster acceptance checks are shared across those choices.
 
 1. [Add storage during service](OWNER_ROTATION.md#add-capacity). Two
-   frontends can now grow a one-copy cluster repeatedly to eight stores.
-   The [15-build trial](TRY_ROLLING.md) reuses outputs written before
-   and between additions. Test larger fleets and bound the cost of
-   historical reads as placement changes accumulate.
+   rolling frontends can append up to eight stores together. Above eight
+   slots the [1,024-slot model](decisions/0053-wide-rolling-cas.md) keeps
+   only two read homes per bucket. The [15-build trial](TRY_ROLLING.md)
+   covers smaller widths. Measure hit loss, socket pressure and adoption
+   time at higher fanout on separate hosts.
 2. [Mix file sizes on a growing endpoint](VERIFICATION.md#replace-and-expand-a-large-rolling-fleet).
    Files through 128 MiB need a large layout from the start. Measure
    memory, spool bytes and verification time under concurrent load.

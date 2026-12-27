@@ -541,6 +541,7 @@ impl ContentAddressableStorage for Disposable {
                 }
             }
         }
+        self.fence_batch(&routes, &request, &mut outcomes);
         let responses = request
             .requests
             .into_iter()

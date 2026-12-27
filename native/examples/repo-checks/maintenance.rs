@@ -315,6 +315,7 @@ impl<'a> Scan<'a> {
         let invalid_option = match (id, count) {
             ("disposable-capacity" | "disposable-edge-capacity", 3)
             | ("disposable-live-capacity", 4) => args.last() != Some(&"--require-writable"),
+            ("disposable-live-status", 4) => args[3] != "--roster",
             ("disposable-live-init-fleet", 5) => args[3] != "--fleet",
             ("disposable-live-edge", 6) => !matches!(args[4], "--fleet" | "--spool"),
             ("disposable-live-edge", 8) => args[4] != "--fleet" || args[6] != "--spool",
@@ -882,7 +883,7 @@ FORGE=/absolute/path/to/forge-service
                 4,
             ),
             ("disposable-live-activate FILE ROOT STAGE_SHA256", 4, 4),
-            ("disposable-live-status FILE ROOT", 3, 3),
+            ("disposable-live-status FILE ROOT [--roster]", 3, 4),
             (
                 "disposable-live-capacity FILE ROOT [--require-writable]",
                 3,
@@ -895,7 +896,11 @@ FORGE=/absolute/path/to/forge-service
             let id = words[0];
             assert!(scan.documented.contains(id), "{id}");
             if max > required {
-                *words.last_mut().unwrap() = "--require-writable";
+                *words.last_mut().unwrap() = if id == "disposable-live-status" {
+                    "--roster"
+                } else {
+                    "--require-writable"
+                };
             }
             let accepted = words.join(" ");
             let missing = words[..required - 1].join(" ");
@@ -932,14 +937,16 @@ FORGE=/another/path/to/forge-service
 
         scan.shell(
             r#""$FORGE" disposable-live-capacity FILE ROOT
-"$FORGE" disposable-live-capacity FILE ROOT --writable"#,
+"$FORGE" disposable-live-capacity FILE ROOT --writable
+"$FORGE" disposable-live-status FILE ROOT --rosters"#,
             DISPOSABLE_GROWTH_GUIDE,
         );
         assert_eq!(
             scan.errors,
-            [format!(
-                "{DISPOSABLE_GROWTH_GUIDE}: unsupported disposable-live-capacity option"
-            )],
+            [
+                format!("{DISPOSABLE_GROWTH_GUIDE}: unsupported disposable-live-capacity option"),
+                format!("{DISPOSABLE_GROWTH_GUIDE}: unsupported disposable-live-status option")
+            ],
         );
     }
 

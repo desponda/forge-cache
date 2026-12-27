@@ -111,9 +111,13 @@ For independently managed storage nodes on replaceable disks, see the
 
 ### Before sizing a cache
 
-Both walkthroughs use a single host. Rolling clusters can
-[add storage repeatedly](docs/OWNER_ROTATION.md#add-capacity) up to eight
-stores. Each upload goes to one store. Existing files stay in place.
+Both walkthroughs use a single host. Rolling one-copy clusters can
+[add up to eight stores at a time](docs/OWNER_ROTATION.md#add-capacity)
+without changing the client address. A [Linux trial](docs/VERIFICATION.md#wide-rolling-placement)
+reached 11 stores. The roster format allows 1,024 slots. Each upload
+goes to one store. Above eight slots, a lookup checks at most two
+locations per digest. Existing files stay in place, but growth can
+make an older copy unreachable and trigger a rebuild.
 The team kit can [grow from three to six owners](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
 and has separate [catalog limits](docs/QUORUM_CAPACITY.md).
 

@@ -265,6 +265,8 @@ mod rolling_hot;
 mod rolling_loss;
 #[path = "disposable_edges/rolling_proof.rs"]
 mod rolling_proof;
+#[path = "disposable_edges/rolling_scale.rs"]
+mod rolling_scale;
 #[path = "disposable_edges/rolling_stages.rs"]
 mod rolling_stages;
 #[path = "disposable_edges/rolling_support.rs"]

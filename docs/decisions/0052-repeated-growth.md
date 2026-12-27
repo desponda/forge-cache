@@ -1,5 +1,7 @@
 # 0052. Add one-copy storage repeatedly while frontends serve
 
+This decision applies through eight CAS slots. See [wide rolling placement](0053-wide-rolling-cas.md) for larger rosters.
+
 ## Decision
 
 A [rolling fleet](../OWNER_ROTATION.md#add-capacity) can append more

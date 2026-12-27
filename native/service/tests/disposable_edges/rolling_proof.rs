@@ -4,7 +4,10 @@ use super::*;
 use std::{
     convert::Infallible,
     fs,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::{net::TcpListener as AsyncListener, sync::oneshot, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -17,14 +20,22 @@ use tonic::{
 use tower::{ServiceExt, service_fn};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProofCall {
+pub(super) enum ProofCall {
     Read,
     Verify,
+    Write,
+    Batch,
 }
 
 type Hold = (oneshot::Sender<ProofCall>, oneshot::Receiver<()>);
+async fn released((call, (arrived, release)): (ProofCall, Hold)) -> bool {
+    let _ = arrived.send(call);
+    matches!(timeout(RPC, release).await, Ok(Ok(())))
+}
 
-struct ReadGate {
+pub(super) struct ReadGate {
+    calls: Arc<AtomicUsize>,
+    mutations: Arc<AtomicUsize>,
     holds: Arc<Mutex<Vec<Hold>>>,
     proxy: JoinHandle<()>,
 }
@@ -32,32 +43,70 @@ struct ReadGate {
 impl ReadGate {
     async fn start(port: u16, upstream: &Service) -> Self {
         let listener = AsyncListener::bind(("127.0.0.1", port)).await.unwrap();
+        Self::relay(listener, upstream)
+    }
+
+    pub(super) fn from_reserved(listener: TcpListener, upstream: &Service) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        Self::relay(AsyncListener::from_std(listener).unwrap(), upstream)
+    }
+
+    fn relay(listener: AsyncListener, upstream: &Service) -> Self {
         let upstream = Endpoint::from_shared(format!("http://{}", upstream.ready.address))
             .unwrap()
             .connect_lazy();
         let holds = Arc::new(Mutex::new(Vec::<Hold>::new()));
         let queued = holds.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let mutations = Arc::new(AtomicUsize::new(0));
+        let writes = mutations.clone();
         let proxy = service_fn(move |request: http::Request<Body>| {
             let call = match request.uri().path() {
                 "/google.bytestream.ByteStream/Read" => Some(ProofCall::Read),
                 "/forge.migration.v1.ContentVerifier/Verify" => Some(ProofCall::Verify),
+                "/google.bytestream.ByteStream/Write" => Some(ProofCall::Write),
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs" => {
+                    Some(ProofCall::Batch)
+                }
                 _ => None,
             };
-            let hold = call.and_then(|call| queued.lock().unwrap().pop().map(|hold| (call, hold)));
+            let mutation = matches!(call, Some(ProofCall::Write | ProofCall::Batch));
+            if mutation {
+                writes.fetch_add(1, Ordering::Relaxed);
+            } else if call.is_some() {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut hold =
+                call.and_then(|call| queued.lock().unwrap().pop().map(|hold| (call, hold)));
             let upstream = upstream.clone();
             async move {
-                if let Some((call, (arrived, release))) = hold {
-                    let _ = arrived.send(call);
-                    if !matches!(timeout(RPC, release).await, Ok(Ok(()))) {
-                        return Ok::<_, Infallible>(
-                            Status::unavailable("fixture read gate closed").into_http(),
-                        );
-                    }
+                if !mutation
+                    && let Some(read) = hold.take()
+                    && !released(read).await
+                {
+                    return Ok::<_, Infallible>(
+                        Status::unavailable("fixture read gate closed").into_http(),
+                    );
                 }
-                let reply = upstream
+                let mut reply = upstream
                     .oneshot(request)
                     .await
                     .unwrap_or_else(|_| Status::unavailable("fixture upstream closed").into_http());
+                if let Some(write) = hold {
+                    // The original process may be stopped after this point. Hold
+                    // an actual successful RPC, including its terminal trailers.
+                    use http_body_util::{BodyExt, Limited};
+                    let (parts, body) = reply.into_parts();
+                    let response = Limited::new(body, 4096).collect().await.unwrap();
+                    assert_eq!(response.trailers().unwrap()["grpc-status"], "0");
+                    reply = http::Response::from_parts(parts, Body::new(response));
+                    if !released(write).await {
+                        return Ok::<_, Infallible>(
+                            Status::unavailable("fixture reply gate closed").into_http(),
+                        );
+                    }
+                }
                 Ok(reply)
             }
         });
@@ -67,10 +116,22 @@ impl ReadGate {
                 .await
                 .expect("serve survivor read gate");
         });
-        Self { holds, proxy }
+        Self {
+            holds,
+            mutations,
+            proxy,
+            calls,
+        }
     }
 
-    fn arm(&self) -> (oneshot::Receiver<ProofCall>, oneshot::Sender<()>) {
+    pub(super) fn mutations(&self) -> usize {
+        self.mutations.load(Ordering::Relaxed)
+    }
+    pub(super) fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn arm(&self) -> (oneshot::Receiver<ProofCall>, oneshot::Sender<()>) {
         let (arrived, arrival) = oneshot::channel();
         let (release, held) = oneshot::channel();
         self.holds.lock().unwrap().push((arrived, held));
@@ -84,7 +145,7 @@ impl Drop for ReadGate {
     }
 }
 
-fn proof_owner(root: &TestRoot, dir: &Path, port: u16, local_verify: bool) -> Service {
+pub(super) fn proof_owner(root: &TestRoot, dir: &Path, port: u16, local_verify: bool) -> Service {
     if !local_verify {
         return owner(root, dir, port);
     }

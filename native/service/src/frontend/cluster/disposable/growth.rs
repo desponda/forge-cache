@@ -12,6 +12,10 @@ mod rolling;
 mod state;
 mod switch;
 
+pub(super) const ROLLING_LIMIT: usize = 1024;
+const APPEND_LIMIT: usize = 8;
+const WIDE_HEAD_BYTES: usize = 80 * 1024;
+
 use super::{Placement, Result, Roster, capacity, large, layout::Layout};
 use fleet::{Fleet, Identity};
 use manifest::{decode, encode, seal};

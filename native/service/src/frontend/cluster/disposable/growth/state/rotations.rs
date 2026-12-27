@@ -135,6 +135,11 @@ impl State {
         if !matches!(temporary, TEMP | ".members.pending") {
             return Err("unexpected rolling scratch name".into());
         }
+        let limit = if temporary == TEMP {
+            self.record_limit(HEAD)
+        } else {
+            MAX_RECORD
+        };
         match statat(&self.directory, temporary, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => return Ok(()),
             value => {
@@ -142,7 +147,7 @@ impl State {
                 if !FileType::from_raw_mode(stat.st_mode).is_file()
                     || stat.st_nlink != 1
                     || stat.st_size < 0
-                    || stat.st_size > MAX_RECORD as i64
+                    || stat.st_size > limit as i64
                 {
                     return Err("invalid pending roster".into());
                 }

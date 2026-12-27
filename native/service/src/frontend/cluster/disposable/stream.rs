@@ -33,6 +33,47 @@ mod large;
 mod large_write;
 #[cfg(test)]
 mod tests;
+// A successful owner write can outlive multiple adoptions. At a wide
+// cut, only acknowledge bytes still addressable through the local view.
+// There is no replay: a refused item may already have committed.
+impl Disposable {
+    fn wide_view(&self) -> Option<Routes> {
+        self.growth
+            .as_ref()?
+            .routes()
+            .filter(|view| view.owners.len() > super::super::placement::MAX_GROUPS)
+    }
+
+    fn fence_upload(&self, earlier: &Routes, key: &[u8; 32]) -> Result<(), Status> {
+        if let Some(view) = self.wide_view()
+            && !view.covers_slot(earlier, key, earlier.index(key))
+        {
+            return Err(Status::unavailable("upload destination no longer eligible"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn fence_batch(
+        &self,
+        earlier: &Routes,
+        request: &crate::api::BatchUpdateBlobsRequest,
+        outcomes: &mut [Code],
+    ) {
+        let Some(view) = self.wide_view() else { return };
+        if view.same_sources(earlier) {
+            return;
+        }
+        for (item, code) in request.requests.iter().zip(outcomes) {
+            if *code == Code::Ok {
+                let (key, _) = crate::parse(item.digest.as_ref().expect("validated write digest"))
+                    .expect("validated batch item");
+                if !view.covers_slot(earlier, &key, earlier.index(&key)) {
+                    *code = Code::Unavailable;
+                }
+            }
+        }
+    }
+}
 
 impl Routes {
     fn admit_upload(&self, key: &[u8; 32]) -> Result<(), Status> {
@@ -275,6 +316,7 @@ impl ByteStream for Disposable {
             // A transition may also have begun while receiving the body.
             routes.admit_upload(&key)?;
             write_peer(routes.primary(&key), name, &payload).await?;
+            self.fence_upload(&routes, &key)?;
             Ok(Response::new(WriteResponse { committed_size }))
         })
         .await
@@ -300,6 +342,13 @@ impl ByteStream for Disposable {
             deadline,
         )
         .await?;
+        // Completion can resolve an ambiguous write. As for action
+        // proofs, either earlier source could have supplied the bytes.
+        if let Some(view) = self.wide_view()
+            && !view.covers_sources(&routes, &key)
+        {
+            return Err(Status::unavailable("upload proof no longer eligible"));
+        }
         Ok(Response::new(QueryWriteStatusResponse {
             committed_size: size as i64,
             complete: true,

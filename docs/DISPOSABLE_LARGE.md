@@ -196,7 +196,9 @@ durable payload copies and completed device writes. Sharing a device across
 roles combines their I/O, and page cache affects observed device counts.
 See [large owner capacity and transfer cost](LARGE_OBJECTS.md#capacity-and-transfer-cost).
 
-A rolling large roster supports up to eight CAS slots. The action layout
+A rolling large roster can address up to 1,024 CAS slots. Above eight,
+[prepare can retire historical read paths](OWNER_ROTATION.md#add-capacity).
+One deadline covers at most two sequential owner attempts per digest. The action layout
 stays fixed. While a replacement is prepared, the edge refuses writes
 whose current destination is that slot, including uploads whose body
 began on the previous route. Other slots retain their normal limits.

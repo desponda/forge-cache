@@ -114,7 +114,7 @@ pub(in super::super) fn attach(
 ) -> Result<impl Future<Output = ()> + Send + 'static> {
     let large = map.large;
     let root = Arc::new(Root {
-        initial: base.paths.writes.clone(),
+        initial: base.paths.base()?,
         map,
         path: path.to_owned(),
         state,
