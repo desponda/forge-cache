@@ -1,9 +1,12 @@
 //! Independent public client checks for the large download window.
-use super::*;
+use super::{large_fixture::*, large_streams::*, *};
+use sha2::{Digest as _, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{Instant, sleep_until},
 };
+use tonic::Status;
+use wire::google::bytestream::ReadRequest;
 
 const HANDOFF: &str = "FORGE_DISPOSABLE_HANDOFF";
 
@@ -118,7 +121,7 @@ async fn checked_action(
     (received, elapsed)
 }
 
-async fn exercise(size: usize, live: bool) {
+pub(super) async fn exercise(size: usize, live: bool) {
     let root = TestRoot::new().unwrap();
     let layout = root.path().join("window.layout");
     let state = root.path().join("window-state");
@@ -287,21 +290,4 @@ async fn exercise(size: usize, live: bool) {
         stop(service);
     }
     spools.iter().for_each(|spool| assert_empty(spool));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fixed_large_handoff_keeps_exact_closure_after_owner_loss() {
-    timeout(
-        Duration::from_secs(90),
-        exercise(STANDARD_LIMIT + 37, false),
-    )
-    .await
-    .expect("bounded fixed large handoff fixture");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_large_handoff_at_128_mib_keeps_exact_closure_after_owner_loss() {
-    timeout(Duration::from_secs(150), exercise(LARGE_LIMIT, true))
-        .await
-        .expect("bounded maximum-size large handoff fixture");
 }

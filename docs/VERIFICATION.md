@@ -728,8 +728,16 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges fixed_large_handoff -- --show-output
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test disposable_edges live_large_handoff_at_128_mib
+  --test disposable_max_handoff -- --show-output
 ```
+
+The maximum-size case has its own default Cargo target. Cargo finishes
+one target before starting the next, so the 128 MiB proof does not
+compete with the other large edge fixtures in the same test harness.
+The fixture still reads the full output, range and companion batch
+concurrently after killing the owner. Check the reported update and
+lookup times separately. Both still use the service's ordinary proof
+deadlines.
 
 In the healthy comparison both lookups require two owner streams
 because owner-local verification is off. The default full download
