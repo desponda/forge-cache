@@ -45,7 +45,7 @@ fn local_binary(setting: &str) -> PathBuf {
 
 // The existing Catalog fixture enrolls a standard catalog as part of startup.
 // Provision just the same real voting topology here, leaving enrollment to this test.
-async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
+pub(super) async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
     let etcd = local_binary("FORGE_TEST_ETCD");
     let etcdctl = local_binary("FORGE_TEST_ETCDCTL");
     let held: [[TcpListener; 2]; 3] = std::array::from_fn(|_| [reserve(), reserve()]);

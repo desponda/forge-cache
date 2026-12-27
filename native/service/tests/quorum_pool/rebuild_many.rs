@@ -1,6 +1,6 @@
 //! Recover more than one batch of immutable receipts onto a fresh large owner.
 use super::{
-    CALL, CAPTURE, Result, START, TestRoot, api, connect, large_voters::Voters, process, rpc,
+    CALL, CAPTURE, Result, START, TestRoot, api, connect, large_workers::voters, process, rpc,
     service, support::Service, triple, wire::google::bytestream as bs,
 };
 use api::capabilities_client::CapabilitiesClient;
@@ -178,7 +178,7 @@ async fn exercise() -> Result<()> {
     let root = TestRoot::new()?;
     let space = rustix::fs::statvfs(root.path())?;
     assert!(space.f_bavail.saturating_mul(space.f_frsize) >= 768 << 20);
-    let voters = Voters::start(&root).await?;
+    let (endpoints, voters) = voters(&root).await;
     let original = root.store("original")?;
     let mut owners = [
         owner(&root, &root.store("owner-a")?, 0, false)?,
@@ -195,7 +195,7 @@ async fn exercise() -> Result<()> {
         run(
             operator("quorum-init-large")
                 .arg(&config)
-                .args([voters.ports(), triple(ports)]),
+                .args([triple(endpoints), triple(ports)]),
             START
         )?
         .is_empty()
@@ -318,6 +318,8 @@ async fn exercise() -> Result<()> {
             stop(peer)?;
         }
     }
-    voters.stop().await;
+    for voter in voters {
+        voter.kill().await;
+    }
     Ok(())
 }

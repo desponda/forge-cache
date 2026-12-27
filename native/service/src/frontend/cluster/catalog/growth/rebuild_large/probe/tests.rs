@@ -212,11 +212,7 @@ async fn invalid_or_incomplete_owner_streams_never_authorize_a_copy() {
         let mut replies = [Verified; 3];
         replies[slot] = bad;
         let lab = Lab::start(replies).await;
-        let error = lab
-            .run()
-            .await
-            .err()
-            .expect("invalid owner proof must fail");
+        let error = lab.run().await.expect_err("invalid owner proof must fail");
         assert_ne!(
             error.code(),
             Code::NotFound,
@@ -230,7 +226,7 @@ async fn invalid_or_incomplete_owner_streams_never_authorize_a_copy() {
 async fn probe_refuses_a_listener_that_does_not_match_its_pin() {
     let mut lab = Lab::start([Reply::Verified; 3]).await;
     lab.peers[CANDIDATE].replica = Some(large_member_pin(&member_header(&[9; 32])));
-    let error = lab.run().await.err().expect("wrong pin must fail");
+    let error = lab.run().await.expect_err("wrong pin must fail");
     assert_ne!(error.code(), Code::NotFound);
     assert_eq!(lab.reads()[CANDIDATE], 0, "wrong pin reached the owner");
 }
