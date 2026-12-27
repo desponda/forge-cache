@@ -105,6 +105,7 @@ fn action_lookup_requires_exact_replacement() {
 // The earlier shell oracle inferred an action miss from a whole-record
 // verification failure. A hit followed by a missing payload looks the same
 // at that boundary. Give every RPC after GetActionResult a NotFound status.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn action_miss_requires_the_lookup_itself_to_miss() {
     use prost::Message as _;

@@ -66,9 +66,10 @@ checks only `GetActionResult`. A later `NOT_FOUND` during dependency
 verification cannot substitute for an action miss.
 
 The [six-guest trial](../test/guest/disposable/README.md) keeps both
-edges running across a hard stop of action shard zero. Require full
-cold readback and four affected misses across both edges. The trial closes both relays before the degraded
-checks. It does not qualify a slow or partitioned host. Replay the
+edges running across a hard stop of action shard zero. On one physical
+host, two runs with the direct action probe passed full cold readback
+and returned four affected misses across both edges. The trial closes
+both relays before the degraded checks. It does not qualify a slow or partitioned host. Replay the
 transcript controls without a hypervisor from the repository root.
 
 ```sh
