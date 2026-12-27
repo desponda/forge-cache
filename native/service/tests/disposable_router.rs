@@ -309,3 +309,6 @@ async fn disposable_routes_one_copy_and_fences_an_offline_or_substituted_owner()
 
 #[path = "disposable_router/hot_reads.rs"]
 mod hot_reads;
+
+#[path = "disposable_router/settings.rs"]
+mod settings;

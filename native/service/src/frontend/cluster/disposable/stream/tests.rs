@@ -294,3 +294,5 @@ async fn hot_joined_read_survives_driver_cancellation_and_releases_both_slots() 
 }
 
 mod hot;
+
+mod eviction;

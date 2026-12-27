@@ -106,8 +106,10 @@ where
     B: Message + Default + 'static,
 {
     // One pinned call holds a shared unary permit through response completion.
-    let mut client = tonic::client::Grpc::new(peer.unary_channel()?)
-        .max_decoding_message_size(completion::BATCH_REPLY_LIMIT);
+    use tower::ServiceExt as _;
+    let channel = peer.unary_channel()?.map_response(completion::receipt);
+    let mut client =
+        tonic::client::Grpc::new(channel).max_decoding_message_size(completion::BATCH_REPLY_LIMIT);
     let until = Instant::now() + Duration::from_secs(5);
     let response = forward_until(
         async {

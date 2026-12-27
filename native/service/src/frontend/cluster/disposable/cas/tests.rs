@@ -161,3 +161,5 @@ fn only_typed_transport_failure_can_become_a_missing_shard() {
         Code::DeadlineExceeded
     );
 }
+
+mod hot;
