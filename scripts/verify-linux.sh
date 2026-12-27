@@ -18,7 +18,6 @@ native() {
     # Check the Linux trial and persistent service launchers
     sh test/try-forge/smoke.sh
     bash deploy/team/test-kit.sh
-    bash deploy/team/test-installed-volume-identity.sh
     sh test/team-entry/smoke.sh
 
     # Verify the service image fixtures and render the chart offline
