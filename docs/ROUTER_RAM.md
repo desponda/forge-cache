@@ -45,14 +45,17 @@ FORGE_FRONTEND_RAM_COALESCE=0 \
 "$FORGE" disposable-edge "$MAP" "$PORT"
 ```
 
-Use the same settings on `disposable-live-edge`. A live edge can fill
-from the previous placement after a clean miss on the new owner.
-Activation preserves verified resident bytes. Overlapping reads share
-an unfinished fill only if both chose the same owner pins in the same
-order. A miss from an old route cannot mask a hit on the added owner.
-A large edge uses the same
-4 MiB admission limit as a standard edge. Keep its `--spool` directory
-for large transfers.
+Use the same settings on standard and large `disposable-live-edge`
+processes. After a clean opening miss, a rolling edge can fill from
+an eligible earlier owner, including an intermediate placement.
+All attempts share one deadline. An identity, integrity or terminal
+stream error stops the fill. Activation preserves already verified
+resident bytes. Overlapping cold reads share an unfinished fill only
+if they selected the same complete ordered sequence of typed owner
+pins. A later replacement of any selected owner changes that sequence.
+A large edge uses the same 4 MiB admission limit as a standard edge and
+the existing 3 MiB unary request bound. Keep its `--spool` directory for
+large transfers.
 
 Each edge starts cold with its own budget. RAM adds no owner copy or repair
 path. Fully verified resident bytes can still serve

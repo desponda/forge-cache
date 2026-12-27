@@ -46,12 +46,12 @@ impl Routes {
 #[cfg(test)]
 async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
     let until = Instant::now() + payload_peer_timeout(plan.size as u64);
-    read_verified_pair(peer, None, plan, until).await
+    read_verified_sources(peer, None, plan, until).await
 }
 
-pub(super) async fn read_verified_pair(
+pub(super) async fn read_verified_sources<'a>(
     primary: &Frontend,
-    secondary: Option<&Frontend>,
+    alternatives: impl IntoIterator<Item = &'a Frontend>,
     plan: &Plan,
     request_deadline: Instant,
 ) -> Result<Vec<u8>, Status> {
@@ -61,17 +61,16 @@ pub(super) async fn read_verified_pair(
             "disposable proofs read the whole object and retain only bounded ranges",
         ));
     }
-    // The alternate spends the remainder of the same owner-proof budget.
+    // Every opening attempt shares one absolute owner-proof deadline.
     let deadline = request_deadline.min(Instant::now() + payload_peer_timeout(size));
-    match (
-        read_verified_until(primary, plan, deadline).await,
-        secondary,
-    ) {
-        (Err(error), Some(peer)) if error.code() == Code::NotFound => {
-            read_verified_until(peer, plan, deadline).await
+    let mut result = read_verified_until(primary, plan, deadline).await;
+    for peer in alternatives {
+        if !matches!(&result, Err(error) if error.code() == Code::NotFound) {
+            break;
         }
-        (result, _) => result,
+        result = read_verified_until(peer, plan, deadline).await;
     }
+    result
 }
 
 async fn read_verified_until(
@@ -148,12 +147,13 @@ async fn fill_hot(
     }
 
     let bytes = if cache.coalesces() {
-        let pins = [
-            routes.primary(&range.key).replica.clone(),
-            routes
-                .secondary(&range.key)
-                .and_then(|peer| peer.replica.clone()),
-        ];
+        let mut sources =
+            std::iter::once(routes.primary(&range.key)).chain(routes.alternatives(&range.key));
+        let pins = std::array::from_fn(|_| sources.next().and_then(|peer| peer.replica.clone()));
+        assert!(
+            sources.next().is_none(),
+            "disposable read path exceeds the owner bound"
+        );
         let routes = routes.clone();
         let shared = cache.clone();
         cache
@@ -167,7 +167,7 @@ async fn fill_hot(
     Ok(Some(bytes))
 }
 
-// A shared fill must use both placements from the initiating read's view.
+// A shared fill must use the complete pinned path from the initiating read.
 async fn fill_resident(
     cache: &ram::Cache,
     routes: &super::Routes,
@@ -175,9 +175,9 @@ async fn fill_resident(
     deadline: Instant,
 ) -> Result<Bytes, Status> {
     let plan = Plan::whole(range.key, range.size);
-    let proof = read_verified_pair(
+    let proof = read_verified_sources(
         routes.primary(&range.key),
-        routes.secondary(&range.key),
+        routes.alternatives(&range.key),
         &plan,
         deadline,
     );
@@ -220,7 +220,15 @@ impl ByteStream for Disposable {
             .as_ref()
             .filter(|_| range.size > OBJECT_LIMIT as u64)
         {
-            return large::read(routes.primary(&range.key), range, permit, lease, deadline).await;
+            return large::read(
+                routes.primary(&range.key),
+                routes.alternatives(&range.key),
+                range,
+                permit,
+                lease,
+                deadline,
+            )
+            .await;
         }
         if let Some(bytes) = self.cached_read((range.key, range.size), |bytes| bytes) {
             let bytes = bytes.slice(range.start as usize..range.end as usize);
@@ -239,9 +247,9 @@ impl ByteStream for Disposable {
         } = range;
         let mut plan = Plan::whole(key, size);
         plan.retain = start as usize..end as usize;
-        let bytes = read_verified_pair(
+        let bytes = read_verified_sources(
             routes.primary(&key),
-            routes.secondary(&key),
+            routes.alternatives(&key),
             &plan,
             deadline,
         )
@@ -290,9 +298,9 @@ impl ByteStream for Disposable {
         let plan = Plan::verify_only(key, size, false);
         let deadline = Instant::now() + payload_peer_timeout(size);
         let routes = self.routes();
-        read_verified_pair(
+        read_verified_sources(
             routes.primary(&key),
-            routes.secondary(&key),
+            routes.alternatives(&key),
             &plan,
             deadline,
         )

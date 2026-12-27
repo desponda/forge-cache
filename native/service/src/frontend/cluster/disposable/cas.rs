@@ -65,7 +65,7 @@ fn assign(
     groups
 }
 
-// Dual lookups and large-profile calls share five seconds across all their
+// Expanded lookups and large-profile calls share five seconds across all their
 // destinations. Other calls retain the standard per-owner timeout.
 #[derive(Clone, Copy)]
 struct Budget(Option<Instant>);
@@ -103,7 +103,7 @@ impl Disposable {
         let budget = if large {
             large_budget
         } else {
-            Budget::new(routes.dual())
+            Budget::new(routes.expanded())
         };
         // Admission above charges every response position. Share only exact
         // pairs in this request, and send only unique RAM misses to owners.
@@ -136,7 +136,7 @@ impl Disposable {
             });
             assign(routes.owners.len(), |key| routes.index(key), entries)
         };
-        for secondary in [false, true] {
+        for hop in 0..routes.owners.len() {
             if groups.is_empty() {
                 break;
             }
@@ -176,13 +176,17 @@ impl Disposable {
                 // can leave a position eligible for another owner.
                 let reads = result.unwrap_or_else(|code| vec![Err(code); positions.len()]);
                 for (i, read) in positions.into_iter().zip(reads) {
-                    if !secondary {
+                    if routes.expanded() {
                         queue_fallback(
                             &mut groups,
                             i,
                             matches!(read, Err(Code::NotFound)),
                             routes.owners.len(),
-                            || routes.other(&blobs[i].expect("validated read digest").0),
+                            || {
+                                routes
+                                    .other_slots(&blobs[i].expect("validated read digest").0)
+                                    .nth(hop)
+                            },
                         );
                     }
                     if let (Some(cache), Ok(data)) = (&self.ram, &read) {
@@ -399,7 +403,7 @@ impl ContentAddressableStorage for Disposable {
         let budget = if large {
             large_budget
         } else {
-            Budget::new(routes.dual())
+            Budget::new(routes.expanded())
         };
         let mut groups = assign(
             routes.owners.len(),
@@ -407,7 +411,7 @@ impl ContentAddressableStorage for Disposable {
             blobs.iter().enumerate().map(|(i, &(key, _))| (i, key)),
         );
         let mut missing = vec![false; blobs.len()];
-        for secondary in [false, true] {
+        for hop in 0..routes.owners.len() {
             if groups.is_empty() {
                 break;
             }
@@ -442,9 +446,9 @@ impl ContentAddressableStorage for Disposable {
                 };
                 for i in positions {
                     missing[i] = absent.contains(&blobs[i]);
-                    if !secondary {
+                    if routes.expanded() {
                         queue_fallback(&mut groups, i, missing[i], routes.owners.len(), || {
-                            routes.other(&blobs[i].0)
+                            routes.other_slots(&blobs[i].0).nth(hop)
                         });
                     }
                 }

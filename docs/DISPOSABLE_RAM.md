@@ -5,8 +5,8 @@ owner request. Follow the [operator guide](ROUTER_RAM.md#disposable-one-copy-rou
 to set the per-process budget. Leave RAM off if removing an object
 from an owner must immediately prevent downloads. The edge still
 requires direct owner evidence for each action hit. On a live edge,
-reads can populate the same cache from either the current owner or
-the previous one. Large layouts retain the 4 MiB per-object RAM limit.
+reads can populate the same cache from the current owner or an
+eligible historical owner, including an intermediate placement. Large layouts retain the 4 MiB per-object RAM limit.
 The paired workload below exercises the standard fixed layout.
 
 ## Paired hot-read trial
