@@ -182,6 +182,12 @@ before the client downloads them. Measure those operations separately from
 durable payload copies and completed device writes. Sharing a device across
 roles combines their I/O, and page cache affects observed device counts.
 See [large owner capacity and transfer cost](LARGE_OBJECTS.md#capacity-and-transfer-cost).
+A rolling large roster supports up to eight CAS slots. The action layout
+stays fixed. While a replacement is prepared, the edge refuses writes
+whose current destination is that slot, including uploads whose body
+began on the previous route. Other slots retain their normal limits.
+Regenerate unavailable outputs through the client after activation.
+Fenced completion can leave a slot unavailable until a later rotation.
 
 ## Rejoin and cold reopen
 
@@ -195,10 +201,13 @@ For a temporary outage, restart the original owner from the same directory
 with the same port, flags and pin. For a cold reopen, stop the edges, then
 the stores. Restart the same CAS and action listeners, then the edges with
 the same map and spool paths. Repeat only the listener commands. Keep the
-map, original stores and slot order together. If a store is permanently
-lost, stop the deployment and provision a new layout on fresh stores.
-An append keeps the original destinations readable. It cannot retire a
-lost disk, reconstruct its bytes or replace an enrolled identity.
+map and the enrolled identities together. With rolling roots, start only
+the current owners on reopen. Preserve the active head and use the original
+root and spool paths. To replace a permanently lost disk, follow the
+[rolling replacement procedure](OWNER_ROTATION.md). For fixed and ordinary
+live layouts, a permanent loss requires a fresh layout. An append keeps
+old placement readable and moves future writes for selected keys. It
+does not recover missing bytes.
 
 A bound listener is a startup signal. To qualify a deployment, publish a
 large output through one edge, read the action and compare the full output

@@ -337,16 +337,22 @@ Run the mixed-size case on Linux with local scratch supporting the
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges -- --exact large_rolling::large_rolling_replaces_then_appends_with_live_mixed_outputs
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --ignored --exact large_rolling::large_rolling_at_128_mib
 ```
 
 Require two independent roots and both edge sessions to serve verified
 bytes through a permanent owner stop, typed replacement and append. Check
 the unaffected data, reject the wrong profile, pin and missing inventory,
-and refuse a prepared-slot write with its body still open. Refill the
-same 16 MiB + 1-byte output and sidecar without republishing the action.
-Check the active placement on the original client connections, then
-reopen the owners and edges with their original state and spools.
-This fixture exercises loopback processes on one host.
+and refuse both a staged write released after prepare and a new write
+with its body still open. Refill the original output and sidecar without
+republishing the action. The normal test uses 16 MiB + 1 byte. The ignored
+variant uses exactly 134,217,728 bytes. Verify both direct destinations
+and the active placement on the original client connections, then reopen
+with the original state and spools. The normal case also stops one edge
+and a selected replacement, completes the exact fenced roster and checks
+that the remaining edge serves the unaffected action on its existing
+connection. This fixture exercises loopback processes on one host.
 
 ## Protected large receipt retirement
 

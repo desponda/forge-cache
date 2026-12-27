@@ -19,20 +19,21 @@ use wire::google::bytestream::{ReadRequest, WriteRequest, byte_stream_client::By
 
 const FRAME: usize = 64 << 10;
 const SIZE: usize = (16 << 20) + 1;
+const MAX_SIZE: usize = 128 << 20;
 const TRANSFER: Duration = Duration::from_secs(35);
 
-fn payload(tail: u8, before: &Placement, after: &Placement) -> api::Digest {
+fn payload(size: usize, tail: u8, before: &Placement, after: &Placement) -> api::Digest {
     let mut hash = Sha256::new();
     let zeros = [0; FRAME];
-    for _ in 0..SIZE / FRAME {
-        hash.update(zeros);
+    for offset in (0..size - 1).step_by(FRAME) {
+        hash.update(&zeros[..FRAME.min(size - 1 - offset)]);
     }
     hash.update([tail]);
     let key: [u8; 32] = hash.finalize().into();
     assert_eq!((before.route(&key), after.route(&key)), (1, 2));
     api::Digest {
         hash: format!("{:x}", sha2::digest::Output::<Sha256>::from(key)),
-        size_bytes: SIZE as i64,
+        size_bytes: size as i64,
     }
 }
 
@@ -84,10 +85,11 @@ impl Stream {
     }
 
     async fn upload(&mut self, key: &api::Digest, tail: u8) {
-        let resource = format!("uploads/rolling/blobs/{}/{}", key.hash, SIZE);
-        let frames = (0..SIZE)
+        let size = usize::try_from(key.size_bytes).unwrap();
+        let resource = format!("uploads/rolling/blobs/{}/{size}", key.hash);
+        let frames = (0..size)
             .step_by(FRAME)
-            .map(move |offset| upload_frame(&resource, offset, tail));
+            .map(move |offset| upload_frame(&resource, offset, size, tail));
         let request = self.request(tokio_stream::iter(frames));
         let response = timeout(TRANSFER, self.rpc.write(request))
             .await
@@ -105,9 +107,10 @@ impl Stream {
         spool: &Path,
         prepare: impl FnOnce() -> T,
     ) -> T {
-        let resource = format!("uploads/held-replacement/blobs/{}/{}", key.hash, SIZE);
+        let size = usize::try_from(key.size_bytes).unwrap();
+        let resource = format!("uploads/held-replacement/blobs/{}/{size}", key.hash);
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(upload_frame(&resource, 0, tail)).unwrap();
+        tx.try_send(upload_frame(&resource, 0, size, tail)).unwrap();
         let request = self.request(tokio_stream::wrappers::ReceiverStream::new(rx));
         let write = timeout(TRANSFER, self.rpc.write(request));
         tokio::pin!(write);
@@ -117,8 +120,8 @@ impl Stream {
         }
         let prepared = prepare();
         let send_tail = async {
-            for offset in (FRAME..SIZE).step_by(FRAME) {
-                tx.send(upload_frame(&resource, offset, tail))
+            for offset in (FRAME..size).step_by(FRAME) {
+                tx.send(upload_frame(&resource, offset, size, tail))
                     .await
                     .expect("complete the held upload");
             }
@@ -177,8 +180,13 @@ impl Stream {
     }
 }
 
-fn upload_frame(resource: &str, offset: usize, tail: u8) -> WriteRequest {
-    let last = offset == SIZE - 1;
+fn upload_frame(resource: &str, offset: usize, size: usize, tail: u8) -> WriteRequest {
+    let len = FRAME.min(size - offset);
+    let last = offset + len == size;
+    let mut data = vec![0; len];
+    if last {
+        data[len - 1] = tail;
+    }
     WriteRequest {
         resource_name: if offset == 0 {
             resource.to_owned()
@@ -187,7 +195,7 @@ fn upload_frame(resource: &str, offset: usize, tail: u8) -> WriteRequest {
         },
         write_offset: offset as i64,
         finish_write: last,
-        data: if last { vec![tail] } else { vec![0; FRAME] },
+        data,
     }
 }
 
@@ -222,7 +230,13 @@ fn receipts(
     }
 }
 
-fn promote(fleet: &Fleet<'_>, generation: u64, cas: &[String], prepared: &Reports) -> Reports {
+fn promote(
+    fleet: &Fleet<'_>,
+    generation: u64,
+    cas: &[String],
+    prepared: &Reports,
+    fenced: bool,
+) -> Reports {
     let active = receipts(fleet, generation, "active", cas, |i, active| {
         let mut cmd = fleet.command(i, "activate");
         let leader = if i == 0 {
@@ -231,6 +245,9 @@ fn promote(fleet: &Fleet<'_>, generation: u64, cas: &[String], prepared: &Report
             &active[0]
         };
         cmd.arg(&prepared.head).arg(leader).arg(&prepared.paths[1]);
+        if fenced {
+            cmd.args(["--finish-fenced", &prepared.head]);
+        }
         cmd
     });
     assert_eq!(active.head, prepared.head);
@@ -252,7 +269,7 @@ fn verify(fleet: &Fleet<'_>, i: usize, active: &Reports) {
     );
 }
 
-async fn exercise() {
+async fn exercise(size: usize, tail: u8) {
     let root = TestRoot::new().unwrap();
     let map = root.path().join("rolling.layout");
     let [
@@ -326,8 +343,8 @@ async fn exercise() {
 
     let before = Placement::initial(2).unwrap();
     let after = before.append(1).unwrap();
-    let large = payload(2, &before, &after);
-    let fresh = payload(5, &before, &after);
+    let large = payload(size, tail, &before, &after);
+    let fresh = payload(SIZE, 5, &before, &after);
     let sidecar = Blob::new(b"large rolling sidecar 1");
     let sidecar_hash: [u8; 32] = Sha256::digest(&sidecar.data).into();
     assert_eq!(
@@ -335,9 +352,14 @@ async fn exercise() {
         (1, 2)
     );
     let sidecar_key = digest(&sidecar.data);
-    let healthy = Blob::new(&on_slot(0, |n| {
-        format!("large rolling healthy {n}").into_bytes()
-    }));
+    let healthy = (0..128)
+        .map(|n| format!("large rolling healthy {n}"))
+        .find(|data| {
+            let hash: [u8; 32] = Sha256::digest(data.as_bytes()).into();
+            before.route(&hash) == 0 && after.route(&hash) == 0
+        })
+        .map(|data| Blob::new(data.as_bytes()))
+        .expect("unchanged healthy slot witness");
     let healthy_key = digest(&healthy.data);
     let key = digest(b"large rolling mixed output action");
     let action = api::ActionResult {
@@ -356,7 +378,10 @@ async fn exercise() {
         .unwrap();
     let seed = Client::new(&seeder);
     seed.put(&[&healthy, &sidecar]).await;
-    Stream::single(&seeder, None).await.upload(&large, 2).await;
+    Stream::single(&seeder, None)
+        .await
+        .upload(&large, tail)
+        .await;
     assert_eq!(seed.update(&key, &action).await.unwrap(), action);
     assert_eq!(seed.action(&key).await.unwrap(), action);
     drop(seed);
@@ -453,7 +478,7 @@ async fn exercise() {
     }
     stop(spare);
     let spare = inventory_owner(&root, &spare_dir, spare_port);
-    let replaced = promote(&fleet, 1, &replaced_cas, &replacement);
+    let replaced = promote(&fleet, 1, &replaced_cas, &replacement, false);
     let mut spare_read = Stream::single(&spare, Some(&spare_pin)).await;
     spare_read.read(&large, Code::NotFound).await;
     spare_read.read(&sidecar_key, Code::NotFound).await;
@@ -461,7 +486,7 @@ async fn exercise() {
     // Refill the same digests without updating the action again.
     clients[1].put(&[&sidecar]).await;
     miss(&clients[0], &key).await;
-    sessions[1].upload(&large, 2).await;
+    sessions[1].upload(&large, tail).await;
     for (client, session) in clients.iter().zip(&mut sessions) {
         assert_eq!(client.action(&key).await.unwrap(), action);
         session.read(&sidecar_key, Code::Ok).await;
@@ -488,7 +513,7 @@ async fn exercise() {
     });
     assert_ne!(append.head, replaced.head);
     sessions[0].read(&large, Code::Ok).await;
-    let active = promote(&fleet, 2, &expanded_cas, &append);
+    let active = promote(&fleet, 2, &expanded_cas, &append, false);
     // Reuse the original no-redial links. The old output now needs
     // fallback from an empty primary; the new output goes to that primary.
     sessions[0].read(&large, Code::Ok).await;
@@ -536,10 +561,70 @@ async fn exercise() {
         stream.read([&large, &fresh][i], Code::Ok).await;
     }
     assert_eq!(fs::read(&map).unwrap(), layout_bytes);
-    reopened_edges
+    let [left, right] = reopened_edges;
+    let [survivor, spare, added] = reopened_owners;
+    if size == SIZE {
+        let client = Client::new(&left);
+        let mut stream = Stream::single(&left, None).await;
+        // A previous report remains usable for this exact root while its
+        // listener is offline. The other edge stays on one connection.
+        lose(right).await;
+        assert_empty(&spools[1]);
+        lose(survivor).await;
+        let dir = root.store("fenced-candidate").unwrap();
+        let pin = prepare_large(&dir);
+        let [socket] = restart_ports::reserve().unwrap();
+        let port = restart_ports::release(socket);
+        let selected = inventory_owner(&root, &dir, port);
+        let mut next_cas = expanded_cas;
+        next_cas[0] = format!("{port}={pin}");
+        let propose = |i: usize| {
+            let mut cmd = fleet.command(i, "replace");
+            cmd.args([active.head.as_str(), "0", &survivor_pin, &next_cas[0]])
+                .args(&active.paths);
+            cmd
+        };
+        let paths = [0, 1].map(|i| root.path().join(format!("3-prepared-{i}.json")));
+        let row = fleet.save(0, &setup(&mut propose(0)), "prepared", 3, &paths[0]);
+        assert_eq!(row["cas"], serde_json::json!(next_cas));
+        let head = row["head_sha256"].as_str().unwrap().to_owned();
+        let observe = async |stream: &mut Stream| {
+            assert_eq!(client.action(&key).await.unwrap(), action);
+            stream.read(&large, Code::Ok).await;
+            stream.read(&sidecar_key, Code::Ok).await;
+            stream.read(&healthy_key, Code::NotFound).await;
+        };
+        observe(&mut stream).await;
+        lose(selected).await;
+        let follower = || {
+            let mut cmd = propose(1);
+            cmd.arg(&paths[0]);
+            cmd
+        };
+        refused(&mut follower());
+        let output = setup(follower().args(["--finish-fenced", &head]));
+        let row = fleet.save(1, &output, "prepared", 3, &paths[1]);
+        assert_eq!(row["head_sha256"], head);
+        assert_eq!(row["cas"], serde_json::json!(next_cas));
+        observe(&mut stream).await;
+        let plan = Reports { paths, head };
+        let fenced = promote(&fleet, 3, &next_cas, &plan, true);
+        observe(&mut stream).await;
+        let right = start_edge(1);
+        verify(&fleet, 1, &fenced);
+        assert_eq!(Client::new(&right).action(&key).await.unwrap(), action);
+        Stream::single(&right, None)
+            .await
+            .read(&sidecar_key, Code::Ok)
+            .await;
+        stop(right);
+    } else {
+        stop(right);
+        stop(survivor);
+    }
+    [left, spare, added]
         .into_iter()
         .chain(reopened_ac)
-        .chain(reopened_owners)
         .for_each(stop);
     for spool in &spools {
         assert_empty(spool);
@@ -548,7 +633,15 @@ async fn exercise() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_rolling_replaces_then_appends_with_live_mixed_outputs() {
-    timeout(Duration::from_secs(180), exercise())
+    timeout(Duration::from_secs(180), exercise(SIZE, 2))
         .await
         .expect("bounded large rolling fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "full 128 MiB rolling transfer, replacement and cold reopen"]
+async fn large_rolling_at_128_mib() {
+    timeout(Duration::from_secs(240), exercise(MAX_SIZE, 7))
+        .await
+        .expect("bounded maximum-size rolling fixture");
 }
