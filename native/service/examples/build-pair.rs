@@ -1,0 +1,549 @@
+//! Validate four completed build-cost.sh receipts supplied in ABBA order.
+//! Sum active build windows. Artifact fingerprints and disk counters are
+//! evidence from the producers. They do not identify the device or boot.
+
+#![forbid(unsafe_code)]
+
+use serde_json::{Map, Value, json};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+};
+
+const USAGE: &str = "usage: build-pair FIRST.jsonl SECOND.jsonl THIRD.jsonl FOURTH.jsonl";
+const BUILD_SCHEMA: &str = "forge-bazel-build-cost-v1";
+const REPORT_LIMIT: usize = 8192;
+const ROW_LIMIT: usize = 2048;
+const METRICS: [&str; 7] = [
+    "reads",
+    "writes",
+    "read_bytes",
+    "write_bytes",
+    "flushes",
+    "busy_ms",
+    "weighted_ms",
+];
+const PHASES: [(&str, u64, u64, u64); 5] = [
+    ("control", 0, 64, 0),
+    ("cold", 0, 64, 16_777_216),
+    ("warm", 64, 0, 0),
+    ("edit", 48, 16, 4_194_304),
+    ("reopen", 64, 0, 0),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    One,
+    Three,
+}
+
+impl Arm {
+    fn read(value: &Value) -> io::Result<Self> {
+        match value.as_str() {
+            Some("one") => Ok(Self::One),
+            Some("three") => Ok(Self::Three),
+            _ => Err(invalid("expected one or three arm")),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Window {
+    elapsed_ms: u64,
+    delta: [Option<u64>; METRICS.len()],
+}
+
+struct Report {
+    arm: Arm,
+    original: String,
+    edited: String,
+    windows: Vec<Window>,
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn object<'a>(value: &'a Value, keys: &[&str]) -> io::Result<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .filter(|fields| fields.len() == keys.len() && keys.iter().all(|k| fields.contains_key(*k)))
+        .ok_or_else(|| invalid(format!("expected exactly the fields {}", keys.join(", "))))
+}
+
+fn row(text: &str) -> io::Result<Value> {
+    if text.len() > ROW_LIMIT {
+        return Err(invalid("receipt row exceeds 2048 bytes"));
+    }
+    let value: Value = serde_json::from_str(text)?;
+    // serde_json::Value keeps the last occurrence of a repeated object key.
+    // Count keys in the already validated JSON, including escaped spellings.
+    let mut bytes = text.bytes().peekable();
+    let mut keys = 0;
+    while let Some(byte) = bytes.next() {
+        if byte != b'"' {
+            continue;
+        }
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    bytes.next();
+                }
+                b'"' => break,
+                _ => {}
+            }
+        }
+        while bytes.peek().is_some_and(u8::is_ascii_whitespace) {
+            bytes.next();
+        }
+        keys += usize::from(bytes.peek() == Some(&b':'));
+    }
+    fn count(value: &Value) -> usize {
+        match value {
+            Value::Object(fields) => fields.len() + fields.values().map(count).sum::<usize>(),
+            Value::Array(items) => items.iter().map(count).sum(),
+            _ => 0,
+        }
+    }
+    if keys != count(&value) {
+        return Err(invalid("duplicate receipt field"));
+    }
+    Ok(value)
+}
+
+fn decimal(value: &Value) -> io::Result<u64> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid("expected a decimal counter string"))?;
+    let number: u64 = text
+        .parse()
+        .map_err(|_| invalid("invalid device counter"))?;
+    if number.to_string() != text {
+        return Err(invalid("noncanonical device counter"));
+    }
+    Ok(number)
+}
+
+fn disk(value: &Value) -> io::Result<[Option<u64>; METRICS.len()]> {
+    object(
+        value,
+        &["schema", "verified_builds", "delta", "per_verified_build"],
+    )?;
+    if value["schema"] != "forge-disk-window-v1" || value["verified_builds"] != "1" {
+        return Err(invalid(
+            "expected a disk-window receipt for one verified build",
+        ));
+    }
+    let deltas = object(&value["delta"], &METRICS)?;
+    let ratios = object(&value["per_verified_build"], &METRICS)?;
+    let mut counters = [None; METRICS.len()];
+    for (index, name) in METRICS.into_iter().enumerate() {
+        let delta = &deltas[name];
+        let ratio = &ratios[name];
+        // disk-window emits null flush counts for older Linux stat widths.
+        if name == "flushes" && delta.is_null() && ratio.is_null() {
+            continue;
+        }
+        let number = decimal(delta)?;
+        if matches!(name, "read_bytes" | "write_bytes") && number % 512 != 0 {
+            return Err(invalid(format!("{name} must count whole 512-byte sectors")));
+        }
+        object(ratio, &["numerator", "denominator"])?;
+        if ratio["numerator"] != *delta || ratio["denominator"] != "1" {
+            return Err(invalid(format!(
+                "inconsistent disk-window ratio for {name}"
+            )));
+        }
+        counters[index] = Some(number);
+    }
+    Ok(counters)
+}
+
+fn parse(input: impl Read) -> io::Result<Report> {
+    let mut text = String::new();
+    input
+        .take(REPORT_LIMIT as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > REPORT_LIMIT || !text.ends_with('\n') || text.contains('\r') {
+        return Err(invalid(
+            "expected an LF-terminated receipt of at most 8192 bytes",
+        ));
+    }
+    let mut rows = text.split_terminator('\n');
+    let mut windows = Vec::with_capacity(PHASES.len());
+    let mut fingerprints = Vec::with_capacity(PHASES.len());
+    let mut arm = None;
+    for (phase, hits, locals, new_bytes) in PHASES {
+        let record = row(rows.next().ok_or_else(|| invalid("missing build phase"))?)?;
+        object(
+            &record,
+            &[
+                "schema",
+                "arm",
+                "status",
+                "phase",
+                "elapsed_ms",
+                "hits",
+                "local_executions",
+                "new_output_bytes",
+                "artifacts_sha256",
+                "disk",
+            ],
+        )?;
+        let current = Arm::read(&record["arm"])?;
+        if arm.replace(current).is_some_and(|prior| prior != current)
+            || record["schema"] != BUILD_SCHEMA
+            || record["status"] != "verified"
+            || record["phase"] != phase
+            || record["hits"].as_u64() != Some(hits)
+            || record["local_executions"].as_u64() != Some(locals)
+            || record["new_output_bytes"].as_u64() != Some(new_bytes)
+        {
+            return Err(invalid(format!("invalid {phase} build receipt")));
+        }
+        let elapsed_ms = record["elapsed_ms"]
+            .as_u64()
+            .filter(|elapsed| *elapsed > 0)
+            .ok_or_else(|| invalid("expected positive elapsed milliseconds"))?;
+        let fingerprint = record["artifacts_sha256"]
+            .as_str()
+            .filter(|text| {
+                text.len() == 64
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or_else(|| invalid("expected a lowercase artifact SHA-256"))?;
+        fingerprints.push(fingerprint.to_owned());
+        windows.push(Window {
+            elapsed_ms,
+            delta: disk(&record["disk"])?,
+        });
+    }
+    let passed = row(rows
+        .next()
+        .ok_or_else(|| invalid("missing passed receipt"))?)?;
+    object(&passed, &["schema", "arm", "status", "verified_builds"])?;
+    let arm = arm.ok_or_else(|| invalid("missing arm"))?;
+    if rows.next().is_some()
+        || passed["schema"] != BUILD_SCHEMA
+        || passed["status"] != "passed"
+        || Arm::read(&passed["arm"])? != arm
+        || passed["verified_builds"].as_u64() != Some(PHASES.len() as u64)
+    {
+        return Err(invalid(
+            "expected exactly one final passed receipt for five builds",
+        ));
+    }
+    let [control, cold, warm, edited, reopen]: [String; 5] = fingerprints
+        .try_into()
+        .map_err(|_| invalid("wrong fingerprint count"))?;
+    if control != cold || cold != warm || edited != reopen || cold == edited {
+        return Err(invalid(
+            "artifact fingerprints differ from the phase sequence",
+        ));
+    }
+    Ok(Report {
+        arm,
+        original: cold,
+        edited,
+        windows,
+    })
+}
+
+fn sum(first: &Report, second: &Report) -> Value {
+    let mut phases = Map::new();
+    for (index, &(phase, ..)) in PHASES.iter().enumerate().skip(1) {
+        let a = &first.windows[index];
+        let b = &second.windows[index];
+        let elapsed = u128::from(a.elapsed_ms) + u128::from(b.elapsed_ms);
+        let mut fields = Map::from_iter([
+            ("verified_builds".into(), json!(2)),
+            ("elapsed_ms".into(), json!(elapsed.to_string())),
+        ]);
+        for (slot, name) in METRICS.into_iter().enumerate() {
+            let total = a.delta[slot]
+                .zip(b.delta[slot])
+                .map(|(a, b)| (u128::from(a) + u128::from(b)).to_string());
+            fields.insert(name.into(), json!(total));
+        }
+        phases.insert(phase.into(), Value::Object(fields));
+    }
+    Value::Object(phases)
+}
+
+fn pair(reports: [Report; 4]) -> io::Result<Value> {
+    let [a, b, c, d] = &reports;
+    if a.arm == b.arm || b.arm != c.arm || a.arm != d.arm {
+        return Err(invalid(
+            "expected two one and two three receipts in ABBA order",
+        ));
+    }
+    for (index, report) in reports.iter().enumerate() {
+        if report.original != a.original || report.edited != a.edited {
+            return Err(invalid("artifact fingerprints differ across trials"));
+        }
+        // Formatting, arm labels or a changed control row cannot make a
+        // repeated set of active build measurements count as another trial.
+        if reports[..index]
+            .iter()
+            .any(|prior| prior.windows[1..] == report.windows[1..])
+        {
+            return Err(invalid("duplicate active build measurements"));
+        }
+    }
+    let (one, three) = if a.arm == Arm::One {
+        (sum(a, d), sum(b, c))
+    } else {
+        (sum(b, c), sum(a, d))
+    };
+    Ok(json!({
+        "schema": "forge-bazel-build-pair-v1",
+        "arms": { "one": one, "three": three }
+    }))
+}
+
+fn load(path: &Path) -> io::Result<Report> {
+    let read = || {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(invalid("expected a regular receipt file"));
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("expected a regular receipt file"));
+        }
+        parse(file)
+    };
+    read().map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let (Some(a), Some(b), Some(c), Some(d), None) = (
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+    ) else {
+        return Err(invalid(USAGE));
+    };
+    let summary = pair([
+        load(Path::new(&a))?,
+        load(Path::new(&b))?,
+        load(Path::new(&c))?,
+        load(Path::new(&d))?,
+    ])?;
+    writeln!(io::stdout().lock(), "{summary}")
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("build-pair: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receipt(arm: &str, tag: u64, hashes: [char; 2], flushes: bool) -> Vec<Value> {
+        let mut rows = Vec::new();
+        // Keep the test oracle independent from PHASES and METRICS.
+        let phases = [
+            ("control", 0, 64, 0, hashes[0]),
+            ("cold", 0, 64, 1 << 24, hashes[0]),
+            ("warm", 64, 0, 0, hashes[0]),
+            ("edit", 48, 16, 1 << 22, hashes[1]),
+            ("reopen", 64, 0, 0, hashes[1]),
+        ];
+        for (index, (phase, hits, local, new_bytes, artifact)) in phases.into_iter().enumerate() {
+            let sample = tag + index as u64;
+            let measurements = [
+                ("reads", Some(sample)),
+                ("writes", Some(sample + 1)),
+                ("read_bytes", Some(512 * sample)),
+                ("write_bytes", Some(1024 * sample)),
+                ("flushes", flushes.then_some(2 * sample)),
+                ("busy_ms", Some(3 * sample)),
+                ("weighted_ms", Some(4 * sample)),
+            ];
+            let delta: Map<_, _> = measurements
+                .into_iter()
+                .map(|(key, n)| (key.into(), json!(n.map(|n| n.to_string()))))
+                .collect();
+            let per_build: Map<_, _> = measurements
+                .into_iter()
+                .map(|(key, n)| {
+                    let ratio = n.map(|n| json!({"numerator":n.to_string(),"denominator":"1"}));
+                    (key.into(), json!(ratio))
+                })
+                .collect();
+            rows.push(json!({
+                "schema":"forge-bazel-build-cost-v1", "arm":arm, "status":"verified",
+                "phase":phase, "elapsed_ms": 10 * sample, "hits":hits, "local_executions":local,
+                "new_output_bytes":new_bytes, "artifacts_sha256":artifact.to_string().repeat(64),
+                "disk":{
+                    "schema":"forge-disk-window-v1", "verified_builds":"1",
+                    "delta":delta, "per_verified_build":per_build
+                }
+            }));
+        }
+        rows.push(json!({
+            "schema":"forge-bazel-build-cost-v1", "arm":arm, "status":"passed", "verified_builds":5
+        }));
+        rows
+    }
+
+    fn encode(rows: &[Value]) -> String {
+        rows.iter().map(|r| format!("{r}\n")).collect()
+    }
+
+    fn parsed(arm: &str, tag: u64) -> Report {
+        parse(encode(&receipt(arm, tag, ['a', 'b'], true)).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn sums_active_windows_in_either_abba_order() {
+        let forward = pair([
+            parsed("one", 10),
+            parsed("three", 20),
+            parsed("three", 30),
+            parsed("one", 40),
+        ])
+        .unwrap();
+        let reverse = pair([
+            parsed("three", 20),
+            parsed("one", 10),
+            parsed("one", 40),
+            parsed("three", 30),
+        ])
+        .unwrap();
+        assert_eq!(forward, reverse);
+        assert_eq!(forward["schema"], "forge-bazel-build-pair-v1");
+        assert_eq!(
+            forward["arms"]["one"]["cold"],
+            json!({
+                "verified_builds":2, "elapsed_ms":"520", "reads":"52", "writes":"54",
+                "read_bytes":"26624", "write_bytes":"53248", "flushes":"104",
+                "busy_ms":"156", "weighted_ms":"208"
+            })
+        );
+        assert_eq!(forward["arms"]["three"]["reopen"]["elapsed_ms"], "580");
+        assert_eq!(forward["arms"]["one"].as_object().unwrap().len(), 4);
+        assert!(forward["arms"]["one"].get("control").is_none());
+    }
+
+    #[test]
+    fn rejects_report_reuse_order_and_cross_arm_artifact_mismatch() {
+        assert!(
+            pair([
+                parsed("one", 10),
+                parsed("one", 20),
+                parsed("three", 30),
+                parsed("three", 40),
+            ])
+            .is_err()
+        );
+        let mut repeated = receipt("one", 10, ['a', 'b'], true);
+        repeated[0]["elapsed_ms"] = json!(9000);
+        assert!(
+            pair([
+                parsed("one", 10),
+                parsed("three", 20),
+                parsed("three", 30),
+                parse(encode(&repeated).as_bytes()).unwrap(),
+            ])
+            .is_err()
+        );
+        let wrong_bytes = receipt("three", 30, ['a', 'c'], true);
+        assert!(
+            pair([
+                parsed("one", 10),
+                parsed("three", 20),
+                parse(encode(&wrong_bytes).as_bytes()).unwrap(),
+                parsed("one", 40),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn refuses_incomplete_failed_or_malformed_rows() {
+        let valid = receipt("one", 10, ['a', 'b'], true);
+        for (index, pointer, bad) in [
+            (0, "/hits", json!(1)),
+            (0, "/hits", json!("0")),
+            (1, "/elapsed_ms", json!(0)),
+            (2, "/new_output_bytes", json!(1)),
+            (3, "/status", json!("failed")),
+            (4, "/artifacts_sha256", json!("a".repeat(64))),
+            (5, "/verified_builds", json!(4)),
+            (2, "/disk", Value::Null),
+            (2, "/disk/verified_builds", json!("2")),
+            (2, "/disk/delta/reads", json!("012")),
+            (2, "/disk/delta/reads", json!(null)),
+            (2, "/disk/per_verified_build/writes/numerator", json!("12")),
+            (2, "/disk/per_verified_build/writes/denominator", json!(1)),
+        ] {
+            let mut rows = valid.clone();
+            *rows[index].pointer_mut(pointer).unwrap() = bad;
+            assert!(parse(encode(&rows).as_bytes()).is_err(), "{pointer}");
+        }
+        let mut unknown = valid.clone();
+        unknown[0]["disk"]["delta"]["unknown"] = json!("0");
+        assert!(parse(encode(&unknown).as_bytes()).is_err());
+        let mut unknown = valid.clone();
+        unknown[0]["extra"] = json!("0");
+        assert!(parse(encode(&unknown).as_bytes()).is_err());
+        let mut missing = valid.clone();
+        missing[0].as_object_mut().unwrap().remove("hits");
+        assert!(parse(encode(&missing).as_bytes()).is_err());
+        assert!(parse(encode(&valid[..5]).as_bytes()).is_err());
+        assert!(parse(format!("{}\n", encode(&valid)).as_bytes()).is_err());
+        assert!(parse(encode(&valid).trim_end().as_bytes()).is_err());
+        assert!(parse(io::repeat(b' ')).is_err());
+        assert!(row(&" ".repeat(2049)).is_err());
+    }
+
+    #[test]
+    fn rejects_repeated_field_even_when_one_key_is_escaped() {
+        let valid = encode(&receipt("one", 10, ['a', 'b'], true));
+        let duplicate = valid.replacen("\"hits\":0", r#""hi\u0074s":99,"hits":0"#, 1);
+        assert_ne!(valid, duplicate);
+        assert_eq!(
+            parse(duplicate.as_bytes()).err().unwrap().to_string(),
+            "duplicate receipt field"
+        );
+        let nested = valid.replacen("\"numerator\":", "\"numerator\":\"0\",\"numerator\":", 1);
+        assert_ne!(valid, nested);
+        assert_eq!(
+            parse(nested.as_bytes()).err().unwrap().to_string(),
+            "duplicate receipt field"
+        );
+    }
+
+    #[test]
+    fn keeps_wide_sums_exact_and_preserves_unobserved_flushes() {
+        let mut first = receipt("one", 10, ['a', 'b'], false);
+        for (label, pointer) in [
+            ("delta", "/reads"),
+            ("per_verified_build", "/reads/numerator"),
+        ] {
+            *first[1]["disk"][label].pointer_mut(pointer).unwrap() = json!(u64::MAX.to_string());
+        }
+        let report = sum(
+            &parse(encode(&first).as_bytes()).unwrap(),
+            &parsed("one", 40),
+        );
+        assert_eq!(report["cold"]["reads"], "18446744073709551656");
+        assert!(report["cold"]["flushes"].is_null());
+    }
+}

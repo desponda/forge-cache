@@ -282,6 +282,10 @@ The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts us
 
 ## Disposable shards
 
+The [Bazel device comparison](BAZEL_BUILD_COST.md) charges the local
+action authority and the selected owners to one guest disk. It measures
+both complete profiles, including the extra work of publication.
+
 The [one-copy profile](DISPOSABLE_CACHE.md) has one process serving
 the public endpoint and owning its action index. It deterministically
 routes distinct digests to one standard member each. It has no voters,

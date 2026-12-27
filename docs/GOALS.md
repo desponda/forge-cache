@@ -12,8 +12,10 @@ The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
-after the original store returned. Measure device I/O and cost per
-completed build under repeated loss. An outage between a hit and its
+after the original store returned. A [separate Bazel trial](BAZEL_BUILD_COST.md) recorded a mean of
+2,154 device writes per cold and edited build pair with one copy and
+6,864 with three on a single guest disk. Repeat under loss and turnover,
+counting recomputation and unsuccessful builds. An outage between a hit and its
 download remains a client-visible risk.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
