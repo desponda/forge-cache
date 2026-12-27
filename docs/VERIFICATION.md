@@ -53,6 +53,17 @@ data, one fewer receipt, a routed miss and successful republication.
 See [the operator procedure](LARGE_RECEIPT_PRESSURE.md). These runs
 exercise catalog headroom only.
 
+## Storage per copy
+
+The [replica cost trial](REPLICA_COST.md) checks equal, bounded traffic
+against one or three owners and reads every owner after restart. Run the
+calculator and wire checks with locked dependencies cached.
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example capacity --example copy-budget
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example replica-cost --example quorum-load
+```
+
 ## Retire and refill a dedicated large owner
 
 Follow the [large volume procedure](LARGE_VOLUME_REUSE.md) with three
