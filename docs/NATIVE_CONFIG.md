@@ -32,9 +32,10 @@ Owner processes retain their own standard configuration.
 The mapped one-copy profile adds `disposable-layout FILE CAS_MEMBERS
 ACTION_MEMBERS`, `disposable-bind FILE PORT ACTION_DIR`,
 `disposable-actions FILE PORT ACTION_DIR` and `disposable-edge FILE PORT [--spool DIR]`.
-For [large outputs](DISPOSABLE_LARGE.md), enroll the dedicated stores with
-`disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS` and give each
-edge its own empty scratch directory. The standard layout rejects `--spool`.
+For [fixed-roster large outputs](DISPOSABLE_LARGE.md), enroll the dedicated
+stores with `disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS`.
+Each large edge requires `--spool DIR` with its own canonical absolute path
+to an empty private directory. The standard layout rejects `--spool`.
 Create the file as `layout` or with a `.layout` suffix outside the store
 directories. This keeps publication clear of reserved storage filenames.
 The layout lists are ordered comma-separated `PORT=LOWERCASE_SHA256`
@@ -42,11 +43,51 @@ members. Only `disposable-edge` accepts `FORGE_DIRECTORY_OUTPUTS=0` or `1`.
 
 `disposable-edge-capacity FILE [--require-writable]` reads the same layout
 without opening an action store or stopping the edges. It reports pinned
-CAS owner capacity only, using `forge-disposable-capacity-v1`. Start CAS
-owners with `FORGE_PREFILL_SOURCE=1` and run the inspection with all
+CAS owner capacity only, using `forge-disposable-capacity-v1`. Enable
+`FORGE_PREFILL_SOURCE=1` on standard owners or `FORGE_LARGE_INVENTORY=1`
+on dedicated large owners for capacity sampling. Large layout enrollment
+and serving work without inventory. Run the inspection with all
 `FORGE_*` variables unset. Missing samples leave aggregate capacity
 unknown. The optional flag prints the same report and exits nonzero if
 a CAS owner cannot be sampled or is write-fenced.
+
+For [one live CAS expansion](DISPOSABLE_GROWTH.md) on a standard layout,
+use a private local Linux state directory shared by every edge in the
+group. Live commands use the same immutable map and action shards and
+refuse large layouts. Leave `FORGE_*` settings unset except for
+`FORGE_DIRECTORY_OUTPUTS=0` or `1` on `disposable-live-edge`. Start each
+added CAS owner with `FORGE_PREFILL_SOURCE=1` for the pinned capacity
+check at prepare and activation.
+
+### Live disposable edge fleet
+
+On trusted Linux, use 2–8 independent local state roots with the same
+immutable standard map. Initialize each fresh root with
+`disposable-live-init FILE ROOT --fleet COUNT`, using the same count on
+every root. Save the lowercase root ID printed by each initializer. Recover
+the same ID from a surviving root before or after binding with the read-only
+`disposable-live-id FILE ROOT` command.
+Bind every root with `disposable-live-bind FILE ROOT ROOT_IDS` and the
+same comma-separated set of distinct root IDs, including its own. Order
+is immaterial. Every bind prints the same fleet digest. Binding the
+same set again is safe. The membership is fixed after binding.
+
+After binding all roots, start or restart each edge with
+`disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`, using the
+original map, durable root and expected fleet digest. Prepare the same
+ordered additions on every root. The prepare and status reports include
+`root_id` and `fleet_sha256`. Save complete stdout reports and transfer
+them between roots through a trusted operator path.
+
+Activate each root with
+`disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...`, supplying
+one file per enrolled root in any order. Each file must describe the
+same prepared or active stage. If activation was interrupted, inspect
+status on every root and use existing active reports together with the
+remaining prepared reports. Preserve each original root. Once all
+roots are active, supply one active report from each root to
+`disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...`. Both commands
+report the local active state. Verification leaves it unchanged.
 
 ## Quorum lab
 
@@ -694,7 +735,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR [--require-writable]", "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-bind FILE PORT ACTION_DIR", "disposable-actions FILE PORT ACTION_DIR", "disposable-edge FILE PORT [--spool DIR]", "disposable-edge-capacity FILE [--require-writable]", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR [--require-writable]", "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-bind FILE PORT ACTION_DIR", "disposable-actions FILE PORT ACTION_DIR", "disposable-edge FILE PORT [--spool DIR]", "disposable-edge-capacity FILE [--require-writable]", "disposable-live-init FILE ROOT", "disposable-live-edge FILE ROOT PORT", "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "disposable-live-activate FILE ROOT STAGE_SHA256", "disposable-live-status FILE ROOT", "disposable-live-capacity FILE ROOT [--require-writable]", "disposable-live-init FILE ROOT --fleet COUNT", "disposable-live-id FILE ROOT", "disposable-live-bind FILE ROOT ROOT_IDS", "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256", "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

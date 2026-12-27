@@ -7,10 +7,17 @@ use crate::{
     incoming::{REPLICA, member_header},
 };
 use http_body_util::{BodyExt, Limited, StreamBody};
-use hyper::{HeaderMap, Request as HttpRequest, Response as HttpResponse, body::Frame};
+use hyper::{
+    HeaderMap, Request as HttpRequest, Response as HttpResponse, body::Frame, header::HeaderValue,
+};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
-use std::{convert::Infallible, net::Ipv4Addr, time::Duration};
+use std::{
+    convert::Infallible,
+    net::Ipv4Addr,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle, time::timeout};
 use tokio_stream::StreamExt as _;
 use tonic::{Code, body::Body, transport::Endpoint};
@@ -48,12 +55,9 @@ fn data_frame(bytes: &[u8]) -> Frame<Bytes> {
 async fn reply(
     request: HttpRequest<hyper::body::Incoming>,
     wire: Reply,
+    pin: HeaderValue,
 ) -> Result<HttpResponse<Body>, Infallible> {
     assert_eq!(request.uri().path(), "/google.bytestream.ByteStream/Read");
-    let mut pin = member_header(&ID);
-    if matches!(wire, Reply::GatewayMissing | Reply::GatewayHit) {
-        pin = crate::incoming::large_member_pin(&pin);
-    }
     assert_eq!(request.headers()[REPLICA], pin);
     let body = Limited::new(request.into_body(), 1024)
         .collect()
@@ -128,24 +132,36 @@ fn peer(port: u16) -> Frontend {
 }
 
 async fn owner(wire: Reply) -> (Frontend, JoinHandle<()>) {
+    let (peer, _, task) = observed_owner(wire, member_header(&ID)).await;
+    (peer, task)
+}
+
+async fn observed_owner(
+    wire: Reply,
+    pin: HeaderValue,
+) -> (Frontend, Arc<AtomicUsize>, JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut peer = peer(listener.local_addr().unwrap().port());
-    if matches!(wire, Reply::GatewayMissing | Reply::GatewayHit) {
-        peer.replica = Some(crate::incoming::large_member_pin(&member_header(&ID)));
-    }
+    peer.replica = Some(pin.clone());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
     let task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        let handler = hyper::service::service_fn(move |request| reply(request, wire));
+        let handler = hyper::service::service_fn(move |request| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            reply(request, wire, pin.clone())
+        });
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .serve_connection(TokioIo::new(socket), handler)
             .await
             .unwrap();
     });
-    (peer, task)
+    (peer, requests, task)
 }
 
 fn router(peer: Frontend, dir: &Dir) -> Disposable {
     Disposable {
+        growth: None,
         spool: None,
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),
@@ -267,6 +283,41 @@ async fn rf1_transport_refusal_is_a_read_miss() {
     assert_eq!(failure.code(), Code::NotFound, "{failure:?}");
 }
 
+#[tokio::test]
+async fn rf1_gateway_status_cannot_prove_a_hit_or_trigger_fallback() {
+    let key = Sha256::digest(PAYLOAD).into();
+    let plan = Plan::whole(key, PAYLOAD.len() as u64);
+    for (wire, expect_fallback) in [
+        (Reply::GatewayMissing, false),
+        (Reply::GatewayHit, false),
+        (Reply::Missing, true),
+    ] {
+        let (primary, primary_requests, primary_task) =
+            observed_owner(wire, member_header(&ID)).await;
+        let (secondary, secondary_requests, secondary_task) =
+            observed_owner(Reply::Exact, member_header(&[8; 32])).await;
+        let result = read_verified_pair(
+            &primary,
+            Some(&secondary),
+            &plan,
+            Instant::now() + Duration::from_secs(6),
+        )
+        .await;
+        if expect_fallback {
+            assert_eq!(result.unwrap(), PAYLOAD);
+        } else {
+            assert_eq!(result.unwrap_err().code(), Code::DataLoss);
+        }
+        assert_eq!(primary_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            secondary_requests.load(Ordering::Relaxed),
+            usize::from(expect_fallback)
+        );
+        primary_task.abort();
+        secondary_task.abort();
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn small_payload_and_action_proofs_on_large_edges_require_valid_http_status() {
@@ -275,7 +326,8 @@ async fn small_payload_and_action_proofs_on_large_edges_require_valid_http_statu
         frontend::spool_lease::SpoolLease,
     };
     for wire in [Reply::GatewayMissing, Reply::GatewayHit] {
-        let (peer, task) = owner(wire).await;
+        let pin = crate::incoming::large_member_pin(&member_header(&ID));
+        let (peer, requests, task) = observed_owner(wire, pin).await;
         let data = Dir::new();
         let scratch = Dir::new();
         let mut edge = router(peer, &data);
@@ -309,5 +361,6 @@ async fn small_payload_and_action_proofs_on_large_edges_require_valid_http_statu
         task.abort();
         let outcomes = [read, status, action].map(|err| err.map(|s| s.code()));
         assert_eq!(outcomes, [Some(Code::DataLoss); 3]);
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
     }
 }

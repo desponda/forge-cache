@@ -18,7 +18,7 @@ use tokio::{
 };
 use tonic::{Request, Response, Status, Streaming};
 
-async fn verify_buffered(key: [u8; 32], bytes: &[u8]) -> Result<(), Status> {
+pub(super) async fn verify_buffered(key: [u8; 32], bytes: &[u8]) -> Result<(), Status> {
     let mut hash = Sha256::new();
     for chunk in bytes.chunks(1 << 20) {
         hash.update(chunk);
@@ -43,6 +43,7 @@ pub(super) async fn write(
         let mut permit = Some(permit);
         let input = router_upload(request.into_inner(), lease, &mut permit).await?;
         let permit = permit.ok_or_else(|| Status::internal("missing upload slot"))?;
+        let routes = edge.routes();
         let size = match input {
             RouterUpload::Buffered(key, name, bytes) => {
                 verify_buffered(key, &bytes).await?;
@@ -51,11 +52,11 @@ pub(super) async fn write(
                     bytes,
                     _transfer: permit,
                 });
-                write_peer(edge.peer(&key), name, &payload).await?;
+                write_peer(routes.primary(&key), name, &payload).await?;
                 size
             }
             RouterUpload::Sealed(key, name, spool) => {
-                let peer = edge.peer(&key);
+                let peer = routes.primary(&key);
                 let size = spool.len();
                 let channel = peer.dispatch(peer.upload_slot()?)?;
                 replay_upload::send(channel, &name, spool, Arc::new(permit), until).await?;

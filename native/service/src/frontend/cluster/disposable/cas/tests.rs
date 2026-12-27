@@ -40,17 +40,20 @@ fn large_presence_accepts_the_exact_stream_limit_without_widening_batches() {
 }
 
 #[tokio::test]
-async fn expired_large_batch_cannot_admit_another_owner_call() {
+async fn expired_batch_cannot_admit_another_owner_call() {
     let peer = Frontend::new(super::super::super::connect_owner(19101).unwrap(), false);
     let _held = peer.unary.clone().try_acquire_many_owned(4).unwrap();
-    let result: Result<api::FindMissingBlobsResponse, Status> = owner_reply(
-        &peer,
-        api::FindMissingBlobsRequest::default(),
-        "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
-        Some(Instant::now()),
-    )
-    .await;
-    assert_eq!(result.unwrap_err().code(), Code::DeadlineExceeded);
+    for large in [false, true] {
+        let result: Result<api::FindMissingBlobsResponse, Status> = owner_reply(
+            &peer,
+            api::FindMissingBlobsRequest::default(),
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+            Instant::now(),
+            large,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code(), Code::DeadlineExceeded);
+    }
 }
 
 #[test]

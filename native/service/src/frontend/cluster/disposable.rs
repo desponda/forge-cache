@@ -1,10 +1,11 @@
-//! Fixed one-copy placement for rebuildable data. Routers verify dependencies
-//! across owners before serving hits. There is no replicated-catalog state,
-//! secondary placement, background repair, or fallback write destination.
+//! One write destination per digest for rebuildable data. Edges check the
+//! full closure on reads. An opt-in growth plan adds a second read location
+//! only for moved keys. It never retries a write on another owner.
 mod actions;
 mod authority;
 mod capacity;
 mod cas;
+mod growth;
 mod large;
 mod layout;
 mod records;
@@ -18,6 +19,7 @@ mod stream;
 use super::{Capabilities, Frontend, Placement, api, connect_owner, members};
 use crate::{Cache, incoming, scope};
 use authority::Authority;
+use growth::Routes;
 use roster::Roster;
 use std::{error::Error, net::Ipv4Addr, path::Path, sync::Arc};
 use tokio::net::TcpListener;
@@ -30,16 +32,18 @@ struct Disposable {
     owners: Arc<[Frontend]>,
     placement: Arc<Placement>,
     actions: records::Records,
+    growth: Option<Arc<growth::Switch>>,
     spool: Option<crate::frontend::spool_lease::SpoolLease>,
 }
 
 impl Disposable {
-    fn index(&self, key: &[u8; 32]) -> usize {
-        self.placement.route(key)
-    }
-
-    fn peer(&self, key: &[u8; 32]) -> &Frontend {
-        &self.owners[self.index(key)]
+    fn routes(&self) -> Routes {
+        if let Some(switch) = &self.growth
+            && let Some(routes) = switch.routes()
+        {
+            return routes;
+        }
+        Routes::base(self.owners.clone(), self.placement.clone())
     }
 
     fn transport(&self) -> &Frontend {
@@ -70,11 +74,16 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
     // as a disposable one. Directory output parsing is configured in main.
     for (setting, _) in std::env::vars_os() {
         if setting.as_encoded_bytes().starts_with(b"FORGE_")
-            && !(matches!(name, "disposable-router" | "disposable-edge")
-                && setting == "FORGE_DIRECTORY_OUTPUTS")
+            && !(matches!(
+                name,
+                "disposable-router" | "disposable-edge" | "disposable-live-edge"
+            ) && setting == "FORGE_DIRECTORY_OUTPUTS")
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
+    }
+    if name.starts_with("disposable-live-") {
+        return growth::command(name, args).await;
     }
     match (name, args) {
         ("disposable-init", [dir, ports @ ..]) if !ports.is_empty() => {
@@ -125,7 +134,7 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             report.check(!options.is_empty())?;
             Ok(())
         }
-        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT [--spool DIR] | disposable-edge-capacity FILE [--require-writable]".into()),
+        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT [--spool DIR] | disposable-edge-capacity FILE [--require-writable] | disposable-live-init FILE ROOT | disposable-live-init FILE ROOT --fleet COUNT | disposable-live-bind FILE ROOT ROOT_IDS | disposable-live-edge FILE ROOT PORT | disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256 | disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...] | disposable-live-activate FILE ROOT STAGE_SHA256 | disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-status FILE ROOT | disposable-live-capacity FILE ROOT [--require-writable]".into()),
     }
 }
 
@@ -151,6 +160,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
         return Err("edge cannot listen on a storage or action port".into());
     }
     let service = Disposable {
+        growth: None,
         spool,
         owners: large::connect(&blobs, map.large)?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
@@ -179,6 +189,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     // Dial lazily on restart so an absent volume cannot block healthy shards.
     // Every data request carries the identity enrolled for its exact slot.
     let service = Disposable {
+        growth: None,
         spool: None,
         owners: roster.connect()?.into(),
         placement: Arc::new(placement),

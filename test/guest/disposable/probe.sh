@@ -17,16 +17,19 @@ fail() {
     exit 1
 }
 
-[ "$#" -eq 1 ] || fail 'expected fresh, reopen or down'
+[ "$#" -eq 1 ] || fail 'expected one disposable probe step'
 step=$1
+fleet=
 case $step in
     fresh) phase=fresh ;;
     reopen|down) phase=reopen ;;
-    *) fail 'expected fresh, reopen or down' ;;
+    fleet-seed|fleet-mixed|fleet-active) phase=fresh; fleet=1 ;;
+    fleet-reopen) phase=reopen; fleet=1 ;;
+    *) fail 'unknown disposable probe step' ;;
 esac
 
 read -r cmdline </proc/cmdline
-guest_slot= guest_phase=
+guest_slot= guest_phase= guest_fleet=
 for word in $cmdline; do
     case $word in
         forgeid=*)
@@ -39,9 +42,15 @@ for word in $cmdline; do
             guest_phase=${word#forgephase=}
             [ "$guest_phase" = "$phase" ] || fail 'boot phase mismatch'
             ;;
+        forgefleet=*)
+            [ -z "$guest_fleet" ] || fail 'duplicate fleet mode'
+            guest_fleet=${word#forgefleet=}
+            [ "$guest_fleet" = 1 ] || fail 'invalid fleet mode'
+            ;;
     esac
 done
 [ "$guest_slot" = 1 ] && [ "$guest_phase" = "$phase" ] || fail 'missing slot or phase'
+[ "$guest_fleet" = "$fleet" ] || fail 'probe step does not match fleet mode'
 IFS= read -r boot </proc/sys/kernel/random/boot_id
 printf '%s\n' "$boot" |
     grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || fail 'invalid boot ID'
@@ -64,6 +73,22 @@ for pin in "$cas0" "$cas1" "$ac0" "$ac1"; do
     case " $seen " in *" $pin "*) fail 'duplicate member pin' ;; esac
     seen="$seen $pin"
 done
+
+if [ "$fleet" = 1 ]; then
+    [ -f /host/candidate ] && [ ! -L /host/candidate ] &&
+        [ "$(wc -c </host/candidate)" -eq 71 ] || fail 'invalid candidate file'
+    {
+        IFS= read -r candidate || fail 'missing candidate line'
+        if IFS= read -r extra || [ -n "$extra" ]; then fail 'extra candidate data'; fi
+    } </host/candidate
+    printf '%s\n' "$candidate" | grep -Eq '^19103=[0-9a-f]{64}$' ||
+        fail 'invalid candidate member'
+    cas2=${candidate#19103=}
+    printf '%s\n' "$cas2" | grep -Eq '[1-9a-f]' || fail 'zero candidate pin'
+    case " $seen " in
+        *" $cas2 "*) fail 'duplicate candidate pin' ;;
+    esac
+fi
 
 work=$(mktemp -d /run/disposable-probe.XXXXXX)
 trap 'rm -rf "$work"' EXIT
@@ -126,21 +151,35 @@ point() {
 
 # quorum-probe-v1 fixtures from the process trial. Each record has three
 # dependencies on the indicated CAS owner, independent of its action slot.
-for id in 1 2 8 12; do
-    case $id in
-        1)  action_slot=0 cas_slot=0 bytes=143641 seed_edge=19000 ;;
-        2)  action_slot=1 cas_slot=1 bytes=156056 seed_edge=19001 ;;
-        8)  action_slot=1 cas_slot=0 bytes=172554 seed_edge=19000 ;;
-        12) action_slot=0 cas_slot=1 bytes=184722 seed_edge=19001 ;;
-    esac
-    if [ "$step" = fresh ]; then point seed "$seed_edge" -; fi
-    expected=verify
-    if [ "$step" = down ] && [ "$action_slot" = 0 ]; then expected=miss; fi
-    point "$expected" 19000 -
-    point "$expected" 19001 -
-    if [ "$cas_slot" = 0 ]; then
-        point owner-audit 19101 "$cas0"
-    else
-        point owner-audit 19102 "$cas1"
-    fi
-done
+if [ "$step" != fleet-mixed ]; then
+    for id in 1 2 8 12; do
+        case $id in
+            1)  action_slot=0 cas_slot=0 bytes=143641 seed_edge=19000 ;;
+            2)  action_slot=1 cas_slot=1 bytes=156056 seed_edge=19001 ;;
+            8)  action_slot=1 cas_slot=0 bytes=172554 seed_edge=19000 ;;
+            12) action_slot=0 cas_slot=1 bytes=184722 seed_edge=19001 ;;
+        esac
+        if [ "$step" = fresh ] || [ "$step" = fleet-seed ]; then point seed "$seed_edge" -; fi
+        expected=verify
+        if [ "$step" = down ] && [ "$action_slot" = 0 ]; then expected=miss; fi
+        point "$expected" 19000 -
+        point "$expected" 19001 -
+        if [ "$cas_slot" = 0 ]; then
+            point owner-audit 19101 "$cas0"
+        else
+            point owner-audit 19102 "$cas1"
+        fi
+    done
+fi
+
+case $step in
+    fleet-mixed|fleet-active|fleet-reopen)
+        # ID 25's CAS buckets 17112, 25494 and 12252 all move from
+        # index 0 to index 2. Its action remains on shard 0.
+        id=25 action_slot=0 cas_slot=2 bytes=192641
+        if [ "$step" = fleet-mixed ]; then point seed 19000 -; fi
+        point verify 19000 -
+        point verify 19001 -
+        point owner-audit 19103 "$cas2"
+        ;;
+esac

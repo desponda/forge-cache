@@ -11,6 +11,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    process::ExitStatus,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -72,6 +73,20 @@ impl Logs {
             stdout: root.join(format!("{stem}.stdout")),
             stderr: root.join(format!("{stem}.stderr")),
         }
+    }
+
+    fn output(&self, status: ExitStatus, expected_code: i32) -> Result<String> {
+        if status.code() != Some(expected_code) {
+            return Err(format!(
+                "maintenance exited with {status}, expected status {expected_code}"
+            ));
+        }
+        let stdout = read_prefix(&self.stdout, STDOUT_LIMIT + 1)?;
+        if stdout.len() as u64 > STDOUT_LIMIT {
+            return Err("maintenance stdout exceeds 64 KiB".into());
+        }
+        String::from_utf8(stdout)
+            .map_err(|error| format!("maintenance stdout is not UTF-8: {error}"))
     }
 
     fn diagnose(&self, error: String) -> String {
@@ -263,9 +278,51 @@ impl<'a> Fleet<'a> {
         &mut self,
         args: &[String],
         expected_code: i32,
-        mut check: impl FnMut() -> Result<()>,
+        check: impl FnMut() -> Result<()>,
     ) -> Result<String> {
+        self.run_maintenance(args, Instant::now() + MAINTENANCE, check, |logs, status| {
+            logs.output(status, expected_code)
+        })
+    }
+
+    /// Only the read-only repair observer can return an unsampled interval.
+    /// Process failure, mixed output and cleanup errors remain terminal.
+    pub(super) fn repair_sample(
+        &mut self,
+        actions: &str,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
+        self.run_maintenance(
+            &["repair-status".into(), actions.into()],
+            deadline,
+            || Ok(()),
+            |logs, status| {
+                const BUSY: &[u8] = b"Error: \"action store busy or unavailable\"\n";
+                if status.code() == Some(1)
+                    && read_prefix(&logs.stdout, 1)?.is_empty()
+                    && read_prefix(&logs.stderr, BUSY.len() as u64 + 1)? == BUSY
+                {
+                    return Ok(None);
+                }
+                if status.success() && !read_prefix(&logs.stderr, 1)?.is_empty() {
+                    return Err("repair-status reported diagnostics on success".into());
+                }
+                logs.output(status, 0).map(Some)
+            },
+        )
+    }
+
+    fn run_maintenance<T>(
+        &mut self,
+        args: &[String],
+        deadline: Instant,
+        mut check: impl FnMut() -> Result<()>,
+        finish: impl FnOnce(&Logs, ExitStatus) -> Result<T>,
+    ) -> Result<T> {
         self.check_running()?;
+        if Instant::now() >= deadline {
+            return Err("maintenance deadline expired before startup".into());
+        }
         let logs = Logs::new(self.root, "maintenance");
         let mut command = command(self.owner, self.root);
         command.args(args);
@@ -275,26 +332,16 @@ impl<'a> Fleet<'a> {
             &logs.stdout,
             Some(&logs.stderr),
         )?;
-        let deadline = Instant::now() + MAINTENANCE;
         let result = (|| {
             loop {
                 self.check_running()?;
-                if let Some(status) = child.poll()? {
-                    if status.code() != Some(expected_code) {
-                        return Err(format!(
-                            "maintenance exited with {status}, expected status {expected_code}"
-                        ));
-                    }
-                    let stdout = read_prefix(&logs.stdout, STDOUT_LIMIT + 1)?;
-                    if stdout.len() as u64 > STDOUT_LIMIT {
-                        return Err("maintenance stdout exceeds 64 KiB".into());
-                    }
-                    self.check_running()?;
-                    return String::from_utf8(stdout)
-                        .map_err(|error| format!("maintenance stdout is not UTF-8: {error}"));
-                }
                 if Instant::now() >= deadline {
-                    return Err(format!("maintenance timed out after {MAINTENANCE:?}"));
+                    return Err("maintenance timed out".into());
+                }
+                if let Some(status) = child.poll()? {
+                    let result = finish(&logs, status)?;
+                    self.check_running()?;
+                    return Ok(result);
                 }
                 check()?;
                 process::pause(deadline);

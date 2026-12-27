@@ -19,31 +19,63 @@ use crate::{
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use prost::bytes::Bytes;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::{
     sync::OwnedSemaphorePermit,
     time::{Instant, timeout_at},
 };
-use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
+use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 
 mod large;
 mod large_write;
 #[cfg(test)]
 mod tests;
 
-pub(super) async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
+#[cfg(test)]
+async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
+    let until = Instant::now() + payload_peer_timeout(plan.size as u64);
+    read_verified_pair(peer, None, plan, until).await
+}
+
+pub(super) async fn read_verified_pair(
+    primary: &Frontend,
+    secondary: Option<&Frontend>,
+    plan: &Plan,
+    request_deadline: Instant,
+) -> Result<Vec<u8>, Status> {
     let size = plan.size as u64;
-    let deadline = Instant::now() + payload_peer_timeout(size);
     if !plan.whole_read() || (size > OBJECT_LIMIT as u64 && !plan.retain.is_empty()) {
         return Err(Status::invalid_argument(
             "disposable proofs read the whole object and retain only bounded ranges",
         ));
     }
-    // A gateway failure carrying a gRPC status must never attest either
-    // absence or success. Use one strict opener for every payload size,
-    // including small action dependencies and upload status probes.
-    let mut body = replay_fetch::open_disposable(peer, plan.key, size, deadline).await?;
+    // The alternate spends the remainder of the same owner-proof budget.
+    let deadline = request_deadline.min(Instant::now() + payload_peer_timeout(size));
+    match (
+        read_verified_until(primary, plan, deadline).await,
+        secondary,
+    ) {
+        (Err(error), Some(peer)) if error.code() == Code::NotFound => {
+            read_verified_until(peer, plan, deadline).await
+        }
+        (result, _) => result,
+    }
+}
+
+async fn read_verified_until(
+    peer: &Frontend,
+    plan: &Plan,
+    deadline: Instant,
+) -> Result<Vec<u8>, Status> {
+    if Instant::now() >= deadline {
+        return Err(Status::deadline_exceeded("owner timed out"));
+    }
+    // The strict opener validates the pin and HTTP/gRPC opening evidence.
+    // Only absence at that boundary may select the alternate.
+    let mut body =
+        replay_fetch::open_disposable(peer, plan.key, plan.size as u64, deadline).await?;
     timeout_at(deadline, async {
         let mut bytes = Vec::with_capacity(plan.retain.len());
         // Once the owner accepted the read, a late miss contradicts that
@@ -121,13 +153,15 @@ impl ByteStream for Disposable {
         let range = validate_read(request.get_ref())?;
         self.check_stream_size(range.size)?;
         let permit = self.stream_permit().await?;
+        // Upstream proof and downstream delivery share one RPC budget.
         let deadline = Instant::now() + OWNER_TIMEOUT;
+        let routes = self.routes();
         if let Some(lease) = self
             .spool
             .as_ref()
             .filter(|_| range.size > OBJECT_LIMIT as u64)
         {
-            return large::read(self.peer(&range.key), range, permit, lease, deadline).await;
+            return large::read(routes.primary(&range.key), range, permit, lease, deadline).await;
         }
         let ReadRange {
             key,
@@ -137,7 +171,13 @@ impl ByteStream for Disposable {
         } = range;
         let mut plan = Plan::whole(key, size);
         plan.retain = start as usize..end as usize;
-        let bytes = read_verified(self.peer(&key), &plan).await?;
+        let bytes = read_verified_pair(
+            routes.primary(&key),
+            routes.secondary(&key),
+            &plan,
+            deadline,
+        )
+        .await?;
         Ok(Response::new(response_frames(bytes, permit, deadline)))
     }
 
@@ -151,20 +191,14 @@ impl ByteStream for Disposable {
         }
         timeout_at(Instant::now() + OWNER_TIMEOUT, async {
             let (key, name, bytes) = upload(request.into_inner()).await?;
-            let mut hash = Sha256::new();
-            for chunk in bytes.chunks(1 << 20) {
-                hash.update(chunk);
-                tokio::task::yield_now().await;
-            }
-            if <[u8; 32]>::from(hash.finalize()) != key {
-                return Err(Status::invalid_argument("upload digest mismatch"));
-            }
+            large_write::verify_buffered(key, &bytes).await?;
             let committed_size = bytes.len() as i64;
             let payload = Arc::new(Upload {
                 bytes,
                 _transfer: permit,
             });
-            write_peer(self.peer(&key), name, &payload).await?;
+            let routes = self.routes();
+            write_peer(routes.primary(&key), name, &payload).await?;
             Ok(Response::new(WriteResponse { committed_size }))
         })
         .await
@@ -181,7 +215,15 @@ impl ByteStream for Disposable {
         // There is no session ledger. Only a fresh pinned proof of the whole
         // immutable object establishes completion, with no retained payload.
         let plan = Plan::verify_only(key, size, false);
-        read_verified(self.peer(&key), &plan).await?;
+        let deadline = Instant::now() + payload_peer_timeout(size);
+        let routes = self.routes();
+        read_verified_pair(
+            routes.primary(&key),
+            routes.secondary(&key),
+            &plan,
+            deadline,
+        )
+        .await?;
         Ok(Response::new(QueryWriteStatusResponse {
             committed_size: size as i64,
             complete: true,

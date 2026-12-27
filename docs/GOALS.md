@@ -27,10 +27,20 @@ returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
 
-[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) extend
-fixed edges to 128 MiB files. A Linux transfer test covered the maximum
-and a separate Bazel workload crossed the 16 MiB boundary. Losing one
-owner forced the affected action to run locally while the other still hit.
+[Live growth](DISPOSABLE_GROWTH.md) adds CAS slots to a standard multi-edge
+layout once. Two local edges expanded from one to three owners without
+rebinding their listeners. A [Bazel trial](VERIFICATION.md#grow-live-disposable-edges)
+added a second owner with zero uploads on warm reads. An edit put two
+files on that new owner. [Independent groups of edges](DISPOSABLE_FLEET.md)
+can coordinate using a fixed roster and one report per group. Measure
+skew, the extra probes on old data, and recovery after losing a control
+disk on separate hardware. Both placements must remain provisioned.
+
+[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) use
+a fixed roster and support files through 128 MiB. A Linux transfer test
+covered the maximum and a separate Bazel workload crossed the 16 MiB
+boundary. Losing one owner forced the affected action to run locally while
+the other still hit.
 Measure scratch I/O and the cost of full-file proofs under mixed builds.
 Qualify owner loss between a hit and its download before wider use.
 

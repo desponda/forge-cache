@@ -1,4 +1,4 @@
-//! Pinned owner observations for a fixed one-copy placement.
+//! Pinned owner observations for one-copy placements.
 use super::super::{
     Frontend,
     capacity::{Reading, refusal, request_capacity},
@@ -51,8 +51,21 @@ async fn observe_profile(
     owners: &[Frontend],
     profile: Profile,
 ) -> Result<Vec<Reading>, Box<dyn Error>> {
-    if owners.is_empty() || owners.len() > MAX_GROUPS || !owners.len().is_power_of_two() {
+    if owners.len() > MAX_GROUPS || !owners.len().is_power_of_two() {
         return Err("expected 1, 2, 4 or 8 disposable owners".into());
+    }
+    probe(owners, profile).await
+}
+
+// An append may contain any positive number of additional owners up to
+// the placement limit. The fixed roster still requires a power of two.
+pub(super) async fn expanded(owners: &[Frontend]) -> Result<Report, Box<dyn Error>> {
+    Ok(render(&probe(owners, Profile::Standard).await?))
+}
+
+async fn probe(owners: &[Frontend], profile: Profile) -> Result<Vec<Reading>, Box<dyn Error>> {
+    if owners.is_empty() || owners.len() > MAX_GROUPS {
+        return Err("expected one to eight disposable owners".into());
     }
     let deadline = Instant::now() + PROBE_LIMIT;
     let mut pending = JoinSet::new();

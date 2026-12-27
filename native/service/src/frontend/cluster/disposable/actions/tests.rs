@@ -237,17 +237,42 @@ async fn peer(reply: Reply) -> (Frontend, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn disposable_action_partial_stream_and_remote_unavailable_are_hard_failures() {
+async fn disposable_action_fallback_requires_a_clean_miss() {
+    let (fallback, serving) = peer(Reply::Healthy).await;
+    let payload = edge(b"live");
+    let (missing, absent) = peer(Reply::Missing).await;
+    assert_eq!(
+        read_dependency_with_fallback(
+            &missing,
+            Some(&fallback),
+            payload,
+            false,
+            Instant::now() + OWNER_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+        Some(Vec::new())
+    );
+    absent.abort();
+
     for (reply, code) in [
         (Reply::RemoteUnavailable, Code::Unavailable),
         (Reply::Saturated, Code::ResourceExhausted),
         (Reply::Interrupted, Code::DataLoss),
     ] {
-        let (peer, task) = peer(reply).await;
-        let result = read_dependency(&peer, edge(b"live"), false).await;
+        let (primary, task) = peer(reply).await;
+        let result = read_dependency_with_fallback(
+            &primary,
+            Some(&fallback),
+            payload,
+            false,
+            Instant::now() + OWNER_TIMEOUT,
+        )
+        .await;
         assert_eq!(result.unwrap_err().code(), code);
         task.abort();
     }
+    serving.abort();
 }
 
 #[tokio::test]
@@ -260,6 +285,7 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     let mut owners = vec![healthy.clone(), healthy];
     owners[1 - live_group] = missing;
     let router = Disposable {
+        growth: None,
         owners: owners.into(),
         placement,
         spool: None,
@@ -269,7 +295,7 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     };
     let absent_blob = (0u8..=255)
         .map(|byte| [byte])
-        .find(|bytes| router.index(&edge(bytes).0) != live_group)
+        .find(|bytes| router.routes().index(&edge(bytes).0) != live_group)
         .unwrap();
     let key = digest(b"action");
     let live = ActionResult {
