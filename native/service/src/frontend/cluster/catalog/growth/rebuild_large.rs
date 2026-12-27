@@ -13,8 +13,30 @@ use tokio::{
 };
 use tonic::{Code, Status};
 
+pub(super) mod probe;
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+pub(super) fn validate_pins(peers: &[Frontend; 3]) -> Result<(), Status> {
+    let mut ids = [[0; 32]; 3];
+    let bad_pin =
+        || Status::failed_precondition("large rebuild requires distinct typed owner pins");
+    for (member, peer) in peers.iter().enumerate() {
+        let raw = peer
+            .replica
+            .as_ref()
+            .and_then(|header| header.to_str().ok())
+            .and_then(|pin| pin.strip_prefix("large-v1."))
+            .ok_or_else(bad_pin)?;
+        let id = crate::parse_hash(raw).map_err(|_| bad_pin())?;
+        if id == [0; 32] || ids[..member].contains(&id) {
+            return Err(bad_pin());
+        }
+        ids[member] = id;
+    }
+    Ok(())
+}
 
 /// The caller rechecks the selected CONFIG and worker claim before dispatch,
 /// checks typed capabilities and supplies its dedicated one-file lease.
@@ -33,22 +55,7 @@ pub(super) async fn copy(
             "invalid large rebuild slot or size",
         ));
     }
-    let mut ids = [[0; 32]; 3];
-    let bad_pin =
-        || Status::failed_precondition("large rebuild requires distinct typed owner pins");
-    for (member, peer) in peers.iter().enumerate() {
-        let raw = peer
-            .replica
-            .as_ref()
-            .and_then(|header| header.to_str().ok())
-            .and_then(|pin| pin.strip_prefix("large-v1."))
-            .ok_or_else(bad_pin)?;
-        let id = crate::parse_hash(raw).map_err(|_| bad_pin())?;
-        if id == [0; 32] || ids[..member].contains(&id) {
-            return Err(bad_pin());
-        }
-        ids[member] = id;
-    }
+    validate_pins(peers)?;
 
     // Three initial probes, at most two writes and one verification
     // budget per write. Contention never extends these budgets.
