@@ -1,5 +1,16 @@
 # Architecture
 
+A protected shared-large catalog can [sweep one stopped owner](LARGE_VOLUME_REUSE.md)
+after receipt retirement. An exclusive audit establishes last references
+under a catalog barrier. The durable index loses those references before
+a suffix can be trimmed. Strict reopen derives one inward-aligned free
+span from authenticated live extents. Buffered objects use the span when
+the missing chunks will not fit at the end. Larger staged writes prefer
+the span. Each object's missing chunks stay together. A batch using both
+regions syncs both before publishing references in the index.
+Pinned readers never see a formerly referenced extent overwritten.
+
+
 A [team deployment](TEAM_CACHE.md) gives the client one loopback address.
 [Decision 0023](decisions/0023-team-endpoint.md) covers the listener and
 metadata admission limits. The [source installer](TEAM_CACHE.md#start-from-source)

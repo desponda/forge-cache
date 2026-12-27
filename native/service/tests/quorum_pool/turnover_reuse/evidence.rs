@@ -34,8 +34,8 @@ fn blob_key(prefix: &[u8], blob: &Blob) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Cut {
-    pub(super) revision: i64,
+pub(crate) struct Cut {
+    pub(crate) revision: i64,
     rows: BTreeMap<String, Value>,
 }
 
@@ -54,7 +54,11 @@ impl Cut {
         ]);
         let output = process::output(&mut command, CALL, CAPTURE)?;
         assert!(output.status.success(), "{output:?}");
-        let page: Value = serde_json::from_slice(&output.stdout)?;
+        Self::parse(&output.stdout)
+    }
+
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        let page: Value = serde_json::from_slice(bytes)?;
         let revision = page["header"]["revision"]
             .as_i64()
             .filter(|n| *n > 0)
@@ -72,7 +76,7 @@ impl Cut {
         Ok(Self { revision, rows })
     }
 
-    pub(super) fn check(&self, live: &[&Blob], pending: &[&Blob], actions: usize) {
+    pub(crate) fn check(&self, live: &[&Blob], pending: &[&Blob], actions: usize) {
         let keys = |prefix: &[u8]| {
             let encoded = base64(prefix);
             self.rows
@@ -94,11 +98,11 @@ impl Cut {
         assert_eq!(action_rows.len(), actions);
     }
 
-    pub(super) fn receipt(&self, blob: &Blob) -> &Value {
+    pub(crate) fn receipt(&self, blob: &Blob) -> &Value {
         &self.rows[&blob_key(RECEIPT, blob)]
     }
 
-    pub(super) fn created(&self, blob: &Blob) -> i64 {
+    pub(crate) fn created(&self, blob: &Blob) -> i64 {
         let row = self.receipt(blob);
         let created = row["create_revision"].as_i64().filter(|n| *n > 0).unwrap();
         assert_eq!(row["mod_revision"], created);
@@ -111,5 +115,33 @@ impl Cut {
         self.rows[&blob_key(REPAIR, blob)]["mod_revision"]
             .as_i64()
             .unwrap()
+    }
+}
+
+#[cfg(feature = "guest-lab")]
+impl Cut {
+    pub(crate) fn has_debt(&self) -> bool {
+        let prefix = base64(REPAIR);
+        self.rows.keys().any(|key| key.starts_with(&prefix))
+    }
+
+    pub(crate) fn confirm_new_ticket(&self, blob: &Blob, bootstrap: &[u8]) {
+        let created = self.created(blob);
+        let ticket = &self.rows[&blob_key(REPAIR, blob)];
+        assert_eq!(ticket["create_revision"], created);
+        assert_eq!(ticket["mod_revision"], created);
+        assert_eq!(ticket["version"], 1);
+
+        let hash: [u8; 32] = Sha256::digest(&blob.bytes).into();
+        let key = [REPAIR, &hash, &(blob.bytes.len() as u64).to_be_bytes()].concat();
+        let fingerprint: [u8; 32] = Sha256::digest(bootstrap).into();
+        let mut seal = Sha256::new().chain_update(b"forge-catalog-record\0\x01");
+        for field in [key.as_slice(), fingerprint.as_slice()] {
+            seal.update((field.len() as u64).to_be_bytes());
+            seal.update(field);
+        }
+        let checksum: [u8; 32] = seal.finalize().into();
+        let value = [&[1][..], &checksum, &fingerprint].concat();
+        assert_eq!(ticket["value"], base64(&value));
     }
 }

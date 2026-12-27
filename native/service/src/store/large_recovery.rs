@@ -1,4 +1,4 @@
-//! Authenticate the committed prefix before recovering an interrupted append.
+//! Authenticate the committed payload layout before recovery or reuse.
 
 use super::{CHUNKS, Key, LARGE_OBJECT_LIMIT, OBJECTS, corrupt};
 use forge_storage::{
@@ -11,6 +11,7 @@ use std::io::{self, Error};
 
 const MIN_CHUNK: usize = 16 << 10;
 const MAX_CHUNK: usize = 256 << 10;
+use super::large_retire::MAX_PARTS as MAX_SPARSE_PARTS;
 
 struct IndexedChunk {
     location: Location,
@@ -25,16 +26,56 @@ pub(super) fn recover(
     parts: u64,
     end: u64,
 ) -> io::Result<()> {
-    let mut chunks = indexed_prefix(tx, parts, end)?;
-    verify_manifests(payload, tx, parts, &mut chunks)?;
-    if chunks.iter().any(|chunk| !chunk.referenced) {
-        return Err(corrupt());
-    }
+    validate_chunks(payload, tx, parts, end, false)?;
     payload.discard_unpublished_tail(end)?;
     Ok(())
 }
 
-fn indexed_prefix(tx: &ReadTransaction, parts: u64, end: u64) -> io::Result<Vec<IndexedChunk>> {
+/// Audit a single committed revision under exclusive ownership of the segment
+/// and index. Sparse layouts can have gaps below the last live extent. Bytes
+/// beyond that extent are outside the committed layout and are left untouched.
+pub(super) fn validated_locations(
+    payload: &Segment,
+    tx: &ReadTransaction,
+    parts: u64,
+    end: u64,
+    sparse: bool,
+) -> io::Result<Vec<Location>> {
+    payload.validate_for_maintenance()?;
+    let mut chunks = validate_chunks(payload, tx, parts, end, sparse)?;
+    chunks.sort_unstable_by_key(|chunk| chunk.location.offset);
+    let mut locations = Vec::new();
+    locations
+        .try_reserve_exact(chunks.len())
+        .map_err(Error::other)?;
+    locations.extend(chunks.into_iter().map(|chunk| chunk.location));
+    Ok(locations)
+}
+
+fn validate_chunks(
+    payload: &Segment,
+    tx: &ReadTransaction,
+    parts: u64,
+    end: u64,
+    sparse: bool,
+) -> io::Result<Vec<IndexedChunk>> {
+    if end > payload.len() || (sparse && parts > MAX_SPARSE_PARTS) {
+        return Err(corrupt());
+    }
+    let mut chunks = indexed_prefix(tx, parts, end, sparse)?;
+    verify_manifests(payload, tx, parts, &mut chunks)?;
+    if chunks.iter().any(|chunk| !chunk.referenced) {
+        return Err(corrupt());
+    }
+    Ok(chunks)
+}
+
+fn indexed_prefix(
+    tx: &ReadTransaction,
+    parts: u64,
+    end: u64,
+    sparse: bool,
+) -> io::Result<Vec<IndexedChunk>> {
     let table = tx.open_table(CHUNKS).map_err(Error::other)?;
     let count = table.len().map_err(Error::other)?;
     if count > parts || count > end {
@@ -47,24 +88,17 @@ fn indexed_prefix(tx: &ReadTransaction, parts: u64, end: u64) -> io::Result<Vec<
         .try_reserve_exact(usize::try_from(count).map_err(Error::other)?)
         .map_err(Error::other)?;
     let mut left = count;
-    let mut highest = 0;
-    let mut total = 0_u64;
     for row in table.iter().map_err(Error::other)? {
         left = left.checked_sub(1).ok_or_else(corrupt)?;
         let (key, value) = row.map_err(Error::other)?;
         let (offset, len) = value.value();
-        let stop = offset
-            .checked_add(u64::from(len))
-            .filter(|&stop| stop <= end)
-            .ok_or_else(corrupt)?;
-        if !(1..=MAX_CHUNK).contains(&(len as usize)) {
+        if !(1..=MAX_CHUNK).contains(&(len as usize))
+            || offset
+                .checked_add(u64::from(len))
+                .is_none_or(|stop| stop > end)
+        {
             return Err(corrupt());
         }
-        highest = highest.max(stop);
-        total = total
-            .checked_add(u64::from(len))
-            .filter(|&sum| sum <= end)
-            .ok_or_else(corrupt)?;
         indexed.push(IndexedChunk {
             location: Location {
                 offset,
@@ -74,18 +108,20 @@ fn indexed_prefix(tx: &ReadTransaction, parts: u64, end: u64) -> io::Result<Vec<
             referenced: false,
         });
     }
-    if left != 0 || highest != end || total != end {
+    if left != 0 {
         return Err(corrupt());
     }
-    // A checked sum and maximum alone could hide an overlap of the same
-    // length as a gap. Large owners only append, so demand exact coverage.
     indexed.sort_unstable_by_key(|chunk| chunk.location.offset);
     let mut next = 0;
     for chunk in &indexed {
-        if chunk.location.offset != next {
+        let start = chunk.location.offset;
+        if start < next || (!sparse && start != next) {
             return Err(corrupt());
         }
-        next += u64::from(chunk.location.len);
+        next = start + u64::from(chunk.location.len);
+    }
+    if next != end {
+        return Err(corrupt());
     }
     indexed.sort_unstable_by_key(|chunk| chunk.location.digest);
     Ok(indexed)
@@ -179,6 +215,7 @@ mod tests {
         // A normal reopen deliberately skips the slow recovery audit.
         let store = open(&dir.0, true).unwrap();
         assert!(store.get(digest(b"prior"), 5).is_err());
+        assert!(audit(&store, 1, 5, true).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
         drop(store);
 
         file.write_all_at(b"tail", 5).unwrap();
@@ -274,6 +311,7 @@ mod tests {
         tx.open_table(OBJECTS).unwrap().remove(&orphan).unwrap();
         tx.open_table(USAGE).unwrap().insert(0, (2, end)).unwrap();
         tx.commit().unwrap();
+        assert!(audit(&store, 2, end, true).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
         drop(store);
         assert!(
             Store::open_large(&dir.0, 1 << 20, 8, 16, true)
@@ -283,6 +321,126 @@ mod tests {
             fs::metadata(dir.0.join("payload.v1.seg")).unwrap().len(),
             end + 4
         );
+    }
+
+    fn audit(store: &Store, parts: u64, end: u64, sparse: bool) -> io::Result<Vec<Location>> {
+        let tx = store.db.begin_read().unwrap();
+        validated_locations(&store.payload, &tx, parts, end, sparse)
+    }
+
+    #[test]
+    fn sparse_audit_reports_live_extents_in_offset_order_without_trimming() {
+        let dir = Dir::new();
+        let mut store = open(&dir.0, false).unwrap();
+        // Make digest order the reverse of physical order.
+        let mut live = [b"first".as_slice(), b"last".as_slice()];
+        live.sort_unstable_by_key(|bytes| std::cmp::Reverse(digest(bytes)));
+        store.put(digest(live[0]), live[0]).unwrap();
+        let gap = b"retired";
+        store.put(digest(gap), gap).unwrap();
+        let second = store.payload.len();
+        store.put(digest(live[1]), live[1]).unwrap();
+        let end = store.payload.len();
+        store.payload.append(b"tail").unwrap();
+        let tx = store.db.begin_write().unwrap();
+        tx.open_table(OBJECTS)
+            .unwrap()
+            .remove(&digest(gap))
+            .unwrap();
+        tx.open_table(CHUNKS).unwrap().remove(&digest(gap)).unwrap();
+        tx.commit().unwrap();
+
+        let locations = audit(&store, 2, end, true).unwrap();
+        assert_eq!(
+            locations,
+            [
+                Location {
+                    offset: 0,
+                    len: live[0].len() as u32,
+                    digest: digest(live[0]),
+                },
+                Location {
+                    offset: second,
+                    len: live[1].len() as u32,
+                    digest: digest(live[1]),
+                },
+            ]
+        );
+        assert!(audit(&store, 2, end, false).is_err());
+        assert_eq!(store.payload.len(), end + 4);
+        assert_eq!(
+            fs::read(dir.0.join("payload.v1.seg")).unwrap(),
+            [live[0], gap, live[1], b"tail"].concat(),
+        );
+    }
+
+    #[test]
+    fn sparse_audit_refuses_overlap_even_for_valid_chunk_bytes() {
+        let dir = Dir::new();
+        let mut store = open(&dir.0, false).unwrap();
+        for data in [b"abcd".as_slice(), b"bc", b"last"] {
+            store.put(digest(data), data).unwrap();
+        }
+        let end = store.payload.len();
+        let tx = store.db.begin_write().unwrap();
+        tx.open_table(CHUNKS)
+            .unwrap()
+            .insert(&digest(b"bc"), (1, 2))
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(audit(&store, 3, end, true).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn sparse_audit_checks_end_and_part_counts() {
+        let dir = Dir::new();
+        let mut store = open(&dir.0, false).unwrap();
+        assert!(audit(&store, 0, 0, true).unwrap().is_empty());
+        store.put(digest(b"live"), b"live").unwrap();
+        let end = store.payload.len();
+        store.payload.append(b"tail").unwrap();
+        for (parts, bad_end) in [
+            (0, end),
+            (2, end),
+            (MAX_SPARSE_PARTS + 1, end),
+            (1, end - 1),
+            (1, end + 1),
+            (1, store.payload.len() + 1),
+        ] {
+            assert!(
+                audit(&store, parts, bad_end, true)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData),
+                "parts={parts} end={bad_end}",
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_audit_refuses_noncanonical_manifest_with_valid_digest() {
+        let dir = Dir::new();
+        let mut store = Store::open_large(&dir.0, 1 << 20, 8, 16, false).unwrap();
+        let first = vec![7; MIN_CHUNK];
+        let last = vec![9; MIN_CHUNK];
+        let whole = [first.as_slice(), &last].concat();
+        assert!(split(&whole).next().unwrap().len() > MIN_CHUNK);
+        store.put(digest(&first), &first).unwrap();
+        store.put(digest(&last), &last).unwrap();
+        let tx = store.db.begin_write().unwrap();
+        {
+            let mut objects = tx.open_table(OBJECTS).unwrap();
+            objects.remove(&digest(&first)).unwrap();
+            objects.remove(&digest(&last)).unwrap();
+            let manifest = [digest(&first), digest(&last)];
+            objects
+                .insert(
+                    &digest(&whole),
+                    (whole.len() as u32, manifest.as_flattened()),
+                )
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let end = store.payload.len();
+        assert!(audit(&store, 2, end, true).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
     }
 
     #[test]
