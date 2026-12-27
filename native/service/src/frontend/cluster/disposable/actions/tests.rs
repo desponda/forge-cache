@@ -62,10 +62,15 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
     };
     let tree_edge = edge(&tree);
     let calls = RefCell::new(Vec::new());
-    let closure = verify_closure(Closure::new(&result).unwrap(), None, |item, descriptor| {
-        calls.borrow_mut().push((item, descriptor));
-        ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
-    })
+    let closure = verify_closure(
+        Closure::new(&result).unwrap(),
+        OutputProfile::Standard,
+        None,
+        |item, descriptor| {
+            calls.borrow_mut().push((item, descriptor));
+            ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
+        },
+    )
     .await
     .unwrap()
     .unwrap();
@@ -84,6 +89,7 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
     let mut calls = Vec::new();
     let proof = verify_closure(
         Closure::new(&result).unwrap(),
+        OutputProfile::Standard,
         edges.as_deref(),
         |item, descriptor| {
             calls.push((item, descriptor));
@@ -100,6 +106,70 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
     .unwrap_err();
     assert_eq!(calls[0], (tree_edge, true));
     assert_eq!(proof.code(), Code::DataLoss);
+}
+
+#[tokio::test]
+async fn large_action_reproves_a_saved_large_tree_leaf() {
+    let leaf = ([0x31; 32], LARGE_OBJECT_LIMIT as u64);
+    let tree = api::Tree {
+        root: Some(api::Directory {
+            files: vec![api::FileNode {
+                name: "large-leaf".into(),
+                digest: Some(api::Digest {
+                    hash: "31".repeat(32),
+                    size_bytes: leaf.1 as i64,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        children: Vec::new(),
+    }
+    .encode_to_vec();
+    let tree_edge = edge(&tree);
+    let result = ActionResult {
+        output_directories: vec![api::OutputDirectory {
+            path: "directory".into(),
+            tree_digest: Some(digest(&tree)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let large = OutputProfile::Large;
+    let mut calls = Vec::new();
+    let read = |item, descriptor| {
+        calls.push((item, descriptor));
+        ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
+    };
+    let publication = verify_closure(
+        Closure::with_profile(&result, large).unwrap(),
+        large,
+        None,
+        read,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(calls, [(tree_edge, true), (leaf, false)]);
+    let row = publication.encode(&result).unwrap();
+    let stored = Stored::decode(&row).unwrap();
+    let saved = stored.edges.as_deref().unwrap();
+    let closure = Closure::with_profile(&stored.result, large).unwrap();
+    closure.validate_recorded(saved).unwrap();
+
+    let mut calls = Vec::new();
+    let error = verify_closure(closure, large, Some(saved), |item, descriptor| {
+        calls.push((item, descriptor));
+        ready(if descriptor {
+            Ok(None)
+        } else {
+            Err(Status::data_loss("damaged large leaf"))
+        })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(calls, [(tree_edge, true), (leaf, false)]);
+    assert_eq!(error.code(), Code::DataLoss);
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +262,7 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     let router = Disposable {
         owners: owners.into(),
         placement,
+        spool: None,
         actions: super::super::records::Records::Local(Cache::new(
             Store::open(&dir.0, 1 << 20, 16, 32).unwrap(),
         )),

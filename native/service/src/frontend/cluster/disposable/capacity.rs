@@ -33,10 +33,24 @@ impl Report {
 }
 
 pub(super) async fn report(owners: &[Frontend]) -> Result<Report, Box<dyn Error>> {
-    Ok(render(&observe(owners).await?))
+    report_profile(owners, Profile::Standard).await
+}
+
+pub(super) async fn report_profile(
+    owners: &[Frontend],
+    profile: Profile,
+) -> Result<Report, Box<dyn Error>> {
+    Ok(render(&observe_profile(owners, profile).await?))
 }
 
 pub(super) async fn observe(owners: &[Frontend]) -> Result<Vec<Reading>, Box<dyn Error>> {
+    observe_profile(owners, Profile::Standard).await
+}
+
+async fn observe_profile(
+    owners: &[Frontend],
+    profile: Profile,
+) -> Result<Vec<Reading>, Box<dyn Error>> {
     if owners.is_empty() || owners.len() > MAX_GROUPS || !owners.len().is_power_of_two() {
         return Err("expected 1, 2, 4 or 8 disposable owners".into());
     }
@@ -55,7 +69,7 @@ pub(super) async fn observe(owners: &[Frontend]) -> Result<Vec<Reading>, Box<dyn
                     .await
                     .map_err(|_| "busy")?;
                 let channel = owner.dispatch(permit).map_err(refusal)?;
-                request_capacity(channel, pin, Profile::Standard).await
+                request_capacity(channel, pin, profile).await
             })
             .await
             .unwrap_or(Err("timeout"));

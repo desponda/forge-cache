@@ -1,7 +1,7 @@
 use super::{
     super::{
         ranges::Plan,
-        stream::{PEER_TIMEOUT, open_replica, verify_frames, write_peer},
+        stream::{open_replica, payload_peer_timeout, replay_fetch, verify_frames, write_peer},
     },
     Disposable,
 };
@@ -18,7 +18,7 @@ use crate::{
         WriteResponse, byte_stream_server::ByteStream,
     },
 };
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -28,35 +28,40 @@ use tokio::{
 };
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
+mod large;
+mod large_write;
 #[cfg(test)]
 mod tests;
 
-fn check_size(size: u64) -> Result<(), Status> {
-    if size > OBJECT_LIMIT as u64 {
-        return Err(Status::invalid_argument("blob exceeds 16 MiB"));
-    }
-    Ok(())
-}
-
 pub(super) async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
-    let deadline = Instant::now() + PEER_TIMEOUT;
+    let size = plan.size as u64;
+    let deadline = Instant::now() + payload_peer_timeout(size);
     // Only an opening disconnect may count as absence, for both an
     // action dependency and a direct read.
     // A genuine absent object from the owner also fails before it opens a
     // successful ReadResponse stream.
-    let mut body = forward_until(
-        async { open_replica(peer, plan).await.map(Response::new) },
-        deadline,
-    )
-    .await
-    .map_err(|error| {
-        if disconnected(&error) {
-            Status::not_found("storage owner absent")
-        } else {
-            error
+    let mut body = if size > OBJECT_LIMIT as u64 {
+        if !plan.whole_read() || !plan.retain.is_empty() {
+            return Err(Status::invalid_argument(
+                "large proof must verify without retaining bytes",
+            ));
         }
-    })?
-    .into_inner();
+        replay_fetch::open_disposable(peer, plan.key, size, deadline).await?
+    } else {
+        forward_until(
+            async { open_replica(peer, plan).await.map(Response::new) },
+            deadline,
+        )
+        .await
+        .map_err(|error| {
+            if disconnected(&error) {
+                Status::not_found("storage owner absent")
+            } else {
+                error
+            }
+        })?
+        .into_inner()
+    };
     timeout_at(deadline, async {
         let mut bytes = Vec::with_capacity(plan.retain.len());
         // Once the owner accepted the read, a late miss contradicts that
@@ -107,6 +112,18 @@ fn response_frames(
 }
 
 impl Disposable {
+    fn check_stream_size(&self, size: u64) -> Result<(), Status> {
+        let (limit, message) = if self.spool.is_some() {
+            (LARGE_OBJECT_LIMIT, "blob exceeds 128 MiB")
+        } else {
+            (OBJECT_LIMIT, "blob exceeds 16 MiB")
+        };
+        if size > limit as u64 {
+            return Err(Status::invalid_argument(message));
+        }
+        Ok(())
+    }
+
     async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
         let pool = self.transport();
         transfer(&pool.transfers, &pool.transfer_waiters).await
@@ -119,15 +136,23 @@ impl ByteStream for Disposable {
         &self,
         request: Request<ReadRequest>,
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
+        let range = validate_read(request.get_ref())?;
+        self.check_stream_size(range.size)?;
+        let permit = self.stream_permit().await?;
+        let deadline = Instant::now() + OWNER_TIMEOUT;
+        if let Some(lease) = self
+            .spool
+            .as_ref()
+            .filter(|_| range.size > OBJECT_LIMIT as u64)
+        {
+            return large::read(self.peer(&range.key), range, permit, lease, deadline).await;
+        }
         let ReadRange {
             key,
             size,
             start,
             end,
-        } = validate_read(request.get_ref())?;
-        check_size(size)?;
-        let permit = self.stream_permit().await?;
-        let deadline = Instant::now() + OWNER_TIMEOUT;
+        } = range;
         let mut plan = Plan::whole(key, size);
         plan.retain = start as usize..end as usize;
         let bytes = read_verified(self.peer(&key), &plan).await?;
@@ -139,6 +164,9 @@ impl ByteStream for Disposable {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         let permit = self.stream_permit().await?;
+        if let Some(lease) = &self.spool {
+            return large_write::write(self, request, permit, lease).await;
+        }
         timeout_at(Instant::now() + OWNER_TIMEOUT, async {
             let (key, name, bytes) = upload(request.into_inner()).await?;
             let mut hash = Sha256::new();
@@ -166,7 +194,7 @@ impl ByteStream for Disposable {
         request: Request<QueryWriteStatusRequest>,
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let (key, size) = resource(&request.get_ref().resource_name, true)?;
-        check_size(size)?;
+        self.check_stream_size(size)?;
         let _permit = self.stream_permit().await?;
         // There is no session ledger. Only a fresh pinned proof of the whole
         // immutable object establishes completion, with no retained payload.

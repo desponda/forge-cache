@@ -20,6 +20,11 @@ mod codec {
 #[path = "cluster_contract/wire_client.rs"]
 mod wire_client;
 
+#[path = "disposable_edges/large_roles.rs"]
+mod large_roles;
+#[path = "disposable_edges/large_transfer.rs"]
+mod large_transfer;
+
 use prost::Message as _;
 use std::{
     fs::OpenOptions,

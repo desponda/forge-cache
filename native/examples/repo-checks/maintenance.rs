@@ -8,6 +8,7 @@ use std::{
 };
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const DISPOSABLE_LARGE_GUIDE: &str = "docs/DISPOSABLE_LARGE.md";
 const DISPOSABLE_GUIDE: &str = "docs/DISPOSABLE_CACHE.md";
 const ACTION_PRESSURE_GUIDE: &str = "docs/LARGE_ACTION_PRESSURE.md";
 const RECEIPT_PRESSURE_GUIDE: &str = "docs/LARGE_RECEIPT_PRESSURE.md";
@@ -37,6 +38,7 @@ const GUIDES: &[&str] = &[
     "docs/LIVE_GROWTH.md",
     "docs/LOCAL_CLUSTER.md",
     DISPOSABLE_GUIDE,
+    DISPOSABLE_LARGE_GUIDE,
 ];
 // Standalone operator verbs. Keep recognition independent
 // of the usage and inventory so removing both still exposes stale examples.
@@ -85,6 +87,7 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-capacity",
     "disposable-replace",
     "disposable-layout",
+    "disposable-large-layout",
     "disposable-bind",
     "disposable-actions",
     "disposable-edge",
@@ -272,9 +275,12 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
-        } else if matches!(id, "disposable-capacity" | "disposable-edge-capacity")
+        } else if id == "prepare-member" && ((count == 3) != (args[1] == "--large")) {
+            self.issue(file, "invalid prepare-member arguments");
+        } else if (matches!(id, "disposable-capacity" | "disposable-edge-capacity")
             && count == 3
-            && args[2] != "--require-writable"
+            && args[2] != "--require-writable")
+            || (id == "disposable-edge" && count == 5 && args[3] != "--spool")
         {
             self.issue(file, &format!("unsupported {id} option"));
         } else if let Some(counts) = form["argCounts"].as_array()
@@ -378,7 +384,9 @@ impl<'a> Scan<'a> {
         let mut aliases = BTreeMap::new();
         // These procedures take the service path from their setup.
         match file {
-            ACTION_PRESSURE_GUIDE | DISPOSABLE_GUIDE => aliases.insert("FORGE", "forge-service"),
+            ACTION_PRESSURE_GUIDE | DISPOSABLE_GUIDE | DISPOSABLE_LARGE_GUIDE => {
+                aliases.insert("FORGE", "forge-service")
+            }
             RECEIPT_PRESSURE_GUIDE => aliases.insert("service", "forge-service"),
             _ => None,
         };
@@ -627,9 +635,10 @@ mod tests {
             "disposable-capacity ACTION_DIR [--require-writable]",
             "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN",
             "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS",
             "disposable-bind FILE PORT ACTION_DIR",
             "disposable-actions FILE PORT ACTION_DIR",
-            "disposable-edge FILE PORT",
+            "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
@@ -642,9 +651,10 @@ mod tests {
         .unwrap();
         for expected in [
             "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS",
             "disposable-bind FILE PORT ACTION_DIR",
             "disposable-actions FILE PORT ACTION_DIR",
-            "disposable-edge FILE PORT",
+            "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
         ] {
             assert!(matches(&config["usageCommands"], expected), "{expected}");
@@ -721,6 +731,8 @@ mod tests {
              disposable-actions FILE PORT ACTION_DIR EXTRA\n\
              disposable-edge FILE\n\
              disposable-edge FILE PORT EXTRA\n\
+             disposable-edge FILE PORT --bogus DIR\n\
+             disposable-edge FILE PORT --spool DIR EXTRA\n\
              disposable-edge-capacity\n\
              disposable-edge-capacity FILE --writable\n\
              disposable-edge-capacity FILE --require-writable EXTRA",
@@ -743,7 +755,9 @@ mod tests {
                 "missing arguments for disposable-actions: got 3, need 4",
                 "extra arguments for disposable-actions: got 5, max 4",
                 "missing arguments for disposable-edge: got 2, need 3",
-                "extra arguments for disposable-edge: got 4, max 3",
+                "unsupported argument count for disposable-edge: got 4",
+                "unsupported disposable-edge option",
+                "extra arguments for disposable-edge: got 6, max 5",
                 "missing arguments for disposable-edge-capacity: got 1, need 2",
                 "unsupported disposable-edge-capacity option",
                 "extra arguments for disposable-edge-capacity: got 4, max 3",

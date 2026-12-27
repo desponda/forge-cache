@@ -10,14 +10,28 @@ use crate::{
     frontend::{Frontend, completion, disconnected, forward_until},
     parse, scope, status,
 };
+use forge_service::store::LARGE_OBJECT_LIMIT;
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
+use tower::ServiceExt as _;
 
 type Blob = ([u8; 32], u64);
 type ReadOutcome = Result<Bytes, Code>;
+
+fn owner_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+fn presence_blob(digest: &api::Digest, large: bool) -> Result<Blob, Status> {
+    let blob = parse(digest)?;
+    if large && blob.1 > LARGE_OBJECT_LIMIT as u64 {
+        return Err(Status::invalid_argument("blob exceeds 128 MiB"));
+    }
+    Ok(blob)
+}
 
 fn malformed() -> Status {
     Status::data_loss("inconsistent disposable owner reply")
@@ -62,15 +76,32 @@ impl Disposable {
     }
 }
 
-async fn owner_reply<A, B>(peer: &Frontend, query: A, path: &'static str) -> Result<B, Status>
+async fn owner_reply<A, B>(
+    peer: &Frontend,
+    query: A,
+    path: &'static str,
+    request_deadline: Option<Instant>,
+) -> Result<B, Status>
 where
     A: Message + Default + 'static,
     B: Message + Default + 'static,
 {
-    // One pinned call holds a shared unary permit through response completion.
-    let mut client = tonic::client::Grpc::new(peer.unary_channel()?)
-        .max_decoding_message_size(completion::BATCH_REPLY_LIMIT);
-    let until = Instant::now() + Duration::from_secs(5);
+    let large = request_deadline.is_some();
+    let until = request_deadline.unwrap_or_else(owner_deadline);
+    if large && Instant::now() >= until {
+        return Err(Status::deadline_exceeded("owner timed out"));
+    }
+    // Keep the pin and shared permit through the terminal status. Check the
+    // HTTP envelope as well as the gRPC status for the large profile.
+    let channel = peer.unary_channel()?.map_response(move |reply| {
+        if large {
+            completion::receipt(reply)
+        } else {
+            reply
+        }
+    });
+    let mut client =
+        tonic::client::Grpc::new(channel).max_decoding_message_size(completion::BATCH_REPLY_LIMIT);
     let response = forward_until(
         async {
             client
@@ -92,13 +123,24 @@ where
     .await?;
     // Once headers arrive, even a locally reset or truncated body cannot
     // establish absence. Do not apply transport classification to this phase.
+    let after_headers = |error| {
+        if large {
+            completion::after_evidence(error)
+        } else {
+            error
+        }
+    };
     timeout_at(until, async {
         let mut body = response.into_inner();
-        let reply = body.message().await?.ok_or_else(malformed)?;
-        if body.message().await?.is_some() {
+        let reply = body
+            .message()
+            .await
+            .map_err(after_headers)?
+            .ok_or_else(malformed)?;
+        if body.message().await.map_err(after_headers)?.is_some() {
             return Err(malformed());
         }
-        completion::finish(&mut body).await?;
+        completion::finish(&mut body).await.map_err(after_headers)?;
         Ok(reply)
     })
     .await
@@ -196,10 +238,12 @@ impl ContentAddressableStorage for Disposable {
             request.digest_function,
             request.blob_digests.len(),
         )?;
+        let large = self.spool.is_some();
+        let deadline = large.then(owner_deadline);
         let blobs = request
             .blob_digests
             .iter()
-            .map(parse)
+            .map(|digest| presence_blob(digest, large))
             .collect::<Result<Vec<_>, _>>()?;
         let mut missing = HashSet::new();
         for (peer, positions) in
@@ -219,6 +263,7 @@ impl ContentAddressableStorage for Disposable {
                 peer,
                 query,
                 "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+                deadline,
             )
             .await
             {
@@ -249,6 +294,7 @@ impl ContentAddressableStorage for Disposable {
             request.digests.len(),
         )?;
         batch(request.digests.iter())?;
+        let deadline = self.spool.is_some().then(owner_deadline);
         let blobs = request
             .digests
             .iter()
@@ -273,6 +319,7 @@ impl ContentAddressableStorage for Disposable {
                 peer,
                 query,
                 "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+                deadline,
             )
             .await
             .map_err(read_rpc_failure)
@@ -334,6 +381,7 @@ impl ContentAddressableStorage for Disposable {
                 .iter()
                 .filter_map(|item| item.digest.as_ref()),
         )?;
+        let deadline = self.spool.is_some().then(owner_deadline);
         let mut outcomes = vec![Code::InvalidArgument; request.requests.len()];
         let valid = request.requests.iter().enumerate().filter_map(|(i, item)| {
             let (key, size) = parse(item.digest.as_ref()?).ok()?;
@@ -357,6 +405,7 @@ impl ContentAddressableStorage for Disposable {
                 peer,
                 query,
                 "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+                deadline,
             )
             .await
             .and_then(|reply: api::BatchUpdateBlobsResponse| {
