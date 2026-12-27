@@ -1,3 +1,5 @@
+pub(super) mod rebuild;
+
 use super::{Cluster, Frontend, WaveKind, live::ReplacementWrite, stream::DependencyCheck};
 use crate::{
     ContentAddressableStorage,

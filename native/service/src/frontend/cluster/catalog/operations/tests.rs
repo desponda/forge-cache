@@ -15,6 +15,7 @@ mod large_proof_race;
 mod protected_lookup;
 mod protected_retire;
 mod rebuild_fence;
+mod rebuild_page;
 mod replacement_debt;
 mod retire_action;
 #[cfg(target_os = "linux")]
