@@ -8,6 +8,7 @@ pub use append::AppendWindow;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Error, ErrorKind};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -275,7 +276,7 @@ impl Segment {
 
     /// Check every location, including chunks outside a partial read.
     pub fn validate_manifest(&self, locations: &[Location], size: usize) -> io::Result<()> {
-        validate_manifest(self.end, locations, size)
+        validate_manifest(self.end, None, locations, size)
     }
 
     /// Read adjacent immutable chunks directly into one object buffer.
@@ -390,7 +391,7 @@ fn location(offset: u64, data: &[u8]) -> Location {
 pub struct SegmentReader {
     file: Arc<File>,
     end: u64,
-    excluded: Option<std::ops::Range<u64>>,
+    excluded: Option<Range<u64>>,
 }
 
 impl SegmentReader {
@@ -410,16 +411,21 @@ impl SegmentReader {
     }
 
     pub fn read(&self, loc: &Location) -> io::Result<Vec<u8>> {
-        if self.excluded.as_ref().is_some_and(|gap| {
-            loc.offset < gap.end && loc.offset.saturating_add(u64::from(loc.len)) > gap.start
-        }) {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "chunk overlaps interrupted gap write",
-            ));
-        }
+        validate_exclusion(self.excluded.as_ref(), loc)?;
         read_verified(&self.file, self.end, loc)
     }
+}
+
+fn validate_exclusion(excluded: Option<&Range<u64>>, loc: &Location) -> io::Result<()> {
+    if excluded.is_some_and(|gap| {
+        loc.offset < gap.end && loc.offset.saturating_add(u64::from(loc.len)) > gap.start
+    }) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "chunk overlaps interrupted gap write",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_range(limit: u64, loc: &Location) -> io::Result<()> {
@@ -435,13 +441,19 @@ fn validate_range(limit: u64, loc: &Location) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_manifest(limit: u64, locations: &[Location], size: usize) -> io::Result<()> {
+fn validate_manifest(
+    limit: u64,
+    excluded: Option<&Range<u64>>,
+    locations: &[Location],
+    size: usize,
+) -> io::Result<()> {
     let invalid = || Error::new(ErrorKind::InvalidData, "invalid manifest");
     if !(1..=16 << 20).contains(&size) {
         return Err(invalid());
     }
     let mut total = 0;
     for loc in locations {
+        validate_exclusion(excluded, loc)?;
         validate_range(limit, loc)?;
         total += loc.len as usize;
         if total > size {

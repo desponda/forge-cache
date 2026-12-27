@@ -337,6 +337,14 @@ mod tests {
         let right = location(2 * GAP_ALIGNMENT, b"!");
         assert_eq!(reader.read(&left).unwrap(), b"!");
         assert_eq!(reader.read(&right).unwrap(), b"!");
+        for neighbor in [&left, &right] {
+            assert_eq!(
+                reader
+                    .read_verified_range(std::slice::from_ref(neighbor), 1, neighbor.digest, 0..1)
+                    .unwrap(),
+                b"!"
+            );
+        }
         for loc in [
             location(GAP_ALIGNMENT - 1, b"!a"),
             location(GAP_ALIGNMENT, b"abc"),
@@ -344,10 +352,27 @@ mod tests {
         ] {
             // These digests match the actual bytes, including the untouched
             // padding in the last reserved block. None is publishable.
-            assert!(reader.read(&loc).is_err());
+            segment.read(&loc).unwrap();
+            let single = reader.read(&loc).unwrap_err();
+            let size = loc.len as usize;
+            let ranged = reader
+                .read_verified_range(std::slice::from_ref(&loc), size, loc.digest, 0..size)
+                .unwrap_err();
+            assert_eq!(ranged.kind(), single.kind());
+            assert_eq!(ranged.to_string(), single.to_string());
             #[cfg(feature = "reference")]
             assert!(reader.read_committed(&loc).is_err());
         }
+        // A partial read must also reject a later excluded extent whose
+        // bytes match the manifest, even when the requested byte is safe.
+        let mixed = [left, location(GAP_ALIGNMENT, b"abc")];
+        assert_eq!(
+            reader
+                .read_verified_range(&mixed, 4, location(0, b"!abc").digest, 0..1)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
         assert!(reader.read(&location(end, b"!")).is_err());
         assert!(
             segment

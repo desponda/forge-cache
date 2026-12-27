@@ -20,13 +20,13 @@ impl Segment {
         digest: [u8; 32],
         range: Range<usize>,
     ) -> io::Result<Vec<u8>> {
-        read_verified_range(&self.file, self.end, locations, size, digest, range)
+        read_verified_range(&self.file, self.end, None, locations, size, digest, range)
     }
 }
 
 impl SegmentReader {
     /// Authenticate a complete object of up to 16 MiB and return the requested
-    /// range. All locations must fit the end pinned when this reader was made.
+    /// range. All locations must fit the pinned end and avoid any excluded gap.
     pub fn read_verified_range(
         &self,
         locations: &[Location],
@@ -34,13 +34,22 @@ impl SegmentReader {
         digest: [u8; 32],
         range: Range<usize>,
     ) -> io::Result<Vec<u8>> {
-        read_verified_range(&self.file, self.end, locations, size, digest, range)
+        read_verified_range(
+            &self.file,
+            self.end,
+            self.excluded.as_ref(),
+            locations,
+            size,
+            digest,
+            range,
+        )
     }
 }
 
 fn read_verified_range(
     file: &File,
     limit: u64,
+    excluded: Option<&Range<u64>>,
     locations: &[Location],
     size: usize,
     digest: [u8; 32],
@@ -49,7 +58,7 @@ fn read_verified_range(
     if range.start > range.end || range.end > size {
         return Err(Error::new(ErrorKind::InvalidInput, "invalid blob range"));
     }
-    validate_manifest(limit, locations, size)?;
+    validate_manifest(limit, excluded, locations, size)?;
 
     let mut scratch = vec![0; size.min(WINDOW_BYTES)];
     let mut output = Vec::with_capacity(range.len());
