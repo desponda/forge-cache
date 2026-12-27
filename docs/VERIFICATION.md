@@ -301,6 +301,57 @@ scratch on one host.
 | 65,536 receipts | A full scan selected 16 candidates in 1.05 s. Retiring two let the second router admit precisely two more. The next distinct write was refused. After reopening one router and all owners, the protected action and new blobs remained readable and the withdrawn keys missed. Direct owner reads still found the old bytes. |
 | 16,384 actions | At 1,146,880 charged bytes, selection found one orphan in 5.12 s. The action count blocked a further admission. The operator could not retire a referenced blob. The successful retirement scanned for 5.08 s. All 21 reads and 21 writes succeeded, 20 of each during retirement. The final cut accounted for all 21 new receipts and the original protected output was present on every owner. |
 
+### Bounded action scan
+
+Check the complete historical walk with three local etcd 3.7.5 voters
+on Linux. Set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to absolute
+paths. Allow 1 GiB of private scratch space in `TMPDIR`. Run this test
+alone with no other requests to these voters.
+
+```sh
+FORGE_TEST_TURNOVER_TRACE=adaptive cargo test --locked --offline -j 1 \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_actions::turnover_trace::full_cheap_action_scan --nocapture
+FORGE_TEST_TURNOVER_WINDOWS=1 FORGE_TEST_TURNOVER_ACTIONS=1 \
+  cargo test --locked --offline -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --nocapture --test-threads=1 \
+  turnover_windows:: turnover_actions::full_action_catalog
+```
+
+The [trial source](../native/service/tests/quorum_pool/turnover_trace.rs)
+explains how to run the identical fixture against `c5a905e1`. The v3
+catalog holds 16,384 actions with 32,836 charged bytes, distributed
+evenly by first digest byte. The last action contains the protected
+dependency. The operator selects an orphan and retires it under a mark.
+Each operation checks the voter transaction count independently. The
+table excludes the five other transactions per operation from page
+counts. Times include process startup and catalog calls.
+
+| Internal row limit | Page calls per scan | Median selection | Median retirement |
+| --- | ---: | ---: | ---: |
+| 8 | 2,048 | 599.5 ms | 625.0 ms |
+| 64 | 256 | 126.7 ms | 116.3 ms |
+
+These are four runs per limit on fresh local ARM64 Linux guests, debug
+builds, without foreground requests. The 64-row series followed the
+eight-row series. Treat times as illustrative. Repeating the final
+fixture confirmed 256 pages for each operation. The v4 withdrawal wait
+is separate. Neither catalog limits nor full scan complexity change.
+
+The skew tests protected a nested child at 4,194,304 charged bytes
+and at 4,194,305, across the switch to eight-row pages. In a separate
+full-catalog traffic run with 1,146,880 charged bytes, 19 reads and 16
+writes succeeded, including 16 reads and 13 writes during retirement.
+This fixture uses a short initial burst to overlap the faster scan. Its
+counts cannot be compared directly to the slower cadence below.
+
+A repeat completed all 15 reads and 13 of 14 writes. One write returned
+`ABORTED` because the receipt lifecycle changed while its owners were
+writing. During retirement 13 reads and 11 writes succeeded alongside
+that abort. Both routers verified the 13 acknowledged payloads and
+reported the aborted item absent. Unpublished bytes can remain on an
+owner. A passing integrity check does not imply uninterrupted admission.
+
 ### Eight-row operator pages
 
 With the same guest profile, the eight-row walker at `92cf9e8e` found the

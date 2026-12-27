@@ -222,6 +222,13 @@ Streaming action lookups recheck CONFIG after the last owner proof,
 including before activation. This costs a read on the standard two-copy
 path. No hit updates persistent metadata.
 
+During [receipt turnover](decisions/0027-receipt-retirement.md), a sealed
+action payload total of at most 4 MiB allows up to 64 rows per historical
+page. Above it the operator requests eight rows. Both plans validate
+the entire action set at one revision, including empty ranges and
+directory references. Both reconcile count and bytes before clearing
+a withdrawal. Public inventory pagination stays the same.
+
 [Pressure planning](QUORUM_TURNOVER.md#plan-a-batch) uses the same
 read-only cut as candidate selection. The operator pages through all
 receipts, tags exact digest and size pairs with action references and
