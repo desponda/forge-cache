@@ -1,4 +1,4 @@
-//! Fixed IPv4 TCP relay for the isolated six-guest disposable cache trial.
+//! Fixed IPv4 TCP relay for the isolated disposable cache trials.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -14,7 +14,7 @@ use std::{
 };
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
-const PORTS: [u16; 4] = [19101, 19102, 19201, 19202];
+const PORTS: [u16; 5] = [19101, 19102, 19201, 19202, 19103];
 const AC0: SocketAddrV4 = SocketAddrV4::new(LOCAL, PORTS[2]);
 const CUT: &str = "/host/ac0-cut";
 const CONNECT: Duration = Duration::from_millis(450);
@@ -50,11 +50,15 @@ impl Route {
     }
 }
 
-fn routes(slot: u8) -> Vec<Route> {
+fn last_slot(fleet: bool) -> u8 {
+    if fleet { 7 } else { 6 }
+}
+
+fn routes(slot: u8, fleet: bool) -> Vec<Route> {
     if slot <= 2 {
         let mut routes: Vec<_> = PORTS
             .into_iter()
-            .zip(3..=6)
+            .zip(3..=last_slot(fleet))
             .map(|(port, owner)| Route::local(port, SocketAddrV4::new(lan(owner), port)))
             .collect();
         routes.push(if slot == 1 {
@@ -77,13 +81,17 @@ fn routes(slot: u8) -> Vec<Route> {
     }
 }
 
-fn parse_slot(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
-    match (args.next().as_deref(), args.next()) {
-        (Some(text @ ("1" | "2" | "3" | "4" | "5" | "6")), None) => Ok(text.as_bytes()[0] - b'0'),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: relay SLOT (1..6)",
-        )),
+fn parse_slot(mut args: impl Iterator<Item = String>) -> io::Result<(u8, bool)> {
+    let usage = || io::Error::new(io::ErrorKind::InvalidInput, "usage: relay SLOT [--fleet]");
+    let slot = args.next().ok_or_else(usage)?;
+    let fleet = match args.next().as_deref() {
+        None => false,
+        Some("--fleet") if args.next().is_none() => true,
+        _ => return Err(usage()),
+    };
+    match slot.as_bytes() {
+        [digit @ b'1'..=b'9'] if *digit - b'0' <= last_slot(fleet) => Ok((*digit - b'0', fleet)),
+        _ => Err(usage()),
     }
 }
 
@@ -343,19 +351,19 @@ fn report(kind: &str, slot: u8) -> io::Result<()> {
     stdout.flush()
 }
 
-fn serve(slot: u8) -> io::Result<()> {
+fn serve((slot, fleet): (u8, bool)) -> io::Result<()> {
     let edge = slot <= 2;
     let marker = Path::new(CUT);
     if edge && marked(marker)? {
         return Err(io::Error::other("stale ac0-cut marker at relay startup"));
     }
-    let mut relay = Relay::bind(routes(slot))?;
+    let mut relay = Relay::bind(routes(slot, fleet))?;
     report("READY", slot)?;
     let until = Instant::now() + PROCESS;
     let mut cut = Cut::Open;
     while Instant::now() < until {
         relay.reap()?;
-        if edge && matches!(cut, Cut::Open) && marked(marker)? {
+        if edge && !fleet && matches!(cut, Cut::Open) && marked(marker)? {
             relay.start_close(AC0)?;
             cut = Cut::Draining(until.min(Instant::now() + DRAIN));
         }
@@ -391,7 +399,7 @@ mod tests {
     #[test]
     fn fixed_routes_select_only_their_exact_guests_and_peers() {
         for edge in 1..=2 {
-            let routes = routes(edge);
+            let routes = routes(edge, false);
             assert_eq!(routes.len(), 5);
             for (route, (port, host)) in
                 routes
@@ -407,25 +415,72 @@ mod tests {
                 assert!(!route.allows(lan(edge).into()));
             }
         }
-        let opposite = routes(1)[4];
+        let opposite = routes(1, false)[4];
         assert_eq!(opposite.listen.to_string(), "127.0.0.1:19001");
         assert_eq!(opposite.target.to_string(), "203.0.113.12:19000");
-        let ingress = routes(2)[4];
+        let ingress = routes(2, false)[4];
         assert_eq!(ingress.listen, opposite.target);
         assert_eq!(ingress.target.to_string(), "127.0.0.1:19000");
         assert!(ingress.allows(lan(1).into()));
         assert!(!ingress.allows(lan(2).into()));
         for (slot, port) in [(3, 19101), (4, 19102), (5, 19201), (6, 19202)] {
-            let [owner]: [Route; 1] = routes(slot).try_into().unwrap();
+            let [owner]: [Route; 1] = routes(slot, false).try_into().unwrap();
             assert_eq!(owner.listen, SocketAddrV4::new(lan(slot), port));
             assert_eq!(owner.target, SocketAddrV4::new(LOCAL, port));
             assert!(owner.allows(lan(1).into()) && owner.allows(lan(2).into()));
             assert!(!owner.allows(lan(6).into()) && !owner.allows(LOCAL.into()));
         }
-        for invalid in ["0", "7", "01", "fresh"] {
-            assert!(parse_slot([invalid.to_owned()].into_iter()).is_err());
+    }
+
+    #[test]
+    fn fleet_adds_only_the_candidate_route_between_the_edges_and_slot_seven() {
+        let candidate = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 17), 19103);
+        let local = SocketAddrV4::new(LOCAL, 19103);
+        for edge in 1..=2 {
+            let mut expanded = routes(edge, true);
+            assert_eq!(expanded.len(), 6);
+            let route = expanded.remove(4);
+            assert_eq!(route.listen, local);
+            assert_eq!(route.target, candidate);
+            assert!(route.allows(LOCAL.into()));
+            assert!(!route.allows(lan(edge).into()));
+            assert_eq!(expanded, routes(edge, false));
         }
-        assert!(parse_slot(["1".to_owned(), "extra".to_owned()].into_iter()).is_err());
+        for owner in 3..=6 {
+            assert_eq!(routes(owner, true), routes(owner, false));
+        }
+        let [owner]: [Route; 1] = routes(7, true).try_into().unwrap();
+        assert_eq!(owner.listen, candidate);
+        assert_eq!(owner.target, local);
+        assert_eq!(owner.peers, [lan(1), lan(2)]);
+        assert!(!owner.allows(lan(3).into()));
+        assert!(!owner.allows(LOCAL.into()));
+    }
+
+    #[test]
+    fn slot_seven_requires_one_exact_fleet_selector() {
+        let parse = |args: &[&str]| parse_slot(args.iter().copied().map(str::to_owned));
+        for slot in 1..=6 {
+            let text = slot.to_string();
+            assert_eq!(parse(&[&text]).unwrap(), (slot, false));
+            assert_eq!(parse(&[&text, "--fleet"]).unwrap(), (slot, true));
+        }
+        assert_eq!(parse(&["7", "--fleet"]).unwrap(), (7, true));
+        for args in [
+            &[][..],
+            &["0"],
+            &["7"],
+            &["01"],
+            &["fresh"],
+            &["1", "extra"],
+            &["8", "--fleet"],
+            &["07", "--fleet"],
+            &["--fleet", "7"],
+            &["7", "--fleet=1"],
+            &["7", "--fleet", "--fleet"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     fn eventually<T>(until: Instant, mut poll: impl FnMut() -> Option<T>) -> T {

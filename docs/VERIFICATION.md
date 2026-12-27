@@ -52,6 +52,61 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## Grow live disposable edges
+
+On Linux, use local scratch with file locking and loopback. Exercise
+the [operator procedure](DISPOSABLE_GROWTH.md) and the focused checks.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --test-threads=1
+```
+
+Require a two-edge 1-to-3 owner change with no listener restart. Compare
+moved buckets against the independent placement oracle. Verify both old
+and new payloads directly, repeat after cold reopen, and check partial
+reads and upload status. A moved key can consult the other placement
+after absence. A corrupt primary must fail even with a healthy alternate.
+Confirm that a held directory lock blocks activation, that a changed
+candidate identity fails the second probe and that truncated state
+prevents cold reopen. This local test does not measure throughput or
+coordination across hosts.
+
+Run the [Bazel drill](../test/disposable-cache/live-growth.sh) as an
+unprivileged Linux user with Bazel 7.6.1, six free loopback ports starting
+at 19000, and a service binary built from the same checkout.
+
+```sh
+scratch=$(mktemp -d)
+bash test/disposable-cache/live-growth.sh \
+  "$PWD/native/service/target/release/forge-service" "$(command -v bazel)" "$scratch"
+```
+
+A Linux guest with two edges and two action shards started with one CAS
+store. Builds with uploads disabled reused both actions before, during
+and after adding a second store. The new store stayed empty until an edit.
+The edit reused one action and ran one. A fresh output base on the other
+edge then hit twice. After the original CAS process stopped, that edge
+retrieved both edited files from the new store in a one-action build.
+This checks placement of the edit. Old-only data still needs its owner.
+
+For independent control directories use the [seven-guest rehearsal](../test/guest/disposable/README.md#optional-seven-guest-fleet-growth).
+Require identical membership on both edges, refusal of duplicate receipts
+while one edge is still on the base, reads through mixed placements,
+direct owner checks and a cold reopen with the same pins. Preserve both
+console directories on failure. These guests share one physical machine.
+
+In the seven-guest trial the third CAS store received 21,845 of the
+65,536 routing buckets. With one frontend active and one still prepared,
+both returned the newly published action. All three referenced blobs
+(192,641 bytes total) were checked at the new owner. After both
+frontends activated, each returned all five actions. A second boot
+reopened the same seven disks and repeated all ten lookups and the
+direct owner checks. This measured functional behavior with synthetic
+requests. It did not measure throughput or loss of a control disk.
+
 ## One-copy action shards
 
 Use a fresh scratch directory owned by an unprivileged Linux user.
