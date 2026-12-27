@@ -7,11 +7,17 @@ use crate::{
     bytestream::FRAME,
     cas_dir::Dir,
     frontend::cluster::{connect_owner, members::confirmed_large_pin_mismatch},
-    incoming::{AdmissionLayer, large_member_pin, member_header},
-    wire::google::bytestream::{
-        QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
-        WriteResponse,
-        byte_stream_server::{ByteStream, ByteStreamServer},
+    incoming::{AdmissionLayer, REPLICA, large_member_pin, member_header},
+    wire::{
+        forge::migration::v1::{
+            Entry,
+            content_verifier_server::{ContentVerifier, ContentVerifierServer},
+        },
+        google::bytestream::{
+            QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse,
+            WriteRequest, WriteResponse,
+            byte_stream_server::{ByteStream, ByteStreamServer},
+        },
     },
 };
 use prost::bytes::Bytes;
@@ -23,7 +29,14 @@ use std::{
 };
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{Request, Response, Streaming, codegen::BoxStream, transport::Server};
+use tonic::{
+    Request, Response, Streaming,
+    codegen::BoxStream,
+    metadata::{Ascii, MetadataValue},
+    transport::Server,
+};
+
+mod compact;
 
 const SIZE: usize = OBJECT_LIMIT + 37;
 static FRAME_DATA: [u8; FRAME] = [0x85; FRAME];
@@ -50,13 +63,22 @@ enum Fault {
     BadCapabilities,
     BadTrailer,
     BadReadback,
+    BadVerifyDigest,
+    BadVerifyPin,
+    VerifyUnimplemented,
+    LostVerifyReadback,
 }
 
 struct Owner {
     present: AtomicBool,
     reads: AtomicUsize,
+    read_bytes: AtomicUsize,
     writes: AtomicUsize,
+    written_bytes: AtomicUsize,
+    verifies: AtomicUsize,
+    pin: MetadataValue<Ascii>,
     expected_name: String,
+    expected_key: [u8; 32],
     fault: Fault,
 }
 
@@ -82,6 +104,43 @@ impl Capabilities for Arc<Owner> {
 }
 
 #[tonic::async_trait]
+impl ContentVerifier for Arc<Owner> {
+    async fn verify(&self, request: Request<Entry>) -> Rpc<Entry> {
+        let mut pins = request.metadata().get_all(REPLICA).iter();
+        assert_eq!(pins.next(), Some(&self.pin));
+        assert!(pins.next().is_none());
+        let mut entry = request.into_inner();
+        assert_eq!(entry.digest.as_slice(), &self.expected_key);
+        assert_eq!(entry.size, SIZE as u64);
+        self.verifies.fetch_add(1, Relaxed);
+        if matches!(self.fault, Fault::VerifyUnimplemented) {
+            return Err(Status::unimplemented("fixture owner has no Verify service"));
+        }
+        if !self.present.load(Relaxed) {
+            return Err(Status::not_found("fixture object missing"));
+        }
+        let mut pin = self.pin.clone();
+        match self.fault {
+            Fault::BadVerifyDigest => entry.digest[0] ^= 1,
+            Fault::BadVerifyPin => {
+                pin = large_member_pin(&member_header(&[99; 32]))
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            }
+            Fault::LostVerifyReadback if self.writes.load(Relaxed) != 0 => {
+                return Err(Status::unavailable("fixture lost the post-write proof"));
+            }
+            _ => {}
+        }
+        let mut reply = Response::new(entry);
+        reply.metadata_mut().insert(REPLICA, pin);
+        Ok(reply)
+    }
+}
+
+#[tonic::async_trait]
 impl ByteStream for Arc<Owner> {
     async fn read(&self, request: Request<ReadRequest>) -> Rpc<BoxStream<ReadResponse>> {
         let read = request.into_inner();
@@ -93,7 +152,9 @@ impl ByteStream for Arc<Owner> {
         }
         let fail = matches!(self.fault, Fault::BadTrailer)
             || (matches!(self.fault, Fault::BadReadback) && self.writes.load(Relaxed) != 0);
-        let frames = frames().map(|(_, data)| {
+        let owner = self.clone();
+        let frames = frames().map(move |(_, data)| {
+            owner.read_bytes.fetch_add(data.len(), Relaxed);
             Ok(ReadResponse {
                 data: Bytes::from_static(data),
             })
@@ -113,6 +174,7 @@ impl ByteStream for Arc<Owner> {
             assert_eq!(frame.write_offset, offset as i64);
             assert_eq!(frame.finish_write, offset + expected.len() == SIZE);
             assert_eq!(&frame.data[..], expected);
+            self.written_bytes.fetch_add(frame.data.len(), Relaxed);
             if offset == 0 {
                 assert_eq!(
                     frame.resource_name,
@@ -141,6 +203,7 @@ struct Lab {
     _servers: JoinSet<()>,
     _dir: Dir,
     lease: SpoolLease,
+    startup_files: usize,
     peers: [Frontend; 3],
     owners: [Arc<Owner>; 3],
     key: [u8; 32],
@@ -151,12 +214,19 @@ impl Lab {
         let dir = Dir::new();
         let lease = SpoolLease::open(&dir.0, 2, (SIZE * 2) as u64).unwrap();
         let key = digest();
-        let owners = initial.map(|(present, fault)| {
+        let owners = std::array::from_fn(|slot| {
+            let (present, fault) = initial[slot];
+            let pin = large_member_pin(&member_header(&[slot as u8 + 1; 32]));
             Arc::new(Owner {
                 present: AtomicBool::new(present),
                 reads: AtomicUsize::new(0),
+                read_bytes: AtomicUsize::new(0),
                 writes: AtomicUsize::new(0),
+                written_bytes: AtomicUsize::new(0),
+                verifies: AtomicUsize::new(0),
+                pin: pin.to_str().unwrap().parse().unwrap(),
                 expected_name: blob_name(key, SIZE as u64),
+                expected_key: key,
                 fault,
             })
         });
@@ -181,6 +251,7 @@ impl Lab {
                 Server::builder()
                     .layer(AdmissionLayer::new(Some(identity)).for_large_owner())
                     .add_service(CapabilitiesServer::new(owner.clone()))
+                    .add_service(ContentVerifierServer::new(owner.clone()))
                     .add_service(ByteStreamServer::new(owner))
                     .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
@@ -190,6 +261,8 @@ impl Lab {
         Self {
             _servers: servers,
             _dir: dir,
+            // Count transfer scratch separately from the startup I/O probe.
+            startup_files: lease.files_created(),
             lease,
             peers: peers.try_into().ok().unwrap(),
             owners,
@@ -197,7 +270,8 @@ impl Lab {
         }
     }
 
-    async fn copy(&self, first: usize) -> Result<usize, CopyFailure> {
+    async fn copy(&self, first: usize, compact: bool) -> Result<usize, CopyFailure> {
+        let verifies_before = self.verifies();
         let slots = &self.peers[0].transfers;
         let available = slots.available_permits();
         let permit = super::super::background_permit(slots).unwrap();
@@ -210,6 +284,7 @@ impl Lab {
                 permit,
                 &self.lease,
                 first,
+                compact,
             ),
         )
         .await
@@ -219,7 +294,20 @@ impl Lab {
             available,
             "leaked transfer charge"
         );
+        if !compact {
+            assert_eq!(
+                self.verifies(),
+                verifies_before,
+                "stock repair dispatched a compact proof"
+            );
+        }
         result
+    }
+
+    fn verifies(&self) -> [usize; 3] {
+        self.owners
+            .each_ref()
+            .map(|owner| owner.verifies.load(Relaxed))
     }
 
     fn writes(&self) -> [usize; 3] {
@@ -237,7 +325,7 @@ async fn large_repair_proves_a_missing_first_owner_and_checks_the_new_copy() {
         (true, Fault::None),
     ])
     .await;
-    assert!(matches!(lab.copy(0).await, Ok(1)));
+    assert!(matches!(lab.copy(0, false).await, Ok(1)));
     assert_eq!(lab.writes(), [1, 0, 0]);
     assert_eq!(
         lab.owners.each_ref().map(|owner| owner.reads.load(Relaxed)),
@@ -249,7 +337,7 @@ async fn large_repair_proves_a_missing_first_owner_and_checks_the_new_copy() {
 async fn large_repair_does_not_write_after_a_failed_probe_or_partial_read() {
     for fault in [Fault::Offline, Fault::BadCapabilities, Fault::BadTrailer] {
         let lab = Lab::start([(false, Fault::None), (true, Fault::None), (true, fault)]).await;
-        let failure = lab.copy(0).await.expect_err("repair must refuse");
+        let failure = lab.copy(0, false).await.expect_err("repair must refuse");
         assert_eq!(failure.member, 2);
         assert_eq!(lab.writes(), [0, 0, 0]);
         assert!(!confirmed_large_pin_mismatch(&failure.status));
@@ -279,7 +367,7 @@ async fn stale_owner_wire_refusal_blocks_large_and_buffered_repair_without_a_wri
     ])
     .await;
     lab.peers[2].replica = Some(large_member_pin(&member_header(&[99; 32])));
-    let failure = lab.copy(0).await.expect_err("wrong pin must refuse");
+    let failure = lab.copy(0, false).await.expect_err("wrong pin must refuse");
     assert_eq!(failure.member, 2);
     // This error came from the real admission layer before dispatch, not
     // from a successful Capabilities response advertising a different pin.
@@ -291,7 +379,7 @@ async fn stale_owner_wire_refusal_blocks_large_and_buffered_repair_without_a_wri
     let permit = super::super::background_permit(&lab.peers[0].transfers).unwrap();
     let small = timeout(
         Duration::from_secs(3),
-        copy_catalog(&lab.peers, lab.key, 97, permit, &lab.lease, 2),
+        copy_catalog(&lab.peers, lab.key, 97, permit, &lab.lease, 2, false),
     )
     .await
     .expect("buffered repair deadline")
@@ -317,7 +405,10 @@ async fn large_repair_requires_post_write_proof_and_returns_headroom() {
     .await;
     let first = lab.lease.create(SIZE as u64).unwrap();
     let second = lab.lease.create(SIZE as u64).unwrap();
-    let failure = lab.copy(0).await.expect_err("full scratch must refuse");
+    let failure = lab
+        .copy(0, false)
+        .await
+        .expect_err("full scratch must refuse");
     assert_eq!(failure.status.code(), Code::ResourceExhausted);
     assert!(replay_fetch::is_local_failure(&failure.status));
     assert_eq!(lab.writes(), [0, 0, 0]);
@@ -328,7 +419,10 @@ async fn large_repair_requires_post_write_proof_and_returns_headroom() {
     );
     drop((first, second));
 
-    let failure = lab.copy(0).await.expect_err("bad readback must refuse");
+    let failure = lab
+        .copy(0, false)
+        .await
+        .expect_err("bad readback must refuse");
     assert_eq!(failure.member, 0);
     assert_eq!(failure.status.code(), Code::DataLoss);
     assert_eq!(lab.writes(), [1, 0, 0]);

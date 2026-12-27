@@ -8,6 +8,14 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
+cache spend one payload copy per digest. In an isolated Linux guest an
+unavailable owner forced one of two actions to run locally. The second
+remained a remote hit, including with uploads enabled. Both hit again
+after the original store returned. Measure device I/O and cost per
+completed build under repeated loss. An outage between a hit and its
+download remains a client-visible risk.
+
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
 also exercised action and publication fences, rebuild exclusion and
@@ -337,6 +345,12 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 [Mixed restart traffic](READWIDTH_RESTART.md) exposed starvation of batch updates under parallel reads. Bounded waiting restored all 128 calls in six local trials with higher read p99. Measure sustained contention, larger writes and default serial behavior before rollout.
 
 [Owner-local automatic repair](REPAIR_COST.md) halved loopback bytes in two five-pair trials. Measure CPU and disk reads on persistent owners before enabling the option broadly.
+
+[Large owner-local repair](LARGE_REPAIR_COST.md#measured-transfer) used
+33.59 MB of router–owner traffic versus 67.18 MB for a single missing
+16 MiB + 37 B object in two matched pairs. All copies verified after reopen.
+Keep the setting opt-in. Measure foreground interference, time to clear a
+backlog, CPU and physical I/O on separate devices before broader rollout.
 
 [Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 

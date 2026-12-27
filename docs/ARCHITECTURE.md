@@ -154,6 +154,15 @@ serving routers expose a bounded counter bank for the locally observed
 committed groups. Scraping never calls owners or voters. Consult
 `quorum-status` for authoritative outstanding debt.
 
+The opt-in `FORGE_LARGE_REPAIR_VERIFY=1` path is limited to the ordinary
+durable repair worker for shared-large two-ack objects above 16 MiB, on a
+router or pool using `FORGE_LOCAL_VERIFY=1` with every enrolled owner already
+enabled. It keeps the complete verified source stream and destination upload.
+Only the other-owner check and destination post-write proof use owner-local
+verification. The destination proof still rereads the object before ticket
+retirement. This [reduces transfer](LARGE_REPAIR_COST.md#measured-transfer).
+The owner still performs the full integrity check and durable commit.
+
 [Preferred reads](QUORUM.md#prefer-reads-near-a-router) project an
 operator-supplied list of nearby identities onto each pinned catalog
 view. A three-bit mask per group breaks ties after transport health.
@@ -270,6 +279,24 @@ sweep of the stopped owner and a strict reopen with gap reuse enabled.
 When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.
 
 The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts using retained local-path claims. The chart rolls one owner forward from initialization to strict reopen. The four-guest fixture replaces the authority and one owner while preserving repair debt and acknowledged blobs. An offline Rust verifier checks the recorded Kubernetes identities and workload reports. The four guests use one physical host. The lab does not change the stock chart or the service's normal request path.
+
+## Disposable shards
+
+The [one-copy profile](DISPOSABLE_CACHE.md) has one process serving
+the public endpoint and owning its action index. It deterministically
+routes distinct digests to one standard member each. It has no voters,
+repair tickets or spare placements. Startup and capacity inspection
+match the ordered port and identity list to a receipt in that index.
+Router startup dials owners lazily. Read operations can translate an
+opening connection refusal or reset into an affected miss. After response
+evidence, faults stay errors.
+
+Proof of an action hit checks its output graph anew. It shares the four
+transfer slots with ordinary ByteStream calls and streams verified leaf
+data without retaining it. A range request verifies the full object and
+retains the requested slice. The permit follows the returned bytes.
+[Decision 0035](decisions/0035-disposable-shards.md) covers costs,
+loss after a hit and why the roster stays fixed.
 
 ## Static cluster mode
 

@@ -1,0 +1,15 @@
+genrule(
+    name = "affected",
+    srcs = ["affected-a.txt", "affected-b.txt"],
+    outs = ["affected-a.bin", "affected-b.bin"],
+    cmd = "cp $(location affected-a.txt) $(location affected-a.bin) && " +
+          "cp $(location affected-b.txt) $(location affected-b.bin)",
+)
+
+genrule(
+    name = "healthy",
+    srcs = ["healthy-a.txt", "healthy-b.txt"],
+    outs = ["healthy-a.bin", "healthy-b.bin"],
+    cmd = "cp $(location healthy-a.txt) $(location healthy-a.bin) && " +
+          "cp $(location healthy-b.txt) $(location healthy-b.bin)",
+)
