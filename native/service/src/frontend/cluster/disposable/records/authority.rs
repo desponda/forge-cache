@@ -145,6 +145,7 @@ mod tests {
     fn layout(pin: [u8; 32]) -> Layout {
         Layout {
             digest: [7; 32],
+            large: false,
             blobs: vec![(19101, [5; 32])],
             actions: vec![(PORT, pin), (19202, [6; 32])],
         }

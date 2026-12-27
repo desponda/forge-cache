@@ -169,6 +169,14 @@ owner under concurrent traffic. Demand correct surviving hits and zero
 false write acknowledgements. Evaluate the cost per successful build
 including lost compute, traffic, service time and storage.
 
+For [large disposable files](DISPOSABLE_LARGE.md), measure writes and
+busy time on edge scratch and owner disks separately. Exercise full
+scratch, slow receivers, cancellation and simultaneous 128 MiB transfers.
+Verify that held files stay charged through outstanding I/O. Include
+short range reads and large action hits in read amplification measurements.
+The fixed large layout requires fresh stores and has no live growth
+or in-place conversion path.
+
 ## Data contract
 
 Enable [directory publication](DIRECTORY_OUTPUTS.md) only after upgrading

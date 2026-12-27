@@ -11,20 +11,30 @@ use std::{
 };
 
 const MAGIC: &str = "forge-disposable-layout-v1";
+const LARGE_MAGIC: &str = "forge-disposable-large-layout-v1";
 const MAX_BYTES: usize = 2 << 10;
 type Member = (u16, [u8; 32]);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     pub(super) digest: [u8; 32],
+    pub(super) large: bool,
     pub(super) blobs: Vec<Member>,
     pub(super) actions: Vec<Member>,
 }
 
 impl Layout {
     pub(super) fn create(file: &Path, blobs: &str, actions: &str) -> Result<()> {
+        Self::create_with_magic(file, MAGIC, blobs, actions)
+    }
+
+    pub(super) fn create_large(file: &Path, blobs: &str, actions: &str) -> Result<()> {
+        Self::create_with_magic(file, LARGE_MAGIC, blobs, actions)
+    }
+
+    fn create_with_magic(file: &Path, magic: &str, blobs: &str, actions: &str) -> Result<()> {
         members(blobs, actions)?;
-        let bytes = encode(blobs, actions);
+        let bytes = encode(magic, blobs, actions);
         let (directory, name) = directory(file)?;
         // Never mint a store marker or a maintenance scratch file. A new
         // layout has its own namespace, even when the target is absent.
@@ -100,7 +110,7 @@ impl Layout {
     }
 }
 
-fn members(blobs: &str, actions: &str) -> Result<(Vec<Member>, Vec<Member>)> {
+pub(super) fn members(blobs: &str, actions: &str) -> Result<(Vec<Member>, Vec<Member>)> {
     if blobs.len().saturating_add(actions.len()) > MAX_BYTES {
         return Err("disposable layout exceeds 2 KiB".into());
     }
@@ -133,8 +143,8 @@ pub(super) fn parse_members(list: &str) -> Result<Vec<Member>> {
         .collect()
 }
 
-fn encode(blobs: &str, actions: &str) -> String {
-    let body = format!("{MAGIC}\ncas {blobs}\nactions {actions}\n");
+fn encode(magic: &str, blobs: &str, actions: &str) -> String {
+    let body = format!("{magic}\ncas {blobs}\nactions {actions}\n");
     let checksum = Sha256::digest(body.as_bytes());
     format!("{body}sha256 {checksum:x}\n")
 }
@@ -144,9 +154,11 @@ fn decode(text: &str) -> Result<Layout> {
         return Err("disposable layout exceeds 2 KiB".into());
     }
     let mut lines = text.lines();
-    if lines.next() != Some(MAGIC) {
-        return Err("invalid disposable layout header".into());
-    }
+    let (magic, large) = match lines.next() {
+        Some(MAGIC) => (MAGIC, false),
+        Some(LARGE_MAGIC) => (LARGE_MAGIC, true),
+        _ => return Err("invalid disposable layout header".into()),
+    };
     let blobs = lines
         .next()
         .and_then(|line| line.strip_prefix("cas "))
@@ -156,11 +168,12 @@ fn decode(text: &str) -> Result<Layout> {
         .and_then(|line| line.strip_prefix("actions "))
         .ok_or("missing disposable action roster")?;
     let (blobs_members, action_members) = members(blobs, actions)?;
-    if encode(blobs, actions) != text {
+    if encode(magic, blobs, actions) != text {
         return Err("changed or incomplete disposable layout".into());
     }
     Ok(Layout {
         digest: Sha256::digest(text.as_bytes()).into(),
+        large,
         blobs: blobs_members,
         actions: action_members,
     })
