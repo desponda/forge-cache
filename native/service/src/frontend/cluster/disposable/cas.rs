@@ -21,6 +21,9 @@ use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 use tower::ServiceExt as _;
 
+mod groups;
+use groups::Groups;
+
 type Blob = ([u8; 32], u64);
 type ReadOutcome = Result<Bytes, Code>;
 
@@ -51,18 +54,6 @@ fn reply_code(status: Option<&crate::rpc::Status>) -> Result<Code, Status> {
 
 fn item_status(code: Code) -> Option<crate::rpc::Status> {
     status((code != Code::Ok).then(|| Status::new(code, "disposable owner operation failed")))
-}
-
-fn assign(
-    owner_count: usize,
-    index: impl Fn(&[u8; 32]) -> usize,
-    entries: impl Iterator<Item = (usize, [u8; 32])>,
-) -> Vec<Vec<usize>> {
-    let mut groups = vec![Vec::new(); owner_count];
-    for (position, key) in entries {
-        groups[index(&key)].push(position);
-    }
-    groups
 }
 
 // Expanded lookups and large-profile calls share five seconds across all their
@@ -109,7 +100,7 @@ impl Disposable {
         // pairs in this request, and send only unique RAM misses to owners.
         let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
         let mut duplicates = Vec::new();
-        let mut groups = {
+        let mut groups = Some({
             let mut first = HashMap::new();
             let entries = blobs.iter().copied().enumerate().filter_map(|(i, blob)| {
                 let blob = blob?;
@@ -134,16 +125,14 @@ impl Disposable {
                 }
                 Some((i, blob.0))
             });
-            assign(routes.owners.len(), |key| routes.index(key), entries)
-        };
+            Groups::assign(routes.owners.len(), |key| routes.index(key), entries)
+        });
         for hop in 0..routes.owners.len() {
-            if groups.is_empty() {
+            let Some(current) = groups.take() else {
                 break;
-            }
-            for (peer, positions) in routes.owners.iter().zip(std::mem::take(&mut groups)) {
-                if positions.is_empty() {
-                    continue;
-                }
+            };
+            for (slot, positions) in current.ordered() {
+                let peer = &routes.owners[slot];
                 let query = api::BatchReadBlobsRequest {
                     digest_function: 1,
                     digests: positions
@@ -223,17 +212,16 @@ impl Disposable {
 }
 
 fn queue_fallback(
-    groups: &mut Vec<Vec<usize>>,
+    groups: &mut Option<Groups>,
     position: usize,
     missing: bool,
     owners: usize,
     other: impl FnOnce() -> Option<usize>,
 ) {
     if missing && let Some(owner) = other() {
-        if groups.is_empty() {
-            groups.resize_with(owners, Vec::new);
-        }
-        groups[owner].push(position);
+        groups
+            .get_or_insert_with(|| Groups::new(owners))
+            .push(owner, position);
     }
 }
 
@@ -405,20 +393,18 @@ impl ContentAddressableStorage for Disposable {
         } else {
             Budget::new(routes.expanded())
         };
-        let mut groups = assign(
+        let mut groups = Some(Groups::assign(
             routes.owners.len(),
             |key| routes.index(key),
             blobs.iter().enumerate().map(|(i, &(key, _))| (i, key)),
-        );
+        ));
         let mut missing = vec![false; blobs.len()];
         for hop in 0..routes.owners.len() {
-            if groups.is_empty() {
+            let Some(current) = groups.take() else {
                 break;
-            }
-            for (peer, positions) in routes.owners.iter().zip(std::mem::take(&mut groups)) {
-                if positions.is_empty() {
-                    continue;
-                }
+            };
+            for (slot, positions) in current.ordered() {
+                let peer = &routes.owners[slot];
                 let mut requested = HashSet::new();
                 let query = api::FindMissingBlobsRequest {
                     digest_function: 1,
@@ -506,11 +492,9 @@ impl ContentAddressableStorage for Disposable {
         // Process at most one shard sub-batch at a time. Unrelated requests
         // continue to share the router's ordinary bounded unary budget.
         let routes = self.routes();
-        let groups = assign(routes.owners.len(), |key| routes.index(key), valid);
-        for (slot, (peer, positions)) in routes.owners.iter().zip(groups).enumerate() {
-            if positions.is_empty() {
-                continue;
-            }
+        let groups = Groups::assign(routes.owners.len(), |key| routes.index(key), valid);
+        for (slot, positions) in groups.ordered() {
+            let peer = &routes.owners[slot];
             if routes.blocked_write == Some(slot) {
                 for position in positions {
                     outcomes[position] = Code::Unavailable;
