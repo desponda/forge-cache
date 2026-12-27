@@ -10,6 +10,11 @@ the span. Each object's missing chunks stay together. A batch using both
 regions syncs both before publishing references in the index.
 Pinned readers never see a formerly referenced extent overwritten.
 
+The offline [build comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference)
+weights both cache runs with one local execution log. Only unique matching
+actions in all three logs contribute to the paired delta. It retains one
+bounded action index per log and releases each log text after indexing.
+No price, duration or access history is written to serving metadata.
 
 A [team deployment](TEAM_CACHE.md) gives the client one loopback address.
 [Decision 0023](decisions/0023-team-endpoint.md) covers the listener and

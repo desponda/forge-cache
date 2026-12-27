@@ -1,5 +1,7 @@
 //! Offline comparison for completed Bazel 7 `--execution_log_json_file` logs.
 //! Match unique records by target label, mnemonic and sorted listed outputs.
+//! Count exact canonical action digests only when both structural keys match
+//! and each log contains a single claim on the digest hash.
 //! An absent label can match only another unlabeled record. Absent evidence
 //! remains unknown because these logs do not cover every analyzed action.
 //! Only recorded fields are evidence. Cache lookup and upload outcomes need
@@ -15,7 +17,37 @@ const ROW_LIMIT: usize = 48;
 const PATH_LIMIT: usize = 4;
 const OUTPUT_PREVIEW: usize = 3;
 
-pub(crate) fn compare(before: &Path, after: &Path) -> Result<String, String> {
+pub(crate) fn run(args: &[String]) -> Result<String, String> {
+    match args {
+        [flag, hash, size, before, after] if flag == "--output" => {
+            output::compare(hash, size, Path::new(before), Path::new(after))
+        }
+        [flag, reference, candidate] if flag == "--weighted" => {
+            weighted::compare(Path::new(reference), Path::new(candidate))
+        }
+        [flag, ..] if flag == "--weighted" => {
+            Err("usage: forge-service explain --weighted REFERENCE.json CANDIDATE.json".into())
+        }
+        [flag, logs @ ..] if flag == "--weighted-compare" => {
+            let (logs, as_html) = match logs.split_last() {
+                Some((format, rest)) if format == "--html" => (rest, true),
+                _ => (logs, false),
+            };
+            match logs {
+                [reference, baseline, candidate] if logs.iter().all(|arg| arg != "--html") =>
+                    weighted::paired::compare(Path::new(reference), Path::new(baseline), Path::new(candidate), as_html),
+                _ => Err("usage: forge-service explain --weighted-compare REFERENCE.json BASELINE.json CANDIDATE.json [--html]".into()),
+            }
+        }
+        [before, after] => compare(Path::new(before), Path::new(after)),
+        [flag, ..] if flag == "--output" => {
+            Err("usage: forge-service explain --output SHA256 SIZE BEFORE.json AFTER.json".into())
+        }
+        _ => Err("usage: forge-service explain BEFORE.json AFTER.json".into()),
+    }
+}
+
+fn compare(before: &Path, after: &Path) -> Result<String, String> {
     let before = input::read(before, Selection::All).map_err(|e| format!("before log: {e}"))?;
     let after = input::read(after, Selection::All).map_err(|e| format!("after log: {e}"))?;
     Ok(report(&before, &after))
@@ -24,6 +56,7 @@ pub(crate) fn compare(before: &Path, after: &Path) -> Result<String, String> {
 #[derive(Default)]
 struct Findings {
     matched: usize,
+    action_identities: usize,
     changed: usize,
     incomplete: usize,
     before_only: usize,
@@ -213,7 +246,16 @@ fn report(before: &Log, after: &Log) -> String {
     let mut findings = Findings::default();
     for (key, prior) in &before.actions {
         match (prior.as_ref(), after.actions.get(key)) {
-            (Some(prior), Some(Some(next))) => matched(&mut findings, key, prior, next),
+            (Some(prior), Some(Some(next))) => {
+                if let Some(digest) = &prior.digest
+                    && next.digest.as_ref() == Some(digest)
+                    && before.digest_claims.is_unique(digest)
+                    && after.digest_claims.is_unique(digest)
+                {
+                    findings.action_identities += 1;
+                }
+                matched(&mut findings, key, prior, next);
+            }
             (Some(prior), None) => {
                 findings.before_only += 1;
                 note(
@@ -277,6 +319,7 @@ fn report(before: &Log, after: &Log) -> String {
          Before outcomes | {}\n\
          Records before/after: {}/{} | unkeyed: {}/{} | explicitly noncacheable: {}/{}\n\
          Keys matched: {} | changed: {} | incomplete evidence: {} | ambiguous: {} | before only: {} | after only: {}\n\
+         Action identities matched: {}\n\
          Remote lookup and upload outcomes require separate evidence.\n{}\
          Detail rows omitted: {}\n",
         outcomes(after),
@@ -293,16 +336,17 @@ fn report(before: &Log, after: &Log) -> String {
         findings.ambiguous,
         findings.before_only,
         findings.after_only,
+        findings.action_identities,
         details,
         findings.omitted,
     )
 }
 
 #[path = "explain/output.rs"]
-pub(crate) mod output;
+mod output;
 
 #[path = "explain/weighted.rs"]
-pub(crate) mod weighted;
+mod weighted;
 
 #[cfg(test)]
 #[path = "explain/tests.rs"]

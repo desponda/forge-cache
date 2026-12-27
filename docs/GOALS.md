@@ -207,6 +207,17 @@ The [bounded large-owner rebuild copy path](REBUILD_WRITES.md) groups
 verified small survivor copies within fixed item and byte limits. Its
 device-cost effect remains unmeasured.
 
+The [partial workspace canary](../test/team-workspace/MIGRATION.md)
+served four of 13 actions from a newly seeded cache and all 13 after
+routing back to the source. Repeat with active writers and independent
+storage hosts before recommending a rollout.
+
+For a migration, compare [remote reuse on the same measured actions](../test/team-workspace/PAIRED.md)
+alongside [spend per successful build](CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
+Keep log coverage, interrupted attempts and verified downloads visible.
+The local workspace replay covers one edit. Broader cost claims need
+matched production traces and measured spend.
+
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.
 The separate [deferred download test](VERIFICATION.md#deferred-bazel-downloads)
