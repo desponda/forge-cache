@@ -31,7 +31,7 @@ rolling_upload_warnings() {
 }
 
 rolling_upload_loss() {
-    local retired=$run/${actors[2]} pid=${jobs[2]} lost_exit=0 deadline
+    local retired=$owner_home/${actors[2]} pid=${jobs[2]} lost_exit=0 deadline
     phase=owner-loss
     still_live 0 1 2 3 4 5 6 7
     same_child "$pid" "${births[2]}" || fail 'fixture owner identity changed'
