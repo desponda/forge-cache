@@ -76,7 +76,7 @@ FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
   "$FORGE" "$NEW_DIR" "$NEW_PORT" > "$RECEIPTS/candidate.log" 2>&1 &
 ```
 
-For a large layout use `prepare-member --large` and start the owner with
+For a large layout use `prepare-member --large "$NEW_DIR"` and start the owner with
 `FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=1`.
 Use those settings for appended owners too. Both prepare and activate
 verify the typed pin, large capability and writable inventory.

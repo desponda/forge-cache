@@ -64,14 +64,17 @@ Measure the rebuild cost and effect of an outage after a reported hit.
 [Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) support
 files through 128 MiB. A Linux transfer test covered the maximum.
 Losing one owner forced the affected action to run locally while the
-other still hit. [Live expansion](VERIFICATION.md#expand-while-serving-large-outputs)
+other still hit. [Live expansion on ordinary roots](VERIFICATION.md#expand-while-serving-large-outputs)
 adds CAS capacity once. Two Bazel trials served existing outputs through
 activation and cold reopen, then placed a new file above 16 MiB on the
 added store. They used one Linux host and a fixed set of action shards.
 Measure scratch I/O and the cost of full-file proofs under mixed builds.
 Qualify owner loss between a hit and its download before wider use.
-Run the [mixed-size rolling fixture](VERIFICATION.md#replace-and-expand-a-large-rolling-fleet)
-through replacement, append and cold reopen with the original edge spools.
+The [mixed-size rolling tests](VERIFICATION.md#replace-and-expand-a-large-rolling-fleet)
+verified a 128 MiB file and its sidecar through replacement, one addition
+and cold reopen. A separate test preserved downloads at two, three and
+four owners. Next measure lookup time and scratch use when the only copy
+is on the oldest eligible disk.
 
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier

@@ -380,6 +380,10 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges -- --exact large_rolling::large_rolling_replaces_then_appends_with_live_mixed_outputs
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges -- --ignored --exact large_rolling::large_rolling_at_128_mib
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::repeated::large_rolling_second_append_retains_distinct_historical_homes
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service second_large_append_stops_on_terminal_middle_owner_error
 ```
 
 Require two independent roots and both edge sessions to serve verified
@@ -393,7 +397,20 @@ and the active placement on the original client connections, then reopen
 with the original state and spools. The normal case also stops one edge
 and a selected replacement, completes the exact fenced roster and checks
 that the remaining edge serves the unaffected action on its existing
-connection. This fixture exercises loopback processes on one host.
+connection. These cases passed in an ARM64 Linux guest. The 128 MiB
+case exercises one addition. It does not cover the eight-owner limit.
+
+The [two-addition test](../native/service/tests/disposable_edges/large_rolling/repeated.rs)
+selects three large files whose buckets move from slot 1 to 2 to 3.
+It writes one at each width, checks staggered activation and verifies
+the actions and downloads after cold reopen. Initially the action
+lookup succeeded while ByteStream returned `NOT_FOUND` for the oldest
+file. The corrected download path passed the same test. It tries
+eligible homes within one deadline, holding one transfer permit.
+The last command checks that a late miss or an unclassified server
+failure on the middle owner stops the lookup. The oldest copy must
+receive no request, and the spool reservation must be available again.
+These cases use loopback processes on one host.
 
 ## Protected large receipt retirement
 

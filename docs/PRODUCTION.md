@@ -145,8 +145,8 @@ each commit boundary, rollback of either file, candidate reuse and lost
 client reads. Keep other writers out until the new pin is committed.
 
 The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
-has one authority per action shard. [Live growth](DISPOSABLE_GROWTH.md)
-allows one CAS append. Each group of edges needs one local lock domain.
+has one authority per action shard. [Ordinary live roots](DISPOSABLE_GROWTH.md)
+allow one CAS append. Rolling roots support repeated additions. Each group of edges needs one local lock domain.
 A [fixed fleet](DISPOSABLE_FLEET.md) coordinates groups using trusted
 operator transfers. This assumes all serving edges participate, control
 state survives and no root is cloned or rolled back. An absent member

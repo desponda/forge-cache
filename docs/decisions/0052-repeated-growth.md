@@ -6,7 +6,11 @@ A [rolling fleet](../OWNER_ROTATION.md#add-capacity) can append more
 CAS slots after it has activated an earlier addition. Keep the enrollment,
 original layout and action shards fixed. The eight-slot limit includes
 every previous addition. Replacing a fenced disk preserves the slot.
-A standard nonrolling root still supports one addition.
+A nonrolling root still supports one addition. Both standard and large
+fleets use the same ordered placement history. A large transfer reserves
+scratch for one attempt at a time. A missing file may require trying
+several owners, all within one deadline. An error after a response has
+started stops the walk. See the [historical download test](../VERIFICATION.md#replace-and-expand-a-large-rolling-fleet).
 
 Keep one write destination per digest. An operator can expand without a
 stopped cutover or a preliminary bulk copy. The new space takes traffic
