@@ -61,7 +61,10 @@ ambiguous commits and usage accounting. For concurrent CAS batch writes,
 At most three [active batch writers](decisions/0038-router-write-admission.md)
 per router share the four outbound body slots with other unary calls.
 Every request retains its own quota decision and proof of owner writes.
-A batch with a missing owner publishes its repair obligations separately.
+When full, a router can group up to eight queued, distinct fresh
+singletons of at most 4 KiB on one initial triple. It obtains one
+complete response per responding owner. Each admitted degraded item
+gets its own repair obligation in the same transaction as its receipt.
 During an
 [online append](decisions/0019-online-catalog-growth.md) the original
 bootstrap remains unchanged. A prepared route requires moving uploads to

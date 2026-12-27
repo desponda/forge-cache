@@ -49,7 +49,9 @@ from real builds, including ByteStream writes, cancellation, a slow voter,
 different router counts and queues at their limits. Report declined
 items and ambiguous outcomes alongside latency for successful requests.
 Check [disk-backed write admission](BATCH_ADMISSION.md) for head-of-line
-blocking, mixed request sizes and queued cancellations. Preserve raw
+blocking, mixed request sizes and queued cancellations. Confirm that
+claimed groups retain their writer charges after disconnect and that
+repair catches up while foreground writes continue. Preserve raw
 RPC outcomes and the actual number of items committed during overload.
 The [loopback endpoint drills](QUORUM_DRILL.md) check a switch between
 requests and an interrupted read. Require an explicit failed first RPC,

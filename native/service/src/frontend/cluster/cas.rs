@@ -1,4 +1,5 @@
 pub(super) mod rebuild;
+pub(super) mod singletons;
 
 use super::{Cluster, Frontend, WaveKind, live::ReplacementWrite, stream::DependencyCheck};
 use crate::{
@@ -623,11 +624,48 @@ impl Cluster {
         replacement: Option<Arc<ReplacementWrite>>,
         revision: i64,
     ) -> Result<(), Status> {
+        let (debt, degraded) = self
+            .send_batches(
+                request,
+                groups,
+                responses,
+                kind,
+                until,
+                replacement.is_some(),
+                false,
+            )
+            .await?;
+        let _turn = match self.catalog() {
+            Some(catalog) if !debt.is_empty() => Some(catalog.batch_repair_turn().await?),
+            _ => None,
+        };
+        self.record_mutation_at(debt, replacement, revision).await?;
+        for (group, count) in degraded.into_iter().enumerate() {
+            if count != 0
+                && let Some(metrics) = self.mirror_metrics(group)
+            {
+                metrics.degraded_write_items.add(count);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_batches(
+        &self,
+        request: &api::BatchUpdateBlobsRequest,
+        groups: Vec<Vec<usize>>,
+        responses: &mut [WriteItem],
+        kind: WaveKind,
+        until: Option<Instant>,
+        replacement: bool,
+        grouped: bool,
+    ) -> Result<(Vec<BlobKey>, [u64; 8]), Status> {
         // Keep one bounded sub-batch at a time, including on the staging
         // placement. A failed RPC can leave earlier replicas committed.
         let mut debt = Vec::new();
         let mut degraded = [0; 8];
-        let checked_reply = self.spool.is_some();
+        let checked_reply = grouped || self.spool.is_some();
         for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
             let masked = self.masked_member(group);
             let mut skipped = false;
@@ -645,7 +683,7 @@ impl Cluster {
                 // and deadline failures must not consume an owner omission.
                 let (channel, query) = batch_writer(peer, request, &positions, kind, until).await?;
                 let call = async {
-                    if replacement.is_some() && masked.is_some() {
+                    if replacement && masked.is_some() {
                         // These replies prove successor copies for writes behind the scan.
                         let until = until
                             .ok_or_else(|| Status::internal("missing replacement deadline"))?;
@@ -662,7 +700,12 @@ impl Cluster {
                 let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
                     continue;
                 };
-                apply_write_replies(&positions, responses, reply.responses, until.is_some())?;
+                apply_write_replies(
+                    &positions,
+                    responses,
+                    reply.responses,
+                    grouped || until.is_some(),
+                )?;
                 positions.retain(|&i| responses[i].status.is_none());
             }
             if skipped {
@@ -672,19 +715,7 @@ impl Cluster {
                 }
             }
         }
-        let _turn = match self.catalog() {
-            Some(catalog) if !debt.is_empty() => Some(catalog.batch_repair_turn().await?),
-            _ => None,
-        };
-        self.record_mutation_at(debt, replacement, revision).await?;
-        for (group, count) in degraded.into_iter().enumerate() {
-            if count != 0
-                && let Some(metrics) = self.mirror_metrics(group)
-            {
-                metrics.degraded_write_items.add(count);
-            }
-        }
-        Ok(())
+        Ok((debt, degraded))
     }
 }
 
@@ -798,9 +829,8 @@ impl ContentAddressableStorage for Cluster {
         } else {
             None
         };
-        let (view, revision, _) =
+        let (view, revision, rebuilding) =
             self.admitted_route(publication.as_ref().map(|(_, check)| check))?;
-        let publication = publication.map(|(catalog, check)| (catalog, check.missing));
         let route = view.as_ref();
         let mut groups = route.groups();
         let mut staging = route.destination().map(|target| (target, target.groups()));
@@ -819,12 +849,37 @@ impl ContentAddressableStorage for Cluster {
         // callers rotate through four transport permits and each can run
         // out of time partway through its own replica sequence. Keep this
         // admission through publication and never lend a body permit.
-        let _admission = match self.catalog() {
-            Some(catalog) if groups.iter().any(|g| !g.is_empty()) => Some(
+        let _admission = if let Some((catalog, check)) = &publication
+            && groups.iter().any(|items| !items.is_empty())
+        {
+            // Join only when backlogged. A single request with an available
+            // seat goes straight through and never waits for a peer.
+            if catalog.batch_writers.available_permits() == 0
+                && let WaveKind::AdmittedUnary(until) = kind
+                && r.requests.len() == 1
+                && check.missing.len() == 1
+                && check.initial(catalog)
+                && (1..=4096).contains(&r.requests[0].data.len())
+                && !rebuilding
+                && !catalog.large()
+                && matches!(view, std::borrow::Cow::Borrowed(_))
+                && route.staging.is_none()
+                && route.receipt_serial() == 0
+                && revision > 0
+            {
+                let blob = *check.missing.iter().next().ok_or_else(malformed)?;
+                let item = r.requests.into_iter().next().ok_or_else(malformed)?;
+                return route
+                    .queued_write(catalog, revision, until, blob, item)
+                    .await;
+            }
+            catalog.singletons.boundary()?;
+            Some(
                 kind.reserve(&catalog.batch_writers, "owner unary queue full")
                     .await?,
-            ),
-            _ => None,
+            )
+        } else {
+            None
         };
         let (writer, revision) = if let Some(group) = route.replacement_group()
             && !groups[group].is_empty()
@@ -933,14 +988,14 @@ impl ContentAddressableStorage for Cluster {
                 .await?;
             (std::borrow::Cow::Borrowed(route), revision)
         };
-        if let Some((catalog, pending)) = publication
-            && (!pending.is_empty() || writer.receipt_serial() != 0 || catalog.large())
+        if let Some((catalog, check)) = publication
+            && (!check.missing.is_empty() || writer.receipt_serial() != 0 || catalog.large())
         {
             let mut accepted = successful_items(&responses)?;
             // Include duplicate writes when shared-large protection could
             // have activated while this owner wave was in flight.
             if writer.receipt_serial() == 0 && !catalog.large() {
-                accepted.retain(|key| pending.contains(key));
+                accepted.retain(|key| check.missing.contains(key));
             }
             if let Err(error) = self
                 .publish_routed(

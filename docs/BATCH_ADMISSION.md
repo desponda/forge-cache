@@ -79,6 +79,46 @@ includes setup, client work, voters, owners, verification, repair when
 needed, shutdown and final sync. It cannot attribute cost to a specific
 process, physical device or cloud bill.
 
+## Grouping queued singleton writes
+
+With three writers active, the router can combine adjacent one-item calls
+that are waiting for the same triple. Test the logical writer limit alone
+at `37b6ea6e` against grouping at `bd3b231b`. Both start from `0548e6b2`.
+Use the `37b6ea6e` load tools for both services. These are development
+checkpoints before the later per-item expiry fix and the mixed-upload
+integration. Repeat the `singletons` procedure above. Run the control
+first in pair 1 and the grouped service first in pair 2 for each owner
+state. The eight trials used fresh disks. The acknowledgement policy,
+placement, data and device sampling boundaries were unchanged.
+
+Every trial produced 1,024 successful write calls and 1,024 verified
+items from the other router. Every degraded trial created 495 tickets
+and ended with those 495 items directly verified on the restarted owner
+and no outstanding tickets. The write phase excludes recovery. The
+whole-device samples include setup, reads, any repair and final audit.
+
+| State and policy | Write ms | Write p99 ms | Cross-read p99 ms | Recovery s |
+| --- | ---: | ---: | ---: | ---: |
+| Healthy, separate | 18,498 / 17,741 | 382.95 / 363.77 | 6.18 / 4.97 | — |
+| Healthy, grouped | 12,779 / 12,740 | 328.79 / 328.76 | 4.27 / 5.30 | — |
+| Down, separate | 18,038 / 19,340 | 403.09 / 461.58 | 6.58 / 6.05 | 14.36 / 15.44 |
+| Down, grouped | 12,001 / 13,408 | 332.88 / 368.96 | 4.97 / 6.93 | 16.49 / 16.51 |
+
+| State and policy | Writes | Bytes written | Flushes | Busy ms | Weighted ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Healthy, separate | 37,674 / 37,486 | 198,664,192 / 196,804,608 | 5,150 / 5,053 | 19,671 / 18,802 | 88,613 / 84,715 |
+| Healthy, grouped | 26,308 / 25,901 | 148,856,832 / 145,494,016 | 3,693 / 3,653 | 13,445 / 13,361 | 60,780 / 60,093 |
+| Down, separate | 39,222 / 39,648 | 212,611,072 / 214,286,336 | 6,818 / 7,151 | 25,574 / 27,307 | 95,122 / 98,348 |
+| Down, grouped | 30,024 / 30,267 | 172,982,272 / 171,745,280 | 5,704 / 5,686 | 19,519 / 21,009 | 66,557 / 73,656 |
+
+Across the two orders the guest completed 30.5% fewer writes when
+healthy and 23.6% fewer during loss and recovery. Average repair time
+**increased** from 14.90 s to 16.50 s. Cross-read p99 also rose in the
+second pair. Report both when comparing the shorter write phases. A
+guest block operation may include merged I/O. These counters cannot
+identify individual voter or owner costs, billable IOPS or device wear.
+An actual batch of 16 remains substantially cheaper in this workload.
+
 ## Earlier limits
 
 These trials varied only the admission strategy under the same

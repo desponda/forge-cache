@@ -18,6 +18,33 @@ anything. The cutoff includes time spent transferring earlier replicas.
 It does not cancel work already dispatched or extend any transport,
 movement, or publication deadline. Read batches keep the 25 ms cutoff.
 
+## Group only work that is already waiting
+
+When all three permits are busy, a fresh, valid, uncompressed singleton
+of 1–4,096 bytes can join the queue for the initial standard catalog.
+Require the same route, source triple, CONFIG revision and distinct
+hashes. Leave ordinary writes, duplicates, a changed placement, large
+storage, turnover and replacement on their existing paths. No gather
+timer runs. A free permit bypasses grouping.
+
+Each router holds at most eight waiting values. Compact oversized
+protobuf allocations before retaining them. A permit holder can claim
+up to eight compatible values and bill one bounded owner batch per
+member. Preserve admission boundaries when an earlier request is
+cancelled or a later grant runs first. At most 32 KiB of logical payload
+waits in the queue and three more groups of that size can be in flight.
+Transport copies, metadata and the existing request budgets are separate.
+
+Recheck the exact revision before sending. Drop expired items before
+and after that check, without cancelling live neighbors. From claim to
+publication a router task owns the permit even when its caller leaves.
+Validate each full owner reply before accepting individual results.
+Decide quotas in group order. Commit any degraded items with their
+own tickets, receipts and counters in the same transaction. Require
+ordered pins and a current CONFIG at publication. Retry only a definite
+failed compare. An ambiguous response cannot justify an acknowledgement
+or owner replay.
+
 ## Why
 
 The shorter wait in [decision 0029](0029-batch-publication.md) worked
@@ -39,7 +66,7 @@ increase coordination or work during overload.
 
 ## Failure and recovery
 
-Cancellation while waiting sends no mutation. After dispatch, an
+Cancellation before a claim sends no mutation. After dispatch, an
 owner can have committed already. The body charge follows its existing
 transport lifetime. Neither the new permit nor a timeout substitutes
 for a durable acknowledgement. Keep placement revision checks,

@@ -177,6 +177,7 @@ For current disk-backed admission, use the
 cargo test --offline --locked --bin forge-service logical_admission
 cargo test --offline --locked --bin forge-service write_wait_oracle
 cargo test --offline --locked --bin forge-service batch_wait_tests
+cargo test --offline --locked --bin forge-service -- queued_ grouped_ singletons::
 cargo test --offline --locked --example quorum-load --example quorum-pressure
 ```
 

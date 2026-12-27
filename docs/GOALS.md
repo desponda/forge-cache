@@ -18,9 +18,10 @@ download remains a client-visible risk.
 
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier
-limits refused requests. Measure whether grouping small requests can
-reduce device operations without increasing misses, tail latency or
-work after cancellation.
+limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)
+reduced guest write counts in both orders of an additional eight-run
+comparison. Recovery took longer. Repeat on separate devices, including
+single-client traffic, mixed request sizes and a stalled owner.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
