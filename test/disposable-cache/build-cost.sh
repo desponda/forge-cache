@@ -13,7 +13,8 @@ if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 if [[ $# != 6 ]]; then usage >&2; exit 2; fi
 forge=$1 evidence=$2 bazel=$3 scratch=$4 cache=$5 arm=$6
 case $arm in
-    one|three) ports=(19101 19102 19103) ;;
+    one) ports=(19101) ;;
+    three) ports=(19101 19102 19103) ;;
     *) fail 'expected arm one or three' ;;
 esac
 phase=setup
@@ -71,9 +72,9 @@ cache=$(realpath -e -- "$cache")
 # Validate attribution to one whole virtio disk, including when ext4 is a
 # partition. Keep scratch off that disk and reject unrelated block counters.
 disk_stat=
-meter=${evidence%/*}/disk-window
+meter=${evidence%/*}/disk-deltas
 if [[ ${FORGE_COST_DISK_STAT+x} ]]; then
-    [[ -f $meter && -x $meter ]] || fail 'expected disk-window alongside bazel-evidence'
+    [[ -f $meter && -x $meter ]] || fail 'expected disk-deltas alongside bazel-evidence'
     disk_stat=$FORGE_COST_DISK_STAT
     [[ $disk_stat =~ ^/sys/class/block/vd[a-z]/stat$ && -r $disk_stat ]] ||
         fail 'FORGE_COST_DISK_STAT must name a readable /sys/class/block/vd[a-z]/stat'
@@ -257,7 +258,7 @@ build() {
     esac
     # Charge the quiesced device interval only to a completed, verified build.
     if [[ $disk_stat ]]; then
-        disk=$(timeout -k 1s 5s "${clean[@]}" "$meter" "$scratch/$name.before.stat" "$scratch/$name.after.stat" 1)
+        disk=$(timeout -k 1s 5s "${clean[@]}" "$meter" --builds "$scratch/$name.before.stat" "$scratch/$name.after.stat" 1)
     fi
     hash=$(sha256sum <"$scratch/$name.artifacts")
     completed=$((completed + 1))

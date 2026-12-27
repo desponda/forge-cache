@@ -1,5 +1,7 @@
 //! Compare saved Linux whole-device `/sys/class/block/<device>/stat` rows.
 //! Usage: disk-deltas BEFORE AFTER LOGICAL_BYTES
+//!        disk-deltas --builds BEFORE AFTER VERIFIED_BUILDS
+//! Build windows require zero I/O in flight at both sample boundaries.
 //! Both snapshots must come from the same device without a reset in between.
 //! The result aggregates traffic at that block device, including unrelated I/O.
 //! Linux accounts sectors in 512-byte units regardless of device block size.
@@ -14,6 +16,9 @@ use std::{
     path::Path,
     process::ExitCode,
 };
+
+#[path = "disk-deltas/builds.rs"]
+mod builds;
 
 const SECTOR_BYTES: u64 = 512;
 const MAX_SNAPSHOT_BYTES: u64 = 1024;
@@ -67,7 +72,7 @@ fn decimal(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-fn snapshot(reader: impl Read) -> io::Result<Snapshot> {
+fn snapshot(reader: impl Read, build_window: bool) -> io::Result<Snapshot> {
     let mut text = String::new();
     reader
         .take(MAX_SNAPSHOT_BYTES + 1)
@@ -79,6 +84,13 @@ fn snapshot(reader: impl Read) -> io::Result<Snapshot> {
     let row = lines.next().ok_or_else(|| invalid("empty snapshot"))?;
     if lines.next().is_some() {
         return Err(invalid("expected exactly one block stat row"));
+    }
+    if build_window
+        && row
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() && !matches!(byte, b' ' | b'\t'))
+    {
+        return Err(invalid("expected space- or tab-separated counters"));
     }
     let mut count = 0;
     let mut counters = [0; FIELDS.len()];
@@ -99,20 +111,39 @@ fn snapshot(reader: impl Read) -> io::Result<Snapshot> {
     Ok(Snapshot { count, counters })
 }
 
-fn load(path: &Path) -> io::Result<Snapshot> {
+fn load(path: &Path, build_window: bool) -> io::Result<Snapshot> {
     let load = || {
         // Refuse devices, pipes and symlinks. Inputs are saved local snapshots.
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(invalid("expected a regular snapshot file"));
         }
-        snapshot(File::open(path)?)
+        let file = File::open(path)?;
+        if build_window && !file.metadata()?.is_file() {
+            return Err(invalid("expected a regular snapshot file"));
+        }
+        snapshot(file, build_window)
     };
     load().map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
-fn delta(before: Snapshot, after: Snapshot, logical_bytes: u64) -> io::Result<Delta> {
+#[derive(Debug)]
+struct DeviceDelta {
+    reads: u64,
+    writes: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    flushes: Option<u64>,
+    busy_ms: u64,
+    weighted_ms: u64,
+}
+
+fn device_delta(before: Snapshot, after: Snapshot, build_window: bool) -> io::Result<DeviceDelta> {
     if before.count != after.count {
         return Err(invalid("snapshot layouts differ"));
+    }
+
+    if build_window && (before.counters[IN_FLIGHT] != 0 || after.counters[IN_FLIGHT] != 0) {
+        return Err(invalid("both snapshots must have zero I/O in flight"));
     }
 
     let mut counts = [0; FIELDS.len()];
@@ -129,15 +160,26 @@ fn delta(before: Snapshot, after: Snapshot, logical_bytes: u64) -> io::Result<De
             .checked_mul(SECTOR_BYTES)
             .ok_or_else(|| invalid(format!("{name} byte delta overflows u64")))
     };
-    let read_bytes = to_bytes(counts[READ_SECTORS], "read")?;
-    let write_bytes = to_bytes(counts[WRITE_SECTORS], "write")?;
-    Ok(Delta {
-        read_bytes,
-        write_bytes,
+    Ok(DeviceDelta {
+        reads: counts[0],
+        writes: counts[4],
+        read_bytes: to_bytes(counts[READ_SECTORS], "read")?,
+        write_bytes: to_bytes(counts[WRITE_SECTORS], "write")?,
         flushes: (before.count > FLUSHES).then_some(counts[FLUSHES]),
+        busy_ms: counts[9],
+        weighted_ms: counts[10],
+    })
+}
+
+fn delta(before: Snapshot, after: Snapshot, logical_bytes: u64) -> io::Result<Delta> {
+    let device = device_delta(before, after, false)?;
+    Ok(Delta {
+        read_bytes: device.read_bytes,
+        write_bytes: device.write_bytes,
+        flushes: device.flushes,
         logical_bytes,
         write_amplification: NonZeroU64::new(logical_bytes)
-            .map(|logical| write_bytes as f64 / logical.get() as f64),
+            .map(|logical| device.write_bytes as f64 / logical.get() as f64),
     })
 }
 
@@ -146,24 +188,41 @@ fn optional_number(value: Option<impl ToString>) -> String {
 }
 
 fn run() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
-    let (Some(before), Some(after), Some(logical), None) =
-        (args.next(), args.next(), args.next(), args.next())
-    else {
-        return Err(io::Error::new(
+    let args: Vec<_> = env::args_os().skip(1).take(5).collect();
+    match args.as_slice() {
+        [before, after, logical] => {
+            let logical = logical.to_str().and_then(decimal).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "LOGICAL_BYTES must be an unsigned decimal u64",
+                )
+            })?;
+            let result = delta(
+                load(Path::new(before), false)?,
+                load(Path::new(after), false)?,
+                logical,
+            )?;
+            write_logical(io::stdout().lock(), result)
+        }
+        [flag, before, after, builds] if flag == "--builds" => {
+            let builds = builds::build_count(builds.to_str().unwrap_or_default())?;
+            let device = device_delta(
+                load(Path::new(before), true)?,
+                load(Path::new(after), true)?,
+                true,
+            )?;
+            builds::report(io::stdout().lock(), device, builds)
+        }
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: disk-deltas BEFORE AFTER LOGICAL_BYTES",
-        ));
-    };
-    let logical = logical.to_str().and_then(decimal).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "LOGICAL_BYTES must be an unsigned decimal u64",
-        )
-    })?;
-    let result = delta(load(Path::new(&before))?, load(Path::new(&after))?, logical)?;
+            "usage: disk-deltas BEFORE AFTER LOGICAL_BYTES\n       disk-deltas --builds BEFORE AFTER VERIFIED_BUILDS",
+        )),
+    }
+}
+
+fn write_logical(mut out: impl Write, result: Delta) -> io::Result<()> {
     writeln!(
-        io::stdout().lock(),
+        out,
         "{{\"read_bytes\":{},\"write_bytes\":{},\"flushes\":{},\"logical_bytes\":{},\"write_amplification\":{}}}",
         result.read_bytes,
         result.write_bytes,
@@ -188,7 +247,7 @@ mod tests {
     use super::*;
 
     fn parse(text: &str) -> Snapshot {
-        snapshot(text.as_bytes()).unwrap()
+        snapshot(text.as_bytes(), false).unwrap()
     }
 
     #[test]
@@ -204,6 +263,17 @@ mod tests {
                 logical_bytes: 2048,
                 write_amplification: Some(2.5),
             }
+        );
+    }
+
+    #[test]
+    fn original_json_keeps_numeric_fields_and_zero_logical_bytes() {
+        let row = "0 0 0 0 0 0 0 0 0 0 0";
+        let mut out = Vec::new();
+        write_logical(&mut out, delta(parse(row), parse(row), 0).unwrap()).unwrap();
+        assert_eq!(
+            out,
+            b"{\"read_bytes\":0,\"write_bytes\":0,\"flushes\":null,\"logical_bytes\":0,\"write_amplification\":null}\n"
         );
     }
 
@@ -235,10 +305,10 @@ mod tests {
             "0 0 18446744073709551616 0 0 0 0 0 0 0 0",
             "0 0 0 0 0 0 0 0 0 0 0\n0",
         ] {
-            assert!(snapshot(row.as_bytes()).is_err(), "accepted {row:?}");
+            assert!(snapshot(row.as_bytes(), false).is_err(), "accepted {row:?}");
         }
-        assert!(snapshot(&[0xff][..]).is_err());
-        assert!(snapshot(io::repeat(b' ')).is_err());
+        assert!(snapshot(&[0xff][..], false).is_err());
+        assert!(snapshot(io::repeat(b' '), false).is_err());
     }
 
     #[test]
