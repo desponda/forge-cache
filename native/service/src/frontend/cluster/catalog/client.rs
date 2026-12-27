@@ -402,8 +402,14 @@ impl Client {
         (config, config_revision): (&[u8], i64),
         (digest, size, action_revision): (record::Key, u64, i64),
         (usage, usage_revision): (Usage, i64),
+        striped: bool,
     ) -> Result<bool, Status> {
         let key = record::action_key(digest, size);
+        let debit = if striped {
+            super::ledger::encode_actions(usage)
+        } else {
+            usage.encode()
+        };
         let request = Txn {
             failure: Vec::new(),
             conditions: vec![
@@ -412,7 +418,7 @@ impl Client {
                 Compare::revision(USAGE_KEY, usage_revision),
                 Compare::revision(&key, action_revision),
             ],
-            ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), usage.encode())],
+            ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), debit)],
         };
         Ok(self
             .send(&request, TransactionMode::Write, |voter, reply| {
@@ -430,7 +436,7 @@ impl Client {
         epoch: &super::routing::Epoch,
         next: Vec<u8>,
         candidates: &[([u8; 32], u64, i64)],
-        retire: Option<(Usage, i64)>,
+        retire: Option<super::turnover::Retirement<'_>>,
     ) -> Result<bool, Status> {
         let request = turnover::request(
             (&epoch.bytes, epoch.revision),

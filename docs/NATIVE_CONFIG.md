@@ -105,6 +105,12 @@ initialization and serving examples for the shared large-file profile.
   before enrolling. Initialization verifies the voter identities and records
   a distinct persisted identity for each owner. Successful initialization
   exits without a listener or stdout output.
+- `quorum-init-striped CONFIG E1,E2,E3 P1,P2,P3 ...` enrolls the same
+  standard owners using a fresh [striped catalog](CLI.md#spread-receipt-writes-across-eight-counters).
+  It accepts the same voter and group arguments and acknowledgement
+  policies. It creates a separate immutable format for the bootstrap
+  and the receipt counters. Every reader and writer needs to support that
+  format. Success prints nothing and exits without opening a listener.
 - `quorum-init-large CONFIG E1,E2,E3 P1,P2,P3 ...` initializes the separate
   large-object profile. Start three voters and either one or two groups
   of three dedicated large owners first. Set `FORGE_MIRROR_ACKS=2` for this
@@ -158,7 +164,7 @@ command names are reserved at the command position. Use an explicit path
 such as `./quorum-router` for an owner directory named after a command.
 
 `FORGE_MIRROR_ACKS` accepts `2` or `3` for quorum commands. The default is
-`3`. `quorum-init` or `quorum-init-large` records the choice in the immutable
+`3`. `quorum-init`, `quorum-init-striped` or `quorum-init-large` records the choice in the immutable
 bootstrap file and catalog. Match it on every router and operator invocation,
 including status, prepare, grow, resume and abort. Enable `2` explicitly from the first init
 against an empty catalog. Use a separate bootstrap file and empty catalog

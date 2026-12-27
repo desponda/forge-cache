@@ -366,6 +366,54 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin fo
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test explain_build
 ```
 
+## Striped catalog accounting
+
+Use the [accounting decision](decisions/0036-striped-receipts.md) and
+the [pressure launcher](../native/service/examples/quorum-pressure/README.md).
+On Linux, set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to absolute
+paths to trusted local binaries. Use a private empty scratch directory.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service frontend::cluster::catalog::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test quorum_striped -- --ignored --test-threads=1
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example quorum-pressure
+```
+
+Require six voter scenarios. Check concurrent independent publishers,
+action usage, renewed tickets with single charges, cold rejection of a
+recreated counter, refund and stale-birth refusal, and an online append
+of receipts newer than the last action update. The queued singleton
+case must preserve action charges, exact receipts and repair through
+rejoin. The original growth
+cutoff failed that append with invalid migration coverage. Both profiles
+must still reject mismatched bootstrap identities.
+
+A separate local pressure run used release `ac6db29a` for every arm
+with four ARM64 vCPUs, approximately 3 GiB of guest memory and one
+fresh 768 MiB ext4 device shared by six owners and three voters. Two
+routers served 16 clients with 1,024 singleton 4 KiB writes starting at
+100000. Use `healthy singletons 16 100000 1024` in the launcher, with
+`--striped` before the executable paths for the middle two runs.
+Inspect the embedded load record even when the launcher exits nonzero.
+
+| Catalog | Acknowledged | Verified | Write wave ms | Write p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Shared | 22 | 22 | 3137 | 102.29 |
+| Striped | 24 | 24 | 3262 | 113.79 |
+| Striped | 22 | 22 | 3171 | 110.01 |
+| Shared | 28 | 28 | 3195 | 107.12 |
+
+**All four runs failed.** The routers classified the other 4,000 calls
+as exhausted owner unary queues. The device was shared within a single
+guest and no unaffected throughput baseline was established. This
+run identifies an admission bottleneck. It cannot establish a catalog
+throughput improvement.
+
+The [follow-up comparison](STRIPED_PRESSURE.md) used queued owner
+writes in both modes. All 24 runs confirmed every item. Healthy
+write waves were 2.6% shorter with striped counters. Read waves were
+1.09 ms longer. Repeat with separate data and metadata disks.
+
 ## Concurrent batch publication
 
 For current disk-backed admission, use the

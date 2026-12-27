@@ -474,6 +474,15 @@ completions for one copy and 573 for three in both orders. Include loss
 and rebuild cost in the next comparison. The four guests measured a
 small CAS-only workload.
 
+The [striped catalog](decisions/0036-striped-receipts.md) separates
+receipt and action accounting for a new standard deployment. In
+[12 matched pairs](STRIPED_PRESSURE.md), write waves were shorter
+with eight counters, while average read waves took longer. Test
+sustained contention and skew near capacity before recommending it.
+Three-to-six owner growth, refund, restart and debt renewal are
+covered by [local voter scenarios](VERIFICATION.md#striped-catalog-accounting).
+Independent machines and larger catalogs remain open.
+
 The [mixed upload trial](MIXED_UPLOADS.md) measures how often both upload
 methods share an immediate commit, including the single-client control.
 Repeat on independent storage hosts under turnover and check the effect
