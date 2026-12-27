@@ -8,6 +8,26 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
+published a new 16 MiB output and action with the large file opt-in.
+The installed strict pool served the hit, the recovered owner served it
+alone and a cold restart preserved it. Keep the default strict. Measure
+failed publications and repair pressure across independent hosts before
+recommending this option for shared builds.
+
+In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
+one client retrieved both files from an action hit after a storage VM
+was forcibly stopped. The HTTP/2 connection stayed open and both routers
+served subsequent reads. Repeat under sustained traffic and measure
+retry costs on independent hardware.
+
+In a [separate live repair run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
+both router sessions completed held downloads through an owner stop.
+They returned the same action before, during and after the outage.
+The team accepted a new file on two owners, tracked one repair, then
+restored the third copy on the original disk. Exercise prolonged loss
+with continued writes and verify recovery under disk pressure.
+
 [Packed scratch replay](PACKED_UPLOADS.md) reduced owner read calls from
 14,880 to 8,343 in four write-only pairs. All eight trials recorded 250
 device writes. Measure the combined read view and packed replay under
@@ -24,19 +44,6 @@ while rechecking client and resident data. Five paired Linux trials with
 writeback forced during a repeat cut median device writes from 87 to 2.
 Median device counts were unchanged for ordinary short runs. Count device
 operations per successful build before changing capacity assumptions.
-
-In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
-one client retrieved both files from an action hit after a storage VM
-was forcibly stopped. The HTTP/2 connection stayed open and both routers
-served subsequent reads. Repeat under sustained traffic and measure
-retry costs on independent hardware.
-
-In a [separate live repair run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
-both router sessions completed held downloads through an owner stop.
-They returned the same action before, during and after the outage.
-The team accepted a new file on two owners, tracked one repair, then
-restored the third copy on the original disk. Exercise prolonged loss
-with continued writes and verify recovery under disk pressure.
 
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
 accepted all 512 writes in eight one-owner outages and verified all

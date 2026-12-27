@@ -461,7 +461,7 @@ const ACK: &[u8] = b"group acknowledged
 fn acknowledged_gap_batch_survives_sigkill_before_clean_close() {
     let image = Image::new(0);
     let module = module_path!().split_once("::").unwrap().1;
-    let spawn = crate::store::SPAWN_FENCE.lock().unwrap();
+    let fence = super::SPAWN_FENCE.lock().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .env(CHILD_ROOT, &image.dir.0)
@@ -473,7 +473,7 @@ fn acknowledged_gap_batch_survives_sigkill_before_clean_close() {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    drop(spawn);
+    drop(fence);
     let wait = Instant::now() + Duration::from_secs(15);
     let ack = image.dir.0.join(ACK_FILE);
     loop {

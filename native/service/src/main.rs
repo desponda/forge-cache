@@ -569,12 +569,16 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if std::env::var_os("FORGE_NEAR_OWNER_IDS").is_some()
-        && !matches!(args.as_slice(), [_, command, _, _]
+    if !matches!(args.as_slice(), [_, command, _, _]
             if matches!(command.as_str(), "quorum-router" | "quorum-pool"))
         && !matches!(args.as_slice(), [_, command, _, _, _, _, _] if command == "quorum-pool-worker")
     {
-        return Err("FORGE_NEAR_OWNER_IDS requires a local quorum router or pool".into());
+        if std::env::var_os("FORGE_NEAR_OWNER_IDS").is_some() {
+            return Err("FORGE_NEAR_OWNER_IDS requires a local quorum router or pool".into());
+        }
+        if std::env::var_os("FORGE_LARGE_ACTION_ACKS").is_some() {
+            return Err("FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool".into());
+        }
     }
     if args.get(1).is_some_and(|command| command == "team-copy") {
         #[cfg(target_os = "linux")]

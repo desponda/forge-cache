@@ -180,6 +180,18 @@ impl Cluster {
         self.record_mutation_at(items, replacement, 0).await
     }
 
+    pub(super) fn admitted_pins(&self) -> Result<Vec<hyper::header::HeaderValue>, Status> {
+        self.shards
+            .iter()
+            .flatten()
+            .map(|peer| {
+                peer.replica.clone().ok_or_else(|| {
+                    Status::failed_precondition("degraded publication requires pinned owners")
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn record_mutation_at(
         &self,
         items: Vec<Item>,
@@ -193,16 +205,7 @@ impl Cluster {
             return Ok(());
         }
         if let Some(catalog) = self.catalog() {
-            let pins = self
-                .shards
-                .iter()
-                .flatten()
-                .map(|peer| {
-                    peer.replica.clone().ok_or_else(|| {
-                        Status::failed_precondition("degraded publication requires pinned owners")
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let pins = self.admitted_pins()?;
             return if catalog.large() {
                 if revision <= 0 {
                     return Err(Status::failed_precondition(

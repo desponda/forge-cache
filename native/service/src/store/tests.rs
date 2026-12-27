@@ -785,6 +785,32 @@ mod retained_refill;
 #[path = "tests/tracked_gap_fault.rs"]
 mod tracked_gap_fault;
 
+use crate::store::SPAWN_FENCE;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_segment_lock_blocks_reopen_until_the_last_descriptor_closes() {
+    use std::process::{Command, Stdio};
+
+    let dir = Dir::new();
+    drop(Store::open(&dir.0, 128, 8, 16).unwrap());
+    let segment = std::fs::File::open(dir.0.join("payload.v1.seg")).unwrap();
+    segment.try_lock().unwrap();
+    let fence = SPAWN_FENCE.lock().unwrap();
+    // Make the otherwise brief inheritance interval deterministic. No
+    // input is sent. The child holds the descriptor until stdin closes.
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(segment))
+        .spawn()
+        .unwrap();
+    drop(fence);
+    let blocked = Store::open(&dir.0, 128, 8, 16).err().map(|e| e.kind());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(blocked, Some(std::io::ErrorKind::WouldBlock));
+    Store::open(&dir.0, 128, 8, 16).expect("reopen after the child closed its descriptor");
+}
+
 #[derive(Clone, Copy)]
 enum Mutation {
     Publish,
@@ -804,8 +830,8 @@ fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
 
     for timing in [Timing::Before, Timing::After] {
         let dir = Dir::new();
-        let open = || Store::open(&dir.0, 128, 8, 16).unwrap();
-        let mut db = open();
+        let open = || Store::open(&dir.0, 128, 8, 16);
+        let mut db = open().expect("create fresh commit-fault store");
         let (a, b, c, d) = (digest(b"a"), digest(b"b"), digest(b"c"), digest(b"d"));
         let action = digest(b"action");
         db.put(a, b"a").unwrap();
@@ -864,7 +890,7 @@ fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
             std::fs::read(dir.0.join("payload.v1.seg")).unwrap(),
             physical
         );
-        let mut db = open();
+        let mut db = open().expect("immediate reopen after commit fault");
         db.enable_ownership_with_actions(decode).unwrap();
         let audit = db.audit(None).unwrap();
         assert_eq!(db.get(a, 1).unwrap().as_deref(), Some(b"a".as_slice()));
