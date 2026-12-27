@@ -599,3 +599,130 @@ async fn finished_staged_upload_does_not_publish_on_transport_reset() {
     );
     drop(other);
 }
+
+#[tokio::test]
+async fn two_repeat_admissions_share_backpressure_with_cold_large_reads() {
+    let dir = Dir::new();
+    let (store, key) = seeded_store(&dir);
+    let path = dir.0.join(forge_service::store::STORE_SEGMENT_FILE);
+    let before = std::fs::metadata(&path).unwrap().len();
+    let mut cache = Cache::new(store);
+    let budget = Budget::open_with_floor(&dir.0, 0).unwrap();
+    cache.staging = Some(budget.clone());
+
+    let repeat = || {
+        let mut upload = budget.reserve(key, SIZE as u64).unwrap().repeat().unwrap();
+        let data = [0; FRAME];
+        for offset in (0..SIZE).step_by(FRAME) {
+            upload = upload
+                .append(offset as u64, &data[..FRAME.min(SIZE - offset)])
+                .unwrap();
+        }
+        upload.prepare().unwrap()
+    };
+    let (first, second) = (repeat(), repeat());
+    let transfers = &cache.transfers;
+    let waiters = &cache.transfer_waiters;
+    let (entered, holding) = oneshot::channel();
+    let (release, gate) = mpsc::channel();
+    let budget_for_first = budget.clone();
+    let first_permit = transfers.clone().try_acquire_owned().unwrap();
+    let one = cache
+        .start_work(move |db| {
+            let _permit = first_permit;
+            budget_for_first.admit(db, |owner| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(DEADLINE)
+                    .expect("first repeat was not released");
+                first.admit(owner).map_err(storage_error)
+            })
+        })
+        .unwrap();
+    timeout(DEADLINE, holding).await.unwrap().unwrap();
+
+    let (entered, queued) = oneshot::channel();
+    let budget_for_second = budget.clone();
+    let second_permit = transfers.clone().try_acquire_owned().unwrap();
+    let two = cache
+        .start_work(move |db| {
+            let _permit = second_permit;
+            entered.send(()).unwrap();
+            budget_for_second.admit(db, |owner| second.admit(owner).map_err(storage_error))
+        })
+        .unwrap();
+    timeout(DEADLINE, queued).await.unwrap().unwrap();
+    assert!(matches!(
+        budget.reserve(key, SIZE as u64),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+    ));
+
+    let resource = format!(
+        "blobs/{:x}/{SIZE}",
+        sha2::digest::Output::<Sha256>::from(key)
+    );
+    let start = |len| {
+        ByteStream::read(
+            &cache,
+            Request::new(ReadRequest {
+                resource_name: resource.clone(),
+                read_offset: 0,
+                read_limit: len as i64,
+            }),
+        )
+    };
+    // These reads have to authenticate a resident large manifest while one
+    // repeat holds the backend and a second waits for admission.
+    let (streamed, buffered) = timeout(DEADLINE, async {
+        tokio::try_join!(start(LARGE_READ_BUFFER_LIMIT + 1), start(1))
+    })
+    .await
+    .expect("cold reads blocked behind the repeat")
+    .unwrap();
+    assert_eq!(transfers.available_permits(), 0);
+
+    let waiting_before = waiters.available_permits();
+    let mut fifth = std::pin::pin!(start(1));
+    poll_fn(|cx| {
+        assert!(fifth.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(waiters.available_permits(), waiting_before - 1);
+
+    let mut streamed = streamed.into_inner();
+    let first_frame = timeout(DEADLINE, streamed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!((1..=FRAME).contains(&first_frame.data.len()));
+    assert!(first_frame.data.iter().all(|&byte| byte == 0));
+    drop((first_frame, streamed));
+    let mut admitted = timeout(DEADLINE, fifth)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert_eq!(waiters.available_permits(), waiting_before);
+    assert_eq!(transfers.available_permits(), 0);
+    let byte = timeout(DEADLINE, admitted.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&byte.data[..], &[0]);
+    drop((byte, admitted, buffered));
+
+    release.send(()).unwrap();
+    for result in [one, two] {
+        assert_eq!(
+            timeout(DEADLINE, result).await.unwrap().unwrap().unwrap(),
+            SIZE as u64
+        );
+    }
+    assert_eq!(transfers.available_permits(), 4);
+    let first = budget.reserve(key, SIZE as u64).unwrap();
+    let second = budget.reserve(key, SIZE as u64).unwrap();
+    drop((first, second));
+    assert_eq!(std::fs::metadata(path).unwrap().len(), before);
+}

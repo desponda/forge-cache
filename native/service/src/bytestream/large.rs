@@ -60,15 +60,14 @@ pub(super) async fn read(
     let (caller, _interest) = tokio::sync::oneshot::channel::<()>();
     #[cfg(test)]
     let probe = tests::VERIFY_PROBE.with(|probe| probe.borrow_mut().take());
+    let budget = cache.staging.clone();
     let mut worker = AbortQueued(cache.start_work(move |db| {
         #[cfg(test)]
         let verifying = probe.map(|(started, verifying)| {
             let _ = started.send(());
             verifying
         });
-        let db = db
-            .read()
-            .map_err(|_| Status::internal("store unavailable"))?;
+        let db = super::view::read(db, budget.as_ref())?;
         if caller.is_closed() {
             return Err(Status::cancelled("large read abandoned"));
         }

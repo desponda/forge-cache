@@ -5,6 +5,11 @@
 #[allow(dead_code)]
 mod support;
 
+#[path = "large_boundaries/damaged_repeat.rs"]
+mod damaged_repeat;
+#[path = "large_boundaries/repeat.rs"]
+mod repeat;
+
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
 }

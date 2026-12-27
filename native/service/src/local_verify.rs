@@ -5,7 +5,7 @@
 //! Successful replies contain the requested digest and size, never blob bytes.
 use crate::{
     Backend, Cache,
-    bytestream::{AbortQueued, transfer},
+    bytestream::{AbortQueued, transfer, view},
     incoming, parse_hash, storage_error,
     wire::forge::migration::v1::{Entry, content_verifier_server::ContentVerifier},
 };
@@ -72,21 +72,15 @@ impl ContentVerifier for Verifier {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
 
+        let budget = self.cache.staging.clone();
         let verify = move |db: &RwLock<Backend>, caller: Option<&oneshot::Sender<()>>| {
-            let db = db
-                .read()
-                .map_err(|_| Status::internal("store unavailable"))?;
+            let store = view::read(db, budget.as_ref())?;
             let live = || caller.is_none_or(|caller| !caller.is_closed());
             let abandoned = || Status::cancelled("owner verification abandoned");
             if !live() {
                 return Err(abandoned());
             }
-            let Backend::Standard(store) = &*db else {
-                return Err(Status::failed_precondition(
-                    "verification requires a standard owner",
-                ));
-            };
-            if store.member_id().map_err(storage_error)? != Some(member) {
+            if store.standard_member()? != Some(member) {
                 return Err(invalid_identity());
             }
             if large && store.object_limit() != LARGE_OBJECT_LIMIT {
@@ -94,15 +88,7 @@ impl ContentVerifier for Verifier {
                     "verification requires a large owner",
                 ));
             }
-            let found = if entry.size > OBJECT_LIMIT as u64 {
-                // Even an empty range authenticates the complete committed
-                // object. Drop the verified reader without replaying it.
-                store
-                    .large_read_while(key, entry.size, 0..0, live)
-                    .map(|reader| reader.is_some())
-            } else {
-                store.verify(key, entry.size)
-            };
+            let found = store.verify(key, entry.size, live);
             if !live() {
                 return Err(abandoned());
             }

@@ -6,6 +6,8 @@ mod audit_fresh;
 #[cfg(target_os = "linux")]
 mod block;
 #[cfg(target_os = "linux")]
+mod contention;
+#[cfg(target_os = "linux")]
 mod duplicate;
 #[cfg(target_os = "linux")]
 mod fresh;
@@ -14,11 +16,15 @@ mod fresh;
 #[path = "../ram-load/local.rs"]
 mod local;
 #[cfg(target_os = "linux")]
+mod pause;
+#[cfg(target_os = "linux")]
 mod sample;
 #[cfg(target_os = "linux")]
 mod trial;
 #[cfg(target_os = "linux")]
 mod workload;
+#[cfg(target_os = "linux")]
+mod writeback;
 
 #[cfg(target_os = "linux")]
 mod codec {

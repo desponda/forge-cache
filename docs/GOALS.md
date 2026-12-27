@@ -124,6 +124,23 @@ a fresh client fetched the exact output with its uploads disabled
 before the owner could restart. Exercise prolonged loss
 with continued writes and verify recovery under disk pressure.
 
+[Packed scratch replay](PACKED_UPLOADS.md) reduced owner read calls from
+14,880 to 8,343 in four write-only pairs. All eight trials recorded 250
+device writes. Measure the combined read view and packed replay under
+sustained mixed traffic before extrapolating to build costs.
+
+[Committed reads during large uploads](READ_CONTENTION.md) served
+3,196 of 3,200 scheduled reads during fresh appends in four Linux trials.
+The previous owner served 3,177. No write was lost. Four late arrivals
+still failed the schedule, and device write counts remained comparable.
+Measure across routers and longer mixed traffic before sizing a cluster.
+
+[Exact large repeats](REPEAT_UPLOAD_COST.md) avoided a temporary file
+while rechecking client and resident data. Five paired Linux trials with
+writeback forced during a repeat cut median device writes from 87 to 2.
+Median device counts were unchanged for ordinary short runs. Count device
+operations per successful build before changing capacity assumptions.
+
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
 accepted all 512 writes in eight one-owner outages and verified all
 affected objects on the returned volume after every repair. The
