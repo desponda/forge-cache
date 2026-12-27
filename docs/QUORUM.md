@@ -27,7 +27,9 @@ For files above 16 MiB, see the [large team profile](LARGE_TEAM.md).
 It requires a fresh catalog, two acknowledgements, one or two dedicated
 owner triples and private scratch per router. It supports ByteStream
 objects up to 128 MiB and action closures up to 192 MiB. Large action
-publication requires three verified copies per dependency. Use
+publication requires three verified copies per dependency by default.
+The opt-in [action publication exception for one unavailable owner](LARGE_TEAM.md#opt-in-to-action-publication-with-one-owner-unavailable)
+applies only to a narrow active-placement case. Use
 [the large-file expansion procedure](QUORUM_GROWTH.md#large-quorum-append)
 to add storage. Use [large owner recovery](QUORUM_REPLACE.md#replace-a-large-owner)
 for a lost volume. Reclaim, turnover and sweep remain unavailable in
