@@ -140,8 +140,9 @@ replica and runs no background repair.
 
 A rolling fleet can append CAS slots once, up to eight owners in total.
 Use the same active reports and proposal order. Instead of replacing a
-slot, run `disposable-live-prepare FILE ROOT CURRENT_HEAD ADDITIONS ACTIVE_REPORTS...`
-where `ADDITIONS` is a comma-separated list of fresh `PORT=PIN` pairs.
+slot, run `disposable-live-prepare FILE ROOT CURRENT_HEAD ADDITIONS ACTIVE_A ACTIVE_B`
+for a two-edge fleet. Supply one active report for every edge in the bound
+order. Set `ADDITIONS` to a comma-separated list of fresh `PORT=PIN` pairs.
 Each follower also appends the leader's prepared report. Activate and verify
 the new head as above. During an append, prepared edges still write the
 original placement and can read both. Keep the original owners for old
