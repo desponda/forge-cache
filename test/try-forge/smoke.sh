@@ -159,12 +159,16 @@ check_run() {
 MOCK_OS=Darwin "$launcher" --help >"$root/help"
 grep -Fq 'CARGO_NET_OFFLINE=true' "$root/help"
 grep -Fq -- '--rust-workspace' "$root/help"
+grep -Fq -- '--rolling' "$root/help"
 grep -Fq -- '--new-cache DIR' "$root/help"
 grep -Fq -- '--resume-cache DIR' "$root/help"
 grep -Fq -- '--new-large-cache DIR SPOOL' "$root/help"
 grep -Fq -- '--resume-large-cache DIR SPOOL' "$root/help"
 if "$launcher" extra >"$root/error" 2>&1; then exit 1; fi
 if "$launcher" --rust-workspace extra >"$root/error" 2>&1; then exit 1; fi
+status=0
+"$launcher" --rolling existing-cache >"$root/error" 2>&1 || status=$?
+[ "$status" = 2 ]
 [ ! -e "$checkout/cargo.args" ]
 
 export MOCK_SYSROOT_EXIT=11
@@ -236,6 +240,65 @@ printf '%s\n' build --locked --release --bin forge-service --example bazel-evide
     --jobs 1 --target aarch64-unknown-linux-gnu --manifest-path "$checkout/native/service/Cargo.toml" \
     --target-dir "$caller/relative output" >"$root/expected"
 cmp "$root/expected" "$checkout/cargo.args"
+
+(
+    rolling_runner=$checkout/test/disposable-cache/rolling.sh
+    rm "$checkout/cargo.args"
+    if "$launcher" --rolling >"$root/rolling.stdout" 2>"$root/rolling.stderr"; then exit 1; fi
+    grep -Fq 'test/disposable-cache/rolling.sh must be executable' "$root/rolling.stderr"
+    [ ! -e "$checkout/cargo.args" ]
+    [ ! -s "$root/rolling.stdout" ]
+
+    mkdir -p "${rolling_runner%/*}"
+    cat >"$rolling_runner" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $# == 3 && -x $1 && -x $2 && -d $3 && ! -L $3 ]]
+[[ $PATH == /usr/bin:/bin && $LC_ALL == C ]]
+[[ -z ${BAZELRC+x}${FORGE_STORE+x}${CARGO_NET_OFFLINE+x}${MOCK_SYSROOT+x} ]]
+[[ $(stat -c %a -- "$3" 2>/dev/null || stat -f %Lp "$3") == 700 ]]
+[[ -z $(find "$3" -mindepth 1 -maxdepth 1 -print) ]]
+printf '%s\n' "$@" >"$0.args"
+printf 'fixture evidence\n' >"$3/evidence"
+if [[ -f $0.fail ]]; then
+    printf 'fixture failed\n' >&2
+    exit 42
+fi
+printf 'FORGE_DISPOSABLE_ROLLING_PASS %s\n' "$3"
+MOCK
+    chmod +x "$rolling_runner"
+    [ -z "$(find "$caller/relative scratch" -name 'forge-rolling-trial.*' -print)" ]
+    status=0
+    MOCK_CARGO_EXIT=23 "$launcher" --rolling >"$root/rolling.stdout" 2>"$root/rolling.stderr" || status=$?
+    [ "$status" = 23 ]
+    [ ! -s "$root/rolling.stdout" ]
+    [ ! -e "$rolling_runner.args" ]
+    [ -z "$(find "$caller/relative scratch" -name 'forge-rolling-trial.*' -print)" ]
+
+    "$launcher" --rolling >"$root/rolling.stdout" 2>"$root/rolling.stderr"
+    printf '%s\n' build --locked --release --bin forge-service --jobs 1 \
+        --target aarch64-unknown-linux-gnu --manifest-path "$checkout/native/service/Cargo.toml" \
+        --target-dir "$caller/relative output" >"$root/expected"
+    cmp "$root/expected" "$checkout/cargo.args"
+    evidence_parent=$(sed -n '3p' "$rolling_runner.args")
+    case $evidence_parent in "$caller/relative scratch/forge-rolling-trial."*) ;; *) exit 1 ;; esac
+    printf '%s\n' "$release/forge-service" "$caller/bazel with spaces" "$evidence_parent" >"$root/expected"
+    cmp "$root/expected" "$rolling_runner.args"
+    printf 'FORGE_DISPOSABLE_ROLLING_PASS %s\n' "$evidence_parent" >"$root/expected"
+    cmp "$root/expected" "$root/rolling.stdout"
+    grep -Fq "Evidence will stay under $evidence_parent" "$root/rolling.stderr"
+
+    touch "$rolling_runner.fail"
+    status=0
+    "$launcher" --rolling >"$root/rolling.stdout" 2>"$root/rolling.stderr" || status=$?
+    [ "$status" = 42 ]
+    [ ! -s "$root/rolling.stdout" ]
+    failed_parent=$(sed -n '3p' "$rolling_runner.args")
+    [ "$evidence_parent" != "$failed_parent" ]
+    grep -Fxq 'fixture evidence' "$evidence_parent/evidence"
+    grep -Fxq 'fixture evidence' "$failed_parent/evidence"
+    grep -Fxq 'fixture failed' "$root/rolling.stderr"
+)
 
 no_bazel_tools="$root/no-bazel-tools"
 mkdir "$no_bazel_tools"

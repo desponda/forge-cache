@@ -6,6 +6,7 @@ mod authority;
 mod capacity;
 mod cas;
 mod growth;
+mod handoff;
 mod large;
 mod layout;
 mod records;
@@ -34,6 +35,7 @@ struct Disposable {
     actions: records::Records,
     growth: Option<Arc<growth::Switch>>,
     spool: Option<crate::frontend::spool_lease::SpoolLease>,
+    handoff: Option<handoff::Handoff>,
 }
 
 impl Disposable {
@@ -77,7 +79,8 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             && !(matches!(
                 name,
                 "disposable-router" | "disposable-edge" | "disposable-live-edge"
-            ) && setting == "FORGE_DIRECTORY_OUTPUTS")
+            ) && (setting == "FORGE_DIRECTORY_OUTPUTS"
+                || setting == "FORGE_DISPOSABLE_HANDOFF"))
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
@@ -146,10 +149,23 @@ fn parse_port(value: &str) -> Result<u16> {
     Ok(port)
 }
 
+fn configured_handoff(large: bool) -> Result<Option<handoff::Handoff>> {
+    match std::env::var_os("FORGE_DISPOSABLE_HANDOFF").as_deref() {
+        None => Ok(None),
+        Some(value) if value == "0" => Ok(None),
+        Some(value) if value == "1" && large => {
+            Err("disposable handoff requires a standard layout".into())
+        }
+        Some(value) if value == "1" => Ok(Some(handoff::Handoff::new())),
+        _ => Err("FORGE_DISPOSABLE_HANDOFF must be 0 or 1".into()),
+    }
+}
+
 // An edge owns no mutable authority. It can start with any subset of
 // shards reachable. Never rebuild the route from that subset.
 async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let handoff = configured_handoff(map.large)?;
     let spool = large::scratch(map.large, scratch)?;
     let actions = records::Records::remote(&map)?;
     let blobs = Roster::checked(map.blobs)?;
@@ -162,6 +178,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
     let service = Disposable {
         growth: None,
         spool,
+        handoff,
         owners: large::connect(&blobs, map.large)?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
@@ -175,6 +192,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
 
 async fn run(dir: &str, port: u16) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let handoff = configured_handoff(false)?;
     let (roster, mut store, authority) = Authority::open(dir)?;
     let placement = Placement::initial(roster.len())?;
     let (notify, failed) = tokio::sync::oneshot::channel();
@@ -194,6 +212,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
         owners: roster.connect()?.into(),
         placement: Arc::new(placement),
         actions: records::Records::Local(Cache::new(store)),
+        handoff,
     };
     if shutdown.requested().await {
         return Ok(());
