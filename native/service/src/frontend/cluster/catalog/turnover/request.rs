@@ -65,6 +65,10 @@ pub(super) fn parse_large(args: &[String]) -> Result<Request<'_>> {
     parse_profile(false, true, args)
 }
 
+pub(super) fn parse_large_sweep(args: &[String]) -> Result<Request<'_>> {
+    parse_profile(true, true, args)
+}
+
 fn parse_profile(sweep: bool, large: bool, args: &[String]) -> Result<Request<'_>> {
     let (verb, args) = if sweep {
         ("sweep", args)
@@ -78,17 +82,17 @@ fn parse_profile(sweep: bool, large: bool, args: &[String]) -> Result<Request<'_
     if file.is_empty() {
         return Err("expected a configuration file".into());
     }
+    let limit = if large {
+        LARGE_OBJECT_LIMIT
+    } else {
+        OBJECT_LIMIT
+    } as u64;
     let op = match (verb, fields) {
         ("enable", []) if !large => Operation::Enable,
         ("protect", []) => Operation::Protect,
         ("cancel", []) => Operation::Cancel,
         ("retire", []) => Operation::Retire,
         ("mark", fields) => {
-            let limit = if large {
-                LARGE_OBJECT_LIMIT
-            } else {
-                OBJECT_LIMIT
-            } as u64;
             let triples = group::<3>(fields)?;
             let mut items = Vec::with_capacity(triples.len());
             for [hash, size, created] in triples {
@@ -106,10 +110,7 @@ fn parse_profile(sweep: bool, large: bool, args: &[String]) -> Result<Request<'_
             let pairs = group::<2>(fields)?;
             let mut items = Vec::with_capacity(pairs.len());
             for [hash, size] in pairs {
-                items.push((
-                    parse_hash(hash)?,
-                    positive(size, OBJECT_LIMIT as u64, "size")?,
-                ));
+                items.push((parse_hash(hash)?, positive(size, limit, "size")?));
             }
             unique_sorted(&mut items, |item| &item.0)?;
             Operation::Sweep {
@@ -364,6 +365,74 @@ mod tests {
     }
 
     #[test]
+    fn large_sweep_sorts_pairs_at_both_size_bounds() {
+        let mut args = strings(&[
+            "quorum.conf",
+            "4",
+            "22",
+            "65535",
+            "/private/owner-4",
+            &hash('f'),
+            "134217728",
+            &hash('1'),
+            "1",
+        ]);
+        assert_eq!(
+            parse_large_sweep(&args).unwrap(),
+            Request {
+                file: "quorum.conf",
+                generation: 4,
+                revision: 22,
+                op: Operation::Sweep {
+                    port: 65535,
+                    directory: "/private/owner-4",
+                    items: vec![([0x11; 32], 1), ([0xff; 32], 134_217_728)],
+                },
+            }
+        );
+        assert!(parse(true, &args).is_err());
+        args[6] = "16777216".into();
+        assert_eq!(
+            parse(true, &args).unwrap(),
+            parse_large_sweep(&args).unwrap()
+        );
+        args[6] = "16777217".into();
+        assert!(parse(true, &args).is_err());
+        assert!(parse_large_sweep(&args).is_ok());
+        args.insert(0, "sweep".into());
+        assert!(parse_large(&args).is_err());
+        assert!(parse_large_sweep(&args).is_err());
+    }
+
+    #[test]
+    fn large_sweep_rejects_bad_fields_and_incomplete_or_duplicate_pairs() {
+        let args = strings(&["c", "1", "2", "3", "/owner", &hash('a'), "1"]);
+        assert!(parse_large_sweep(&args[..5]).is_err());
+        assert!(parse_large_sweep(&args[..6]).is_err());
+        for (index, invalid) in [
+            (0, ""),
+            (1, "0"),
+            (2, "02"),
+            (3, "0"),
+            (3, "65536"),
+            (4, ""),
+            (5, "a"),
+            (5, &hash('A')),
+            (6, "0"),
+            (6, "+1"),
+            (6, "01"),
+            (6, "134217729"),
+        ] {
+            let mut malformed = args.clone();
+            malformed[index] = invalid.to_owned();
+            assert!(parse_large_sweep(&malformed).is_err(), "{malformed:?}");
+        }
+        let mut duplicate = args;
+        duplicate.extend([hash('a'), "2".into()]);
+        assert!(parse_large_sweep(&duplicate).is_err());
+    }
+
+    #[test]
     fn bounds_mark_and_sweep_to_sixteen_items() {
         let mut mark = vec![
             "mark".to_owned(),
@@ -393,7 +462,9 @@ mod tests {
             sweep.push("1".to_owned());
         }
         assert!(parse(true, &sweep).is_ok());
+        assert!(parse_large_sweep(&sweep).is_ok());
         sweep.extend(["ff".repeat(32), "1".to_owned()]);
         assert!(parse(true, &sweep).is_err());
+        assert!(parse_large_sweep(&sweep).is_err());
     }
 }
