@@ -225,8 +225,9 @@ Append a saved [quorum capacity report](QUORUM_CAPACITY.md) from an active
 placement to include measured indexed chunk bytes and payload and index
 file allocation. Append `--json` for exact decimal strings. The report shows
 write acknowledgements separately from the three-copy placement target.
-For each measured field, a missing owner or missing field yields an
-unknown total. Keep an owner's indexed chunk bytes separate from allocation.
+An unavailable owner or an explicit `null` value makes the associated total
+unknown. A missing metric key is malformed. Keep an owner's indexed chunk
+bytes separate from allocation.
 The model excludes indexes and other overhead, and the observations may
 include retained copies. They exclude voter storage and device writes.
 The input unique byte count is supplied separately. Use a complete receipt
