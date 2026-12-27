@@ -787,6 +787,25 @@ passed on ARM64 Linux with three local voters. These runs exercise
 routing within one guest. Repeat on independent hosts before attributing
 savings to inter-zone traffic.
 
+## Scratch lease turnover
+
+From `native/service` on Linux, run the immediate reopen tests alongside
+parallel process launches.
+
+```sh
+cargo test --locked --offline --bin forge-service -- --test-threads=8 \
+  worker_slot limits_cover_live_spools frontend::cluster::catalog::pool::process::handoff_tests::
+```
+
+A concurrent process launch can briefly inherit an open file description.
+An Ubuntu run at `96d8fb56` reported a busy worker slot immediately after
+the test dropped its lease. The log did not identify the holder. Reproduce
+the lifetime deterministically by keeping the descriptor open in a child.
+Require a busy result while it lives and immediate reuse after exit. Run
+the last-close assertions in their own bounded process. A timeout, a
+missing completion marker or any failed first lock attempt after release
+fails the check. Production lock behavior is unchanged.
+
 ## Shared fixed-roster large catalog
 
 For opt-in [owner verification](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
@@ -1172,6 +1191,13 @@ fresh output bases recorded 0, 13, 11 and 13 remote hits out of 13.
 The original owner reopened at the pinned identity, 45 repairs drained
 and 39 direct reads verified the final outputs. The repair count depends
 on toolchain and output contents. Require nonzero debt followed by zero.
+During the 20-second drain check, a busy read-only sample can leave
+one interval unobserved. Only exit 1 with empty standard output and
+the exact action-store busy message qualifies. Retain the failed
+sample's logs and wait at least 1.1 seconds before sampling again.
+A busy reply never proves zero debt. Malformed responses, additional
+diagnostics and cleanup failures fail the drill. The repair and build
+commands are never replayed by this check.
 This is a local action store with two required writes to a three-owner
 group. The [team fixture](../test/team-workspace/README.md) can instead
 use a running, disposable shared endpoint. It retains the output bases
