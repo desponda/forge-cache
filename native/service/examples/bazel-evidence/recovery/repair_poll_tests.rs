@@ -60,7 +60,7 @@ fn repair_poll_deadline_stops_a_blocked_observer() {
     let error = fleet
         .repair_sample("actions", started + Duration::from_secs(2))
         .unwrap_err();
-    assert!(error.contains("maintenance timed out"), "{error}");
+    assert_eq!(error, "maintenance timed out");
     assert_eq!(calls(scratch.path()), 1);
     drop(fleet);
     scratch.remove().unwrap();
