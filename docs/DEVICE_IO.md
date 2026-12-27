@@ -125,9 +125,10 @@ the same phase and slots across runs. Read `phases[].owners` for owner I/O
 and `phases[].stable` for the shared Bazel, voter, scratch and evidence disk.
 Use each slot's `builds` count when comparing its per-build figures. Slot 2
 has two observed builds before withdrawal. Its later activity is unobserved.
-Use `owners.data_ops_per_build` for owner read and write completions per build.
-The build receipt supplies no spend figure and leaves I/O between builds outside
-its scope. Recovery and delayed writeback can contribute inside a build window.
+Use `observed.owners.data_ops_per_build` to include the work between builds.
+Compare with `owners.data_ops_per_build` for the build windows alone.
+Recovery and delayed writeback can contribute to both. The receipt cannot
+identify the process behind each operation or establish spend.
 
 ## Find where latency accumulates
 
@@ -139,8 +140,10 @@ counters](decisions/0004-rust-reapi.md#upload-queue-timing). Compare shorter
 aligned windows around the slow periods to look for bursts. The build receipt
 provides averages over each invocation. Mean read and write duration include
 queueing and service. Mean in flight uses weighted time over sampled device
-time and can exceed one. For a group, device time sums each sampled device's
-elapsed time. Busy fraction alone cannot establish the device's capacity.
+time and can exceed one. The build receipt reports a mean per sampled
+device. The economics CLI uses the common wall-clock interval and reports
+combined concurrency across devices. Busy fraction alone cannot establish
+the device's capacity.
 
 | What moves with p99 | What to check next |
 | --- | --- |

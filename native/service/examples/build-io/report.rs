@@ -63,6 +63,26 @@ struct Slot<'a> {
     device: Option<&'a str>,
     builds: u64,
     totals: Totals,
+    between: Totals,
+    last: Option<(u64, [u64; 17])>,
+}
+
+impl Slot<'_> {
+    // Each volume has its own observation span. Do not extend a missing
+    // owner with zeroes across the unobserved portion of the drill.
+    fn advance(&mut self, window: &Window) -> Result<(), &'static str> {
+        if let Some((end, counters)) = self.last {
+            self.between = self.between.checked_add(Totals {
+                io: IoCounts::between(counters, window.before)?,
+                device_ms: window
+                    .begin_ms
+                    .checked_sub(end)
+                    .ok_or("device intervals overlap")?,
+            })?;
+        }
+        self.last = Some((window.end_ms, window.after));
+        Ok(())
+    }
 }
 
 pub(super) fn report(windows: &[Window]) -> Result<Value, String> {
@@ -86,6 +106,7 @@ pub(super) fn report(windows: &[Window]) -> Result<Value, String> {
             let slot = slots
                 .get_mut(usize::from(window.slot))
                 .ok_or_else(|| context("unexpected device slot"))?;
+            slot.advance(window).map_err(context)?;
             slot.device = Some(&window.device);
             slot.builds += 1;
             slot.totals = slot.totals.checked_add(delta).map_err(context)?;
@@ -108,12 +129,24 @@ pub(super) fn report(windows: &[Window]) -> Result<Value, String> {
         }));
     }
 
+    let between_stable = slots[0].between;
+    let between_owners = slots[1..]
+        .iter()
+        .try_fold(Totals::default(), |sum, slot| sum.checked_add(slot.between))?;
     let slots = slots
         .into_iter()
         .enumerate()
         .map(|(index, slot)| {
             let mut fields = slot.totals.fields(slot.builds)?;
             let device = slot.device.ok_or("missing observed device slot")?;
+            fields.insert(
+                "between".into(),
+                Value::Object(slot.between.fields(slot.builds)?),
+            );
+            fields.insert(
+                "observed".into(),
+                Value::Object(slot.totals.checked_add(slot.between)?.fields(slot.builds)?),
+            );
             fields.insert("slot".to_owned(), Value::from(index as u64));
             fields.insert("device".to_owned(), Value::from(device));
             fields.insert("builds".to_owned(), Value::from(slot.builds));
@@ -127,6 +160,14 @@ pub(super) fn report(windows: &[Window]) -> Result<Value, String> {
         "successful_builds": builds,
         "owners": owners.fields(builds)?,
         "stable": stable.fields(builds)?,
+        "between": {
+            "owners": between_owners.fields(builds)?,
+            "stable": between_stable.fields(builds)?,
+        },
+        "observed": {
+            "owners": owners.checked_add(between_owners)?.fields(builds)?,
+            "stable": stable.checked_add(between_stable)?.fields(builds)?,
+        },
         "slots": slots,
         "phases": phases,
     }))

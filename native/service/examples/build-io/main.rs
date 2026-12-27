@@ -14,6 +14,8 @@ mod report;
 #[cfg(test)]
 mod report_tests;
 #[cfg(test)]
+mod span_tests;
+#[cfg(test)]
 mod tests;
 
 const PHASES: [&str; 12] = [

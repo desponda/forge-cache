@@ -67,24 +67,41 @@ FORGE_DISPOSABLE_OWNER_PASS generation=2 builds=12 hits=9 repairs=0
 
 ## How to interpret a run
 
-- Compare read and write completions, bytes and flushes for like phases
-  and roles across complete runs. Data IOPS uses completed reads and
-  writes over elapsed time. Linux block sectors count as 512 bytes.
-  Report flushes separately. For rates, use the measured window and
-  account for the hundredth-second clock resolution on short builds.
-- Device counters include all activity in each window. Recovery can
-  overlap a build, and delayed writes count where they land. Slot 0 also
-  includes Bazel materialization, filesystem metadata and logs. I/O
-  between windows falls outside this capture. Keep slot 0 separate
-  when asking how much work the owners did.
-- Compare the same workload, build phase, client concurrency, volume
-  coverage and storage layer. Keep the raw capture, runner logs and
-  guest configuration. Device counters can include background activity
-  and work at a guest virtualization layer. They cannot establish
-  process attribution, physical media writes, provider billing, or
-  durability.
-- Window averages can identify phases worth following up with a sustained
-  load test. They leave peak IOPS, queue and latency percentiles, and the
-  cause of write contention unresolved. Use [cache cost accounting](CACHE_COST.md)
-  for measured spend and successful build counts from a matching scope.
-  The device capture alone supplies no spend figure.
+1. Use `phases[].owners` and `phases[].stable` to compare the same build
+   phase across matched runs. The top-level `owners` and `stable` sum
+   those build windows. Compare completed reads, writes, bytes and
+   flushes separately. Data operations count completed reads and writes.
+   Linux block sectors count as 512 bytes.
+2. Read the matching `observed.owners` or `observed.stable` for each
+   device's activity from its first before sample to its last after
+   sample. The matching `between` fields sum the intervals from one
+   build's after sample to the next build's before sample on that device.
+   For raw counters and `device_ms`, the build-window sum plus
+   `between` equals `observed`. Each `slots[]` entry provides the same
+   breakdown for one device. Time before the first sample and after the
+   last sample remains outside the report, including any later activity
+   on withdrawn slot 2.
+3. Use `data_ops_per_build` for operations normalized by observed builds.
+   Role totals use 12 builds. Per-slot figures use that slot's `builds`
+   count, which is two for slot 2. Between-build operations per build
+   express work over the trial cohort. They do not assign that work to
+   individual builds.
+
+For a group, `device_ms` sums each device's sampled elapsed time. Dividing
+`busy_ms` or `weighted_ms` by that sum yields a device-time-weighted busy
+fraction or mean in flight. In the [economics CLI](DEVICE_IO.md), the
+aggregate mean in flight divides summed weighted time by the common
+wall-clock interval, giving the combined mean in flight across devices
+for a matched window. Keep these denominators explicit when comparing
+reports. A ratio with zero elapsed time as its denominator is null.
+Adjacent snapshots can share an uptime tick even when their counters changed.
+
+Keep the same workload, concurrency, volume coverage and storage layer
+across comparisons. Label the stable disk as shared and keep it separate
+from the owner totals. Recovery, filesystem work and delayed writeback
+can contribute inside and between builds. Device counters describe
+activity at the sampled guest block layer. They leave cache-only
+attribution, peak IOPS, queue and latency percentiles, physical media
+writes and durability unresolved. Use [cache cost accounting](CACHE_COST.md)
+for actual spend and successful build counts in a matching scope. The
+capture supplies no provider billing figures.
