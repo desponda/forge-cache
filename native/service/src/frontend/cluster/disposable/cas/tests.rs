@@ -60,8 +60,11 @@ async fn expired_batch_cannot_admit_another_owner_call() {
 fn mixed_shards_keep_all_ordered_positions_including_duplicates() {
     let placement = super::super::super::Placement::initial(4).unwrap();
     let keys = [[3; 32], [0; 32], [3; 32], [0; 32], [1; 32]];
-    let groups = assign(4, |key| placement.route(key), keys.into_iter().enumerate());
-    assert_eq!(groups, [vec![1, 3], vec![4], vec![], vec![0, 2]]);
+    let groups = Groups::assign(4, |key| placement.route(key), keys.into_iter().enumerate());
+    assert_eq!(
+        groups.ordered().collect::<Vec<_>>(),
+        [(0, vec![1, 3]), (1, vec![4]), (3, vec![0, 2])]
+    );
 }
 
 #[test]
