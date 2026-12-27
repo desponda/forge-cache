@@ -44,39 +44,74 @@ declare -A jobs
 printf 'role=%s\npairs=2\nram_on_bytes=2097152\nram_on_admission=second-hit\nram_on_coalesce=0\n' "$role" >"$run/config"
 sha256sum -- "$forge" "$driver" >"$run/binaries.sha256"
 
+stop_jobs() {
+    local grace=$1 actor pid deadline failed=0
+    shift
+    for actor in "$@"; do
+        pid=${jobs[$actor]-}
+        [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || :
+    done
+    deadline=$((SECONDS + grace))
+    for actor in "$@"; do
+        pid=${jobs[$actor]-}
+        [[ -n $pid ]] || continue
+        while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
+        if kill -0 "$pid" 2>/dev/null; then
+            # GNU timeout owns the driver's process group. Escalate there
+            # too so killing the watchdog cannot leave its command behind.
+            if [[ $actor == driver ]]; then kill -KILL -- "-$pid" 2>/dev/null || :; fi
+            kill -KILL "$pid" 2>/dev/null || :
+            failed=1
+        fi
+    done
+    deadline=$((SECONDS + 2))
+    for actor in "$@"; do
+        pid=${jobs[$actor]-}
+        [[ -n $pid ]] || continue
+        while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
+        if kill -0 "$pid" 2>/dev/null; then
+            printf 'Trial child %s did not exit.\n' "$pid" >&2
+            failed=1
+        else
+            wait "$pid" || failed=1
+        fi
+    done
+    return "$failed"
+}
+
 cleanup() {
-    local rc=$? pid deadline
+    local rc=$? failed=0
     trap - EXIT
     trap '' INT TERM HUP
-    if [[ -n ${jobs[*]-} ]]; then
-        for pid in "${jobs[@]}"; do kill -TERM "$pid" 2>/dev/null || :; done
-        deadline=$((SECONDS + 12))
-        for pid in "${jobs[@]}"; do
-            while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
-        done
-        for pid in "${jobs[@]}"; do
-            if kill -0 "$pid" 2>/dev/null; then
-                kill -KILL "$pid" 2>/dev/null || :
-                rc=1
-            fi
-        done
-        deadline=$((SECONDS + 2))
-        for pid in "${jobs[@]}"; do
-            while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
-            if kill -0 "$pid" 2>/dev/null; then
-                printf 'Trial child %s did not exit.\n' "$pid" >&2
-                rc=1
-            else
-                wait "$pid" || rc=1
-            fi
-        done
-    fi
+    stop_jobs 4 driver || failed=1
+    stop_jobs 12 off-front on-front || failed=1
+    stop_jobs 12 off-action-a off-action-b on-action-a on-action-b off-owner on-owner || failed=1
+    if ((rc == 0)); then rc=$failed; fi
     if ((rc)); then printf 'Trial failed. Evidence retained at %s\n' "$run" >&2; fi
     exit "$rc"
 }
+
+launching=0 signal_status=0
+interrupted() {
+    if ((signal_status == 0)); then signal_status=$1; fi
+    if ((launching == 0)); then exit "$signal_status"; fi
+}
+
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM HUP
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
+trap 'interrupted 129' HUP
+
+launch() {
+    local actor=$1 stdout=$2 stderr=$3
+    shift 3
+    # Defer exit until the just-spawned child is registered for cleanup.
+    launching=1
+    "$@" >"$stdout" 2>"$stderr" &
+    jobs[$actor]=$!
+    launching=0
+    if ((signal_status)); then exit "$signal_status"; fi
+}
 
 control() {
     timeout -k 2s 15s "${clean[@]}" "$forge" "$@"
@@ -96,9 +131,8 @@ prepare() {
 start() {
     local actor=$1 expected=$2 pid deadline line log=$run/$1
     shift 2
-    "${clean[@]}" "$@" >"$log.out" 2>"$log.err" &
-    pid=$!
-    jobs[$actor]=$pid
+    launch "$actor" "$log.out" "$log.err" "${clean[@]}" "$@"
+    pid=${jobs[$actor]}
     deadline=$((SECONDS + 12))
     while ((SECONDS < deadline)); do
         kill -0 "$pid" 2>/dev/null || fail "$actor exited before readiness"
@@ -145,115 +179,23 @@ start_arm() {
     start "$arm-front" "127.0.0.1:$front_port" "${ram[@]}" "$forge" disposable-edge "$dir/layout" "$front_port"
 }
 
-sample() {
-    local key=$1 port=$2 raw_bytes
-    # Plain HTTP metrics on loopback. Cap the capture before parsing and
-    # require a complete response and exactly one sample for each counter.
-    timeout -k 1s 3s /bin/bash -c '
-        set -e
-        exec 3<>/dev/tcp/127.0.0.1/"$1"
-        printf "GET /metrics HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nConnection: close\r\n\r\n" "$1" >&3
-        head -c 17409 <&3
-    ' bash "$port" >"$run/$key.http"
-    raw_bytes=$(wc -c <"$run/$key.http")
-    ((raw_bytes < 17409)) || fail 'owner metrics response exceeded capture bound'
-    awk -v raw_bytes="$raw_bytes" '
-        { total += length($0) + 1 }
-        NR == 1 && $0 !~ /^HTTP\/1\.[01] 200 / { exit 1 }
-        !body && tolower($1) == "content-length:" {
-            sub(/\r$/, "", $2)
-            if ($2 !~ /^(0|[1-9][0-9]*)$/ || ++header != 1) exit 1
-            length_expected = $2
-        }
-        !body && $0 == "\r" { body = 1; next }
-        body {
-            bytes += length($0) + 1
-            if ($1 == "forge_cache_bytestream_reads_total{role=\"origin\"}" ||
-                $1 ~ /^forge_cache_batch_read_blobs_calls_total\{outcome="(ok|error)"\}$/) {
-                if (NF != 2 || $2 !~ /^(0|[1-9][0-9]*)$/ || length($2) > 9 || ++seen[$1] != 1) exit 1
-                value[$1] = $2
-            }
-        }
-        END {
-            if (!body || header != 1 || bytes != length_expected || total != raw_bytes ||
-                !seen["forge_cache_bytestream_reads_total{role=\"origin\"}"] ||
-                !seen["forge_cache_batch_read_blobs_calls_total{outcome=\"ok\"}"] ||
-                !seen["forge_cache_batch_read_blobs_calls_total{outcome=\"error\"}"]) exit 1
-            print value["forge_cache_bytestream_reads_total{role=\"origin\"}"],
-                  value["forge_cache_batch_read_blobs_calls_total{outcome=\"ok\"}"],
-                  value["forge_cache_batch_read_blobs_calls_total{outcome=\"error\"}"]
-        }
-    ' "$run/$key.http" >"$run/$key.counts"
-}
-
 start_arm off 0
 start_arm on 1
-sample off-before "$((base + 2))"
-sample on-before "$((base + 3))"
 
-# Two pairs reverse cell order. The client checks exact full, range and
-# batch bytes and reports refusals separately from verified goodput.
-timeout -k 2s 240s "${clean[@]}" "$driver" "$((base + 4))" "$((base + 5))" 2 \
-    >"$run/cells.jsonl" 2>"$run/client.err" &
-jobs[driver]=$!
-rc=0
-wait "${jobs[driver]}" || rc=$?
+launch driver "$run/cells.jsonl" "$run/client.err" \
+    timeout -k 2s 240s "${clean[@]}" "$driver" "$((base + 4))" "$((base + 5))" 2 \
+    --owners "$((base + 2))" "$((base + 3))"
+driver_rc=0
+wait "${jobs[driver]}" || driver_rc=$?
 unset 'jobs[driver]'
-sample off-after "$((base + 2))"
-sample on-after "$((base + 3))"
-((rc == 0)) || fail "router-hot exited $rc"
-
-awk '
-    BEGIN {
-        bytes_per_call["\"bytestream_full\""] = 131072
-        bytes_per_call["\"bytestream_range\""] = 4096
-        bytes_per_call["\"cas_batch\""] = 524288
-    }
-    function field(name,    suffix) {
-        if (!match($0, "\"" name "\":[^,}]+")) exit 1
-        suffix = substr($0, RSTART + length(name) + 3, RLENGTH - length(name) - 3)
-        return suffix
-    }
-    NR == 1 {
-        if (field("workload") != "\"forge-router-hot-v1\"" || field("pairs") != 2 ||
-            field("keys") != 8 || field("object_bytes") != 131072) exit 1
-        next
-    }
-    {
-        pair = field("pair"); role = field("ram"); sub(/^"/, "", role); sub(/"$/, "", role)
-        scenario = field("scenario"); clients = field("clients")
-        calls = field("calls"); verified = field("verified_calls"); failed = field("failed_calls")
-        logical = field("verified_bytes")
-        key = pair SUBSEP role SUBSEP scenario SUBSEP clients
-        if (field("workload") != "\"forge-router-hot-v1\"" || field("valid_measurement") != "true" ||
-            pair !~ /^[12]$/ || role !~ /^(off|on)$/ || clients !~ /^(4|16)$/ ||
-            field("integrity_failures") != 0 || failed != field("capacity_refusals") ||
-            calls != 128 * clients || verified < 1 || verified + failed != calls || ++seen[key] != 1) exit 1
-        if (!(scenario in bytes_per_call) || logical != bytes_per_call[scenario] * verified) exit 1
-        totals[role] += logical
-        refused[role] += failed
-    }
-    END {
-        if (NR != 25 || !totals["off"] || !totals["on"]) exit 1
-        printf "arm\tverified_bytes\tcapacity_refusals\n"
-        printf "off\t%.0f\t%.0f\n", totals["off"], refused["off"]
-        printf "on\t%.0f\t%.0f\n", totals["on"], refused["on"]
-    }
-' "$run/cells.jsonl" >"$run/verified.tsv" || fail 'incomplete or inconsistent router-hot cells'
-
-# Owner totals span seed, per-cell warmups and measured calls together.
-printf 'arm\tbytestream_origin\tbatch_ok\tbatch_error\n' >"$run/origin.tsv"
-for arm in off on; do
-    read -r initial_origin initial_ok initial_error <"$run/$arm-before.counts"
-    read -r final_origin final_ok final_error <"$run/$arm-after.counts"
-    ((final_origin >= initial_origin && final_ok >= initial_ok && final_error >= initial_error)) ||
-        fail "$arm owner counters reset"
-    if [[ $arm == off ]]; then
-        ((final_origin > initial_origin && final_ok > initial_ok)) ||
-            fail 'RAM-off owner counters did not witness both read paths'
-    fi
-    printf '%s\t%s\t%s\t%s\n' "$arm" "$((final_origin - initial_origin))" \
-        "$((final_ok - initial_ok))" "$((final_error - initial_error))" >>"$run/origin.tsv"
-done
-cat "$run/verified.tsv" "$run/origin.tsv"
+if ((driver_rc)); then
+    printf 'router-hot exited %s. Tail of stdout and stderr follows.\n' "$driver_rc" >&2
+    for capture in "$run/cells.jsonl" "$run/client.err"; do
+        printf '  %s\n' "${capture##*/}" >&2
+        tail -c 4096 -- "$capture" >&2 || :
+        printf '\n' >&2
+    done
+    exit "$driver_rc"
+fi
+[[ -s $run/cells.jsonl ]] || fail 'router-hot completed without cells.jsonl'
 printf 'Per-cell timings and outcomes %s\n' "$run/cells.jsonl"
