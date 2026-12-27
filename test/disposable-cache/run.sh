@@ -150,9 +150,13 @@ build() {
             --noremote_cache_compression --remote_download_outputs=all \
             --execution_log_json_file="$run/$label.json"
     ) >"$run/$label.log" 2>&1 || fail "$label Bazel build failed"
-    local grep_status=0
-    grep -Ei 'error:|warning:.*(cache|rpc|upload|remote)' "$run/$label.log" || grep_status=$?
-    [[ $grep_status == 1 ]] || fail "$label reported or obscured a cache/build error"
+    if [[ $label == outage-write ]]; then
+        check_refused_uploads "$run/$label.log" || fail "expected only stopped-shard upload warnings"
+    else
+        local grep_status=0
+        grep -Ei 'error:|warning:.*(cache|rpc|upload|remote)' "$run/$label.log" || grep_status=$?
+        [[ $grep_status == 1 ]] || fail "$label reported or obscured a cache/build error"
+    fi
 
     # Check exact values from this phase's base before Bazel repoints bazel-bin.
     output=$(realpath -e -- "$workspace/bazel-bin") || fail "$label has no Bazel output"
@@ -172,7 +176,7 @@ build() {
             "$run/$label.explain" &&
         grep -Fxq "After outcomes | remote hits: $hits | disk hits: 0 | local executions: $locals | remote executions: 0 | unknown outcomes: 0" \
             "$run/$label.explain" &&
-        grep -Eq "^Keys matched: $phase_count .*ambiguous: 0 [|] before only: $((2 - phase_count)) [|] after only: 0$" \
+        grep -Fxq "Keys matched: $phase_count | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: $((2 - phase_count)) | after only: 0" \
             "$run/$label.explain" || fail "$label action outcomes or identities differed"
     printf '%s verified with %d remote hits and %d local executions\n' "$label" "$hits" "$locals"
 }
@@ -210,6 +214,8 @@ for slot in 1 2 3; do live_owner "$slot" "owner-$slot"; done
 build outage-affected affected --noremote_upload_local_results 0 1
 port_closed "${owner_ports[0]}"
 build outage-healthy healthy --noremote_upload_local_results 1 0
+port_closed "${owner_ports[0]}"
+build outage-write both --remote_upload_local_results 1 1
 port_closed "${owner_ports[0]}"
 for slot in 1 2 3; do live_owner "$slot" "owner-$slot"; done
 

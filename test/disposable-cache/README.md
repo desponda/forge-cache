@@ -18,14 +18,15 @@ digests map to four different owners, so each action spans two owners. Before
 running Bazel, the harness recomputes each digest and checks its slot against
 the one-copy placement formula. It uses a cache-only connection with local
 execution on a miss, repository downloading disabled, and a fresh output base
-for every build. Only the seed build can upload.
+for every build. The seed and combined outage builds enable uploads.
 
 | Phase | Required outcome |
 | --- | --- |
 | Seed | Both actions execute locally and produce the expected bytes. |
 | Warm | Both actions hit the remote cache. |
 | Owner 0 stopped | The router reopens while owner 0's port is confirmed closed. The affected action executes locally in a fresh base. The unaffected action hits remotely in its own fresh base. |
-| Owner 0 restored | The owner strictly reopens its original store at the same port. Both actions hit remotely through the same router, with uploads still disabled. |
+| Owner 0 still stopped, uploads enabled | In one build the affected action executes locally and the other hits remotely. Bazel must finish with a warning for the uncacheable upload. The rejected digests must include the affected output and all must map to owner 0. |
+| Owner 0 restored | The owner strictly reopens its original store at the same port. Both actions hit remotely through the same router, with uploads disabled. |
 
 Every phase checks output lengths and SHA-256 digests. The evidence directory
 retains Bazel execution logs, `forge-service explain` reports, owner pins and
@@ -34,8 +35,8 @@ clean shutdown of all trial listeners. The trial stops only the processes it
 starts and preserves its private scratch directory.
 
 Bazel's execution logs establish the local execution and remote hits. They do
-not expose the exact ActionCache lookup status. The outage arm rejects cache or
-RPC warnings and does not exercise writes to an absent owner. Use the protocol
+not expose the exact ActionCache lookup status. The read-only outage builds reject cache or
+RPC warnings. The mixed read/write build requires the expected failed uploads. Use the protocol
 tests for exact lookup and write statuses.
 
 Check the fixture and its refusal cases without starting Bazel or Forge.
