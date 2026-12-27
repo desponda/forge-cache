@@ -1,6 +1,9 @@
 //! A disposable action is usable only while its whole closure verifies.
 use super::{
-    super::{ranges::Plan, stream::check_disposable_sources},
+    super::{
+        ranges::Plan,
+        stream::{check_disposable_sources, payload_peer_timeout, replay_fetch},
+    },
     Disposable, Routes,
     handoff::Stage,
 };
@@ -12,12 +15,15 @@ use crate::{
         action_cache_server::ActionCache,
     },
     bytestream::transfer,
-    frontend::{Frontend, OWNER_TIMEOUT},
+    frontend::{
+        Frontend, OWNER_TIMEOUT,
+        spool_lease::{Reservation, SpoolFile},
+    },
     scope,
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
-use std::future::Future;
-use tokio::time::Instant;
+use std::{future::Future, sync::Arc};
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tonic::{Code, Request, Response, Status};
 
 impl Routes {
@@ -53,20 +59,27 @@ impl Disposable {
         let deadline = Instant::now() + OWNER_TIMEOUT;
         super::proof_until(deadline, async {
             let transport = self.transport();
-            let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
+            let permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
+            let (spool_transfer, _permit) =
+                if stage.as_ref().is_some_and(|stage| stage.captures_file()) {
+                    (Some(Arc::new(permit)), None)
+                } else {
+                    (None, Some(permit))
+                };
             let routes = self.routes();
             let verified = verify_closure(
                 closure,
                 self.action_profile(),
                 recorded,
                 stage,
-                |edge, retain| {
+                |edge, intent| {
                     read_dependency_with_fallback(
                         routes.primary(&edge.0),
                         routes.alternatives(&edge.0),
                         edge,
-                        retain,
+                        intent,
                         local_verify,
+                        spool_transfer.as_ref(),
                         deadline,
                     )
                 },
@@ -82,25 +95,59 @@ impl Disposable {
     }
 }
 
+enum Retain {
+    VerifyOnly,
+    Buffer,
+    File(Reservation),
+}
+
+enum Proof {
+    Buffered(Vec<u8>),
+    File(Option<Arc<SpoolFile>>),
+}
+
 async fn read_dependency_with_fallback<'a>(
     primary: &'a Frontend,
     alternatives: impl IntoIterator<Item = &'a Frontend>,
     (key, size): Edge,
-    retain: bool,
+    intent: Retain,
     local_verify: bool,
+    transfer: Option<&Arc<OwnedSemaphorePermit>>,
     deadline: Instant,
-) -> Result<Option<Vec<u8>>, Status> {
-    let result = if local_verify && !retain {
-        check_disposable_sources(primary, alternatives, (key, size), deadline)
-            .await
-            .map(|()| Vec::new())
-    } else {
-        let plan = if retain {
-            Plan::whole(key, size)
-        } else {
-            Plan::verify_only(key, size, false)
-        };
-        super::stream::read_verified_sources(primary, alternatives, &plan, deadline).await
+) -> Result<Option<Proof>, Status> {
+    let result = match intent {
+        Retain::File(reservation) => {
+            let transfer = transfer.expect("action spool owns a transfer permit");
+            let until = deadline.min(Instant::now() + payload_peer_timeout(size));
+            let mut reservation = Some(reservation);
+            let mut result = Err(Status::not_found("storage owner absent"));
+            for peer in std::iter::once(primary).chain(alternatives) {
+                result = super::proof_until(
+                    until,
+                    replay_fetch::handoff(peer, key, size, &mut reservation, transfer, until),
+                )
+                .await;
+                if !matches!(&result, Err(error) if error.code() == Code::NotFound) {
+                    break;
+                }
+            }
+            result.map(Proof::File)
+        }
+        Retain::VerifyOnly if local_verify => {
+            check_disposable_sources(primary, alternatives, (key, size), deadline)
+                .await
+                .map(|()| Proof::Buffered(Vec::new()))
+        }
+        intent => {
+            let plan = if matches!(intent, Retain::Buffer) {
+                Plan::whole(key, size)
+            } else {
+                Plan::verify_only(key, size, false)
+            };
+            super::stream::read_verified_sources(primary, alternatives, &plan, deadline)
+                .await
+                .map(Proof::Buffered)
+        }
     };
     match result {
         Err(error) if error.code() == Code::NotFound => Ok(None),
@@ -129,8 +176,8 @@ async fn verify_closure<F, Read>(
     mut read: F,
 ) -> Result<Option<Closure>, Status>
 where
-    F: FnMut(Edge, bool) -> Read,
-    Read: Future<Output = Result<Option<Vec<u8>>, Status>>,
+    F: FnMut(Edge, Retain) -> Read,
+    Read: Future<Output = Result<Option<Proof>, Status>>,
 {
     for edge in closure
         .payloads()
@@ -140,15 +187,17 @@ where
     }
     let mut missing_tree = false;
     for edge in closure.descriptors() {
-        if let Some(bytes) = read(edge, true).await? {
-            closure.expand(edge, &bytes)?;
-            if let Some(stage) = stage.as_deref_mut()
-                && stage.needs(edge)
-            {
-                stage.accept(edge, bytes);
+        match read(edge, Retain::Buffer).await? {
+            Some(Proof::Buffered(bytes)) => {
+                closure.expand(edge, &bytes)?;
+                if let Some(stage) = stage.as_deref_mut()
+                    && stage.needs(edge)
+                {
+                    stage.accept(edge, bytes);
+                }
             }
-        } else {
-            missing_tree = true;
+            Some(Proof::File(_)) => unreachable!("Tree proof must return a buffer"),
+            None => missing_tree = true,
         }
     }
     if !missing_tree && recorded.is_some() {
@@ -175,15 +224,28 @@ where
     };
     for edge in payloads {
         owner_size(edge, profile)?;
-        // An existing RAM lease saves a second buffer, never a proof.
-        // A failed read still invalidates this action even if RAM has it.
-        let pending = stage.as_deref_mut().filter(|s| s.needs(edge));
-        match read(edge, pending.is_some()).await? {
-            Some(bytes) => {
-                if let Some(stage) = pending {
-                    stage.accept(edge, bytes);
-                }
+        // A resident lease saves a second buffer or spool, never a proof.
+        let mut stage = stage.as_deref_mut();
+        let intent = if let Some(stage) = stage.as_deref_mut() {
+            if let Some(file) = stage.take_spool(edge) {
+                Retain::File(file)
+            } else if stage.needs(edge) {
+                Retain::Buffer
+            } else {
+                Retain::VerifyOnly
             }
+        } else {
+            Retain::VerifyOnly
+        };
+        let buffered = matches!(intent, Retain::Buffer);
+        match read(edge, intent).await? {
+            Some(Proof::Buffered(bytes)) if buffered => {
+                stage.expect("capture has a stage").accept(edge, bytes);
+            }
+            Some(Proof::File(Some(file))) => {
+                stage.expect("capture has a stage").accept_file(edge, file);
+            }
+            Some(_) => {}
             None => missing = true,
         }
     }

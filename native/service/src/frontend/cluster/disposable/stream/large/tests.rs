@@ -145,6 +145,46 @@ fn encode_key(key: [u8; 32]) -> String {
 }
 
 #[tokio::test]
+async fn large_handoff_keeps_reservation_across_opening_miss_and_rejects_late_miss() {
+    let dir = Dir::new();
+    let lease = SpoolLease::open(&dir.0, 2, 2 * SIZE).unwrap();
+    let reserve = || {
+        let entry = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        Some(lease.reserve_handoff(SIZE, entry).unwrap())
+    };
+    let transfer = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
+    let key = key();
+    let until = Instant::now() + WAIT;
+    let missing = owner(1, Reply::Opening(Code::NotFound), key).await;
+    let mut reservation = reserve();
+    let missing = replay_fetch::handoff(
+        &missing.frontend,
+        key,
+        SIZE,
+        &mut reservation,
+        &transfer,
+        until,
+    )
+    .await;
+    assert_eq!(missing.err().unwrap().code(), Code::NotFound);
+    assert!(reservation.is_some());
+
+    let late = owner(2, Reply::LateMiss, key).await;
+    let broken = replay_fetch::handoff(
+        &late.frontend,
+        key,
+        SIZE,
+        &mut reservation,
+        &transfer,
+        until,
+    )
+    .await;
+    assert_eq!(broken.err().unwrap().code(), Code::DataLoss);
+    assert!(reservation.is_none());
+    assert!(reserve().is_some(), "late failure released scratch");
+}
+
+#[tokio::test]
 async fn large_append_only_falls_back_after_valid_opening_absence() {
     let dir = Dir::new();
     let lease = SpoolLease::open(&dir.0, 1, SIZE).unwrap();

@@ -110,8 +110,9 @@ pub(super) async fn serve(
     let local_verify = crate::local_verification()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
-    let handoff = super::super::configured_handoff(map.large)?;
+    let handoff = super::super::configured_handoff()?;
     let spool = large::scratch(map.large, scratch)?;
+    let handoff = handoff.then(|| super::super::handoff::Handoff::with_spool(spool.clone()));
     let fixed = if state.rolling() {
         None
     } else {

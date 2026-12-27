@@ -1,7 +1,7 @@
 use super::{
     super::{
         ranges::Plan,
-        stream::{payload_peer_timeout, replay_fetch, verify_frames, write_peer},
+        stream::{payload_peer_timeout, replay_fetch, replay_response, verify_frames, write_peer},
     },
     Disposable, Routes,
 };
@@ -256,6 +256,18 @@ impl ByteStream for Disposable {
             .as_ref()
             .filter(|_| range.size > OBJECT_LIMIT as u64)
         {
+            if let Some(file) = self
+                .handoff
+                .as_ref()
+                .and_then(|handoff| handoff.spool((range.key, range.size)))
+            {
+                return Ok(Response::new(replay_response::handoff(
+                    file,
+                    range.start..range.end,
+                    Arc::new(permit),
+                    deadline,
+                )));
+            }
             return large::read(
                 routes.primary(&range.key),
                 routes.alternatives(&range.key),

@@ -204,3 +204,91 @@ fn per_hit_bounds_apply_to_the_distinct_complete_closure() {
         PAYLOAD_BYTES
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn expired_spool_leaves_the_registry_but_consumers_hold_its_charge() {
+    use crate::cas_dir::Dir;
+    use sha2::{Digest, Sha256};
+
+    let dir = Dir::new();
+    let lease = SpoolLease::open(&dir.0, 2, 128).unwrap();
+    let handoff = Handoff::with_spool(Some(lease.clone()));
+    let data = b"held";
+    let key = (Sha256::digest(data).into(), data.len() as u64);
+    let entry = handoff
+        .inner
+        .entry_budget
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let file = lease
+        .reserve_handoff(key.1, entry)
+        .unwrap()
+        .create()
+        .unwrap()
+        .append(0, data)
+        .unwrap()
+        .seal(key.0)
+        .unwrap();
+
+    let stage = Stage {
+        inner: handoff.inner.clone(),
+        pieces: vec![Piece {
+            edge: key,
+            state: Staged::Ready(Payload::File(file)),
+        }],
+        failed: false,
+    };
+    assert!(stage.publish());
+    let reader = handoff.spool(key).unwrap();
+    let foreground = lease.create(128 - key.1).unwrap();
+    assert!(lease.create(1).is_err());
+    drop(foreground);
+
+    let inner = Arc::downgrade(&handoff.inner);
+    tokio::time::advance(LIFETIME).await;
+    tokio::task::yield_now().await;
+    assert!(handoff.spool(key).is_none());
+    assert!(handoff.inner.entries.lock().unwrap().is_empty());
+    assert_eq!(handoff.inner.entry_budget.available_permits(), ENTRIES - 1);
+    let entry = handoff
+        .inner
+        .entry_budget
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    assert!(lease.reserve_handoff(1, entry).is_err());
+    assert!(lease.create(1).is_ok());
+
+    drop(reader);
+    let entry = handoff
+        .inner
+        .entry_budget
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    assert!(lease.reserve_handoff(1, entry).is_ok());
+    drop(handoff);
+    tokio::task::yield_now().await;
+    assert!(
+        inner.upgrade().is_none(),
+        "expiry task must not own the registry"
+    );
+}
+
+#[tokio::test]
+async fn large_stage_enforces_one_file_and_independent_buffered_budget() {
+    let dir = crate::cas_dir::Dir::new();
+    let lease = SpoolLease::open(&dir.0, 2, 2 * LARGE_OBJECT_LIMIT as u64).unwrap();
+    let handoff = Handoff::with_spool(Some(lease.clone()));
+    let large = edge(1, LARGE_OBJECT_LIMIT as u64);
+    let sidecar = edge(2, HIT_BYTES);
+    assert!(handoff.begin(&[large, edge(3, HIT_BYTES + 1)]).is_none());
+    assert!(handoff.begin(&[large, sidecar, edge(4, 1)]).is_none());
+    let stage = handoff.begin(&[large, sidecar, large]).unwrap();
+    assert!(stage.captures_file());
+    assert!(handoff.begin(&[large]).is_none());
+    assert!(lease.create(LARGE_OBJECT_LIMIT as u64).is_ok());
+    assert!(!stage.publish());
+    assert!(handoff.begin(&[large, sidecar]).is_some());
+}

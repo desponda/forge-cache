@@ -18,12 +18,16 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::time::{Instant, sleep_until};
+use tokio::{
+    sync::OwnedSemaphorePermit,
+    time::{Instant, sleep_until},
+};
 
 struct Usage {
     files: usize,
     bytes: u64,
     background: bool,
+    handoff: bool,
 }
 
 struct Inner {
@@ -65,11 +69,13 @@ pub(super) struct Reservation {
     inner: Arc<Inner>,
     bytes: u64,
     background: bool,
+    handoff: Option<OwnedSemaphorePermit>,
 }
 
 enum Admission {
     Foreground,
     Background { leave_room: bool },
+    Handoff(OwnedSemaphorePermit),
 }
 
 const READ_WINDOW: usize = 64 << 10;
@@ -134,6 +140,7 @@ impl SpoolLease {
                     files: 0,
                     bytes: 0,
                     background: false,
+                    handoff: false,
                 }),
             }),
         };
@@ -178,6 +185,14 @@ impl SpoolLease {
     /// read. A miss drops the reservation without ever opening a file.
     pub(super) fn reserve(&self, len: u64) -> io::Result<Reservation> {
         Reservation::take(&self.inner, len, Admission::Foreground)
+    }
+
+    pub(super) fn reserve_handoff(
+        &self,
+        len: u64,
+        entry: OwnedSemaphorePermit,
+    ) -> io::Result<Reservation> {
+        Reservation::take(&self.inner, len, Admission::Handoff(entry))
     }
 
     /// Give foreground arrivals a short preference before borrowing the
@@ -248,6 +263,28 @@ impl SpoolWriter {
     /// Consume the writer so an append error cannot leave a reusable partial
     /// spool. Offsets must exactly match the previous accepted frame.
     pub(crate) fn append(mut self, offset: u64, bytes: &[u8]) -> io::Result<Self> {
+        self.write_frame(offset, bytes)?;
+        Ok(self)
+    }
+
+    // On quota pressure discard the partial file, but keep the hash of
+    // prior complete frames to authenticate the remaining owner stream.
+    pub(super) fn append_or_drain(
+        mut self,
+        offset: u64,
+        bytes: &[u8],
+    ) -> io::Result<Result<Self, Sha256>> {
+        match self.write_frame(offset, bytes) {
+            Ok(()) => Ok(Ok(self)),
+            Err(error) if capacity_error(&error) => {
+                self.hash.update(bytes);
+                Ok(Err(self.hash))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_frame(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         if offset != self.written {
             return Err(invalid("unexpected spool offset"));
         }
@@ -271,7 +308,7 @@ impl SpoolWriter {
             rest = tail;
         }
         debug_assert_eq!(self.written, end);
-        Ok(self)
+        Ok(())
     }
 
     /// Seal only an exact-length file and return an Arc owner for replay readers. The directory lease follows
@@ -411,13 +448,23 @@ impl Reservation {
         } else {
             false
         };
+        let handoff = if let Admission::Handoff(entry) = admission {
+            if usage.handoff || inner.max_files < 2 {
+                return Err(busy());
+            }
+            Some(entry)
+        } else {
+            None
+        };
         usage.files = next_files;
         usage.bytes = next_bytes;
         usage.background |= background;
+        usage.handoff |= handoff.is_some();
         Ok(Self {
             inner: Arc::clone(inner),
             bytes,
             background,
+            handoff,
         })
     }
 }
@@ -427,10 +474,14 @@ impl Drop for Reservation {
         if let Ok(mut usage) = self.inner.usage.lock() {
             debug_assert!(usage.files > 0 && usage.bytes >= self.bytes);
             debug_assert!(!self.background || usage.background);
+            debug_assert!(self.handoff.is_none() || usage.handoff);
             usage.files -= 1;
             usage.bytes -= self.bytes;
             if self.background {
                 usage.background = false;
+            }
+            if self.handoff.is_some() {
+                usage.handoff = false;
             }
         }
     }
@@ -465,6 +516,13 @@ fn lock_error(error: TryLockError) -> io::Error {
         TryLockError::WouldBlock => busy(),
         TryLockError::Error(error) => error,
     }
+}
+
+pub(super) fn capacity_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::WouldBlock
+    )
 }
 
 fn busy() -> io::Error {
@@ -692,6 +750,33 @@ mod tests {
             disk.write_all_at(&[data[bad]], bad as u64).unwrap();
         }
         assert_eq!(disk.metadata().unwrap().len(), len);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handoff_write_pressure_keeps_the_verified_prefix_for_drain() {
+        let dir = Dir::new();
+        let lease = SpoolLease::open(&dir.0, 2, 32).unwrap();
+        let entry = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let mut writer = lease
+            .reserve_handoff(12, entry)
+            .unwrap()
+            .create()
+            .unwrap()
+            .append(0, b"keep")
+            .unwrap();
+        // Only this disposable writer is redirected. /dev/full returns
+        // ENOSPC on write without allocating or filling a real volume.
+        writer.file = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut hash = writer.append_or_drain(4, b"this").unwrap().err().unwrap();
+        hash.update(b"tail");
+        assert_eq!(<[u8; 32]>::from(hash.finalize()), digest(b"keepthistail"));
+        assert!(lease.create(32).is_ok(), "failed capture released scratch");
     }
 
     #[test]

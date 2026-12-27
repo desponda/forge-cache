@@ -136,7 +136,7 @@ async fn disposable_live_hot_cache_does_not_bypass_handoff_on_owner_loss() {
 }
 
 #[test]
-fn disposable_large_edge_refuses_handoff() {
+fn disposable_large_edge_refuses_invalid_handoff_setting() {
     use super::large_fixture::{assert_empty, edge_command, large_owner, prepare_large};
 
     let root = TestRoot::new().unwrap();
@@ -157,13 +157,12 @@ fn disposable_large_edge_refuses_handoff() {
             .arg(member_list(action_ports, &action_pins)),
     );
     let mut cli = edge_command(&layout, Some(&spool));
-    let result = process::output(cli.env("FORGE_DISPOSABLE_HANDOFF", "1"), START, 8192)
+    let result = process::output(cli.env("FORGE_DISPOSABLE_HANDOFF", "2"), START, 8192)
         .expect("bounded handoff refusal");
     assert_eq!(result.status.code(), Some(1), "{result:?}");
     assert!(result.stdout.is_empty(), "{result:?}");
     assert!(
-        String::from_utf8_lossy(&result.stderr)
-            .contains("disposable handoff requires a standard layout"),
+        String::from_utf8_lossy(&result.stderr).contains("FORGE_DISPOSABLE_HANDOFF must be 0 or 1"),
         "{result:?}"
     );
     assert_empty(&spool);

@@ -404,7 +404,11 @@ profile into the map and action shard bindings. A [live append](DISPOSABLE_LARGE
 uses the original map digest to select the same profile on every new
 owner. Prepare and activation require each added owner to pass both a
 capability check and a writable inventory check. Each edge leases a private spool bounded to
-two files and 256 MiB. On ordinary roots a moved digest has at most two
+two files and 256 MiB. The optional large download window reserves at
+most one of those files while proving a hit. It publishes the entire
+closure only after fresh proof and the final placement check. A retained
+read uses the same per-block verification and holds the scratch
+reservation through its final response slice. On ordinary roots a moved digest has at most two
 typed owner pins. Rolling roots can retain more eligible pins after
 successive additions. Opening misses can try earlier owners, one at a
 time, within the same transfer budget and deadline. The edge seals a ByteStream

@@ -28,6 +28,25 @@ pub(in crate::frontend::cluster) fn stream(
     transfer: Arc<OwnedSemaphorePermit>,
     deadline: Instant,
 ) -> BoxStream<ReadResponse> {
+    replay(spool, range, transfer, deadline, false)
+}
+
+pub(in crate::frontend::cluster) fn handoff(
+    spool: Arc<SpoolFile>,
+    range: Range<u64>,
+    transfer: Arc<OwnedSemaphorePermit>,
+    deadline: Instant,
+) -> BoxStream<ReadResponse> {
+    replay(spool, range, transfer, deadline, true)
+}
+
+fn replay(
+    spool: Arc<SpoolFile>,
+    range: Range<u64>,
+    transfer: Arc<OwnedSemaphorePermit>,
+    deadline: Instant,
+    hold_file: bool,
+) -> BoxStream<ReadResponse> {
     if range.start > range.end || range.end > spool.len() {
         return Box::pin(tokio_stream::once(Err(Status::out_of_range(
             "read range exceeds sealed spool",
@@ -38,6 +57,7 @@ pub(in crate::frontend::cluster) fn stream(
         range,
         transfer: Arc::clone(&transfer),
         read: None,
+        hold_file,
     };
     timed(Box::pin(frames), transfer, deadline)
 }
@@ -70,11 +90,13 @@ struct Frames {
     range: Range<u64>,
     transfer: Arc<OwnedSemaphorePermit>,
     read: Option<JoinHandle<io::Result<FrameBytes>>>,
+    hold_file: bool,
 }
 
 struct FrameBytes {
     data: Vec<u8>,
     _transfer: Arc<OwnedSemaphorePermit>,
+    _spool: Option<Arc<SpoolFile>>,
 }
 
 impl AsRef<[u8]> for FrameBytes {
@@ -92,11 +114,13 @@ impl Frames {
         let spool = Arc::clone(&self.spool);
         let transfer = Arc::clone(&self.transfer);
         let offset = self.range.start;
+        let held = self.hold_file.then(|| spool.clone());
         spawn_blocking(move || {
             let data = read(spool, offset, len);
             data.map(|data| FrameBytes {
                 data,
                 _transfer: transfer,
+                _spool: held,
             })
         })
     }
@@ -246,6 +270,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_replay_keeps_file_charged_through_last_slice_after_cancel() {
+        let dir = Dir::new();
+        let spool = seal(&dir, b"retained");
+        let file = Arc::downgrade(&spool);
+        let slots = Arc::new(Semaphore::new(1));
+        let mut result = handoff(spool, 0..1, permit(&slots), Instant::now() + WAIT);
+        let frame = timeout(WAIT, result.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.data.as_ref(), b"r");
+        let last = frame.data.slice(..);
+        drop(frame);
+        drop(result);
+        assert!(file.upgrade().is_some());
+        assert_eq!(slots.available_permits(), 0);
+        drop(last);
+        assert!(file.upgrade().is_none());
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn replay_response_keeps_blocking_work_charged_after_body_drop() {
         let dir = Dir::new();
         let spool = seal(&dir, b"payload");
@@ -257,6 +304,7 @@ mod tests {
             range: 0..1,
             transfer: Arc::clone(&transfer),
             read: None,
+            hold_file: false,
         };
         let (started, entered) = oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel();

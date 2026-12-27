@@ -207,14 +207,11 @@ fn parse_port(value: &str) -> Result<u16> {
     Ok(port)
 }
 
-fn configured_handoff(large: bool) -> Result<Option<handoff::Handoff>> {
+fn configured_handoff() -> Result<bool> {
     match std::env::var_os("FORGE_DISPOSABLE_HANDOFF").as_deref() {
-        None => Ok(None),
-        Some(value) if value == "0" => Ok(None),
-        Some(value) if value == "1" && large => {
-            Err("disposable handoff requires a standard layout".into())
-        }
-        Some(value) if value == "1" => Ok(Some(handoff::Handoff::new())),
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => Ok(true),
         _ => Err("FORGE_DISPOSABLE_HANDOFF must be 0 or 1".into()),
     }
 }
@@ -225,8 +222,9 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
     let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
-    let handoff = configured_handoff(map.large)?;
+    let handoff = configured_handoff()?;
     let spool = large::scratch(map.large, scratch)?;
+    let handoff = handoff.then(|| handoff::Handoff::with_spool(spool.clone()));
     let actions = records::Records::remote(&map)?;
     let blobs = Roster::checked(map.blobs)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -257,7 +255,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
-    let handoff = configured_handoff(false)?;
+    let handoff = configured_handoff()?.then(handoff::Handoff::new);
     let (roster, mut store, authority) = Authority::open(dir)?;
     let placement = Placement::initial(roster.len())?;
     let (notify, failed) = tokio::sync::oneshot::channel();
