@@ -59,6 +59,10 @@ transmit bytes from `/sys/class/net/lo/statistics/tx_bytes`.
 | 1 | 5,570,817 | 58,772 | 58,772 | 5,570,609 |
 | 2 | 5,570,713 | 58,772 | 58,772 | 5,570,557 |
 
+A fresh run at `18fc24bd` with the forwarded deadline measured 5,569,613,
+58,875, 58,868 and 5,569,686 bytes in the same order. All 32 lookups in
+each window verified, with no client blob downloads during the samples.
+
 This corpus transferred about 99% fewer bytes during lookup. The counter
 includes connections, framing, acknowledgements and other loopback traffic.
 The result excludes subsequent artifact downloads. It says nothing about

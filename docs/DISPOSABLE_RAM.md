@@ -48,6 +48,41 @@ machines. Preserve the printed evidence directory for review.
 
 ## Results
 
+### Rolling edge
+
+With 16 clients and RAM disabled, the live edge refused 20,318 of
+24,576 calls under immediate admission. The [bounded queues](READ_PRESSURE.md)
+reduced that count to one. Batch latency among successful calls rose
+because callers could wait for a slot. With four clients both policies
+served every request and immediate admission had higher goodput.
+
+| Clients | RAM | Admission | Calls | Verified | Refused | MiB/s | Batch p99 ms |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 4 | off | immediate | 6,144 | 6,144 | 0 | 685 | 3.47 |
+| 4 | off | queued | 6,144 | 6,144 | 0 | 657 | 3.66 |
+| 4 | on | immediate | 6,144 | 6,144 | 0 | 2,125 | 1.37 |
+| 4 | on | queued | 6,144 | 6,144 | 0 | 2,055 | 1.42 |
+| 16 | off | immediate | 24,576 | 4,258 | 20,318 | 520 | 6.26 |
+| 16 | off | queued | 24,576 | 24,575 | 1 | 734 | 10.68 |
+| 16 | on | immediate | 24,576 | 24,576 | 0 | 2,333 | 5.38 |
+| 16 | on | queued | 24,576 | 24,576 | 0 | 2,208 | 5.84 |
+
+Run the `rolling` command above in four fresh Linux guests. Build the
+service from `64365fb1`, `18fc24bd`, `18fc24bd`, then `64365fb1`.
+Use the same driver and script for all runs. These [96 measured cells](../test/disposable-cache/rolling-hot-reads.csv)
+came from separate ARM64 guest boots on one physical machine. One guest
+failed during setup before trial 3 and was replaced before measurement.
+The corpus, script and release driver were identical across runs.
+No cell reported a byte mismatch. All timed RAM-on owner counters were
+zero after warm-up. This result covers a fully resident 1 MiB corpus on
+one owner and does not estimate a production hit rate.
+
+Each row divides verified bytes by total elapsed time across all three
+request types. Batch p99 is the mean of four per-cell percentiles of
+successful batch calls. A refused call contributes no bytes or latency
+sample. Time spent on refusals still counts against goodput. This
+closed-loop run does not predict latency at a fixed arrival rate.
+
 ### Historical results with immediate admission
 
 These measurements predate [bounded public read admission](READ_PRESSURE.md).

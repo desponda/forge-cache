@@ -45,10 +45,12 @@ recomputation and unsuccessful builds.
 A one-copy router or edge can [retain repeated CAS reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
 In a local [owner outage test](VERIFICATION.md#one-copy-ram-reads) the
 warm edge served resident bytes. The cold edge missed. Action hits still
-required direct evidence. In a [1 MiB hot-set replay](DISPOSABLE_RAM.md#results),
-all 61,440 timed RAM-on calls verified with zero owner reads. Qualify
-mixed traffic, eviction and independent hardware before estimating
-production savings.
+required direct evidence. In a [rolling 1 MiB hot-set replay](DISPOSABLE_RAM.md#rolling-edge),
+all 61,440 timed RAM-on calls verified with zero owner reads. With RAM
+off and 16 clients, the edge refused one of 24,576 calls with bounded
+waiting and 20,318 with immediate admission. Successful batch p99 rose
+from 6.26 to 10.68 ms. Qualify mixed traffic, eviction and independent
+hardware before estimating production savings.
 
 [Independent action shards](VERIFICATION.md#one-copy-action-shards)
 separate public edges from fixed one-copy metadata and payload stores.
