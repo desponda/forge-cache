@@ -26,23 +26,31 @@ fn text<'a>(row: &'a Value, key: &str, limit: usize) -> Result<&'a str> {
 }
 
 fn verify_window_budget(row: &Value) -> Result<()> {
-    let lanes = number(&row["workload"], "lanes")?;
+    use crate::fresh::Mode;
+    let lanes = usize::try_from(number(&row["workload"], "lanes")?)?;
+    check(matches!(lanes, 1 | 4 | 8), "invalid lane count")?;
+    let mode = if row["workload"]["version"] == "owner-stream-mixed-v1" {
+        Mode::Mixed
+    } else {
+        Mode::Fresh
+    };
     let windows = array(&row["timing"], COUNT / WINDOW, "windows")?;
     let attempts = array(row, COUNT, "attempts")?;
-    for (window, attempts) in windows.iter().zip(attempts.chunks_exact(WINDOW)) {
-        let budget = lanes
-            .checked_mul(number(window, "upload_ns")?)
-            .ok_or("window lane-time budget overflow")?;
-        let occupied = attempts
-            .iter()
-            .try_fold(0u64, |sum, attempt| -> Result<u64> {
-                sum.checked_add(number(attempt, "elapsed_ns")?)
-                    .ok_or_else(|| "window attempt time overflow".into())
-            })?;
-        check(
-            occupied <= budget,
-            "attempt durations exceed window lane-time budget",
-        )?;
+    let (blocks, remainder) = attempts.as_chunks::<WINDOW>();
+    check(remainder.is_empty(), "incomplete window")?;
+    for (index, (window, block)) in windows.iter().zip(blocks).enumerate() {
+        let budget = number(window, "upload_ns")?;
+        let mut used = [0u64; 8];
+        for (offset, attempt) in block.iter().enumerate() {
+            let lane = mode.lane(index * WINDOW + offset, lanes);
+            used[lane] = used[lane]
+                .checked_add(number(attempt, "elapsed_ns")?)
+                .ok_or("window attempt time overflow")?;
+            check(
+                used[lane] <= budget,
+                "attempt durations exceed window lane-time budget",
+            )?;
+        }
     }
     Ok(())
 }
@@ -105,48 +113,23 @@ fn verify_attempts(row: &Value, mixed: bool) -> Result<()> {
 }
 
 fn verify_owner_counters(row: &Value, mixed: bool) -> Result<()> {
-    let (Some(counters), Some(reconciled)) =
-        (row.get("owner_uploads"), row.get("counters_reconciled"))
-    else {
+    if !mixed {
         return check(
             row.get("owner_uploads").is_none() && row.get("counters_reconciled").is_none(),
-            "partial owner upload counters",
+            "unexpected batch counters on stream-only trial",
         );
-    };
+    }
+    let counters = &row["owner_uploads"];
     check(
-        reconciled == &Value::Bool(true),
-        "owner upload counters did not reconcile",
-    )?;
-    let calls = (if mixed { COUNT / 2 } else { COUNT }) as u64;
-    let flushes = number(counters, "upload_flushes_total")?;
-    let direct = number(counters, "upload_direct_calls_total")?;
-    let queued = number(counters, "upload_queued_calls_total")?;
-    check(
-        direct.checked_add(queued) == Some(calls)
-            && (1..=calls).contains(&flushes)
-            && number(counters, "upload_failed_flushes_total")? == 0,
-        "owner write counts disagree with acknowledged stream calls",
+        row["counters_reconciled"] == true
+            && counters.get("mixed_upload_flushes_total").is_some()
+            && counters.get("mixed_upload_stream_calls_total").is_some()
+            && crate::fresh::mixed_counters_consistent(counters),
+        "inconsistent mixed owner upload counters",
     )?;
     number(counters, "upload_queue_wait_nanoseconds_total")?;
     number(counters, "upload_service_nanoseconds_total")?;
-    let valid = match (
-        counters.get("mixed_upload_flushes_total"),
-        counters.get("mixed_upload_stream_calls_total"),
-    ) {
-        (Some(Value::Null), Some(Value::Null)) => true,
-        (Some(groups), Some(streamed)) => match (groups.as_u64(), streamed.as_u64()) {
-            (Some(groups), Some(streamed)) => {
-                groups <= flushes
-                    && groups <= streamed
-                    && streamed <= calls
-                    && (groups != 0 || streamed == 0)
-                    && (mixed || groups == 0)
-            }
-            _ => false,
-        },
-        _ => false,
-    };
-    check(valid, "invalid mixed owner upload counters")
+    Ok(())
 }
 
 fn summarize(arm: &Arm<'_>) -> Result<Value> {

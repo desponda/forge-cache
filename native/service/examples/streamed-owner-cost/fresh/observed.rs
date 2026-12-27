@@ -88,7 +88,7 @@ fn parse(body: &str) -> Result<Value> {
 // Each passing run submitted exactly half its uploads over each protocol.
 // The historical control has no mixed series. A single-lane candidate can
 // legitimately execute every write directly, with no mixed opportunities.
-pub(super) fn consistent(v: &Value) -> bool {
+pub(crate) fn consistent(v: &Value) -> bool {
     let batch = (super::COUNT / 2) as u64;
     let (Some(direct), Some(queued), Some(flushes)) = (
         v[FIELDS[0]].as_u64(),

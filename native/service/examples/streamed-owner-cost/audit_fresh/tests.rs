@@ -224,7 +224,7 @@ fn cache_device_cost_rejects_wrong_device_timing_and_rpc_evidence() {
         (
             "/owner_uploads/upload_queued_calls_total",
             json!(1600),
-            "owner write counts",
+            "inconsistent mixed owner upload counters",
         ),
         (
             "/guest_device_through_post_upload_sync/major_minor",
@@ -296,6 +296,50 @@ fn cache_device_cost_binds_distinct_arms_even_with_different_receipt_hashes() {
             .contains("pair ID")
     );
     assert!(compare(PAIR, &cand, CANDIDATE_OWNER).is_ok());
+}
+
+#[test]
+fn cache_device_cost_checks_each_sequential_lane_in_a_mixed_window() {
+    let base = cost_receipt(true);
+    let mut cand = base.clone();
+    cand["environment"]["owner_sha256"] = json!(CANDIDATE_OWNER);
+    // The second round switches the two methods. Positions 0 and 5
+    // share lane zero, even though the total fits four lane budgets.
+    for i in [0, 5] {
+        cand["attempts"][i]["elapsed_ns"] = json!(600_000);
+    }
+    for field in ["all_attempts", "acknowledged_attempts"] {
+        cand["timing"][field] = json!({"count": COUNT, "p50_ns": 1602, "p99_ns": 3170});
+        cand["by_rpc"]["bytestream"][field] =
+            json!({"count": COUNT/2, "p50_ns": 1601, "p99_ns": 3169});
+        cand["by_rpc"]["batch_update_blobs"][field] =
+            json!({"count": COUNT/2, "p50_ns": 1602, "p99_ns": 3170});
+    }
+    let error = compare_cost(&base, &cand).unwrap_err();
+    assert!(
+        error.to_string().contains("window lane-time budget"),
+        "{error}"
+    );
+}
+
+#[test]
+fn cache_device_cost_requires_physically_possible_group_counts() {
+    let base = cost_receipt(true);
+    for (direct, queued, groups, streams, attempts) in [
+        (1600, 0, 0, 0, 1),
+        (0, 1600, 1, 1600, 1200),
+        (1599, 1, 1, 1, 1599),
+    ] {
+        let mut cand = base.clone();
+        cand["environment"]["owner_sha256"] = json!(CANDIDATE_OWNER);
+        let c = &mut cand["owner_uploads"];
+        c["upload_direct_calls_total"] = json!(direct);
+        c["upload_queued_calls_total"] = json!(queued);
+        c["upload_flushes_total"] = json!(attempts);
+        c["mixed_upload_flushes_total"] = json!(groups);
+        c["mixed_upload_stream_calls_total"] = json!(streams);
+        assert!(compare_cost(&base, &cand).is_err());
+    }
 }
 
 #[test]

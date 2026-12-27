@@ -27,6 +27,7 @@ use tonic::{Code, Status, transport::Channel};
 mod mixed;
 mod observed;
 use mixed::{Body, Kind};
+pub(crate) use observed::consistent as mixed_counters_consistent;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -57,7 +58,7 @@ impl Mode {
         }
     }
 
-    fn lane(self, id: usize, lanes: usize) -> usize {
+    pub(crate) fn lane(self, id: usize, lanes: usize) -> usize {
         let lane = id % lanes;
         // Swap adjacent lanes every other round so mixed lanes each run
         // both RPC kinds while retaining one object per lane per round.
