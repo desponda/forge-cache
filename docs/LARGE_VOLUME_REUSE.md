@@ -14,6 +14,14 @@ uses a separate command and format.
   retired `HASH SIZE` pairs and confirm their absence in a current receipt
   inventory. Follow `next_cursor` to exhaustion. An older absence report
   cannot authorize a sweep after a writer republishes the digest and size.
+  A client holding an earlier action result can get `NOT_FOUND` on a
+  download deferred past withdrawal, even if another owner still has the
+  bytes. Allow for the longest supported delay before retiring receipts.
+- Estimate repair demand during the stop. Check the returning owner's
+  byte, object and part headroom. Reserve space for writes accepted while
+  it is away. If the owner is already full, plan for the largest missing
+  object and its placement before allowing new uploads. Pause writes if
+  a safe fit cannot be established. Reads can continue on the survivors.
 - Use the original bootstrap and recorded volume identity. Verify active
   placement, the ordered owner pins, complete capacity and zero repair debt.
   Choose the exact enrolled port and original directory. Confirm both
@@ -90,10 +98,12 @@ the selection, while the audit still covers the retained store.
 
 ## Resolve uncertainty and reopen
 
-If the command times out, is interrupted or loses its reply, keep the owner
+If the command refuses, times out, is interrupted or loses its reply, keep the owner
 stopped until the command has exited. Capture the status, inventory and
 diagnostics again. A failure can follow a committed CONFIG barrier or
-local removal. Re-establish the expected placement and pins, check current
+local removal. In particular, a writer can restore a receipt during the
+audit. The second absence check then refuses removal after the barrier
+has advanced CONFIG. Re-establish the expected placement and pins, check current
 receipt and debt state, and resolve any local integrity or storage error
 before retrying. Use a fresh CONFIG revision and fresh absence checks for
 the same exact pairs. If a receipt has returned or repair is pending,
@@ -116,6 +126,13 @@ pending repairs before touching another owner. Verify known retained bytes
 directly and representative live action outputs through a router. For a
 swept pair that remains unpublished, confirm local absence on the swept owner.
 A later valid publication may restore it through normal repair or a new upload.
+
+A healthy owner can still be full. If repair debt stops falling, inspect
+the pending object sizes and owner capacity. Each missing set must fit
+at the end or in a single eligible gap. A reachable owner that refuses a
+write for lack of space can block that write even with two healthy
+survivors. Keep all copies and the repair tickets. Restore sufficient
+headroom and verify that the pending count reaches zero before proceeding.
 
 Sparse serving reopen verifies live chunk bytes, canonical manifests and
 reference coverage before allowing reuse. It refuses overlapping or

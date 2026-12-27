@@ -13,10 +13,26 @@ use api::{
 use forge_service::store::STORE_SEGMENT_FILE;
 use rpc::{Blob, Client};
 use std::{io::Read, net::TcpStream, path::Path, time::Duration};
+
+#[cfg(feature = "guest-lab")]
+use crate::{
+    turnover_reuse::{evidence::Cut, gate::SweepGate},
+    until,
+};
+#[cfg(feature = "guest-lab")]
+use forge_service::store::Store;
+#[cfg(feature = "guest-lab")]
+use sha2::{Digest as _, Sha256};
 use tonic::{Code, transport::Channel};
 
 const BLOCK: usize = 4096;
 const CAPACITY: u64 = (4 * BLOCK) as u64;
+
+enum SweepMode {
+    Refill,
+    #[cfg(feature = "guest-lab")]
+    Republish,
+}
 
 fn owner(root: &TestRoot, dir: &Path, port: u16, limit: u64, strict: bool) -> Result<Service> {
     let mut command = root.owner(dir, port);
@@ -114,10 +130,17 @@ async fn read_pinned(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires trusted local etcd and etcdctl on Linux and the protected 60s grace"]
 async fn large_sweep_refills_a_full_owner_via_public_batch_update() -> Result<()> {
-    timeout(Duration::from_secs(210), exercise()).await?
+    timeout(Duration::from_secs(210), exercise(SweepMode::Refill)).await?
 }
 
-async fn exercise() -> Result<()> {
+#[cfg(feature = "guest-lab")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires trusted local etcd and etcdctl on Linux and the protected 60s grace"]
+async fn large_sweep_repairs_receipt_republished_after_absence_barrier() -> Result<()> {
+    timeout(Duration::from_secs(210), exercise(SweepMode::Republish)).await?
+}
+
+async fn exercise(mode: SweepMode) -> Result<()> {
     let root = TestRoot::new()?;
     let voters = Voters::start(&root).await?;
     let dirs = [
@@ -149,7 +172,7 @@ async fn exercise() -> Result<()> {
         "FORGE_CLUSTER_SPOOL_DIR",
         root.store("small-refill-spool")?.canonicalize()?,
     );
-    let mut router = root.start(command, START)?;
+    let router = root.start(command, START)?;
     let cas = Client::connect(&router).await?;
 
     // Each blob is below the minimum CDC chunk length and has distinct bytes.
@@ -221,6 +244,87 @@ async fn exercise() -> Result<()> {
         .args(["1", &retired.to_string(), &ports[0].to_string()])
         .arg(&dirs[0])
         .args([&orphan.digest.hash, &orphan.digest.size_bytes.to_string()]);
+    match mode {
+        SweepMode::Refill => {}
+        #[cfg(feature = "guest-lab")]
+        SweepMode::Republish => {
+            let pins = [
+                original_pin.clone(),
+                pin(&channel(owners[1].ready.address).await?).await?,
+                pin(&channel(owners[2].ready.address).await?).await?,
+            ];
+            assert!(pins[0] != pins[1] && pins[0] != pins[2] && pins[1] != pins[2]);
+            let mut gate = SweepGate::start(sweep)?;
+            let barrier = gate.after_absence().await?;
+            assert_eq!(status(&config, ports, 2, 4, json!([]))?, barrier);
+            assert!(barrier > retired);
+            let payload_path = dirs[0].join(STORE_SEGMENT_FILE);
+            let payload = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&payload_path)?;
+            assert!(matches!(
+                payload.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            drop(payload);
+            assert_eq!(
+                TcpStream::connect_timeout(&addr.into(), START)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::ConnectionRefused,
+            );
+            let before = Cut::parse(&voters.snapshot()?)?;
+            before.check(&[&prefix, &tail], &[], 1);
+            assert_eq!(before.revision, barrier);
+            assert_eq!(cas.action(&key).await?, action);
+
+            // Republish the exact retired digest while the sweep still holds
+            // the stopped store. The new receipt and ticket must commit together.
+            cas.put(&[&orphan]).await?;
+            let republished = Cut::parse(&voters.snapshot()?)?;
+            republished.check(&initial, &[&orphan], 1);
+            assert!(republished.created(&orphan) > barrier);
+            republished.confirm_new_ticket(&orphan, &fs::read(&config)?);
+            for kept in [&prefix, &tail] {
+                assert_eq!(republished.receipt(kept), before.receipt(kept));
+            }
+
+            assert_eq!(gate.release().await?, b"removed=1 trimmed_bytes=0\n");
+            assert_eq!(Cut::parse(&voters.snapshot()?)?, republished);
+            assert_eq!(fs::metadata(&payload_path)?.len(), CAPACITY);
+            // There is no owner listener yet, so repair cannot hide a sweep
+            // that failed to remove the original local manifest.
+            {
+                let stopped = Store::open_large(&dirs[0], CAPACITY, 65_536, 4096, true)?;
+                assert!(!stopped.verify(
+                    Sha256::digest(&orphan.bytes).into(),
+                    orphan.bytes.len() as u64
+                )?);
+            }
+
+            owners[0] = owner(&root, &dirs[0], ports[0], CAPACITY, true)?;
+            assert_eq!(owners[0].ready.address, addr);
+            let repaired = until(START, "republished large receipt repair to retire", || {
+                let cut = Cut::parse(&voters.snapshot().expect("read repair cut"))
+                    .expect("parse repair cut");
+                (!cut.has_debt()).then_some(cut)
+            })
+            .await;
+            repaired.check(&initial, &[], 1);
+            assert_eq!(status(&config, ports, 3, 4, json!([]))?, barrier);
+            for blob in initial {
+                assert_eq!(repaired.receipt(blob), republished.receipt(blob));
+            }
+            for (slot, owner) in owners.iter().enumerate() {
+                let direct = channel(owner.ready.address).await?;
+                assert_eq!(pin(&direct).await?, pins[slot]);
+                read_pinned(&direct, &pins[slot], &initial, &[]).await?;
+                exact_segment(&dirs[slot], &initial)?;
+            }
+            return stop(router, owners, voters).await;
+        }
+    }
     assert_eq!(run(&mut sweep, START)?, b"removed=1 trimmed_bytes=0\n");
     let barrier = status(&config, ports, 2, 4, json!([]))?;
     assert!(barrier > retired);
@@ -278,6 +382,10 @@ async fn exercise() -> Result<()> {
     exact_segment(&dirs[0], &[&prefix, &refill, &tail])?;
     assert_eq!(receipts(&config, barrier)?, after);
 
+    stop(router, owners, voters).await
+}
+
+async fn stop(mut router: Service, owners: [Service; 3], voters: Voters) -> Result<()> {
     assert!(router.terminate(START)?.status.success());
     for mut owner in owners {
         assert!(owner.terminate(START)?.status.success());
