@@ -107,10 +107,9 @@ impl Cache {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.digests.len())?;
         batch(r.digests.iter())?;
+        let budget = self.staging.clone();
         self.run(move |db| {
-            let db = db
-                .read()
-                .map_err(|_| Status::internal("store unavailable"))?;
+            let db = bytestream::view::read(db, budget.as_ref())?;
             let responses = r
                 .digests
                 .into_iter()
@@ -252,10 +251,9 @@ impl ContentAddressableStorage for Cache {
     ) -> Result<Response<api::FindMissingBlobsResponse>, Status> {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.blob_digests.len())?;
+        let budget = self.staging.clone();
         self.run(move |db| {
-            let db = db
-                .read()
-                .map_err(|_| Status::internal("store unavailable"))?;
+            let db = bytestream::view::read(db, budget.as_ref())?;
             // Keep singleton lookups on Store::contains. Open a shared view
             // only when a multi-item request reaches its first indexed digest.
             let indexed_limit = if r.blob_digests.len() > 1 {
