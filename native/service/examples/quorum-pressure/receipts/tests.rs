@@ -15,6 +15,24 @@ fn run(outage: bool) -> Run {
     }
 }
 
+#[test]
+fn accounting_requires_the_selected_profile_and_the_exact_distribution() {
+    let rows = (0..8)
+        .map(|lane| json!({"lane": lane, "limit": 8192, "used": 0, "mod_revision": "9"}))
+        .collect::<Vec<_>>();
+    let mut report = json!({"receipt_lanes": rows});
+    assert!(accounting(&report, false, 1, 0, 9).is_err());
+    assert!(accounting(&json!({}), true, 1, 0, 9).is_err());
+    accounting(&report, true, 1, 0, 9).unwrap();
+    let lane = usize::from(corpus::digest(&corpus::payload(1))[0] & 7);
+    report["receipt_lanes"][lane]["used"] = json!(1);
+    assert!(accounting(&report, true, 1, 1, 9).is_err());
+    report["receipt_lanes"][lane]["mod_revision"] = json!("10");
+    accounting(&report, true, 1, 1, 9).unwrap();
+    report["receipt_lanes"][lane]["limit"] = json!(8193);
+    assert!(accounting(&report, true, 1, 1, 9).is_err());
+}
+
 fn receipt(run: &Run) -> Value {
     let singleton = run.mode == "singletons";
     let batch = if singleton { 1 } else { 16 };

@@ -404,6 +404,7 @@ impl Lab {
             .fleet
             .report(name, self.catalog_command("quorum-status"), 0, ADMIN)?;
         let (revision, debt) = receipts::status(&report, objects, revision)?;
+        receipts::accounting(&report, self.run.striped, self.run.first, objects, revision)?;
         Ok((report, revision, debt))
     }
 
