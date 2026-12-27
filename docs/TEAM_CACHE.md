@@ -208,8 +208,14 @@ After restoring an enrolled volume, use the optional owner slot to check
 one installed owner before reopening the team. Run the whole procedure
 from the checkout that matches the installed helper, and use that
 installation's state and kit paths. The installed version must support
-`volume-check SLOT`. If it lacks the slot form, follow the
-[planned upgrade procedure](TEAM_UPGRADE.md) before using this recipe.
+`volume-check SLOT`. If it lacks the slot form, stop this preflight.
+Use the matching checkout for team stop and strict reopen under your
+existing recovery procedure. Before retrying this recipe, qualify and
+install a bundle that supports the slot form and use its matching checkout.
+The [upgrade rehearsal](TEAM_UPGRADE.md) covers standard owners on
+disposable test data. Production, large-owner and restored installations
+require separate upgrade qualification.
+
 Stop the team first and confirm the mount is the intended writable filesystem.
 
 ```sh
