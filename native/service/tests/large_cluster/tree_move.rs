@@ -80,7 +80,7 @@ fn start_reserved_group(
     })
 }
 
-fn start_owner(root: &TestRoot, dir: &PathBuf, port: u16, reopen: bool) -> Service {
+fn start_owner(root: &TestRoot, dir: &Path, port: u16, reopen: bool) -> Service {
     let mut command = root.owner(dir, port);
     command
         .env("TOKIO_WORKER_THREADS", "2")
