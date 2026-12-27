@@ -122,7 +122,7 @@ fn replay_respects_the_chunk_limit_even_without_a_hole() {
 }
 
 #[test]
-fn fragmented_reads_pack_the_exact_bytes_between_live_gap_neighbors() {
+fn fragmented_reads_append_exactly_after_the_committed_prefix() {
     let (input, plan) = layout([
         (16 * KIB, true),
         (20 * KIB, true),
@@ -131,31 +131,36 @@ fn fragmented_reads_pack_the_exact_bytes_between_live_gap_neighbors() {
     ]);
     let after_hole = 55 * KIB + 23;
     let expected = [&input[..36 * KIB], &input[after_hole..]].concat();
-    let block = 4096;
-    let mut original = vec![0xe1; block + expected.len() + block];
-    original[..block].fill(0x77);
-    original[block + expected.len()..].fill(0x88);
+    let prefix = b"committed prefix";
+    let start = prefix.len() as u64;
+    let end = start + expected.len() as u64;
     let dir = Dir::new();
     let path = dir.0.join("segment");
-    let end = original.len() as u64;
-    let mut segment = Segment::create(&path, end).unwrap();
-    segment.append(&original).unwrap();
+    let mut segment = Segment::create(&path, end + 1).unwrap();
+    let committed = segment.append(prefix).unwrap();
 
     // Short reads cross chunk boundaries and stop at each run's end.
     let mut scratch = Scratch::new(&input, 7501);
     assert_eq!(
         segment
-            .reuse_transaction(block as u64, plan.missing_bytes, |window| {
+            .append_transaction(plan.missing_bytes, |window| {
                 replay_missing(&mut scratch, &plan, window)
             })
             .unwrap(),
-        block as u64
+        start
     );
     assert_eq!(scratch.seeks, [0, after_hole as u64]);
     assert!(scratch.reads.len() > scratch.seeks.len());
     assert_eq!(segment.len(), end);
-    original[block..block + expected.len()].copy_from_slice(&expected);
-    assert_eq!(fs::read(&path).unwrap(), original);
+    drop(segment);
+
+    let reopened = Segment::open(&path, end + 1).unwrap();
+    assert_eq!(reopened.len(), end);
+    assert_eq!(reopened.read(&committed).unwrap(), prefix);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [prefix.as_slice(), expected.as_slice()].concat()
+    );
 }
 
 #[test]
