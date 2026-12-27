@@ -70,6 +70,34 @@ fn inspect(reply: Response<Body>, invalid: Arc<AtomicBool>) -> Response<Body> {
     })
 }
 
+// Tonic can drain the source frames ahead of the HTTP/2 writer. Timing
+// ends only after the encoded request body has actually finished polling.
+struct UploadBody {
+    body: Body,
+    complete: Arc<AtomicBool>,
+}
+
+impl hyper::body::Body for UploadBody {
+    type Data = prost::bytes::Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        let frame = std::pin::Pin::new(&mut this.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None))
+            || (matches!(frame, Poll::Ready(Some(Ok(_)))) && this.body.is_end_stream())
+        {
+            this.complete
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        frame
+    }
+}
+
 /// Malformed acknowledgements are uncredited. Keep actual RPC statuses as
 /// errors, including a valid non-OK trailer following a response message.
 /// The caller owns the deadline for the full upload and reply.
@@ -84,7 +112,17 @@ where
 {
     let invalid = Arc::new(AtomicBool::new(false));
     let envelope = invalid.clone();
+    let complete = Arc::new(AtomicBool::new(false));
+    let flag = complete.clone();
     let service = ServiceBuilder::new()
+        .map_request(move |request: hyper::Request<Body>| {
+            request.map(|body| {
+                Body::new(UploadBody {
+                    body,
+                    complete: flag.clone(),
+                })
+            })
+        })
         .map_response(move |reply| inspect(reply, envelope.clone()))
         .service(channel.clone());
     let mut client = Grpc::new(service).max_decoding_message_size(REPLY_LIMIT);
@@ -104,7 +142,8 @@ where
         let Some(reply) = response.message().await? else {
             return Ok(None);
         };
-        if response.message().await?.is_some()
+        if !complete.load(std::sync::atomic::Ordering::Acquire)
+            || response.message().await?.is_some()
             || !response.trailers().await?.is_some_and(|terminal| {
                 terminal.get(STATUS).map(|value| value.as_encoded_bytes()) == Some(b"0".as_slice())
             })
@@ -166,6 +205,7 @@ mod tests {
         WrongHttpStatus,
         WrongContentType,
         PrematureStatus,
+        EarlySuccess,
         DuplicateInitialStatus,
         DuplicateTerminalStatus,
         MalformedTerminalStatus,
@@ -308,15 +348,22 @@ mod tests {
         let (input, request_bytes, method) = fixture_input(kind, &blob);
         let (client, server) = duplex(8192);
         let mut tasks = JoinSet::new();
+        let (hold, _held) = tokio::sync::mpsc::channel(1);
         let response = Mutex::new(Some(reply(reply_message(kind, &blob, fault), fault)));
         tasks.spawn(http2::Builder::new(TokioExecutor::new()).serve_connection(
             TokioIo::new(server),
             service_fn(move |request: Request<Incoming>| {
                 let response = response.lock().unwrap().take().expect("single upload");
                 let expected = request_bytes.clone();
+                let hold = hold.clone();
                 async move {
                     assert_eq!(request.uri().path(), method);
                     assert_eq!(request.method(), hyper::Method::POST);
+                    if matches!(fault, Reply::EarlySuccess) {
+                        // Do not send an HTTP/2 reset while returning a premature acknowledgement.
+                        hold.try_send(request.into_body()).unwrap();
+                        return Ok::<_, Infallible>(response);
+                    }
                     let query = Limited::new(request.into_body(), 512)
                         .collect()
                         .await
@@ -340,6 +387,27 @@ mod tests {
                 )
             }),
         );
+        if matches!(fault, Reply::EarlySuccess) {
+            let Upload::Stream(frames) = input else {
+                unreachable!()
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.try_send(frames.into_iter().next().unwrap()).unwrap();
+            let pending = tokio_stream::wrappers::ReceiverStream::new(rx);
+            let result = timeout(
+                WAIT,
+                exchange::<WriteRequest, WriteResponse>(&channel, WRITE, pending),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                result.is_none(),
+                "acknowledgement arrived with request body held open"
+            );
+            drop(tx);
+            return;
+        }
         let actual = timeout(WAIT, mixed::upload(&channel, input, SIZE))
             .await
             .expect("in-memory mixed upload deadline");
@@ -356,6 +424,11 @@ mod tests {
             "{} {fault:?}: expected {expected:?}, got {actual:?}",
             kind.name()
         );
+    }
+
+    #[tokio::test]
+    async fn success_before_the_upload_ends_is_not_an_acknowledgement() {
+        exercise(Kind::Stream, Reply::EarlySuccess, Expected::Invalid).await;
     }
 
     #[tokio::test]
