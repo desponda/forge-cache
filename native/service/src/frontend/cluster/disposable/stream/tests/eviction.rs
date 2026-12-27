@@ -1,7 +1,6 @@
 use super::*;
 use crate::frontend::ram;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio_stream::StreamExt as _;
 
 const WAIT: Duration = Duration::from_secs(6);
 const REPLACEMENT: &[u8] = b"abcdefghij";
