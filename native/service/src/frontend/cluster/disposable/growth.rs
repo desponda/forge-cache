@@ -12,7 +12,7 @@ mod rolling;
 mod state;
 mod switch;
 
-use super::{Placement, Result, Roster, capacity, layout::Layout};
+use super::{Placement, Result, Roster, capacity, large, layout::Layout};
 use fleet::{Fleet, Identity};
 use manifest::{decode, encode, seal};
 use serde_json::{Value, json};
@@ -24,6 +24,8 @@ use tokio::time::{Instant, sleep};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stage {
+    // The sealed layout digest binds the profile. Never infer it from the new peers.
+    large: bool,
     id: [u8; 32],
     added: Vec<(u16, [u8; 32])>,
 }
@@ -81,7 +83,10 @@ fn unchanged(path: &Path, map: &Layout) -> Result<()> {
 
 async fn candidates(stage: &Stage) -> Result<()> {
     let peers = switch::added_owners(stage, None)?;
-    capacity::expanded(&peers).await?.check(true)?;
+    if stage.large {
+        large::check_peers(&peers).await?;
+    }
+    capacity::expanded(&peers, stage.large).await?.check(true)?;
     Ok(())
 }
 
@@ -136,11 +141,6 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
     let path = Path::new(file);
     let root = Path::new(root);
     let map = Layout::load(path)?;
-    // Live placement has no large-owner enrollment or private edge spool.
-    // Refuse this profile before creating, recovering or opening any root.
-    if map.large {
-        return Err("live growth requires a standard disposable layout".into());
-    }
     match (name, options) {
         ("disposable-live-init", []) => {
             State::create(&map, root)?;
@@ -176,7 +176,11 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
         return rolling::command(&map, path, &state, name, options).await;
     }
     match (name, options) {
-        ("disposable-live-edge", [port, pins @ ..]) => {
+        ("disposable-live-edge", [port, flags @ ..]) => {
+            let (pins, scratch) = match flags {
+                [pins @ .., flag, dir] if flag == "--spool" => (pins, Some(Path::new(dir))),
+                _ => (flags, None),
+            };
             match (state.fleet(), pins) {
                 (None, []) => {}
                 (Some(fleet), [flag, expected])
@@ -185,7 +189,7 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
                     return Err("live edge requires the exact enrolled fleet, if configured".into());
                 }
             }
-            follow::serve(map, path, state, super::parse_port(port)?).await
+            follow::serve(map, path, state, super::parse_port(port)?, scratch).await
         }
         ("disposable-live-prepare", [entries]) => {
             let bytes = state.plan(&map, entries)?;
@@ -233,11 +237,11 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
         {
             let phase = state.phase(&map)?;
             observed(&state, &phase).await?;
-            let mut owners = Roster::checked(map.blobs.clone())?.connect()?;
+            let mut owners = large::connect(&Roster::checked(map.blobs.clone())?, map.large)?;
             if let Phase::Active(ref stage) = phase {
                 owners.extend(switch::added_owners(stage, owners.first())?);
             }
-            let sample = capacity::expanded(&owners).await?;
+            let sample = capacity::expanded(&owners, map.large).await?;
             unchanged(path, &map)?;
             if state.phase(&map)? != phase {
                 return Err("placement changed during disposable capacity check".into());

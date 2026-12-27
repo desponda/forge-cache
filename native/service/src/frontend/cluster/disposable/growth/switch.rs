@@ -66,12 +66,13 @@ pub(super) fn placement(base: &Placement, stage: &Stage) -> Result<Placement> {
 // Clone only the existing router's admission pools, never a fresh set per
 // new destination. Command-line probes have their own bounded lifetime.
 pub(super) fn added_owners(stage: &Stage, base: Option<&Frontend>) -> Result<Vec<Frontend>> {
-    connect_members(&stage.added, base)
+    connect_members(&stage.added, base, stage.large)
 }
 
 pub(super) fn connect_members(
     members: &[(u16, [u8; 32])],
     base: Option<&Frontend>,
+    large: bool,
 ) -> Result<Vec<Frontend>> {
     let mut peers = Vec::with_capacity(members.len());
     for &(port, pin) in members {
@@ -83,7 +84,12 @@ pub(super) fn connect_members(
             },
             None => Frontend::new(owner, false),
         };
-        peer.replica = Some(incoming::member_header(&pin));
+        let identity = incoming::member_header(&pin);
+        peer.replica = Some(if large {
+            incoming::large_member_pin(&identity)
+        } else {
+            identity
+        });
         peers.push(peer);
     }
     Ok(peers)

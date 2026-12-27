@@ -1,8 +1,9 @@
 # Replace a lost disk while two frontends keep serving
 
-Use this procedure for a **rolling one-copy fleet** on a trusted Linux network.
-A replacement changes one CAS destination. It starts empty. The other disks
-keep their contents. A client rebuilds outputs that existed only on the lost
+Use this procedure for a **rolling one-copy fleet** with a standard or large
+layout on a trusted Linux deployment. A replacement changes one CAS
+destination. It starts empty. The other disks keep their contents. A client
+rebuilds outputs that existed only on the lost
 disk. An affected upload can warn or fail during the outage. Losing a disk
 after an action hit can still interrupt a download.
 
@@ -21,7 +22,10 @@ of roots from 2 to 8. Use `disposable-live-id FILE ROOT` to recover a lost
 initializer response. Pass the same comma-separated set of root IDs to
 `disposable-live-bind FILE ROOT ROOT_IDS` on every host. Compare the returned
 fleet digests before starting listeners. Start each with
-`disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`.
+`disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`. For a
+[large layout](DISPOSABLE_LARGE.md), append `--spool DIR` using a separate
+canonical, empty private directory per edge. Reuse that spool and root on
+restart.
 The root with the lowest lowercase hexadecimal ID selects each change.
 An existing fixed fleet or single-directory deployment cannot be converted.
 
@@ -71,6 +75,11 @@ NEW_PIN=$("$FORGE" prepare-member "$NEW_DIR")
 FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
   "$FORGE" "$NEW_DIR" "$NEW_PORT" > "$RECEIPTS/candidate.log" 2>&1 &
 ```
+
+For a large layout use `prepare-member --large` and start the owner with
+`FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=1`.
+Use those settings for appended owners too. Both prepare and activate
+verify the typed pin, large capability and writable inventory.
 
 Wait for the candidate to announce its loopback address. Selection checks
 the pin, writability and empty store. Take `CURRENT_HEAD` and `OLD_PIN` from
@@ -138,7 +147,7 @@ replica and runs no background repair.
 
 ## Add capacity
 
-Add storage more than once, up to **eight CAS owners total**. A standard
+Add storage more than once, up to **eight CAS owners total**. A standard or large
 rolling fleet can grow from one to two, then four, then five stores at
 the original client addresses. Its action stores and control roots stay
 fixed. There is no automatic copy or disk drain.

@@ -61,13 +61,17 @@ A fresh store received the missing objects. Verify the same behavior
 with independent physical hosts, simultaneous builds and no spare disk.
 Measure the rebuild cost and effect of an outage after a reported hit.
 
-[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) use
-a fixed roster and support files through 128 MiB. A Linux transfer test
-covered the maximum and a separate Bazel workload crossed the 16 MiB
-boundary. Losing one owner forced the affected action to run locally while
-the other still hit.
+[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) support
+files through 128 MiB. A Linux transfer test covered the maximum.
+Losing one owner forced the affected action to run locally while the
+other still hit. [Live expansion](VERIFICATION.md#expand-while-serving-large-outputs)
+adds CAS capacity once. Two Bazel trials served existing outputs through
+activation and cold reopen, then placed a new file above 16 MiB on the
+added store. They used one Linux host and a fixed set of action shards.
 Measure scratch I/O and the cost of full-file proofs under mixed builds.
 Qualify owner loss between a hit and its download before wider use.
+Run the [mixed-size rolling fixture](VERIFICATION.md#replace-and-expand-a-large-rolling-fleet)
+through replacement, append and cold reopen with the original edge spools.
 
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier

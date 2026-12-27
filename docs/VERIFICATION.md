@@ -338,6 +338,63 @@ Count both windows. Device totals include Bazel, logs, scratch, indexes
 and payloads on the same filesystem. They cannot isolate a cache
 process or estimate a physical write ratio from output file sizes.
 
+### Expand while serving large outputs
+
+Run the large transfer tests above, then use a second empty ext4
+directory for the [Bazel append drill](../test/disposable-cache/large-growth.sh).
+
+```sh
+bash test/disposable-cache/large-growth.sh \
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+```
+
+The seed build uploads two outputs. Five fresh output bases must return
+two remote hits apiece with uploads disabled across prepare, activation
+and cold reopen. The added store must stay empty through those reads.
+Then upload one fresh 16,777,232-byte file, check its bytes on that
+store and read it through the other edge with uploads disabled. The
+original payload segment may grow slightly because Bazel also uploads
+the new action and command. Check the unchanged prefix and both segment
+hashes across the final hit. Require `FORGE_DISPOSABLE_LARGE_GROWTH_PASS`.
+This trial measures placement and delivery. It cannot count transferred
+bytes or device operations.
+
+Two ARM64 Linux runs with Bazel 7.6.1 each passed all eight builds.
+In both runs the original segment grew by 470 bytes on the fresh
+upload. Its previous contents stayed intact. An earlier check that
+required an unchanged segment length failed because other objects
+also reached the original owner. The final hit changed neither segment.
+
+Separate Rust cases exercise two enrolled roots at different phases,
+a held 64 KiB prefix whose upload finishes after activation, and a
+restart with the original owner offline. The prefix check needs access
+to the fixture child's `/proc` file descriptors.
+
+## Replace and expand a large rolling fleet
+
+Run the mixed-size case on Linux with local scratch supporting the
+[large edge spool requirements](DISPOSABLE_LARGE.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::large_rolling_replaces_then_appends_with_live_mixed_outputs
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --ignored --exact large_rolling::large_rolling_at_128_mib
+```
+
+Require two independent roots and both edge sessions to serve verified
+bytes through a permanent owner stop, typed replacement and append. Check
+the unaffected data, reject the wrong profile, pin and missing inventory,
+and refuse both a staged write released after prepare and a new write
+with its body still open. Refill the original output and sidecar without
+republishing the action. The normal test uses 16 MiB + 1 byte. The ignored
+variant uses exactly 134,217,728 bytes. Verify both direct destinations
+and the active placement on the original client connections, then reopen
+with the original state and spools. The normal case also stops one edge
+and a selected replacement, completes the exact fenced roster and checks
+that the remaining edge serves the unaffected action on its existing
+connection. This fixture exercises loopback processes on one host.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with

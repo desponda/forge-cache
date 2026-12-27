@@ -51,14 +51,24 @@ mod wire_client;
 
 #[path = "disposable_edges/large_actions.rs"]
 mod large_actions;
+#[path = "disposable_edges/large_append.rs"]
+mod large_append;
 #[path = "disposable_edges/large_fixture.rs"]
 mod large_fixture;
-#[path = "disposable_edges/large_no_growth.rs"]
-mod large_no_growth;
+#[path = "disposable_edges/large_fleet.rs"]
+mod large_fleet;
+#[path = "disposable_edges/large_held.rs"]
+mod large_held;
+#[path = "disposable_edges/large_live_guard.rs"]
+mod large_live_guard;
 #[path = "disposable_edges/large_presence.rs"]
 mod large_presence;
+#[path = "disposable_edges/large_profiles.rs"]
+mod large_profiles;
 #[path = "disposable_edges/large_roles.rs"]
 mod large_roles;
+#[path = "disposable_edges/large_rolling.rs"]
+mod large_rolling;
 #[path = "disposable_edges/large_transfer.rs"]
 mod large_transfer;
 

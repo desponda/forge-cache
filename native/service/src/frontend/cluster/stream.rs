@@ -1303,7 +1303,7 @@ impl ByteStream for Cluster {
         let ((key, name, bytes), permit) = if let Some(lease) = &self.spool {
             use crate::bytestream::{RouterUpload, router_upload};
             let mut permit = Some(permit);
-            let input = router_upload(request.into_inner(), lease, &mut permit).await?;
+            let input = router_upload(request.into_inner(), lease, &mut permit, |_| Ok(())).await?;
             let permit = permit.ok_or_else(|| Status::internal("missing upload slot"))?;
             match input {
                 RouterUpload::Buffered(key, name, bytes) => ((key, name, bytes), permit),

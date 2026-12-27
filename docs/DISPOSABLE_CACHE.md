@@ -2,7 +2,9 @@
 
 The standard setup routes each digest to one standard owner. For files
 over 16 MiB, provision a separate [large layout](DISPOSABLE_LARGE.md)
-with dedicated owners and private scratch per edge. Use it for
+with dedicated owners and private scratch per edge. Choose
+[live edges](DISPOSABLE_LARGE.md#add-capacity-while-serving) at setup
+if you plan to add CAS capacity while serving. Use this cache for
 trusted, throwaway builds on a local host. It provides no replica-loss
 tolerance, repair queue or backup. Losing an owner store loses the cached
 objects assigned to it. The replicated profiles
