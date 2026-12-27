@@ -7,6 +7,13 @@ domain. Use matching binaries. This profile has its own bootstrap and
 large-owner volumes; never convert or reuse a standard catalog or owners.
 The [large-object guide](LARGE_CLUSTER.md) defines the 128 MiB file,
 192 MiB distinct action closure, 64 MiB combined log and Tree limits.
+For action-row or encoded-action-byte pressure, use the separate
+[shared-large action-pressure procedure](LARGE_ACTION_PRESSURE.md); coordinate
+one operator at a time. It retires action rows only, never CAS receipts or
+owner payloads, and has no measured performance result yet. Protected
+retirement of eligible catalog receipt rows is separate. See
+[large receipt pressure](LARGE_RECEIPT_PRESSURE.md); it does not delete owner
+payloads, imply catalog physical-byte shrinkage or recover owner disk capacity.
 
 ## Start a fresh roster
 
@@ -203,8 +210,9 @@ write catalog metadata. Tree descriptors are still downloaded and decoded
 to find file leaves.
 
 This option does not change CAS downloads: they still stream and verify
-the requested payload bytes. Action publication, repair, append, growth
-and replacement continue their existing full-byte verification paths.
+the requested payload bytes. Action publication, append, growth and
+replacement keep their existing full-byte verification paths. Repair also
+keeps the full-byte path unless the repair option below is enabled.
 Presence, RAM and the startup probe are never used as payload proof.
 The [paired action replay](../native/service/examples/verify-load/SHARED_LARGE.md)
 measures the impact on lookup and download traffic separately.
@@ -218,19 +226,158 @@ For rollback, point clients back to the prior cache endpoint, then stop and
 reap these routers. Keep this profile's catalog and volumes intact; never
 open its bootstrap with a standard-profile or older binary.
 
+## Candidate: owner-local checks during large repair
+
+`FORGE_LARGE_REPAIR_VERIFY=1` is a default-off setting for the
+ordinary durable ticket repair worker in shared-large two-ack routers and
+pools. Use it only with a matching build, `FORGE_MIRROR_ACKS=2`, and
+`FORGE_LOCAL_VERIFY=1` on the serving process and every enrolled large owner. It does not apply to guest
+dispatch, local authority, objects at or below 16 MiB, publication, append,
+growth, replacement, or rebuild. The [single-host trial](LARGE_REPAIR_COST.md#measured-transfer)
+checked one returning owner. Qualify mixed versions and sustained traffic
+on your own devices before a wider rollout.
+
+First confirm every enrolled owner runs with `FORGE_LOCAL_VERIFY=1` and
+install the compatible build on each router or pool. Enable the repair flag
+on one serving process at a time. An unset process keeps full-stream checks.
+
+Retain the existing spool path and other settings on a single router.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LOCAL_VERIFY=1 FORGE_LARGE_REPAIR_VERIFY=1 \
+  FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" \
+  "$FORGE" quorum-router "$CONFIG" 19000
+```
+
+For a supervised pool, apply the same two verification settings to the pool
+process and retain its own spool directory, for example:
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LOCAL_VERIFY=1 FORGE_LARGE_REPAIR_VERIFY=1 \
+  FORGE_CLUSTER_SPOOL_DIR="$SPOOL2" \
+  "$FORGE" quorum-pool "$CONFIG" 19001
+```
+
+Do not place the setting on an owner, voter, local-authority or guest command.
+Routers or pools with the setting unset continue full-stream checks, so a
+mixed rollout keeps each repair attempt on its process's selected path. The
+same durable ticket fences completion in either mode.
+
+The source is still fetched as a complete ByteStream into sealed scratch and
+fully verified before use. Only the other-owner checks and the destination's
+post-write proof become owner-local checks. The destination still receives
+the complete replay, commits it durably, then rereads and verifies the
+stored object locally before the ticket can retire. A malformed, mismatched,
+or ambiguous owner proof blocks retirement and leaves the durable obligation
+for retry. A busy owner defers large tickets in its group for the rest of
+the page and at least 100 ms. A missing verification method defers them for
+five seconds. A malformed per-object proof can still incur a fresh source
+read on the next ticket. Check the [traffic measurements](LARGE_REPAIR_COST.md#measured-transfer)
+and monitor oldest pending age during rollout.
+
+For rollback, unset `FORGE_LARGE_REPAIR_VERIFY` and restart routers or pools.
+Keep `FORGE_LOCAL_VERIFY=1` where its separate action-lookup proof is still
+wanted. Owner settings and durable repair tickets do not change.
+
+## Opt in to action publication with one owner unavailable
+
+`FORGE_LARGE_ACTION_ACKS=2` is an optional per-router setting for this
+shared large profile only. It defaults to strict three-owner verification.
+Use it only with `FORGE_MIRROR_ACKS=2`, on every serving `quorum-router`
+or `quorum-pool`. It is separate from `FORGE_LOCAL_VERIFY` and changes no
+owner, growth-worker, replacement or local-authority behavior.
+
+First install a binary that understands the setting on every router and
+pool, with the setting unset. Then restart each process with both settings
+and its existing spool path.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LARGE_ACTION_ACKS=2 FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" \
+  "$FORGE" quorum-router "$CONFIG" 19000
+```
+
+For a supervised listener, use the same variables on `quorum-pool`.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_LARGE_ACTION_ACKS=2 FORGE_CLUSTER_SPOOL_DIR="$SPOOL1" \
+  "$FORGE" quorum-pool "$CONFIG" 19000
+```
+
+During a mixed rollout, an endpoint without `FORGE_LARGE_ACTION_ACKS=2` keeps the strict rule.
+After all endpoints have restarted, check normal healthy action publication
+and readback before using the option during an owner outage.
+
+The exception applies only while catalog state is `active`, with no
+prepared append or rebuild, and only to an ActionResult with no directory
+or Tree edges. Every referenced file must already have a catalog receipt.
+Across the entire action dependency closure, the only tolerated omission
+is a fresh connection refusal or reset before response headers from one
+specific owner. For
+every affected dependency, the other two pinned owners must each return a
+full stream that passes the existing digest and size verification. The
+router must durably create or refresh a repair ticket for every omission
+under the same CONFIG revision before it publishes the ActionResult. The
+setting changes only this action-update rule. CAS acknowledgements and the
+checks on other RPCs stay the same.
+
+This does not tolerate a missing receipt, `NOT_FOUND`, busy or
+`RESOURCE_EXHAUSTED`, application `UNAVAILABLE`, timeout or silence, a
+partial prefix, a cooldown hint, a bad pin, an integrity failure, or
+omissions from two different owners. Those paths remain strict. A failed
+proof leaves the previous ActionResult in place. If the action commit reply
+is lost, the outcome is unknown. Check the stored result before retrying.
+An earlier confirmed ticket renewal can remain even if publication fails.
+Keep the obligation and inspect catalog status. Never clear it manually.
+
+During an accepted degraded update, the admission path has already fully
+verified both surviving copies for each affected dependency. There is no
+separate CLI report of those per-dependency proofs. Preserve the owner
+volumes, bootstrap and router logs. Check `quorum-status` for the active
+generation and repair count. Use `quorum-health` to identify the
+unavailable owner slot and port, then map it to the catalog pin recorded
+as `expected_member` in `quorum-capacity`. Neither status nor health proves
+payload bytes. Do not treat an action update response as proof that the
+third copy is restored.
+Reopen the returning owner on its original port and volume with
+`FORGE_REQUIRE_EXISTING_STORE=1`. Keep a compatible router or pool running
+to drain repair. Wait for `quorum-health` to report the owner healthy and
+`quorum-status` to report `repairs: 0`; ticket retirement follows fresh
+verification of the repaired copy. Then repeat the client action hit and
+compare the materialized output bytes from the test above.
+
+To roll back the admission exception, unset `FORGE_LARGE_ACTION_ACKS` and
+restart the routers or pool. New action updates return to strict three-owner
+verification. Previously acknowledged actions and repair tickets remain;
+finish repair before depending on restored redundancy.
+
 ## Boundaries
 
 - One unavailable owner can leave a durable repair obligation after a
   two-owner CAS acknowledgement. New action publication still requires
-  three verified dependency copies. Restore the original pinned volume and
-  check repair status before relying on new action hits.
+  three verified dependency copies unless the opt-in [exception above](#opt-in-to-action-publication-with-one-owner-unavailable)
+  applies. Restore the original pinned volume and check repair status before
+  relying on new action hits.
 - Interrupted RPCs may need a client reconnect or retry. A large read can
   try another pinned owner within its deadline, but completion of an
   in-flight RPC is not guaranteed.
 - Use the procedure below to add storage in groups of three.
 - Use the [large replacement and rebuild procedure](QUORUM_REPLACE.md#replace-a-large-owner)
-  only with compatible readers and a large recovery coordinator. Reclaim,
-  turnover and sweep are unsupported. Do not mix standard and large owners
+  only with compatible readers and a large recovery coordinator. For the
+  explicit v5 protected shared-large receipt-retirement workflow, use
+  [large receipt pressure](LARGE_RECEIPT_PRESSURE.md). Its
+  `quorum-large-turnover` command supports only `protect`, `candidates`,
+  `plan`, `mark`, `cancel` and `retire`. It has no `enable` or `sweep` mode.
+  Retirement releases receipt slots only. It does not delete owner payloads,
+  imply catalog physical-byte shrinkage or recover owner disk capacity.
+  The default remains unchanged. Drain old binaries before enabling v5 and
+  prevent them from reopening the catalog, since older binaries refuse v5.
+  [Large owner sweep](LARGE_VOLUME_REUSE.md) is a separate command for
+  one stopped owner. Standard reclaim and sweep remain unsupported.
+  Do not mix standard and large owners
   or use retention, owner tracking, prefill or edges.
 - `FORGE_LOCAL_VERIFY` stays off unless explicitly enabled on every large
   owner before the serving router or pool. Its scope is fresh action lookup

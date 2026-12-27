@@ -2,10 +2,13 @@
 use super::super::{
     super::{Ports, placement::MAX_GROUPS},
     client::{CANDIDATE_RECEIPT_LIMIT, CandidateReceiptPage, ReceiptBucket},
+    credits::Credits,
+    ledger::LANES,
 };
 use super::{
     Catalog, Collection, Entry, Kind, LIMIT, Output, Page, Result, Role, Snapshot, Status,
-    authenticate_receipt, damaged, decode_pair, growth, json, record, row_identity, visit_actions,
+    authenticate_receipt, damaged, decode_pair, growth, json, record, row_identity,
+    snapshot_profile, visit_actions,
 };
 use crate::{action_record::Edge, actions::OutputProfile};
 use serde_json::Value;
@@ -21,9 +24,10 @@ pub(in crate::frontend::cluster::catalog) async fn candidates(
     file: &str,
     limit: &str,
     plan: bool,
+    large: bool,
 ) -> Result<()> {
     let limit = parse_limit(limit)?;
-    let report = tokio::time::timeout(DEADLINE, observe(file, limit, plan))
+    let report = tokio::time::timeout(DEADLINE, observe(file, limit, plan, large))
         .await
         .map_err(|_| "receipt candidate scan timed out")??;
     writeln!(io::stdout().lock(), "{report}")?;
@@ -134,6 +138,22 @@ impl Receipts {
 }
 
 impl Receipt {
+    fn authenticate(
+        row: &Entry,
+        origin: i64,
+        fingerprint: &record::Key,
+        profile: OutputProfile,
+    ) -> std::result::Result<Self, Status> {
+        let pair = row_identity(Kind::Receipts, row, origin, profile)?;
+        authenticate_receipt(row, fingerprint)?;
+        Ok(Self {
+            pair,
+            created: row.created,
+            referenced: false,
+            repair_excluded: false,
+        })
+    }
+
     fn eligible(&self) -> bool {
         !self.referenced && !self.repair_excluded
     }
@@ -157,7 +177,7 @@ impl Counts {
         self.overlap += u64::from(receipt.referenced && receipt.repair_excluded);
         if receipt.eligible() {
             self.eligible_rows += 1;
-            // At most MAX_BLOBS rows of at most OBJECT_LIMIT bytes each.
+            // At most MAX_BLOBS rows of at most LARGE_OBJECT_LIMIT bytes each.
             self.eligible_logical_bytes += receipt.pair.1;
         }
     }
@@ -234,12 +254,20 @@ impl Selection {
     }
 }
 
-async fn observe(file: &str, limit: usize, plan: bool) -> Result<String> {
-    let catalog = growth::open(file, Role::Operator).await?;
+async fn observe(file: &str, limit: usize, plan: bool, large: bool) -> Result<String> {
+    let role = if large {
+        Role::LargeTurnover
+    } else {
+        Role::Operator
+    };
+    let catalog = growth::open(file, role).await?;
     let (snapshot, repairs) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
     let routes = &epoch.routes;
-    if !catalog.base.two_copy
+    let profile = snapshot_profile(&snapshot);
+    if large != (profile == OutputProfile::Large)
+        || large && !routes.protected_turnover()
+        || !catalog.base.two_copy
         || routes.state() != "active"
         || routes.serial() == 0
         || !routes.marked().is_empty()
@@ -251,6 +279,7 @@ async fn observe(file: &str, limit: usize, plan: bool) -> Result<String> {
     }
 
     let mut receipts = Receipts(Vec::with_capacity(snapshot.usage.blobs as usize));
+    let mut census = snapshot.credits.as_deref().map(receipt_census);
     scan_receipts(
         snapshot.usage.blobs,
         async |bucket, cursor| {
@@ -265,27 +294,17 @@ async fn observe(file: &str, limit: usize, plan: bool) -> Result<String> {
                 .await
         },
         |row| {
-            let pair = row_identity(Kind::Receipts, row, epoch.origin, OutputProfile::Standard)?;
-            authenticate_receipt(row, &catalog.fingerprint)?;
-            receipts.0.push(Receipt {
-                pair,
-                created: row.created,
-                referenced: false,
-                repair_excluded: false,
-            });
+            let receipt = Receipt::authenticate(row, epoch.origin, &catalog.fingerprint, profile)?;
+            if let Some(observe) = &mut census {
+                observe(&receipt)?;
+            }
+            receipts.0.push(receipt);
             Ok(())
         },
     )
     .await?;
     scan_repairs(&catalog, &snapshot, repairs, |row| {
-        let pair = decode_pair(&row.key, record::DEBT_PREFIX)?;
-        if row.created <= epoch.origin
-            || row.version - 1 > row.revision - row.created
-            || !Kind::Receipts.valid_size(pair.1, OutputProfile::Standard)
-            || record::open(&row.key, &row.value)? != catalog.fingerprint
-        {
-            return Err(damaged());
-        }
+        let pair = repair_pair(row, epoch.origin, &catalog.fingerprint, profile)?;
         receipts.ticket(pair, row.created)
     })
     .await?;
@@ -315,6 +334,36 @@ async fn observe(file: &str, limit: usize, plan: bool) -> Result<String> {
             snapshot.usage,
         )
         .to_string())
+}
+
+fn repair_pair(
+    row: &Entry,
+    origin: i64,
+    fingerprint: &record::Key,
+    profile: OutputProfile,
+) -> std::result::Result<Edge, Status> {
+    let pair = decode_pair(&row.key, record::DEBT_PREFIX)?;
+    if row.created <= origin
+        || row.version - 1 > row.revision - row.created
+        || !Kind::Receipts.valid_size(pair.1, profile)
+        || record::open(&row.key, &row.value)? != fingerprint
+    {
+        return Err(damaged());
+    }
+    Ok(pair)
+}
+
+fn receipt_census(
+    credits: &Credits,
+) -> impl FnMut(&Receipt) -> std::result::Result<(), Status> + '_ {
+    let mut seen = [0; LANES];
+    // The walk reconciles the total against the sum of the lane counts.
+    // With each lane capped by its own count, that proves equality in every
+    // lane. The authenticated receipt's creation and modification agree.
+    move |receipt| {
+        credits.observe_receipt(&mut seen, &receipt.pair.0, receipt.created)?;
+        Ok(())
+    }
 }
 
 async fn scan_receipts(
@@ -395,6 +444,7 @@ async fn scan_repairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
     use tonic::Code;
 
     fn receipt(digest: u8, size: u64, created: i64) -> Receipt {
@@ -403,6 +453,54 @@ mod tests {
             created,
             referenced: false,
             repair_excluded: false,
+        }
+    }
+
+    #[test]
+    fn large_receipt_and_repair_rows_preserve_size_and_integrity_checks() {
+        let fingerprint = [0xf0; 32];
+        let key = [0x55; 32];
+        let standard = OBJECT_LIMIT as u64;
+        let large = LARGE_OBJECT_LIMIT as u64;
+        for (profile, size, valid) in [
+            (OutputProfile::Standard, 1, true),
+            (OutputProfile::Standard, standard, true),
+            (OutputProfile::Standard, standard + 1, false),
+            (OutputProfile::Large, 0, false),
+            (OutputProfile::Large, 1, true),
+            (OutputProfile::Large, standard + 1, true),
+            (OutputProfile::Large, large, true),
+            (OutputProfile::Large, large + 1, false),
+        ] {
+            let row = |key: Vec<u8>| Entry {
+                value: record::seal(&key, &fingerprint),
+                key,
+                created: 10,
+                revision: 10,
+                version: 1,
+                lease: 0,
+            };
+            let mut receipt = row(record::object_key(key, size));
+            let mut repair = row(record::ticket(key, size));
+            assert_eq!(
+                Receipt::authenticate(&receipt, 1, &fingerprint, profile)
+                    .ok()
+                    .map(|receipt| receipt.pair),
+                valid.then_some((key, size))
+            );
+            assert_eq!(
+                repair_pair(&repair, 1, &fingerprint, profile).ok(),
+                valid.then_some((key, size))
+            );
+            if valid {
+                // Bind the value to the exact row identity and catalog.
+                assert!(Receipt::authenticate(&receipt, 10, &fingerprint, profile).is_err());
+                assert!(repair_pair(&repair, 1, &[0x11; 32], profile).is_err());
+                receipt.revision += 1;
+                assert!(Receipt::authenticate(&receipt, 1, &fingerprint, profile).is_err());
+                repair.key = record::ticket([0x66; 32], size);
+                assert!(repair_pair(&repair, 1, &fingerprint, profile).is_err());
+            }
         }
     }
 
@@ -417,6 +515,93 @@ mod tests {
         Entry {
             key: fixture_key(bucket, index),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn striped_receipt_walk_refuses_balanced_lane_drift_and_stale_credit() {
+        use super::super::super::ledger::{Slots, encode_actions, key};
+
+        let fingerprint = [0xd0; 32];
+        let digest = [3; 32];
+        let rows = || {
+            (1..=2)
+                .map(|size| {
+                    let key = record::object_key(digest, size);
+                    let revision = 9 + size as i64;
+                    Entry {
+                        value: record::seal(&key, &fingerprint),
+                        key,
+                        created: revision,
+                        revision,
+                        version: 1,
+                        lease: 0,
+                    }
+                })
+                .collect()
+        };
+        let account = Entry {
+            key: record::USAGE_KEY.to_vec(),
+            value: encode_actions(record::Usage::default()),
+            created: 1,
+            revision: 1,
+            version: 1,
+            lease: 0,
+        };
+
+        for (lane_three, lane_four, lane_revision, valid) in
+            [(2, 0, 11, true), (1, 1, 11, false), (2, 0, 10, false)]
+        {
+            let mut lanes = (0..LANES)
+                .map(|lane| {
+                    let mut slots = Slots::initial();
+                    slots.used = match lane {
+                        3 => lane_three,
+                        4 => lane_four,
+                        _ => 0,
+                    };
+                    let revision = if lane == 3 {
+                        lane_revision
+                    } else if slots.used == 0 {
+                        1
+                    } else {
+                        11
+                    };
+                    Some(Entry {
+                        key: key(lane),
+                        value: slots.encode(lane),
+                        created: 1,
+                        revision,
+                        version: if revision == 1 { 1 } else { 2 },
+                        lease: 0,
+                    })
+                })
+                .collect();
+            let (usage, credits) = Credits::decode(&mut lanes, &account, true).unwrap();
+            assert_eq!(usage.blobs, 2);
+
+            let mut census = receipt_census(&credits);
+            let result = scan_receipts(
+                usage.blobs,
+                async |_, cursor: Option<&[u8]>| {
+                    assert!(cursor.is_none());
+                    Ok((rows(), 2))
+                },
+                |row| {
+                    let receipt =
+                        Receipt::authenticate(row, 1, &fingerprint, OutputProfile::Standard)?;
+                    census(&receipt)
+                },
+            )
+            .await;
+            if valid {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<Status>().unwrap().code(),
+                    Code::DataLoss
+                );
+            }
         }
     }
 

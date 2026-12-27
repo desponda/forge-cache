@@ -391,6 +391,47 @@ impl Fixture {
         fixture
     }
 
+    /// Enroll real pending owners through listeners the fixture keeps for
+    /// scripted replies after prepare. Stopping an owner and rebinding its
+    /// ephemeral port would let a concurrent test acquire that port first.
+    async fn prepare_gated<const N: usize>(
+        &mut self,
+        slots: [usize; N],
+    ) -> (Value, [TcpListener; N]) {
+        let mut relays = JoinSet::<()>::new();
+        let mut listeners = Vec::with_capacity(N);
+        for slot in slots {
+            let address = self.owners[3 + slot].as_ref().unwrap().ready.address;
+            assert_eq!(self.groups[1][slot], address.port(), "duplicate gate");
+            let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+            self.groups[1][slot] = listener.local_addr().unwrap().port();
+            listeners.push(Arc::clone(&listener));
+            relays.spawn(async move {
+                // Preparation is a synchronous command with a deadline.
+                // Bound outstanding probe connections independently per owner.
+                let mut peers = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        socket = listener.accept(), if peers.len() < 8 => {
+                            let (mut front, _) = socket.unwrap();
+                            peers.spawn(async move {
+                                let mut owner = tokio::net::TcpStream::connect(address).await.unwrap();
+                                let _ = tokio::io::copy_bidirectional(&mut front, &mut owner).await;
+                            });
+                        }
+                        Some(done) = peers.join_next(), if !peers.is_empty() => done.unwrap(),
+                    }
+                }
+            });
+        }
+        let prepared = self.prepare();
+        // The command has exited. Stop accepting before transferring the
+        // same bound sockets to the fault handlers, never vacating the ports.
+        relays.shutdown().await;
+        let listeners: [Arc<TcpListener>; N] = listeners.try_into().unwrap();
+        (prepared, listeners.map(|s| Arc::try_unwrap(s).unwrap()))
+    }
+
     pub(super) fn prepare(&self) -> Value {
         let [a, b, c] = self.groups[1];
         let report = self.command("quorum-prepare", &["1", "1", &format!("{a},{b},{c}")]);

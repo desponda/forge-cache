@@ -28,7 +28,7 @@ use fleet::{Fleet, parse};
 #[path = "receipts.rs"]
 mod receipts;
 
-const USAGE: &str = "quorum-pressure ETCD ETCDCTL FORGE LOAD NEW_ROOT healthy|owner-down receipts|singletons 1|4|16 [FIRST COUNT]\nDefaults: FIRST=100000 COUNT=1024. Reserve loopback 19000–19001, 19101–19106, 19201–19203 and 19301–19303 in a disposable Linux guest.";
+const USAGE: &str = "quorum-pressure [--striped] ETCD ETCDCTL FORGE LOAD NEW_ROOT healthy|owner-down receipts|singletons 1|4|16 [FIRST COUNT]\nDefaults: FIRST=100000 COUNT=1024. Reserve loopback 19000–19001, 19101–19106, 19201–19203 and 19301–19303 in a disposable Linux guest.";
 const OWNERS: [[u16; 3]; 2] = [[19101, 19102, 19103], [19104, 19105, 19106]];
 const ROUTERS: [u16; 2] = [19000, 19001];
 const CLIENTS: [u16; 3] = [19201, 19202, 19203];
@@ -43,6 +43,7 @@ pub(super) struct Run {
     root: PathBuf,
     tools: Tools,
     outage: bool,
+    striped: bool,
     mode: String,
     clients: usize,
     first: u64,
@@ -66,6 +67,10 @@ fn number<T: std::str::FromStr + ToString>(raw: &OsString) -> Result<T> {
 }
 
 fn args(args: &[OsString]) -> Result<Run> {
+    let (striped, args) = match args.split_first() {
+        Some((flag, rest)) if flag == "--striped" => (true, rest),
+        _ => (false, args),
+    };
     let [
         etcd,
         etcdctl,
@@ -122,6 +127,7 @@ fn args(args: &[OsString]) -> Result<Run> {
             load: load.into(),
         },
         outage,
+        striped,
         mode: mode.to_owned(),
         clients,
         first,
@@ -356,7 +362,12 @@ impl Lab {
         for port in OWNERS.into_iter().flatten() {
             self.owner(port, reserved.remove(&port).unwrap(), false)?;
         }
-        let mut init = self.catalog_command("quorum-init");
+        let verb = if self.run.striped {
+            "quorum-init-striped"
+        } else {
+            "quorum-init"
+        };
+        let mut init = self.catalog_command(verb);
         init.args([csv(CLIENTS), csv(OWNERS[0]), csv(OWNERS[1])]);
         self.fleet.require_success("init", init, ADMIN)?;
         for port in ROUTERS {
@@ -393,6 +404,7 @@ impl Lab {
             .fleet
             .report(name, self.catalog_command("quorum-status"), 0, ADMIN)?;
         let (revision, debt) = receipts::status(&report, objects, revision)?;
+        receipts::accounting(&report, self.run.striped, self.run.first, objects, revision)?;
         Ok((report, revision, debt))
     }
 
@@ -546,6 +558,7 @@ impl Lab {
             "passed": passed,
             "error": error,
             "evidence_directory": self.run.root,
+            "accounting": if self.run.striped { "striped" } else { "shared" },
             "arm": if self.run.outage { "owner-down" } else { "healthy" },
             "mode": self.run.mode,
             "client_lanes": self.run.clients,
@@ -637,6 +650,23 @@ mod tests {
 
         let valid = parse(&["owner-down", "receipts", "16"]).unwrap();
         assert!(valid.outage);
+        assert!(!valid.striped);
+        let invocation = [
+            "--striped",
+            "etcd",
+            "etcdctl",
+            "forge",
+            "quorum-load",
+            "new-root",
+            "healthy",
+            "singletons",
+            "4",
+        ]
+        .map(OsString::from);
+        let striped = args(&invocation).unwrap();
+        assert!(striped.striped);
+        assert!(!striped.outage);
+        assert_eq!(striped.clients, 4);
         assert_eq!(
             (valid.first, valid.count, valid.clients),
             (100000, 1024, 16)

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 fn run(outage: bool) -> Run {
     Run {
+        striped: false,
         root: PathBuf::new(),
         tools: Default::default(),
         outage,
@@ -14,6 +15,24 @@ fn run(outage: bool) -> Run {
     }
 }
 
+#[test]
+fn accounting_requires_the_selected_profile_and_the_exact_distribution() {
+    let rows = (0..8)
+        .map(|lane| json!({"lane": lane, "limit": 8192, "used": 0, "mod_revision": "9"}))
+        .collect::<Vec<_>>();
+    let mut report = json!({"receipt_lanes": rows});
+    assert!(accounting(&report, false, 1, 0, 9).is_err());
+    assert!(accounting(&json!({}), true, 1, 0, 9).is_err());
+    accounting(&report, true, 1, 0, 9).unwrap();
+    let lane = usize::from(corpus::digest(&corpus::payload(1))[0] & 7);
+    report["receipt_lanes"][lane]["used"] = json!(1);
+    assert!(accounting(&report, true, 1, 1, 9).is_err());
+    report["receipt_lanes"][lane]["mod_revision"] = json!("10");
+    accounting(&report, true, 1, 1, 9).unwrap();
+    report["receipt_lanes"][lane]["limit"] = json!(8193);
+    assert!(accounting(&report, true, 1, 1, 9).is_err());
+}
+
 fn receipt(run: &Run) -> Value {
     let singleton = run.mode == "singletons";
     let batch = if singleton { 1 } else { 16 };
@@ -21,8 +40,22 @@ fn receipt(run: &Run) -> Value {
         let calls = run.count.div_ceil(batch);
         let samples: Vec<_> = (1..=calls).map(|i| 8 * i).collect();
         let ranks = json!({"p50": 8 * calls.div_ceil(2), "p95": 8 * calls, "p99": 8 * calls});
+        let ordered: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, ns)| {
+                json!([
+                    ns,
+                    0,
+                    vec![0; (run.count - i * batch).min(batch)],
+                    null,
+                    null
+                ])
+            })
+            .collect();
         let mut value = json!({
             "rpc_calls": calls, "elapsed_ns": 128, "rpc_ns": ranks,
+            "successful_rpc_calls": calls, "successful_rpc_ns": ranks,
             "rpc_resource_exhausted_by_router": {"19000": {}, "19001": {}},
             "clients": [{"client": 0,
                 "confirmed_ids": (0..run.count).map(|i| run.first + i as u64).collect::<Vec<_>>(),
@@ -32,6 +65,8 @@ fn receipt(run: &Run) -> Value {
                     "partial_rpcs": 0, "fatal": null, "rpc_resource_exhausted": {},
                     "rpc_statuses": {"OK": calls}, "item_statuses": {"OK": run.count},
                     "samples_ns_sorted": samples, "rpc_ns": ranks,
+                    "timing_evidence": {"ordered_calls": ordered, "call_labels": []},
+                    "successful_rpc_calls": calls, "successful_rpc_ns": ranks,
                 }
             }]
         });
@@ -52,6 +87,7 @@ fn receipt(run: &Run) -> Value {
     };
     json!({
         "workload": format!("forge-quorum-{}-v1", run.mode),
+        "timing_evidence": {"schema":"forge-quorum-rpc-timing-v1"},
         "corpus": "forge-quorum-load-v1", "ports": ROUTERS, "acks": ACKS,
         "first": run.first, "count": run.count, "clients": 1,
         "wall_ns": 300, "blob_bytes": 4096, "batch_items": batch,
@@ -70,6 +106,33 @@ fn receipt(run: &Run) -> Value {
         "reconciliation": {"rpc_calls":0, "offered_items":0, "attempted_items":0,
             "not_attempted_items":0, "verified_items":0, "clients":[], "unreconciled_keys":[]}
     })
+}
+
+#[test]
+fn rejects_legacy_unsupported_and_mixed_timing_evidence() {
+    let run = run(false);
+    let current = receipt(&run);
+    assert!(load(&run, &current, Some(0), 3).is_ok());
+
+    let mut legacy = current.clone();
+    legacy.as_object_mut().unwrap().remove("timing_evidence");
+    let mut unsupported = current.clone();
+    unsupported["timing_evidence"]["schema"] = json!("forge-quorum-rpc-timing-v2");
+    for bad in [legacy, unsupported] {
+        let error = load(&run, &bad, Some(0), 3).unwrap_err();
+        assert!(
+            error.contains("expected forge-quorum-rpc-timing-v1"),
+            "{error}"
+        );
+    }
+
+    let mut mixed = current;
+    let lane = mixed.pointer_mut("/cross_read/clients/0/rpc").unwrap();
+    let lane = lane.as_object_mut().unwrap();
+    let old = lane.remove("timing_evidence").unwrap();
+    lane.insert("ordered_calls".into(), old["ordered_calls"].clone());
+    lane.insert("call_labels".into(), old["call_labels"].clone());
+    assert!(load(&run, &mixed, Some(0), 3).is_err());
 }
 
 #[test]
@@ -120,7 +183,18 @@ fn rejects_contradictory_outage_accounting_and_reconciled_refusals() {
     }
 
     let mut refused = value.clone();
-    refused["write"]["clients"][0]["rpc"]["item_statuses"] = json!({"OK":2, "ABORTED":1});
+    refused["acknowledged_items"] = json!(2);
+    refused["catalog"]["committed_without_ack"] = json!([3]);
+    let write = &mut refused["write"];
+    write["successful_rpc_calls"] = json!(2);
+    write["successful_rpc_ns"] = json!({"p50":8,"p95":16,"p99":16});
+    write["clients"][0]["confirmed_ids"] = json!([1, 2]);
+    let lane = &mut write["clients"][0]["rpc"];
+    lane["timing_evidence"]["ordered_calls"][2] = json!([24, 0, [10], null, null]);
+    lane["confirmed_items"] = json!(2);
+    lane["item_statuses"] = json!({"OK":2, "ABORTED":1});
+    lane["successful_rpc_calls"] = json!(2);
+    lane["successful_rpc_ns"] = json!({"p50":8,"p95":16,"p99":16});
     assert_eq!(
         load(&outage, &refused, Some(1), 3).unwrap_err(),
         "write lane 0 router 19000 reported 1 item ABORTED; see load.out"
@@ -136,7 +210,27 @@ fn rejects_contradictory_outage_accounting_and_reconciled_refusals() {
 fn reported_pressure_requires_the_assigned_lane_and_router() {
     let run = run(false);
     let mut value = receipt(&run);
-    value["cross_read"]["clients"][0]["rpc"]["rpc_statuses"] = json!({"RESOURCE_EXHAUSTED":1});
+    value["verified_items"] = json!(0);
+    value["passed"] = json!(false);
+    let read = &mut value["cross_read"];
+    read["successful_rpc_calls"] = json!(0);
+    read["successful_rpc_ns"] = Value::Null;
+    read["rpc_resource_exhausted_by_router"]["19001"] = json!({"grpc_admission":1});
+    read["clients"][0]["confirmed_ids"] = json!([]);
+    let lane = &mut read["clients"][0]["rpc"];
+    let reason = "read RPC admission capacity exhausted";
+    lane["timing_evidence"] = json!({
+        "ordered_calls": [[8, 8, null, 0, 1]],
+        "call_labels": [reason, "grpc_admission"],
+    });
+    lane["confirmed_items"] = json!(0);
+    lane["items_without_verdict"] = json!(1);
+    lane["item_statuses"] = json!({});
+    lane["rpc_statuses"] = json!({"RESOURCE_EXHAUSTED":1});
+    lane["rpc_resource_exhausted"] = json!({"grpc_admission":1});
+    lane["fatal"] = json!(reason);
+    lane["successful_rpc_calls"] = json!(0);
+    lane["successful_rpc_ns"] = Value::Null;
     assert_eq!(
         load(&run, &value, Some(1), 3).unwrap_err(),
         "cross_read lane 0 router 19001 reported 1 RPC RESOURCE_EXHAUSTED; see load.out"
@@ -161,6 +255,24 @@ fn timed_samples_must_explain_the_healthy_summary_in_both_modes() {
         ("/cross_read/clients/0/rpc/samples_ns_sorted", json!([8, 8])),
         ("/write/clients/0/rpc/rpc_ns/p50", json!(8)),
         ("/write/rpc_ns/p99", json!(16)),
+        ("/write/successful_rpc_ns/p99", json!(16)),
+        ("/write/clients/0/rpc/successful_rpc_calls", json!(1)),
+        (
+            "/write/clients/0/rpc/timing_evidence/ordered_calls/0/0",
+            json!(80),
+        ),
+        (
+            "/write/clients/0/rpc/timing_evidence/ordered_calls/0/1",
+            json!(17),
+        ),
+        (
+            "/write/clients/0/rpc/timing_evidence/ordered_calls/0/2",
+            json!([0, 0]),
+        ),
+        (
+            "/write/clients/0/rpc/timing_evidence/ordered_calls/0/3",
+            json!("bad envelope"),
+        ),
         ("/write/rpc_plan/expected_calls_by_client", json!([2])),
         (
             "/cross_read/rpc_resource_exhausted_by_router/19001",
@@ -288,4 +400,82 @@ fn capacity_pin_is_fenced_to_the_original_owner() {
     assert!(owner_pin(&report, 4).is_err());
     report["groups"][0]["owners"][0]["port"] = json!(19102);
     assert!(owner_pin(&report, 3).is_err());
+}
+
+#[test]
+fn mixed_batch_success_ranks_follow_ordered_outcomes_even_when_all_ranks_match() {
+    let mut run = run(false);
+    run.mode = "receipts".into();
+    run.count = 17;
+    let mut value = receipt(&run);
+    let write = &mut value["write"];
+    let first: Vec<_> = (0..16).map(|i| if i == 2 { 10 } else { 0 }).collect();
+    let confirmed: Vec<_> = (0..17).filter(|&id| id != 2).collect();
+    let full_ranks = json!({"p50":16,"p95":16,"p99":16});
+    write["successful_rpc_calls"] = json!(1);
+    write["successful_rpc_ns"] = full_ranks.clone();
+    write["clients"][0]["confirmed_ids"] = json!(confirmed);
+    let lane = &mut write["clients"][0]["rpc"];
+    lane["timing_evidence"]["ordered_calls"] =
+        json!([[8, 0, first, null, null], [16, 0, [0], null, null]]);
+    lane["successful_rpc_calls"] = json!(1);
+    lane["successful_rpc_ns"] = full_ranks;
+    lane["partial_rpcs"] = json!(1);
+    lane["confirmed_items"] = json!(16);
+    lane["item_statuses"] = json!({"OK":16,"ABORTED":1});
+    let plan: Vec<_> = (0..17).collect();
+    let phase = timing::phase(&run, write, true, 16, &plan).unwrap();
+    assert!(!phase.clean);
+    assert_eq!(phase.confirmed.len(), 16);
+
+    // Swapping durations leaves the all-call samples and status counts intact.
+    write["clients"][0]["rpc"]["timing_evidence"]["ordered_calls"][0][0] = json!(16);
+    write["clients"][0]["rpc"]["timing_evidence"]["ordered_calls"][1][0] = json!(8);
+    assert!(timing::phase(&run, write, true, 16, &plan).is_err());
+}
+
+#[test]
+fn malformed_ok_and_empty_readback_have_no_successful_latency() {
+    let run = run(false);
+    let mut value = receipt(&run);
+    let write = &mut value["write"];
+    write["successful_rpc_calls"] = json!(0);
+    write["successful_rpc_ns"] = Value::Null;
+    write["clients"][0]["confirmed_ids"] = json!([]);
+    let lane = &mut write["clients"][0]["rpc"];
+    lane["timing_evidence"] = json!({
+        "ordered_calls": [[8, 0, null, 0, null]],
+        "call_labels": ["wrong reply shape"],
+    });
+    lane["item_statuses"] = json!({});
+    lane["confirmed_items"] = json!(0);
+    lane["items_without_verdict"] = json!(1);
+    lane["fatal"] = json!("wrong reply shape");
+    lane["successful_rpc_calls"] = json!(0);
+    lane["successful_rpc_ns"] = Value::Null;
+    assert!(!timing::phase(&run, write, true, 1, &[0]).unwrap().clean);
+    write["clients"][0]["rpc"]["timing_evidence"]["ordered_calls"][0][3] = Value::Null;
+    assert!(timing::phase(&run, write, true, 1, &[0]).is_err());
+
+    let mut read = json!({
+        "rpc_calls":0, "elapsed_ns":1, "rpc_ns":null,
+        "successful_rpc_calls":0, "successful_rpc_ns":null,
+        "rpc_resource_exhausted_by_router":{"19000":{},"19001":{}},
+        "rpc_plan":{"batch_items":16,"expected_calls":0,"expected_calls_by_client":[0]},
+        "clients":[{"client":0,"confirmed_ids":[],"rpc":{
+            "port":19001,"rpc_calls":0,"rpc_ns":null,"successful_rpc_calls":0,
+            "successful_rpc_ns":null,"offered_items":0,"confirmed_items":0,
+            "items_without_verdict":0,"partial_rpcs":0,"rpc_statuses":{},
+            "item_statuses":{},"rpc_resource_exhausted":{},"fatal":null,
+            "timing_evidence":{"ordered_calls":[],"call_labels":[]},"samples_ns_sorted":[]
+        }}],
+    });
+    assert!(
+        timing::phase(&run, &read, false, 16, &[])
+            .unwrap()
+            .confirmed
+            .is_empty()
+    );
+    read.as_object_mut().unwrap().remove("successful_rpc_ns");
+    assert!(timing::phase(&run, &read, false, 16, &[]).is_err());
 }

@@ -263,7 +263,7 @@ async fn exercise(fault: FaultAt, activate: bool) {
     let lease = SpoolLease::open(&dir.0, 1, quota).unwrap();
     router.spool = Some(lease.clone());
     assert_eq!(
-        writer.preflight(&[blob]).await.unwrap(),
+        writer.preflight(&[blob]).await.unwrap().missing,
         HashSet::from([blob])
     );
     let (admitted, revision) = router.routed().unwrap();

@@ -17,6 +17,9 @@ use tokio::{
 };
 use tonic::{Code, Request, Status, transport::Channel};
 
+#[path = "degraded_action.rs"]
+mod degraded_action;
+
 const VERIFY: &str = "FORGE_LOCAL_VERIFY";
 const LOST: usize = 0;
 

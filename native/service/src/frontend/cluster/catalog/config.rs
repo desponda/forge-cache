@@ -2,9 +2,8 @@
 //! Integers are little endian. The body is the policy magic, cluster ID,
 //! generation, three (catalog member ID, client port) pairs, and the group
 //! count followed by (owner port, 32-byte pin) triples in placement order.
-//! Standard strict and two-copy catalogs retain their existing encodings.
-//! Large two-copy catalogs use a distinct magic and fingerprint with the
-//! same field layout.
+//! The magic binds the storage and accounting policy to those fields.
+//! Striped accounting uses distinct magics for standard two- and three-copy catalogs.
 
 use super::super::{Ports, layout, members::Members};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
@@ -21,6 +20,8 @@ use std::{
 const MAGIC: &[u8; 24] = b"forge-catalog-config-v1\0";
 const LARGE_TWO_COPY_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-config-2L\0";
 const TWO_COPY_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-config-2a\0";
+const STRIPED_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-config-1S\0";
+const STRIPED_TWO_COPY_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-config-2S\0";
 const DIGEST_BYTES: usize = 32;
 const RECORD_BYTES: usize = 2 + 32;
 const MAX_BYTES: usize = 4096;
@@ -32,6 +33,7 @@ pub(super) struct Config {
     pub(super) endpoints: [u16; 3],
     pub(super) groups: Vec<Ports>,
     pub(super) two_copy: bool,
+    pub(super) striped: bool,
     pub(super) members: Members,
 }
 
@@ -44,6 +46,9 @@ impl Config {
             return Err(invalid(
                 "expected an initial generation with one, two, four or eight groups",
             ));
+        }
+        if self.striped && self.members.large {
+            return Err(invalid("striped catalog requires standard owners"));
         }
         if self.members.large && (!self.two_copy || !matches!(self.groups.len(), 1 | 2)) {
             return Err(invalid(
@@ -88,7 +93,11 @@ impl Config {
 
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         self.validate(0)?;
-        let magic = if self.members.large {
+        let magic = if self.striped && self.two_copy {
+            STRIPED_TWO_COPY_MAGIC
+        } else if self.striped {
+            STRIPED_MAGIC
+        } else if self.members.large {
             LARGE_TWO_COPY_MAGIC
         } else if self.two_copy {
             TWO_COPY_MAGIC
@@ -122,12 +131,16 @@ impl Config {
         if &Sha256::digest(body)[..] != digest {
             return Err(invalid("invalid catalog configuration checksum"));
         }
-        let (two_copy, large, mut input) = if let Some(input) = body.strip_prefix(MAGIC) {
-            (false, false, input)
+        let (two_copy, large, striped, mut input) = if let Some(input) = body.strip_prefix(MAGIC) {
+            (false, false, false, input)
         } else if let Some(input) = body.strip_prefix(TWO_COPY_MAGIC) {
-            (true, false, input)
+            (true, false, false, input)
         } else if let Some(input) = body.strip_prefix(LARGE_TWO_COPY_MAGIC) {
-            (true, true, input)
+            (true, true, false, input)
+        } else if let Some(input) = body.strip_prefix(STRIPED_MAGIC) {
+            (false, false, true, input)
+        } else if let Some(input) = body.strip_prefix(STRIPED_TWO_COPY_MAGIC) {
+            (true, false, true, input)
         } else {
             return Err(invalid("unsupported catalog configuration format"));
         };
@@ -160,6 +173,7 @@ impl Config {
             endpoints,
             groups,
             two_copy,
+            striped,
             members: Members {
                 large,
                 ids,
