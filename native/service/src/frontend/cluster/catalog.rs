@@ -65,6 +65,9 @@ pub(super) struct Catalog {
     client: Client,
     // Process-local, never carries payloads or durable metadata across revisions.
     publications: operations::gather::Gather,
+    // Admit a bounded number of complete batch write sequences per router.
+    // Every outbound body still reserves its own transport permit.
+    pub(super) batch_writers: Arc<tokio::sync::Semaphore>,
     config: Vec<u8>,
     fingerprint: [u8; 32],
     base: Config,
@@ -112,6 +115,7 @@ impl Catalog {
         Ok(Self {
             client,
             publications: Default::default(),
+            batch_writers: Arc::new(tokio::sync::Semaphore::new(4)),
             config,
             fingerprint,
             base,

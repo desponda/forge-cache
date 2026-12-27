@@ -815,6 +815,17 @@ impl ContentAddressableStorage for Cluster {
             }
         }
         let kind = route.batch_write_kind();
+        // Queue before the first possible owner write. Otherwise eight
+        // callers rotate through four transport permits and each can run
+        // out of time partway through its own replica sequence. Keep this
+        // admission through publication and never lend a body permit.
+        let _admission = match self.catalog() {
+            Some(catalog) if groups.iter().any(|g| !g.is_empty()) => Some(
+                kind.reserve(&catalog.batch_writers, "owner unary queue full")
+                    .await?,
+            ),
+            _ => None,
+        };
         let (writer, revision) = if let Some(group) = route.replacement_group()
             && !groups[group].is_empty()
         {
@@ -1109,6 +1120,10 @@ impl ContentAddressableStorage for Cluster {
 #[cfg(test)]
 #[path = "cas/batch_wait_tests.rs"]
 mod batch_wait_tests;
+
+#[cfg(test)]
+#[path = "cas/write_wait_oracle.rs"]
+mod write_wait_oracle;
 
 #[cfg(test)]
 #[path = "cas/large_missing.rs"]
