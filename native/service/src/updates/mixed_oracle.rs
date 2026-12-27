@@ -60,7 +60,6 @@ fn stream(cache: &Cache, bytes: Vec<u8>) -> JoinHandle<Result<i64, Status>> {
             data: bytes.clone(),
             write_offset: 0,
             finish_write: true,
-            ..Default::default()
         };
         let mut body = vec![0];
         body.extend((request.encoded_len() as u32).to_be_bytes());

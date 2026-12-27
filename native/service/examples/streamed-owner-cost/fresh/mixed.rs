@@ -1,14 +1,20 @@
 //! One-item BatchUpdateBlobs calls and per-kind accounting for the mixed trial.
 use super::{Attempt, Mode, Outcome, tails};
 use crate::{
-    wire::{build::bazel::remote::execution::v2 as api, google::bytestream::WriteRequest},
-    workload::{Blob, request},
+    wire::{
+        build::bazel::remote::execution::v2 as api,
+        google::bytestream::{WriteRequest, WriteResponse},
+    },
+    workload::Blob,
 };
 use api::{BatchUpdateBlobsRequest, BatchUpdateBlobsResponse, Digest, batch_update_blobs_request};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use tonic::{Code, Status, client::Grpc, codegen::http::uri::PathAndQuery, transport::Channel};
+use tonic::{Code, Status, transport::Channel};
 
+mod strict;
+
+const WRITE: &str = "/google.bytestream.ByteStream/Write";
 const UPDATE: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,38 +76,40 @@ fn acknowledgement(expected: &Digest, reply: BatchUpdateBlobsResponse) -> Outcom
 }
 
 pub(super) async fn upload(
-    client: &mut Grpc<Channel>,
-    input: BatchUpdateBlobsRequest,
+    channel: &Channel,
+    input: Body,
+    expected_size: usize,
 ) -> Result<Outcome, Status> {
-    let expected = input.requests[0].digest.clone().expect("singleton digest");
-    client
-        .ready()
-        .await
-        .map_err(|_| Status::unavailable("owner channel unavailable"))?;
-    // Poll the raw response stream so extra bodies and a missing terminal
-    // status cannot turn the first matching item into an acknowledgement.
-    let mut response = client
-        .server_streaming(
-            request(input),
-            PathAndQuery::from_static(UPDATE),
-            tonic_prost::ProstCodec::default(),
-        )
-        .await?
-        .into_inner();
-    let Some(reply) = response.message().await? else {
+    let Ok(size) = i64::try_from(expected_size) else {
         return Ok(Outcome::InvalidAcknowledgement);
     };
-    if response.message().await?.is_some()
-        || !response.trailers().await?.is_some_and(|terminal| {
-            terminal
-                .get("grpc-status")
-                .map(|value| value.as_encoded_bytes())
-                == Some(b"0".as_slice())
-        })
-    {
-        return Ok(Outcome::InvalidAcknowledgement);
+    match input {
+        Body::Batch(input) => {
+            let [item] = input.requests.as_slice() else {
+                return Ok(Outcome::InvalidAcknowledgement);
+            };
+            let Some(expected) = item
+                .digest
+                .clone()
+                .filter(|digest| digest.size_bytes == size)
+            else {
+                return Ok(Outcome::InvalidAcknowledgement);
+            };
+            let reply = strict::exchange(channel, UPDATE, tokio_stream::once(input)).await?;
+            Ok(reply.map_or(Outcome::InvalidAcknowledgement, |reply| {
+                acknowledgement(&expected, reply)
+            }))
+        }
+        Body::Stream(frames) => {
+            let reply: Option<WriteResponse> =
+                strict::exchange(channel, WRITE, tokio_stream::iter(frames)).await?;
+            Ok(if reply.is_some_and(|reply| reply.committed_size == size) {
+                Outcome::Acknowledged
+            } else {
+                Outcome::InvalidAcknowledgement
+            })
+        }
     }
-    Ok(acknowledgement(&expected, reply))
 }
 
 pub(super) fn summarize(rows: &[Attempt]) -> Value {

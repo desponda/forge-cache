@@ -347,6 +347,52 @@ mod tests {
     }
 
     #[test]
+    fn mixed_fresh_uses_one_index_sync_and_recovers_atomically() {
+        use super::super::failed_sync::{Timing, inject};
+        for timing in [None, Some(Timing::Before), Some(Timing::After)] {
+            let dir = super::super::cas_dir::Dir::new();
+            let mut store = Store::open(&dir.0, 65536, 8, 8).unwrap();
+            let inputs = [41, 42, 43, 44].map(|n| {
+                let bytes = vec![n; 8192];
+                let mut input = BatchInput::new(digest(&bytes), bytes);
+                input.prevalidate();
+                input
+            });
+            let backend = inject(&mut store, &dir.0);
+            let before = backend.io_counts().1;
+            if let Some(when) = timing {
+                backend.arm(1, when);
+            }
+            let result = store.try_group_mixed_fresh(&inputs.each_ref());
+            assert_eq!(backend.io_counts().1 - before, 1, "{timing:?}");
+            if timing.is_some() {
+                assert!(backend.fired());
+                assert!(result.is_err());
+                assert!(store.get(inputs[0].as_pair().0, 8192).is_err());
+            } else {
+                let replies = result.unwrap().expect("fresh group must be admitted");
+                assert_eq!(replies.len(), inputs.len());
+                assert!(replies.into_iter().all(|item| item.is_ok()));
+            }
+            drop(store);
+            let reopened = Store::open_existing(&dir.0, 65536, 8, 8).unwrap();
+            let mut found = 0;
+            for input in &inputs {
+                let (key, expected) = input.as_pair();
+                if let Some(bytes) = reopened.get(key, 8192).unwrap() {
+                    assert_eq!(bytes, expected);
+                    found += 1;
+                }
+            }
+            // A failed sync can leave an unknown commit. Never a partial one.
+            assert!(
+                found == inputs.len() || (timing.is_some() && found == 0),
+                "{timing:?}"
+            );
+        }
+    }
+
+    #[test]
     fn mixed_fresh_index_failure_fences_the_store_without_publishing_the_group() {
         use super::super::failed_sync;
 
