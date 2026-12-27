@@ -27,6 +27,13 @@ returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
 
+[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) extend
+fixed edges to 128 MiB files. A Linux transfer test covered the maximum
+and a separate Bazel workload crossed the 16 MiB boundary. Losing one
+owner forced the affected action to run locally while the other still hit.
+Measure scratch I/O and the cost of full-file proofs under mixed builds.
+Qualify owner loss between a hit and its download before wider use.
+
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier
 limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)

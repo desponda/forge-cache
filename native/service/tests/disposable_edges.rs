@@ -24,6 +24,8 @@ mod wire_client;
 mod large_actions;
 #[path = "disposable_edges/large_fixture.rs"]
 mod large_fixture;
+#[path = "disposable_edges/large_presence.rs"]
+mod large_presence;
 #[path = "disposable_edges/large_roles.rs"]
 mod large_roles;
 #[path = "disposable_edges/large_transfer.rs"]

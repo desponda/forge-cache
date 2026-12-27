@@ -5,10 +5,21 @@ umask 077
 export LC_ALL=C PATH=/usr/bin:/bin
 unset CDPATH
 
-usage() { printf '%s\n' 'Usage: bash large-outputs.sh ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'; }
+usage() {
+    printf '%s\n' 'Usage: bash large-outputs.sh ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
+        'Optional device accounting: set FORGE_COST_DISK_STAT=/sys/class/block/vdX/stat' \
+        'and FORGE_COST_DISK_DELTAS=/absolute/path/to/disk-deltas. Use a dedicated ext4 disk.'
+}
 fail() { printf 'disposable large outputs: %s\n' "$*" >&2; exit 1; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
 if [[ $# != 3 && $# != 4 ]]; then usage >&2; exit 2; fi
+disk_stat=${FORGE_COST_DISK_STAT-}
+disk_deltas=${FORGE_COST_DISK_DELTAS-}
+if [[ ${FORGE_COST_DISK_STAT+x} || ${FORGE_COST_DISK_DELTAS+x} ]]; then
+    [[ $disk_stat && $disk_deltas ]] || fail 'device accounting requires both settings'
+    [[ $disk_stat =~ ^/sys/class/block/vd[a-z]/stat$ && $disk_deltas == /* &&
+       -f $disk_deltas && -x $disk_deltas ]] || fail 'expected a virtio stat path and an absolute disk-deltas executable'
+fi
 ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) ||
     fail 'requires Bash 4.4 or later'
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'requires unprivileged Linux'
@@ -29,6 +40,23 @@ available=$(df -Pk -- "$scratch" | awk 'END {print $4}')
 [[ $base =~ ^[1-9][0-9]{3,4}$ ]] && ((base >= 1024 && base <= 65530)) ||
     fail 'base port must be in 1024..65530'
 
+# Record aggregate activity on the dedicated guest device containing the
+# client, stores, edge scratch and logs. Hold samples in memory until the
+# drain ends so the evidence files themselves do not enter the window.
+if [[ $disk_stat ]]; then
+    disk_path=$(realpath -e -- "${disk_stat%/stat}") || fail 'cannot resolve the measured device'
+    disk_id=$(stat -c '%Hd:%Ld' -- "$scratch")
+    disk_mount=$(findmnt -n -T "$scratch" -o TARGET) || fail 'cannot resolve the measured mount'
+    [[ $(realpath -e -- "/sys/dev/block/$disk_id") == "$disk_path" &&
+       $disk_mount == /* && $disk_mount != / && -r $disk_stat ]] ||
+        fail 'scratch must be on the named dedicated whole virtio disk'
+    for item in "$disk_path"/*/partition "$disk_path"/holders/*; do
+        [[ ! -e $item ]] || fail 'measured disk has a partition or block holder'
+    done
+    awk -v device="$disk_id" '$3 == device { n++ } END { exit (n != 1) }' /proc/self/mountinfo ||
+        fail 'expected a single measured filesystem mount'
+fi
+
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/fixture.sh"
 declare -A ports=(
@@ -42,6 +70,43 @@ printf 'Evidence directory %s\n' "$run"
 workspace=$run/workspace layout=$run/layout phase=setup
 mkdir -- "$run"/{home,tmp,workspace,spool0,spool1}
 clean=(env -i LC_ALL=C PATH=/usr/bin:/bin HOME="$run/home" TMPDIR="$run/tmp")
+if [[ $disk_stat ]]; then
+    printf 'scope=whole-guest-device\nstat=%s\nmajor_minor=%s\nscratch=%s\n' \
+        "$disk_stat" "$disk_id" "$scratch" >"$run/device.info"
+    sha256sum -- "$disk_deltas" >"$run/disk-deltas.sha256"
+fi
+
+check_disk() {
+    [[ $(stat -c '%Hd:%Ld' -- "$scratch") == "$disk_id" &&
+       $(realpath -e -- "$disk_stat") == "$disk_path/stat" ]] ||
+        fail 'measured device changed'
+}
+disk_sample() {
+    local row
+    check_disk
+    row=$(timeout -k 1s 5s head -c 1025 -- "$disk_stat") || fail 'cannot sample measured device'
+    [[ -n $row && ${#row} -lt 1024 ]] || fail 'invalid measured device sample size'
+    printf '%s\n' "$row"
+}
+disk_sync() {
+    check_disk
+    timeout -k 2s 15s sync -f "$scratch" || fail 'measured filesystem sync failed'
+}
+disk_finish() {
+    local tag=$1 before=$2 after drained prefix=$run/$1.disk
+    after=$(disk_sample)
+    disk_sync
+    drained=$(disk_sample)
+    printf '%s\n' "$before" >"$prefix.before.stat"
+    printf '%s\n' "$after" >"$prefix.after.stat"
+    printf '%s\n' "$drained" >"$prefix.drained.stat"
+    # Zero leaves write amplification unset. Materialized output sizes
+    # would be the wrong denominator for these aggregate device windows.
+    timeout -k 1s 5s "${clean[@]}" "$disk_deltas" "$prefix.before.stat" "$prefix.after.stat" 0 \
+        >"$prefix.build.json" && [[ -s $prefix.build.json ]] || fail "$tag invalid build device window"
+    timeout -k 1s 5s "${clean[@]}" "$disk_deltas" "$prefix.after.stat" "$prefix.drained.stat" 0 \
+        >"$prefix.drain.json" && [[ -s $prefix.drain.json ]] || fail "$tag invalid drain device window"
+}
 
 dial() {
     timeout -k 1s 1s env -i PATH=/usr/bin:/bin LC_ALL=C /bin/bash -c ': >/dev/tcp/127.0.0.1/"$1"' bash "$1"
@@ -150,13 +215,17 @@ declare -A hashes=(
     [healthy]=bf3706a5bdceecce4b1f30c50eee084ffc79688f05916ff237fb5750e142019a
 )
 build() {
-    local tag=$1 edge=$2 uploads=$3 hits=$4 locals=$5 out name
+    local tag=$1 edge=$2 uploads=$3 hits=$4 locals=$5 out name before rc=0
     shift 5
     phase=$tag
     local output_base=$run/base-$tag count=$# base_only=$((2 - $#))
     local -a targets=()
     for name; do targets+=("//:$name"); done
     [[ ! -e $output_base && ! -L $output_base ]] || fail "$tag would reuse its output base"
+    if [[ $disk_stat ]]; then
+        disk_sync
+        before=$(disk_sample)
+    fi
     (
         cd -- "$workspace"
         ulimit -f 262144
@@ -169,7 +238,9 @@ build() {
             --noremote_local_fallback --remote_retries=0 "$uploads" --noexperimental_remote_cache_async \
             --noremote_cache_compression --remote_download_outputs=all \
             --execution_log_json_file="$run/$tag.json"
-    ) >"$run/$tag.log" 2>&1 || fail "$tag Bazel build failed"
+    ) >"$run/$tag.log" 2>&1 || rc=$?
+    if [[ $disk_stat ]]; then disk_finish "$tag" "$before"; fi
+    ((rc == 0)) || fail "$tag Bazel build failed (exit $rc)"
     local grep_status=0
     grep -Ei 'error:|warning:.*(cache|rpc|upload|remote)|java\.io\.IOException' "$run/$tag.log" || grep_status=$?
     [[ $grep_status == 1 ]] || fail "$tag logged a cache or build error"

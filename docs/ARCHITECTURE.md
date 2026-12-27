@@ -320,6 +320,15 @@ The record store checks the pinned layout. The edge proves the output
 closure after the record lookup releases the index. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
+The [large one-copy layout](decisions/0045-disposable-large.md)
+binds a distinct storage profile into the map and the action shard
+bindings. Only this variant takes an edge spool. The edge verifies an
+upload before sending it to one owner. It checks the whole owner reply
+before serving a range. A file proof streams and discards the payload,
+while a directory proof retains a bounded Tree to expand the closure.
+An unavailable output can turn a lookup into a miss. No proof grants
+a lease for the following download.
+
 ## Static cluster mode
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks

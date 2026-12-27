@@ -18,8 +18,9 @@ set -eu
 umask 077
 FORGE=/absolute/path/to/forge-service
 ROOT="$HOME/forge-disposable-large-01"
-MAP="$ROOT/layout"
 mkdir "$ROOT"
+ROOT=$(cd "$ROOT" && pwd -P)
+MAP="$ROOT/layout"
 mkdir "$ROOT/cas0" "$ROOT/cas1" "$ROOT/ac0" "$ROOT/ac1" \
     "$ROOT/spool0" "$ROOT/spool1"
 
@@ -35,7 +36,9 @@ done
 
 Start each CAS command in its own shell and wait for both listeners.
 Strict open requires the prepared stores. Leave prefill, retention,
-large inventory and local verification unset.
+large inventory and local verification unset. The map checks each large
+owner's typed pin and capability directly. It does not require owner
+inventory or `FORGE_INVENTORY_PORT`.
 
 ```sh
 env -i PATH="$PATH" FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=1 \
@@ -60,6 +63,9 @@ Start each action store and edge in its own shell. Give each edge a separate,
 empty private spool at a stable, canonical absolute path. The directory is
 leased exclusively. Keep the action stores and CAS ports private. Clients
 use `grpc://127.0.0.1:19000` or `grpc://127.0.0.1:19001`.
+`--spool DIR` is mandatory for this large map. Each edge allows two
+simultaneous scratch files and limits their total to 256 MiB. There is no
+larger default or runtime override.
 
 ```sh
 env -i PATH="$PATH" "$FORGE" disposable-actions "$MAP" 19201 "$ROOT/ac0"
@@ -68,17 +74,27 @@ env -i PATH="$PATH" "$FORGE" disposable-edge "$MAP" 19000 --spool "$ROOT/spool0"
 env -i PATH="$PATH" "$FORGE" disposable-edge "$MAP" 19001 --spool "$ROOT/spool1"
 ```
 
+Directory outputs are disabled by default. If builds publish Tree-backed
+outputs, add `FORGE_DIRECTORY_OUTPUTS=1` to each edge command. Keep the
+setting the same on both edges. Do not set it on the action stores.
+
 ## Limits and operating cost
 
 Use SHA-256 and the default REAPI instance. The maximum blob is **128 MiB**
 (134,217,728 bytes). The unary batch limit is **3 MiB aggregate per batch**.
 Use identity-encoded ByteStream for larger blobs. Action publication and
-hits still verify the complete referenced output closure, subject to
-action record and dependency limits.
+hits verify the complete referenced output closure. Each file is at most
+128 MiB. Distinct dependency bytes per action, including files and logs, are
+capped at 192 MiB, with a separate 64 MiB combined stdout/stderr cap. A
+serialized action record is at most 1 MiB, with at most 4,096 output files
+and 4,096 distinct closure dependencies. Directory outputs also allow at
+most 32 distinct Tree descriptors, 1 MiB total Tree bytes, and 4,096
+expanded entries.
 
 Budget **two files and 256 MiB of spool space per edge** and up to 256 MiB
-of staging space per large CAS owner, plus durable data, index and filesystem
-headroom. An edge spool holds verified transfer data temporarily. A staged
+of staging space per large CAS owner. The owner staging budget is two
+128 MiB uploads. Include durable data, index and filesystem headroom as well.
+An edge spool holds verified transfer data temporarily. A staged
 upload can write and reread scratch on both the edge and the selected owner
 before the owner commits. Lookups can read dependency bytes for verification
 before the client downloads them. Measure those operations separately from
