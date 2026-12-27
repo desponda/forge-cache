@@ -732,6 +732,25 @@ passed on ARM64 Linux with three local voters. These runs exercise
 routing within one guest. Repeat on independent hosts before attributing
 savings to inter-zone traffic.
 
+## Scratch lease turnover
+
+From `native/service` on Linux, run the immediate reopen tests alongside
+parallel process launches.
+
+```sh
+cargo test --locked --offline --bin forge-service -- --test-threads=8 \
+  worker_slot limits_cover_live_spools frontend::cluster::catalog::pool::process::handoff_tests::
+```
+
+A concurrent process launch can briefly inherit an open file description.
+An Ubuntu run at `96d8fb56` reported a busy worker slot immediately after
+the test dropped its lease. The log did not identify the holder. Reproduce
+the lifetime deterministically by keeping the descriptor open in a child.
+Require a busy result while it lives and immediate reuse after exit. Run
+the last-close assertions in their own bounded process. A timeout, a
+missing completion marker or any failed first lock attempt after release
+fails the check. Production lock behavior is unchanged.
+
 ## Shared fixed-roster large catalog
 
 For opt-in [owner verification](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
