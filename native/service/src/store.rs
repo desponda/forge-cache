@@ -96,6 +96,12 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
         .map_or((0, 0), |v| v.value()))
 }
 
+#[cfg(test)]
+#[path = "store/tests/buffered_gap.rs"]
+mod buffered_gap;
+#[cfg(test)]
+#[path = "store/tests/buffered_gap_fences.rs"]
+mod buffered_gap_fences;
 mod chunk_mapping;
 mod chunk_window;
 mod debt;
@@ -811,7 +817,7 @@ impl Store {
     ) -> io::Result<Vec<io::Result<()>>> {
         self.payload.ensure_writable()?;
         let start_end = self.payload.len();
-        let mut gap_write = GapWrite::default();
+        let mut gap_write = GapWrite::for_store(self);
         let mut added = Vec::new();
         let mut results = Vec::with_capacity(items.len());
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
@@ -843,7 +849,7 @@ impl Store {
             let mut end = start_end;
             let limit = self.max_bytes.saturating_sub(action_bytes);
             let mut gap = gap.filter(|&(_, hi)| {
-                (self.gap_reuse || items.len() == 1)
+                (self.gap_reuse || self.large_gap.is_some() || items.len() == 1)
                     && hi <= committed_end
                     && committed_end == start_end
             });
@@ -968,8 +974,17 @@ impl Store {
             }
             if !gap_write.is_empty() {
                 let lo = gap_write.target(gap)?;
-                self.payload
-                    .write_verified_gap_group(lo, gap_write.chunks())?;
+                if self.large_gap.is_some() {
+                    // This gap was certified at exclusive sparse reopen.
+                    // No live read view can name a block it still contains.
+                    self.payload
+                        .reuse_transaction(lo, gap_write.bytes(), |window| {
+                            gap_reuse::write_groups(window, gap_write.chunks(), gap_write.bytes())
+                        })?;
+                } else {
+                    self.payload
+                        .write_verified_gap_group(lo, gap_write.chunks())?;
+                }
                 gap_reuse::insert_locations(&mut chunks, lo, gap_write.chunks())?;
             }
             let offset = if missing.is_empty() {
@@ -978,15 +993,8 @@ impl Store {
                 // Keep each write group bounded. All groups belong to this
                 // single admission and must be durable before publishing it.
                 let bytes = end - start_end;
-                let group_size = if bytes > 4 << 20 { 16 } else { 64 };
                 self.payload.append_transaction(bytes, |window| {
-                    let mut slices = Vec::with_capacity(group_size.min(missing.len()));
-                    for group in missing.chunks(group_size) {
-                        slices.clear();
-                        slices.extend(group.iter().map(|&(_, part)| part));
-                        window.write_group(&slices)?;
-                    }
-                    Ok(())
+                    gap_reuse::write_groups(window, &missing, bytes)
                 })?
             };
             gap_reuse::insert_locations(&mut chunks, offset, &missing)?;
@@ -1028,12 +1036,18 @@ impl Store {
         }
         // Existing unpublished bytes are already below start_end. An uncertain
         // commit must leave the count unavailable until another scan.
-        let inserted = self.payload.len() - start_end + gap_write.bytes();
+        let gap_bytes = gap_write.bytes();
+        let inserted = self.payload.len() - start_end + gap_bytes;
         let next_gap = (!gap_write.is_empty())
             .then(|| gap_write.remaining(self.owners.as_ref().and_then(|owners| owners.gap)));
         let indexed = self.indexed_bytes.take();
         let mut owners = self.owners.take();
         self.commit(tx)?;
+        if let Some(span) = &mut self.large_gap {
+            // Keep an empty span as the sparse format marker. The target
+            // check covered the final block before the first payload write.
+            span.start += gap_bytes.next_multiple_of(4096);
+        }
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(inserted));
         if let Some(state) = &mut owners {
             if let Some(next_gap) = next_gap {
