@@ -31,7 +31,7 @@ stop reconstruction mid-copy and resume against the published placement.
 | --- | --- | --- |
 | Install and understand a build | Start from a clean checkout, run the trial, attach a project, and explain cold, warm and edited actions from real logs. | The [installed Linux walkthrough](VERIFICATION.md#installed-service-and-cold-reboot) passed growth, repair and cold reboot on ARM64. Rehearse upgrade and rollback on the supported architecture matrix. |
 | Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | [Ten guests](../test/guest/quorum-growth/vm/POOL.md) covered a worker failure. [Twelve guests](../test/guest/quorum-growth/vm/dual/README.md) covered router guest loss, a client retry, online expansion, repair and cold reopen. Repeat under load and on separate machines. |
-| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Standard action retirement](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Active two-ack shared-large catalogs have a separate [bounded action-pressure procedure](LARGE_ACTION_PRESSURE.md); neither path evicts payloads. Shared catalogs still stop at 65,536 receipts or 16,384 actions. [After growth](QUORUM_RECLAIM.md), a full owner reused an interior gap for a repair. [Manual receipt retirement](VERIFICATION.md#retirement-at-both-catalog-limits) recovered quota at the cap. [Protected large withdrawal](LARGE_RECEIPT_PRESSURE.md) also returns at most 16 receipt slots per minute. A separate [offline large sweep](LARGE_VOLUME_REUSE.md) demonstrated reuse at a fixed file length. [Pressure planning and refill tests](VERIFICATION.md#receipt-pressure-and-owner-reuse) now cover limited repeated turnover. Continuous reclamation, the full action scan and the metadata limits remain open. |
+| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Standard action retirement](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Active two-ack shared-large catalogs have a separate [bounded action-pressure procedure](LARGE_ACTION_PRESSURE.md); neither path evicts payloads. Shared catalogs still stop at 65,536 receipts or 16,384 actions. [After growth](QUORUM_RECLAIM.md), a full owner reused an interior gap for a repair. [Manual receipt retirement](VERIFICATION.md#retirement-at-both-catalog-limits) recovered quota at the cap. [Protected large withdrawal](LARGE_RECEIPT_PRESSURE.md) also returns at most 16 receipt slots per minute. A separate [offline large sweep](LARGE_VOLUME_REUSE.md) demonstrated reuse at a fixed file length. [Pressure planning and refill tests](VERIFICATION.md#receipt-pressure-and-owner-reuse) now cover limited repeated turnover. The [striped catalog tests](VERIFICATION.md#striped-catalog-accounting) cover quota transfers and refunds. Continuous reclamation, the full action scan and the metadata limits remain open. |
 
 ## What determines the next candidate
 
@@ -51,9 +51,16 @@ stop reconstruction mid-copy and resume against the published placement.
    response delivery and sustained automated turnover before promising
    clients a minimum interval after receipt of a hit. Preserve zero
    persistent recency updates on hits.
-3. **Scale the catalog.** Measure conflicting updates across unrelated groups.
-   Partition quota accounting without oversubscription, lost repair work or
-   unbounded scans. Reconcile usage after interrupted transfers and reopen.
+3. **Scale the catalog.** Fresh standard catalogs can [split receipt
+   accounting across eight counters](decisions/0036-striped-receipts.md)
+   in one metadata quorum. The existing capacity limits still apply.
+   In [12 matched pairs](STRIPED_PRESSURE.md) each run verified 1,024
+   writes through a second router. Mean write waves shortened by 2.6%
+   with healthy owners and 9.3% with one stopped. Read waves slowed on
+   average. The busiest counter used 148 of 8,192 initial slots. Keep
+   striping opt-in. Exercise skew near capacity, interrupted repairs
+   and withdrawals under sustained mixed traffic on separate hosts.
+   Reconcile usage after reopen and measure metadata I/O separately.
 4. **Make adoption reversible.** The [local canary](CACHE_MIGRATION.md)
    checks the previous endpoint, a destination seed, warm reads and
    rollback with fresh clients. Repeat with representative projects and

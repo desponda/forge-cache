@@ -44,6 +44,7 @@ FORGE_DIRECTORY_OUTPUTS=1 "$service" disposable-edge "$LAYOUT_FILE" 0
 "$service" team-copy verify "$COPY" "$EXPECTED"
 "$service" team-copy restore "$COPY" "$EXPECTED" "$NEW_ROOT"
 "$service" quorum-init "$CONFIG" "$E1,$E2,$E3" "$P1,$P2,$P3"
+"$service" quorum-init-striped "$STRIPED_CONFIG" "$E1,$E2,$E3" "$P1,$P2,$P3"
 "$service" quorum-router "$CONFIG" "$PORT"
 FORGE_MIRROR_ACKS=2 "$service" quorum-pool "$CONFIG" "$PORT"
 "$service" quorum-capacity "$CONFIG"
@@ -391,6 +392,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "replacement-preflight", "usage": "replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR", "prefix": ["replacement-preflight"], "minArgs": 7, "maxArgs": 7, "evidence": [{ "file": "native/service/tests/owner_capacity/replacement.rs", "text": ".arg(\"replacement-preflight\")" }] },
     { "id": "prefill", "usage": "prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3", "prefix": ["prefill"], "minArgs": 8, "maxArgs": 8, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": "self.transfer(\"prefill\", 2)" }] },
     { "id": "cluster-live-edge", "usage": "cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT", "prefix": ["cluster-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/live_growth/follow.rs", "text": "cluster-live-edge" }] },
+    { "id": "quorum-init-striped", "usage": "quorum-init-striped CONFIG E1,E2,E3 P1,P2,P3 ...", "prefix": ["quorum-init-striped"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/tests/quorum_striped/receipts.rs", "text": "service(\"quorum-init-striped\", \"3\")" }] },
     { "id": "quorum-init", "usage": "quorum-init CONFIG E1,E2,E3 P1,P2,P3 ...", "prefix": ["quorum-init"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "init_args(config: &Path, clients: [u16; 3], owners: [u16; 3])" }] },
     { "id": "quorum-router", "usage": "quorum-router CONFIG PORT", "prefix": ["quorum-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "router_args(config: &Path, port: u16)" }] },
     { "id": "quorum-pool", "usage": "quorum-pool CONFIG PORT", "prefix": ["quorum-pool"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/quorum_pool.rs", "text": "service(\"quorum-pool\")" }] },
