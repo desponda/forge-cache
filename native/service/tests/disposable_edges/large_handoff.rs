@@ -211,8 +211,22 @@ async fn exercise(size: usize, live: bool) {
             .expect("expired healthy download uses the verified owner path");
         assert_eq!(owner_reads(&owner).await - before, 1);
     }
-    assert_eq!(protected_client.action(&key).await.unwrap(), result);
+    // The maximum-size cold proof streams and seals 128 MiB before the
+    // reply. Give it the fixture's transfer budget so the service's own
+    // proof deadlines apply before the client cancels.
+    let proof_budget = if size == LARGE_LIMIT { TRANSFER } else { RPC };
+    let started = Instant::now();
+    let hit = protected_client
+        .action_with_timeout(&key, proof_budget)
+        .await;
     let after_hit = Instant::now();
+    let proof_elapsed = after_hit.duration_since(started);
+    assert_eq!(
+        hit.unwrap_or_else(|error| panic!(
+            "action proof failed after {proof_elapsed:?}: {error:?}"
+        )),
+        result,
+    );
     lose(owner).await;
 
     let mut whole = Streams::new(&protected, None);
@@ -246,6 +260,11 @@ async fn exercise(size: usize, live: bool) {
         Code::NotFound,
     );
     protected_client.read(&[&sidecar], &[Code::NotFound]).await;
+    println!(
+        "large_handoff_proof_bytes={size} proof_ms={} client_budget_ms={}",
+        proof_elapsed.as_millis(),
+        proof_budget.as_millis(),
+    );
     for service in [protected, plain].into_iter().chain(actions) {
         stop(service);
     }

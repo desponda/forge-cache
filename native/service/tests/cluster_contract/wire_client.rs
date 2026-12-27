@@ -321,15 +321,27 @@ impl Client {
     }
 
     pub(super) async fn action(&self, key: &api::Digest) -> Result<api::ActionResult, Status> {
+        self.action_with_timeout(key, RPC).await
+    }
+
+    pub(super) async fn action_with_timeout(
+        &self,
+        key: &api::Digest,
+        budget: Duration,
+    ) -> Result<api::ActionResult, Status> {
         let mut actions = ActionCacheClient::new(self.0.clone());
-        Ok(bounded(
-            actions.get_action_result(request(api::GetActionResultRequest {
-                action_digest: Some(key.clone()),
-                digest_function: 1,
-                ..Default::default()
-            })),
+        let mut request = Request::new(api::GetActionResultRequest {
+            action_digest: Some(key.clone()),
+            digest_function: 1,
+            ..Default::default()
+        });
+        request.set_timeout(budget);
+        Ok(timeout(
+            budget + Duration::from_secs(1),
+            actions.get_action_result(request),
         )
-        .await?
+        .await
+        .expect("wire test outer deadline")?
         .into_inner())
     }
 }
