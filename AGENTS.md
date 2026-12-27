@@ -10,15 +10,23 @@ Review the affected guides in `docs/` with every change. Update architecture, li
 
 For ongoing autonomous work, continue across milestones in dependency order until the production gates are proven or no authorized work can proceed. Reprioritize when evidence warrants it. Report meaningful changes, regressions, blockers and next priorities. Escalate product decisions, missing access, irreversible actions and spending to the owner.
 
-Stay in the existing workspace and conversation. Limit repository work to desponda/forge-cache. Use only authorized public technical references and benchmark dependencies. Do not access organization repositories, create cloud sessions, choose a license, change security or billing settings, disclose credentials or publish releases.
+Keep work in the existing project and workspace. Use project threads when authorized by the owner. Limit repository work to desponda/forge-cache. Use only authorized public technical references and benchmark dependencies. Do not access organization repositories, create cloud sessions, choose a license, change security or billing settings, disclose credentials or publish releases.
 
 ## Engineering roles
 
-Use up to four concurrent roles in this workspace. The principal engineer leads architecture, roadmap, integration and merge decisions. Assign focused work to the other three roles as needed.
+The principal engineer owns architecture, priorities and merge decisions. Run independent outcomes in parallel. Size the team to the work, available compute, disk space, CI capacity and review bandwidth. These responsibilities can span multiple contributors.
 
 - Storage engineer owns allocation, CDC, eviction and recovery.
 - Verification engineer constructs independent correctness models, injects faults and challenges assumptions.
 - Performance engineer owns versioned benchmarks, profiling, competitive analysis and measured optimization.
+- Integration owner tracks open changes, arranges independent review, checks live CI and follows each landing through the smoke test. The lead can cover this role.
+
+## Parallel delivery
+
+1. Give each outcome one owner, a user-visible acceptance check, a base commit on landed main, an isolated branch or worktree and clear file ownership. The owner carries implementation, tests, documentation and fixes through review. Agree on shared interfaces before splitting work. Keep changes that must ship together in one PR.
+2. Share a short queue with the outcome, owner, base, candidate commit, status, evidence and next action. Update it at handoff, when blocked and after integration. A reviewer can prepare an independent test while the owner implements. Route findings directly to the owner and record the resolution against the final commit.
+3. Start the next independent task when capacity opens. Coordinate heavy builds and isolate performance measurements from other load. Keep unrelated work moving while CI runs. Never base one delivery on an unmerged PR.
+4. Integrate each ready change against current main under the gates below. A blocked change keeps its owner and next action. It need not hold up unrelated work. Stop merges on a regression in main.
 
 ## Work cycle
 
@@ -27,7 +35,7 @@ Use up to four concurrent roles in this workspace. The principal engineer leads 
 3. Use focused subagents in parallel where beneficial. For substantial milestones use at least two where available. Give one an independent test oracle and adversarial fixtures. Give the other a disjoint implementation or benchmark task. Specify owned files, interfaces, evidence and stop conditions. Keep integration, design decisions and final review with the lead. Never delegate a second copy of the entire task.
 4. Use fresh, short briefs and the smallest capable model available for mechanical work. Reserve deep reasoning for recovery, concurrency and measurement design. No nested delegation. Reuse a reviewer when helpful. Keep logs local and return failures, file locations and concise results.
 5. Inspect every diff, run the focused tests, then perform the full clean verification. Ask the independent reviewer to try to invalidate the result. Fix substantive findings and repeat. Avoid repeated full CI runs when a local reproducer suffices.
-6. Keep PRs small, coherent and reversible. Push the assigned review branch and open or update its PR. Follow the merge gates below. Never force-push, tag, deploy, buy infrastructure, publish private traces or change access settings as part of autonomous development.
+6. Keep PRs coherent, independently testable and reversible. Push the assigned review branch and open or update its PR. Follow the merge gates below. Never force-push, tag, deploy, buy infrastructure, publish private traces or change access settings as part of autonomous development.
 7. Continue through failures, review and cleanup without waiting for routine decisions. If blocked, finish independent work and record the failing command, evidence, remaining risk and exact action needed. Permission failure is not a passing check.
 
 ## Keep the implementation legible
