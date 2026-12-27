@@ -137,7 +137,7 @@ fn spool_lengths(pid: u32, spool: &Path) -> io::Result<Vec<u64>> {
     Ok(lengths)
 }
 
-async fn wait_for_prefix(pid: u32, spool: &Path) {
+pub(super) async fn wait_for_prefix(pid: u32, spool: &Path) {
     let mut sample = tokio::time::interval(Duration::from_millis(10));
     timeout(START, async {
         loop {
@@ -159,6 +159,10 @@ async fn wait_for_prefix(pid: u32, spool: &Path) {
 }
 
 fn edge_with_pid(root: &TestRoot, map: &Path, state: &Path, spool: &Path) -> (Service, u32) {
+    watched_edge(root, &live_edge(map, state, Some(spool)))
+}
+
+pub(super) fn watched_edge(root: &TestRoot, edge: &Command) -> (Service, u32) {
     // Keep the tracked child PID through exec, as in the router scratch fixture.
     let pid_file = root.path().join("edge.pid");
     let mut child = Command::new("/bin/sh");
@@ -172,7 +176,7 @@ fn edge_with_pid(root: &TestRoot, map: &Path, state: &Path, spool: &Path) -> (Se
         ])
         .arg(&pid_file)
         .arg(env!("CARGO_BIN_EXE_forge-service"))
-        .args(live_edge(map, state, Some(spool)).get_args());
+        .args(edge.get_args());
     let edge = root.start(child, START).expect("start watched large edge");
     let pid = fs::read_to_string(&pid_file)
         .unwrap()

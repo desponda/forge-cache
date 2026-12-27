@@ -3,6 +3,7 @@ use super::{
     large_fixture::{
         assert_empty, edge_command, inventory_owner, large_owner, prepare_large, refused,
     },
+    large_held::{wait_for_prefix, watched_edge},
     rolling_support::Fleet,
     *,
 };
@@ -84,20 +85,9 @@ impl Stream {
 
     async fn upload(&mut self, key: &api::Digest, tail: u8) {
         let resource = format!("uploads/rolling/blobs/{}/{}", key.hash, SIZE);
-        let frames = (0..SIZE).step_by(FRAME).map(move |offset| WriteRequest {
-            resource_name: if offset == 0 {
-                resource.clone()
-            } else {
-                String::new()
-            },
-            write_offset: offset as i64,
-            finish_write: offset == SIZE - 1,
-            data: if offset == SIZE - 1 {
-                vec![tail]
-            } else {
-                vec![0; FRAME]
-            },
-        });
+        let frames = (0..SIZE)
+            .step_by(FRAME)
+            .map(move |offset| upload_frame(&resource, offset, tail));
         let request = self.request(tokio_stream::iter(frames));
         let response = timeout(TRANSFER, self.rpc.write(request))
             .await
@@ -105,6 +95,40 @@ impl Stream {
             .expect("exact upload acknowledgement")
             .into_inner();
         assert_eq!(response.committed_size, key.size_bytes);
+    }
+
+    async fn refuse_after_prepare<T>(
+        &mut self,
+        key: &api::Digest,
+        tail: u8,
+        pid: u32,
+        spool: &Path,
+        prepare: impl FnOnce() -> T,
+    ) -> T {
+        let resource = format!("uploads/held-replacement/blobs/{}/{}", key.hash, SIZE);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(upload_frame(&resource, 0, tail)).unwrap();
+        let request = self.request(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let write = timeout(TRANSFER, self.rpc.write(request));
+        tokio::pin!(write);
+        tokio::select! {
+            early = &mut write => panic!("upload ended before staging its prefix: {early:?}"),
+            () = wait_for_prefix(pid, spool) => {}
+        }
+        let prepared = prepare();
+        let send_tail = async {
+            for offset in (FRAME..SIZE).step_by(FRAME) {
+                tx.send(upload_frame(&resource, offset, tail))
+                    .await
+                    .expect("complete the held upload");
+            }
+            drop(tx);
+        };
+        let (reply, ()) = tokio::join!(&mut write, send_tail);
+        let failure = reply.expect("held upload deadline").unwrap_err();
+        assert_eq!(failure.code(), Code::Unavailable);
+        assert_eq!(failure.message(), "replacement CAS slot pending adoption");
+        prepared
     }
 
     async fn refuse_first_frame(&mut self, key: &api::Digest) {
@@ -121,6 +145,7 @@ impl Stream {
             .expect("prepared slot must refuse while the body is still open")
             .unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "replacement CAS slot pending adoption");
         drop(tx);
     }
 
@@ -149,6 +174,20 @@ impl Stream {
         })
         .await
         .expect("stream read deadline");
+    }
+}
+
+fn upload_frame(resource: &str, offset: usize, tail: u8) -> WriteRequest {
+    let last = offset == SIZE - 1;
+    WriteRequest {
+        resource_name: if offset == 0 {
+            resource.to_owned()
+        } else {
+            String::new()
+        },
+        write_offset: offset as i64,
+        finish_write: last,
+        data: if last { vec![tail] } else { vec![0; FRAME] },
     }
 }
 
@@ -324,12 +363,17 @@ async fn exercise() {
     stop(seeder);
     assert_empty(&spools[0]);
 
-    let start_edge = |i: usize| {
+    let edge_command = |i: usize| {
         let mut command = fleet.edge_command(i, 0);
         command.arg("--spool").arg(&spools[i]);
-        root.start(command, START).expect("large rolling edge")
+        command
     };
-    let edges = [0, 1].map(start_edge);
+    let start_edge = |i: usize| {
+        root.start(edge_command(i), START)
+            .expect("large rolling edge")
+    };
+    let (first_edge, first_pid) = watched_edge(&root, &edge_command(0));
+    let edges = [first_edge, start_edge(1)];
     let clients = edges.each_ref().map(Client::new);
     let mut sessions = [
         Stream::single(&edges[0], None).await,
@@ -371,13 +415,21 @@ async fn exercise() {
     stop(spare);
     let spare = inventory_owner(&root, &spare_dir, spare_port);
     let replaced_cas = [initial_cas[0].clone(), entry.clone()];
-    let replacement = receipts(&fleet, 1, "prepared", &replaced_cas, |i, paths| {
-        let mut cmd = replace(i, &entry);
-        if i == 1 {
-            cmd.arg(&paths[0]);
-        }
-        cmd
-    });
+    let replacement = sessions[0]
+        .refuse_after_prepare(&fresh, 5, first_pid, &spools[0], || {
+            receipts(&fleet, 1, "prepared", &replaced_cas, |i, paths| {
+                let mut cmd = replace(i, &entry);
+                if i == 1 {
+                    cmd.arg(&paths[0]);
+                }
+                cmd
+            })
+        })
+        .await;
+    Stream::single(&spare, Some(&spare_pin))
+        .await
+        .read(&fresh, Code::NotFound)
+        .await;
     assert_ne!(replacement.head, genesis.head);
     assert_eq!(
         clients[1].upload(&sidecar).await.unwrap_err().code(),
