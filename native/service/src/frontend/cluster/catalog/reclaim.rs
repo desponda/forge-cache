@@ -3,12 +3,15 @@
 //! only moves a bucket to a new group. A later transition cannot route it back
 //! to a former group, even if it commits between the last read and the unlink.
 use super::{
-    super::{Cluster, Ports, health, prefill::Pacer, stream},
+    super::{
+        Cluster, Frontend, Ports, connect_owner, health, members::check_large_pin, prefill::Pacer,
+        stream,
+    },
     Catalog, Role, base_router, growth,
     record::Key,
     routing::Epoch,
 };
-use crate::{Store, existing_store};
+use crate::{Store, existing_store, migration::Profile};
 use forge_service::store::inventory::Entry;
 use serde_json::{Value, json};
 use sha2::{Sha256, digest::Output};
@@ -18,7 +21,7 @@ use std::{
     net::Ipv4Addr,
     time::Duration,
 };
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 mod request;
 mod selection;
@@ -89,6 +92,31 @@ impl<'a> Source<'a> {
                     .into());
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Require both surviving peers of the stopped large owner to prove
+    /// their exact profile-bound identities within one probe budget.
+    pub(super) async fn large_survivors(&self) -> Result<()> {
+        let current = &self.epoch.routes.current;
+        if !current.large {
+            return Err("large sweep survivors require a large owner placement".into());
+        }
+        let deadline = Instant::now() + health::PROBE_LIMIT;
+        for (offset, port) in self.ports.iter().copied().enumerate() {
+            if offset == self.slot % 3 {
+                continue;
+            }
+            let id = &current.ids[self.slot / 3 * 3 + offset];
+            let mut peer = Frontend::new(connect_owner(port)?, false);
+            peer.replica = Some(health::owner_pin(id, Profile::Large));
+            timeout_at(deadline, check_large_pin(&peer))
+                .await
+                .map_err(|_| format!("surviving large owner {port} identity probe timed out"))?
+                .map_err(|error| {
+                    format!("surviving large owner {port} failed the identity probe: {error}")
+                })?;
         }
         Ok(())
     }

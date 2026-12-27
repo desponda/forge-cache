@@ -1,0 +1,125 @@
+# Reuse space on a dedicated large owner
+
+Use this opt-in procedure on the trusted loopback catalog host after
+[protected large receipt retirement](LARGE_RECEIPT_PRESSURE.md). It applies
+to active, unmarked, protected v5 shared-large catalogs with two
+acknowledgements. `quorum-large-sweep` removes selected manifests from **one
+stopped owner**. Repeat the checks independently for each enrolled copy you
+intend to sweep. The [standard sweep](QUORUM_TURNOVER.md#optional-sweep-of-one-stopped-owner)
+uses a separate command and format.
+
+## Before stopping an owner
+
+- Complete protected retirement and its grace interval. Save the exact
+  retired `HASH SIZE` pairs and confirm their absence in a current receipt
+  inventory. Follow `next_cursor` to exhaustion. An older absence report
+  cannot authorize a sweep after a writer republishes the digest and size.
+- Use the original bootstrap and recorded volume identity. Verify active
+  placement, the ordered owner pins, complete capacity and zero repair debt.
+  Choose the exact enrolled port and original directory. Confirm both
+  survivors in that triple, the original voter quorum and compatible routers
+  are healthy. Coordinate to keep placement and other receipt maintenance
+  idle. Avoid the sweep when workloads cannot tolerate losing redundancy
+  on that triple for the duration of the audit and restart.
+- Install a binary that supports sparse large volumes before sweeping.
+  The first actual removal persists the new owner format on that volume
+  while keeping its original member pin. This is a one-way format change.
+  Keep the existing large-owner settings and quotas. Do not use standard
+  gap-reuse flags, recreate the volume, or roll the owner back to a binary
+  that lacks the new format.
+
+Set `service` and `CONFIG` to the absolute executable and original bootstrap
+paths. Run the catalog commands with the enrolled acknowledgement setting.
+
+```sh
+quorum() {
+    env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$service" "$@"
+}
+quorum quorum-status "$CONFIG"
+quorum quorum-capacity "$CONFIG"
+```
+
+## Stop, fence and sweep
+
+Stop only the selected owner. Confirm that its process has exited and its
+listener is closed. Keep it stopped throughout the sweep. For an installed
+[team kit](TEAM_CACHE.md), use the exact unit and port for the selected slot.
+
+```sh
+systemctl --user stop "$UNIT"
+systemctl --user show "$UNIT" --property=ActiveState,MainPID,ControlPID,Result --all
+ss -H -ltn "sport = :$PORT"
+quorum quorum-status "$CONFIG"
+```
+
+For the kit, require an inactive unit, both PIDs zero, a successful stop
+and no listener. Take `GENERATION` and `REVISION` from the new status report
+after the stop. Use the CONFIG `revision`, and confirm active state, the same
+ordered placement, v5 protection and an empty `marked_receipts` array. Partial
+capacity with only the selected owner missing is expected at this stage.
+
+Set `DIRECTORY` to the stopped owner's original store directory, and pass
+one to 16 exact digest and size pairs. Use distinct lowercase SHA-256 digests
+and canonical decimal sizes from 1 through 134,217,728 bytes. Each pair must
+come from the retired cohort and belong to that owner's group.
+
+```sh
+quorum quorum-large-sweep "$CONFIG" "$GENERATION" "$REVISION" \
+    "$PORT" "$DIRECTORY" "$HASH" "$SIZE"
+```
+
+The command holds the segment and index exclusively. It verifies the enrolled
+member before any recovery cut and audits the local store. It checks the
+pinned survivors and absence of both receipt and repair ticket before and
+after advancing the CONFIG revision. The barrier fences old acknowledgements.
+An upload accepted by the surviving owners after the fresh absence check
+must record repair debt for the stopped owner. Writes needing all three
+copies can fail during this window.
+
+The local commit removes only the selected manifests and chunks whose last
+local reference was removed, with accounting and the owner format marker in
+the same commit. Tail trimming follows that commit. A small cohort bounds
+the selection, while the audit still covers the retained store.
+
+## Resolve uncertainty and reopen
+
+If the command times out, is interrupted or loses its reply, keep the owner
+stopped until the command has exited. Capture the status, inventory and
+diagnostics again. A failure can follow a committed CONFIG barrier or
+local removal. Re-establish the expected placement and pins, check current
+receipt and debt state, and resolve any local integrity or storage error
+before retrying. Use a fresh CONFIG revision and fresh absence checks for
+the same exact pairs. If a receipt has returned or repair is pending,
+preserve the copies and let the same owner rejoin for repair. Never truncate
+the segment, reset the store or edit catalog rows by hand.
+
+Relaunch the same directory at the same port with the existing large-owner
+configuration and `FORGE_REQUIRE_EXISTING_STORE=1`. For an installed unit,
+use its existing strict-start path.
+
+```sh
+systemctl --user start "$UNIT"
+quorum quorum-health "$CONFIG"
+quorum quorum-capacity "$CONFIG"
+quorum quorum-status "$CONFIG"
+```
+
+Wait for complete health and capacity, the original member pin and zero
+pending repairs before touching another owner. Verify known retained bytes
+directly and representative live action outputs through a router. For a
+swept pair that remains unpublished, confirm local absence on the swept owner.
+A later valid publication may restore it through normal repair or a new upload.
+
+Sparse serving reopen audits the live index, manifests, chunk boundaries
+and ownership before allowing reuse. It reconstructs one largest
+inward-aligned 4 KiB gap and uses only whole blocks separate from live data.
+An eligible large upload can reuse the gap before appending. Its payload
+writes and sync precede manifest publication. Reads neither allocate from
+the gap nor rewrite the segment.
+
+Track catalog slots, segment length, allocated filesystem blocks and
+successful refill separately. Interior space can remain allocated, and
+fragmentation or alignment can prevent reuse for a particular upload.
+Record owner downtime, audit and reopen duration, foreground refusals and
+repair lag with the result. This manual sweep provides no automatic
+eviction or guarantee of physical disk relief. [Production gates](PRODUCTION.md#space-pressure-and-diagnostics)
