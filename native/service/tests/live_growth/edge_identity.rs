@@ -1,6 +1,7 @@
 //! A live edge must reject a different authority even when the replacement
 //! serves the same owner identities, membership generation and TCP port.
 use super::*;
+use crate::restart_ports::{release, reserve};
 use tonic::{Code, Status};
 
 const WRONG_AUTHORITY: &str = "wrong storage member";
@@ -173,6 +174,7 @@ async fn exercise() {
     ) = corpus(&expanded);
     let blob = &seed[0];
     assert!(blob.moves);
+    let [authority_port] = reserve::<1>().expect("reserve reused authority port");
     let start_group = |name: &str| {
         std::array::from_fn::<_, 3, _>(|i| {
             owner(&root, &root.store(&format!("{name}-{i}")).unwrap(), 0)
@@ -182,7 +184,7 @@ async fn exercise() {
     let targets = start_group("target");
     let ports = |group: &[Service; 3]| group.each_ref().map(|owner| owner.ready.address.port());
     let groups = [ports(&sources), ports(&targets)];
-    let mut live = router(&root, &path, 0, &groups[..1]);
+    let mut live = router(&root, &path, release(authority_port), &groups[..1]);
     let address = live.ready.address;
     let other_service = router(&root, &other, 0, &groups[..1]);
     let members = path.join("members.v1");

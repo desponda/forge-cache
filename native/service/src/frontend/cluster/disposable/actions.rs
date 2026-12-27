@@ -2,21 +2,29 @@
 use super::{super::ranges::Plan, Disposable, handoff::Stage};
 use crate::{
     action_record::Edge,
-    actions::{Closure, Stored, action_key, stored_dependencies, validate_publication},
+    actions::{Closure, OutputProfile, Stored, action_key, validate_publication},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
         action_cache_server::ActionCache,
     },
     bytestream::transfer,
     frontend::{Frontend, OWNER_TIMEOUT},
-    scope, storage_error,
+    scope,
 };
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use std::future::Future;
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 
 impl Disposable {
+    fn action_profile(&self) -> OutputProfile {
+        if self.spool.is_some() {
+            OutputProfile::Large
+        } else {
+            OutputProfile::Standard
+        }
+    }
+
     async fn prove_action(
         &self,
         closure: Closure,
@@ -27,9 +35,22 @@ impl Disposable {
         timeout_at(deadline, async {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
-            verify_closure(closure, recorded, stage, |edge, retain| {
-                read_dependency(self.peer(&edge.0), edge, retain)
-            })
+            let routes = self.routes();
+            verify_closure(
+                closure,
+                self.action_profile(),
+                recorded,
+                stage,
+                |edge, retain| {
+                    read_dependency_with_fallback(
+                        routes.primary(&edge.0),
+                        routes.secondary(&edge.0),
+                        edge,
+                        retain,
+                        deadline,
+                    )
+                },
+            )
             .await
         })
         .await
@@ -37,29 +58,30 @@ impl Disposable {
     }
 }
 
-async fn read_dependency(
-    peer: &Frontend,
+async fn read_dependency_with_fallback(
+    primary: &Frontend,
+    secondary: Option<&Frontend>,
     (key, size): Edge,
     retain: bool,
+    deadline: Instant,
 ) -> Result<Option<Vec<u8>>, Status> {
-    if peer.replica.is_none() {
-        return Err(Status::failed_precondition(
-            "disposable action requires a pinned owner",
-        ));
-    }
     let plan = if retain {
         Plan::whole(key, size)
     } else {
         Plan::verify_only(key, size, false)
     };
-    match super::stream::read_verified(peer, &plan).await {
+    match super::stream::read_verified_pair(primary, secondary, &plan, deadline).await {
         Err(error) if error.code() == Code::NotFound => Ok(None),
         result => result.map(Some),
     }
 }
 
-fn owner_size((_, size): Edge) -> Result<(), Status> {
-    if size > OBJECT_LIMIT as u64 {
+fn owner_size((_, size): Edge, profile: OutputProfile) -> Result<(), Status> {
+    let limit = match profile {
+        OutputProfile::Standard => OBJECT_LIMIT,
+        OutputProfile::Large => LARGE_OBJECT_LIMIT,
+    };
+    if size > limit as u64 {
         return Err(Status::resource_exhausted(
             "action dependency exceeds disposable owner limit",
         ));
@@ -69,6 +91,7 @@ fn owner_size((_, size): Edge) -> Result<(), Status> {
 
 async fn verify_closure<F, Read>(
     mut closure: Closure,
+    profile: OutputProfile,
     recorded: Option<&[Edge]>,
     mut stage: Option<&mut Stage>,
     mut read: F,
@@ -81,7 +104,7 @@ where
         .payloads()
         .chain(recorded.into_iter().flatten().copied())
     {
-        owner_size(edge)?;
+        owner_size(edge, profile)?;
     }
     let mut missing_tree = false;
     for edge in closure.descriptors() {
@@ -119,7 +142,7 @@ where
         closure.payloads().collect()
     };
     for edge in payloads {
-        owner_size(edge)?;
+        owner_size(edge, profile)?;
         // An existing RAM lease saves a second buffer, never a proof.
         // A failed read still invalidates this action even if RAM has it.
         let pending = stage.as_deref_mut().filter(|s| s.needs(edge));
@@ -144,42 +167,31 @@ impl ActionCache for Disposable {
         let request = request.into_inner();
         scope(&request.instance_name, request.digest_function, 0)?;
         let (key, size) = action_key(request.action_digest.as_ref())?;
-        let bytes = self
-            .actions
-            .run(move |store| {
-                store
-                    .read()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .get_action(key, size)
-                    .map_err(storage_error)?
-                    .ok_or_else(|| Status::not_found("missing action"))
-            })
-            .await?
-            .into_inner();
+        let bytes = self.actions.get((key, size)).await?;
         let stored = Stored::decode(&bytes)?;
-        let closure = Closure::new(&stored.result).map_err(|error| {
-            if error.code() == Code::NotFound {
-                Status::data_loss("invalid stored action dependency")
-            } else {
-                error
-            }
-        })?;
-        let recorded = if stored.edges.is_some() {
-            // Validate the saved graph's size budget and direct-edge
-            // inclusion even if an unavailable Tree prevents expansion.
-            Some(stored_dependencies(&bytes).map_err(storage_error)?)
-        } else {
-            None
-        };
+        let closure =
+            Closure::with_profile(&stored.result, self.action_profile()).map_err(|error| {
+                if error.code() == Code::NotFound {
+                    Status::data_loss("invalid stored action dependency")
+                } else {
+                    error
+                }
+            })?;
+        if let Some(edges) = &stored.edges {
+            closure.validate_recorded(edges)?;
+        }
         drop(bytes);
-        let mut stage = self.handoff.as_ref().and_then(|handoff| match &recorded {
-            Some(edges) => handoff.begin(edges),
-            None => handoff.begin_direct(closure.payloads()),
-        });
+        let mut stage = self
+            .handoff
+            .as_ref()
+            .and_then(|handoff| match &stored.edges {
+                Some(edges) => handoff.begin(edges),
+                None => handoff.begin_direct(closure.payloads()),
+            });
         // Even if reservation failed, finish the ordinary proof so that
         // pressure cannot turn a corrupt owner response into a cache miss.
         if self
-            .prove_action(closure, recorded.as_deref(), stage.as_mut())
+            .prove_action(closure, stored.edges.as_deref(), stage.as_mut())
             .await?
             .is_none()
         {
@@ -202,7 +214,7 @@ impl ActionCache for Disposable {
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
         validate_publication(&result)?;
-        let closure = Closure::new(&result).map_err(|error| {
+        let closure = Closure::with_profile(&result, self.action_profile()).map_err(|error| {
             if error.code() == Code::NotFound {
                 Status::failed_precondition("invalid or unsupported action dependency")
             } else {
@@ -214,16 +226,8 @@ impl ActionCache for Disposable {
             .await?
             .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
         let bytes = closure.encode(&result)?;
-        self.actions
-            .run(move |store| {
-                store
-                    .write()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .put_action(key, size, &bytes)
-                    .map_err(storage_error)?;
-                Ok(result)
-            })
-            .await
+        self.actions.put((key, size), bytes).await?;
+        Ok(Response::new(result))
     }
 }
 

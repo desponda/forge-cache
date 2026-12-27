@@ -3,7 +3,10 @@
 ## Decision
 
 Offer a process-local, opt-in window on the
-[one-copy router](../DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download).
+[one-copy router](../DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download)
+and standard fixed or live edges. Route the read back to the process
+that served the hit. No state is shared between frontends. Large
+layouts need separate byte and proof limits and reject this setting.
 An action lookup already reads every dependency from its pinned owner.
 Use the same verified stream for an immediate download. A new hit still
 requires a fresh proof. A previous download, write, presence check or

@@ -57,7 +57,7 @@ mod buffered_budget_tests;
 #[cfg(test)]
 mod degraded_upload_tests;
 pub(super) mod replay_fetch;
-mod replay_response;
+pub(super) mod replay_response;
 pub(super) mod replay_upload;
 #[cfg(test)]
 mod shared_sealed_tests;
@@ -269,24 +269,9 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         .replica
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
-    let channel =
-        peer.unary_channel()?
-            .map_response(|reply: hyper::Response<tonic::body::Body>| {
-                // The completion layer checks END_STREAM and status
-                // cardinality. Both a proof and a miss also require the
-                // canonical envelope emitted by our pinned gRPC owners.
-                let mut types = reply.headers().get_all(hyper::header::CONTENT_TYPE).iter();
-                if reply.status() != hyper::StatusCode::OK
-                    || !types
-                        .next()
-                        .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
-                    || types.next().is_some()
-                {
-                    invalid().into_http()
-                } else {
-                    reply
-                }
-            });
+    let channel = peer
+        .unary_channel()?
+        .map_response(crate::frontend::completion::receipt);
     let mut client = tonic::client::Grpc::new(channel)
         .max_decoding_message_size(64)
         .max_encoding_message_size(64);

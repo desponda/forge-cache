@@ -58,10 +58,18 @@ Metadata read pages and publication pages are individually consistent.
 [Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
 ambiguous commits and usage accounting. For concurrent CAS batch writes,
 [one router can commit several sets of receipts together](decisions/0029-batch-publication.md).
+At most three [active batch writers](decisions/0038-router-write-admission.md)
+per router share the four outbound body slots with other unary calls.
 Every request retains its own quota decision and proof of owner writes.
-A batch with a missing owner publishes its repair obligations separately.
-During an
-[online append](decisions/0019-online-catalog-growth.md) the original
+When full, a router can group up to eight queued, distinct fresh
+singletons of at most 4 KiB on one initial triple. It obtains one
+complete response per responding owner. A stalled pre-dispatch placement
+check releases each expired caller while keeping a later caller eligible.
+After owner replies, each group waits up to 250 ms for an exclusive
+turn in the local publication queue. Each admitted degraded item gets
+its own repair obligation in the same transaction as its receipt.
+
+During an [online append](decisions/0019-online-catalog-growth.md) the original
 bootstrap remains unchanged. A prepared route requires moving uploads to
 reach the next triple first and the current triple second. A worker verifies
 the receipts through a fixed count and revision, then conditionally commits
@@ -300,7 +308,43 @@ batch and ByteStream downloads can use the verified copy. Each distinct
 batch miss goes to storage once per request. A range miss verifies the full
 object and retains the requested slice. The permit follows the returned bytes.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
-loss after a hit and why the roster stays fixed.
+loss after a hit and fixed shard assignment.
+
+[Offline replacement](decisions/0037-disposable-replacement.md) preserves
+every slot and port. It changes one pin in a checksummed roster. The action
+index records the exact successor before the rename and accepts it only
+after a directory sync. A restart can recover either side of an interrupted
+change. Existing actions still have to prove their complete outputs.
+No payload moves during replacement.
+
+[Decision 0040](decisions/0040-disposable-action-shards.md) adds a
+separate static layout for multiple disposable edges. Each edge resolves
+one record shard by action digest and one CAS owner per output digest.
+The record store checks the pinned layout. The edge proves the output
+closure after the record lookup releases the index. The two placements
+can use different shard counts. Neither uses a shared quota counter.
+
+[Live disposable edges](decisions/0044-edge-growth.md) support one
+CAS append on a standard layout. Two local file locks coordinate edges
+using the same directory. In a [fleet](DISPOSABLE_FLEET.md) the operator
+transfers placement reports between two to eight independent directories. Every
+member must have adopted dual reads before any switches its writes.
+A prepared edge can read an active edge's writes and vice versa. A moved
+digest has one alternate read destination. Each RPC captures one pinned
+route snapshot in RAM without opening the state directory. Both views
+share admission limits. The action map and its pinned stores stay fixed.
+
+The fixed-roster [large one-copy layout](decisions/0045-disposable-large.md)
+binds its profile into the map and the action shard bindings. Live growth
+commands refuse this profile. Each edge leases a private spool bounded to
+two files and 256 MiB. Each RPC uses one route snapshot with one typed
+owner pin per digest. The edge verifies a ByteStream upload before
+forwarding it and checks the complete owner reply and terminal status
+before serving a range. File proofs stream and discard payload bytes.
+Directory proofs keep a bounded Tree to expand the closure. A confirmed
+absence or opening disconnect can yield a miss. Wrong pins, integrity
+failures and errors after positive response evidence remain errors.
+An action hit leaves the following download exposed to owner loss.
 
 ## Static cluster mode
 
@@ -353,6 +397,15 @@ After a per-item capacity refusal, a [retaining store](REFILL_COST.md) can reuse
 [Live prefill](decisions/0008-weighted-growth.md#defer-a-temporarily-unavailable-source) optionally defers one unavailable source per group per command. The serving placement stays fixed until offline reconciliation and publication.
 
 A [cluster router](decisions/0007-sharded-mirrors.md) can instead distribute immutable CAS traffic across up to eight groups of three local owners. A [64 KiB placement table](decisions/0008-weighted-growth.md) selects one group per digest. An append moves only partitions assigned to the incoming triple. Optional [live prefill](VERIFICATION.md#live-prefill) copies verified blobs before the router stops. Offline reconciliation still checks the entire source union and every destination payload. By default the router requires three write acknowledgements. On a trusted single host, `FORGE_MIRROR_ACKS=2` opts into two healthy write acknowledgements while tolerating one unavailable owner per shard. Before a degraded immutable write succeeds, the router persists a missing-replica repair obligation. A background worker retries until all copies are checked. Rotation distributes verified reads. The router and its local action authority remain single points of failure. The router can return any verified copy on reads. Its local action directory holds the placement map and mutable action results. Cross-shard publication verifies each dependency according to the [replication policy](decisions/0009-rolling-restarts.md). Replicas run without retention. Restart with the same directories and ports. Standard owners persist a random identity in their index. The router pins the identities in a checksummed generation and addresses each RPC to a specific store. Offline replacement copies both survivors into a fresh store and publishes a new generation under the placement lock. See [failure and repair checks](VERIFICATION.md#sharded-mirrors).
+
+## Independent receipt accounting
+
+An optional [fresh catalog](decisions/0036-striped-receipts.md) divides
+the 65,536 receipt credits into eight transferable limits. The exact
+rows used by a publication replace its global usage compare. The status
+command exposes lane counts and revisions. A complete snapshot still
+reads all eight counters, including on point lookups. The standard
+single-counter format remains the default.
 
 ## Publication and reads
 
@@ -611,6 +664,13 @@ An [index commit error](VERIFICATION.md#index-sync-failures) makes the published
 Opening the segment alone cannot detect lost data. Keep the authoritative index and segment together.
 
 Run `cargo test --locked` in `native/` for the segment and HTTP fixture. Follow the [Rust service checks](VERIFICATION.md#rust-reapi-service) for redb and gRPC. These tests do not establish power-loss safety.
+
+## Mixed upload commits
+
+A [mixed upload group](MIXED_UPLOADS.md) borrows two to four waiting
+payloads from the queue on a standard owner. Only a read-only decline
+permits ordinary redispatch. Once a write is attempted, the group
+finishes together before any acknowledgement.
 
 ## Owner observation
 

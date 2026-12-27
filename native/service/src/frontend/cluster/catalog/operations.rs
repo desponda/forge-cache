@@ -1,6 +1,8 @@
 use super::{
     CONFIG, Catalog,
     client::LIMIT,
+    credits::{self, Credits},
+    ledger,
     record::{self, Key, USAGE_KEY, Usage},
     wire::{Compare, Entry, Op, Txn},
 };
@@ -24,6 +26,7 @@ fn invalid() -> Status {
 }
 
 pub(super) struct Snapshot {
+    pub(super) credits: Option<Box<Credits>>,
     pub(super) usage: Usage,
     pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
     pub(super) revision: i64,
@@ -67,6 +70,14 @@ pub(in super::super) struct Admission {
     pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
 }
 
+impl Admission {
+    // A completed prepare/abort can restore the old peer list, but cannot
+    // restore the original CONFIG revision used for grouped debt accounting.
+    pub(in super::super) fn initial(&self, catalog: &Catalog) -> bool {
+        self.epoch.revision == self.epoch.origin && self.epoch.bytes == catalog.config
+    }
+}
+
 impl std::fmt::Debug for Admission {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fmt.debug_struct("Admission")
@@ -108,6 +119,9 @@ impl Catalog {
         let (epoch, row, rows, cut) = loop {
             let mut ops = Vec::with_capacity(keys.len() + 2);
             ops.extend(keys.iter().map(|key| Op::get(key)));
+            if self.base.striped {
+                ops.extend(credits::reads().map(|key| Op::get(&key)));
+            }
             let guard = if let Some(epoch) = &cached {
                 Compare::revision(CONFIG, epoch.revision)
             } else {
@@ -153,12 +167,18 @@ impl Catalog {
         &self,
         epoch: std::sync::Arc<super::routing::Epoch>,
         row: Entry,
-        rows: Vec<Option<Entry>>,
+        mut rows: Vec<Option<Entry>>,
         cut: i64,
     ) -> Result<Snapshot, Status> {
-        let usage = Usage::decode(&row.value)?;
-        if epoch.origin != row.created
-            || rows.iter().flatten().any(|v| {
+        if epoch.origin != row.created {
+            return Err(invalid());
+        }
+        let (usage, credits) = if self.base.striped {
+            let (usage, credits) = Credits::decode(&mut rows, &row, self.base.two_copy)?;
+            (usage, Some(credits))
+        } else {
+            let usage = Usage::decode(&row.value)?;
+            if rows.iter().flatten().any(|v| {
                 // The separate queue counter shares the bootstrap's
                 // creation revision. Retirement updates only the counter
                 // and matching tickets, without rewriting usage.
@@ -167,11 +187,13 @@ impl Catalog {
                 } else {
                     v.created <= row.created || v.revision > row.revision
                 }
-            })
-        {
-            return Err(invalid());
-        }
+            }) {
+                return Err(invalid());
+            }
+            (usage, None)
+        };
         Ok(Snapshot {
+            credits,
             usage,
             epoch,
             revision: row.revision,
@@ -184,29 +206,46 @@ impl Catalog {
         self.repair_snapshot().await.map(|_| ())
     }
 
-    fn mutation(snapshot: &Snapshot, writes: Vec<(usize, Vec<u8>, Vec<u8>)>, usage: Usage) -> Txn {
-        let mut conditions = vec![
-            // Revision numbers can coincide across clusters. If an endpoint
-            // changes after the snapshot the reply identity check comes too
-            // late to prevent a mutation against a different topology.
-            Compare::value(CONFIG, &snapshot.epoch.bytes),
-            Compare::revision(CONFIG, snapshot.epoch.revision),
-            Compare::revision(USAGE_KEY, snapshot.revision),
-        ];
-        let mut ops = Vec::with_capacity(writes.len() + 1);
+    fn mutation(
+        snapshot: &Snapshot,
+        writes: Vec<(usize, Vec<u8>, Vec<u8>)>,
+        usage: Usage,
+    ) -> Result<Txn, Status> {
+        let mut txn = Txn {
+            conditions: vec![
+                // Revision numbers can coincide across clusters. A reply
+                // identity check alone comes too late to prevent a mutation.
+                Compare::value(CONFIG, &snapshot.epoch.bytes),
+                Compare::revision(CONFIG, snapshot.epoch.revision),
+            ],
+            ops: Vec::with_capacity(writes.len() + 1),
+            failure: Vec::new(),
+        };
+        let action =
+            matches!(writes.as_slice(), [(_, key, _)] if key.starts_with(record::ACTION_PREFIX));
+        let usage_bytes = match &snapshot.credits {
+            Some(credits) if !action => {
+                credits.publish(&mut txn, &writes, usage.blobs)?;
+                None
+            }
+            Some(_) => Some(ledger::encode_actions(usage)),
+            None => Some(usage.encode()),
+        };
+        if usage_bytes.is_some() {
+            txn.conditions
+                .push(Compare::revision(USAGE_KEY, snapshot.revision));
+        }
         for (index, key, value) in writes {
-            conditions.push(match &snapshot.rows[index] {
+            txn.conditions.push(match &snapshot.rows[index] {
                 Some(row) => Compare::revision(&key, row.revision),
                 None => Compare::missing(&key),
             });
-            ops.push(Op::put(key, value));
+            txn.ops.push(Op::put(key, value));
         }
-        ops.push(Op::put(USAGE_KEY.to_vec(), usage.encode()));
-        Txn {
-            conditions,
-            ops,
-            failure: Vec::new(),
+        if let Some(bytes) = usage_bytes {
+            txn.ops.push(Op::put(USAGE_KEY.to_vec(), bytes));
         }
+        Ok(txn)
     }
 
     async fn blobs(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
@@ -260,7 +299,11 @@ impl Catalog {
         let mut missing = HashSet::new();
         let mut last: Option<(Usage, std::sync::Arc<super::routing::Epoch>)> = None;
         let mut observed = 0u64;
-        for page in distinct(items).chunks(LIMIT) {
+        for page in distinct(items).chunks(if self.base.striped {
+            credits::PAGE
+        } else {
+            LIMIT
+        }) {
             let keys: Vec<_> = page
                 .iter()
                 .map(|&(k, n)| record::object_key(k, n))
@@ -428,7 +471,11 @@ impl Catalog {
     ) -> Result<bool, Status> {
         // Leave room under the default transaction limit for the config,
         // the usage compare and the corresponding usage update.
-        for page in distinct(items).chunks(LIMIT - 4) {
+        for page in distinct(items).chunks(if self.base.striped {
+            credits::PAGE
+        } else {
+            LIMIT - 4
+        }) {
             let keys: Vec<_> = page
                 .iter()
                 .map(|&(k, n)| record::object_key(k, n))
@@ -452,7 +499,7 @@ impl Catalog {
                 }
                 let usage = snapshot.usage.add_blobs(writes.len() as u64)?;
                 if page_read
-                    .commit(attempt, Self::mutation(&snapshot, writes, usage))
+                    .commit(attempt, Self::mutation(&snapshot, writes, usage)?)
                     .await?
                 {
                     break;
@@ -494,6 +541,13 @@ impl Catalog {
         Ok((data.to_vec(), snapshot.epoch.revision))
     }
 
+    pub(in super::super) async fn confirm_batch_epoch(&self, expected: i64) -> Result<(), Status> {
+        if self.snapshot(&[]).await?.epoch.revision != expected {
+            return Err(Status::aborted("placement changed during batch admission"));
+        }
+        Ok(())
+    }
+
     pub(in super::super) async fn confirm_action_epoch(&self, expected: i64) -> Result<(), Status> {
         if self.snapshot(&[]).await?.epoch.revision != expected {
             return Err(Status::aborted("placement changed during action lookup"));
@@ -533,6 +587,7 @@ impl Catalog {
                 (&snapshot.epoch.bytes, snapshot.epoch.revision),
                 (digest, size, expected),
                 (usage, snapshot.revision),
+                self.base.striped,
             )
             .await?
         {
@@ -626,7 +681,7 @@ impl Catalog {
             // by another writer. Only a definite compare loss can retry.
             if self
                 .client
-                .transact(Self::mutation(&snapshot, writes, usage))
+                .transact(Self::mutation(&snapshot, writes, usage)?)
                 .await?
                 .is_some()
             {

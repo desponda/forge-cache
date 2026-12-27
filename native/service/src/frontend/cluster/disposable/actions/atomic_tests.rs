@@ -111,7 +111,11 @@ impl Fixture {
             owners: vec![frontend].into(),
             placement: Arc::new(Placement::initial(1).unwrap()),
             handoff: Some(Handoff::new()),
-            actions: Cache::new(Store::open(&dir.0, 1 << 20, 16, 32).unwrap()),
+            growth: None,
+            spool: None,
+            actions: crate::frontend::cluster::disposable::records::Records::Local(Cache::new(
+                Store::open(&dir.0, 1 << 20, 16, 32).unwrap(),
+            )),
         };
         let key = digest(b"seeded action");
         let result = ActionResult {

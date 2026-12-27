@@ -12,11 +12,48 @@ The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
-after the original store returned. With the [optional download window](VERIFICATION.md#download-after-a-hit),
-Bazel also materialized an output after its sole owner stopped between
-hit and download. Measure cost per completed build under pressure,
-including misses when small-output reservations run out. Loss of
-the router or a delayed download remains a client-visible risk.
+after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+keeps the other shards and the action index. In a four-owner Bazel
+trial the first combined build with an empty replacement reused one
+action and rebuilt one. Both actions hit after cold reopen. Measure
+device I/O and cost per completed build under repeated loss.
+
+The [optional download window](VERIFICATION.md#download-after-a-hit)
+keeps small verified outputs in one frontend for five seconds from
+publication. Measure the effect of reservation misses on completed
+builds. A late read or change of frontend can still lose the output.
+
+[Independent action shards](VERIFICATION.md#one-copy-action-shards)
+separate public edges from fixed one-copy metadata and payload stores.
+After a cold restart in [six guests](../test/guest/disposable/README.md),
+both edges returned four hits each. With one action guest stopped each
+returned two hits and two misses. All four payloads survived. Measure
+the extra metadata hop, skew and recomputation on separate hosts before
+recommending this layout for shared use.
+
+[Live growth](DISPOSABLE_GROWTH.md) adds CAS slots to a standard multi-edge
+layout once. Two local edges expanded from one to three owners without
+rebinding their listeners. A [Bazel trial](VERIFICATION.md#grow-live-disposable-edges)
+added a second owner with zero uploads on warm reads. An edit put two
+files on that new owner. [Independent groups of edges](DISPOSABLE_FLEET.md)
+can coordinate using a fixed roster and one report per group. Measure
+skew, the extra probes on old data, and recovery after losing a control
+disk on separate hardware. Both placements must remain provisioned.
+
+[Large one-copy outputs](VERIFICATION.md#one-copy-large-outputs) use
+a fixed roster and support files through 128 MiB. A Linux transfer test
+covered the maximum and a separate Bazel workload crossed the 16 MiB
+boundary. Losing one owner forced the affected action to run locally while
+the other still hit.
+Measure scratch I/O and the cost of full-file proofs under mixed builds.
+Qualify owner loss between a hit and its download before wider use.
+
+[Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
+1,024 objects accounted for in eight short runs on one guest. Earlier
+limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)
+reduced guest write counts in both orders of an additional eight-run
+comparison. Recovery took longer. Repeat on separate devices, including
+single-client traffic, mixed request sizes and a stalled owner.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
@@ -427,6 +464,25 @@ The [optional RAM cache](FRONTEND_RAM.md) reduced owner calls from 11 to 2 for a
 Local operators can inspect [capacity](CAPACITY.md) and [mirror availability](HEALTH.md). Next exercise [volume recovery](OPERATIONS.md) with a persistent Linux volume and validate sustained pressure on real storage.
 
 M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. These milestones describe the Node reference. The Rust service uses a different storage format and quota contract.
+
+The [matched replica trial](REPLICA_COST.md) recorded 191 owner write
+completions for one copy and 573 for three in both orders. Include loss
+and rebuild cost in the next comparison. The four guests measured a
+small CAS-only workload.
+
+The [striped catalog](decisions/0036-striped-receipts.md) separates
+receipt and action accounting for a new standard deployment. In
+[12 matched pairs](STRIPED_PRESSURE.md), write waves were shorter
+with eight counters, while average read waves took longer. Test
+sustained contention and skew near capacity before recommending it.
+Three-to-six owner growth, refund, restart and debt renewal are
+covered by [local voter scenarios](VERIFICATION.md#striped-catalog-accounting).
+Independent machines and larger catalogs remain open.
+
+The [mixed upload trial](MIXED_UPLOADS.md) measures how often both upload
+methods share an immediate commit, including the single-client control.
+Repeat on independent storage hosts under turnover and check the effect
+on whole builds, failure isolation and disk queueing.
 
 ## Engineering targets
 

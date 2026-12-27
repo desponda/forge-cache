@@ -426,6 +426,7 @@ mod tests {
     async fn a_replacement_rebinds_only_its_slot_and_survives_a_skipped_cutover() {
         let base = Config {
             two_copy: true,
+            striped: false,
             cluster_id: 11,
             member_ids: [12, 13, 14],
             endpoints: [19201, 19202, 19203],
@@ -513,6 +514,7 @@ mod tests {
         for two_copy in [false, true] {
             let base = Config {
                 two_copy,
+                striped: false,
                 cluster_id: 11,
                 member_ids: [12, 13, 14],
                 endpoints: [19201, 19202, 19203],

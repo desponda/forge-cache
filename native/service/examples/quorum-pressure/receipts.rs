@@ -5,7 +5,10 @@ use super::{
 };
 use crate::evidence::Result;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+#[path = "receipts/timing.rs"]
+mod timing;
 
 fn require(condition: bool, message: &str) -> Result<()> {
     condition.then_some(()).ok_or_else(|| message.to_owned())
@@ -44,6 +47,52 @@ pub(super) fn status(value: &Value, count: usize, revision: Option<i64>) -> Resu
         "unexpected roster, object/action/repair accounting or maintenance state in quorum-status",
     )?;
     Ok((revision, repairs))
+}
+
+// This workload starts empty and inserts far fewer than 8,192
+// receipts, so no lane can need to borrow capacity.
+pub(super) fn accounting(
+    report: &Value,
+    striped: bool,
+    first: u64,
+    count: usize,
+    origin: i64,
+) -> Result<()> {
+    if !striped {
+        return require(
+            report.get("receipt_lanes").is_none(),
+            "unexpected striped catalog",
+        );
+    }
+    let rows = report["receipt_lanes"]
+        .as_array()
+        .filter(|rows| rows.len() == 8)
+        .ok_or("missing striped accounting")?;
+    let mut expected = [0u64; 8];
+    for offset in 0..count {
+        let id = first.checked_add(offset as u64).ok_or("corpus overflow")?;
+        let key = corpus::digest(&corpus::payload(id));
+        expected[usize::from(key[0] & 7)] += 1;
+    }
+    for (lane, row) in rows.iter().enumerate() {
+        let revision = row["mod_revision"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or("invalid lane revision")?;
+        let used = expected[lane];
+        require(
+            row["lane"] == lane
+                && row["used"] == used
+                && row["limit"] == 8192
+                && (if used == 0 {
+                    revision == origin
+                } else {
+                    revision > origin
+                }),
+            "receipt lane diverges from timed corpus",
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn health(value: &Value, offline: bool, revision: i64, debt: u64) -> Result<()> {
@@ -133,99 +182,6 @@ pub(super) fn restored_owner(run: &Run, value: &Value) -> Result<()> {
     )
 }
 
-fn ranks(value: &Value, sorted: &[u64]) -> bool {
-    if sorted.is_empty() {
-        return false;
-    }
-    ["p50", "p95", "p99"]
-        .into_iter()
-        .zip([50, 95, 99])
-        .all(|(name, rank)| {
-            value[name].as_u64() == Some(sorted[(sorted.len() * rank).div_ceil(100) - 1])
-        })
-}
-
-fn phase(run: &Run, phase: &Value, write: bool, batch: usize) -> Result<u64> {
-    let lanes = phase["clients"]
-        .as_array()
-        .filter(|lanes| lanes.len() == run.clients)
-        .ok_or("missing load clients")?;
-    let elapsed = phase["elapsed_ns"]
-        .as_u64()
-        .filter(|&n| n > 0)
-        .ok_or("invalid load phase duration")?;
-    let mut all_samples = Vec::with_capacity(run.count);
-    let mut per_client = Vec::with_capacity(run.clients);
-    for (i, lane) in lanes.iter().enumerate() {
-        let from = run.count * i / run.clients;
-        let to = run.count * (i + 1) / run.clients;
-        let count = to - from;
-        let plan = count.div_ceil(batch);
-        per_client.push(plan);
-        let port = ROUTERS[(i + usize::from(!write)) % ROUTERS.len()];
-        let rpc = &lane["rpc"];
-        let ids = lane["confirmed_ids"]
-            .as_array()
-            .filter(|ids| ids.len() == count)
-            .ok_or("missing confirmed IDs")?;
-        require(
-            lane["client"] == i
-                && ids
-                    .iter()
-                    .enumerate()
-                    .all(|(j, id)| id.as_u64() == Some(run.first + (from + j) as u64))
-                && rpc["port"] == port
-                && rpc["rpc_calls"] == plan
-                && rpc["offered_items"] == count
-                && rpc["confirmed_items"] == count
-                && rpc["items_without_verdict"] == 0
-                && rpc["partial_rpcs"] == 0
-                && rpc["rpc_statuses"] == json!({"OK": plan})
-                && rpc["item_statuses"] == json!({"OK": count})
-                && rpc["rpc_resource_exhausted"] == json!({})
-                && rpc.get("fatal").is_some_and(Value::is_null),
-            "load phase has a refusal, incomplete acknowledgement or wrong client allocation",
-        )?;
-        let samples = rpc["samples_ns_sorted"]
-            .as_array()
-            .filter(|samples| samples.len() == plan)
-            .ok_or("missing timed RPC samples")?;
-        let start = all_samples.len();
-        for sample in samples {
-            all_samples.push(sample.as_u64().ok_or("invalid timed RPC sample")?);
-        }
-        let lane_samples = &all_samples[start..];
-        require(
-            lane_samples.windows(2).all(|pair| pair[0] <= pair[1])
-                && lane_samples
-                    .iter()
-                    .try_fold(0u64, |sum, &n| sum.checked_add(n))
-                    .is_some_and(|sum| sum <= elapsed)
-                && ranks(&rpc["rpc_ns"], lane_samples),
-            "inconsistent per-client RPC timing",
-        )?;
-    }
-    all_samples.sort_unstable();
-    let exhaustion: BTreeMap<_, _> = ROUTERS.into_iter().map(|port| (port, json!({}))).collect();
-    require(
-        phase["rpc_calls"] == all_samples.len()
-            && phase["rpc_resource_exhausted_by_router"] == json!(exhaustion)
-            && ranks(&phase["rpc_ns"], &all_samples),
-        "inconsistent aggregate RPC count or timing",
-    )?;
-    if run.mode == "singletons" || phase.get("rpc_plan").is_some() {
-        require(
-            phase["rpc_plan"]
-                == json!({
-                    "batch_items": batch, "expected_calls": all_samples.len(),
-                    "expected_calls_by_client": per_client,
-                }),
-            "singleton RPC plan differs from timed calls",
-        )?;
-    }
-    Ok(elapsed)
-}
-
 fn reported_pressure(run: &Run, value: &Value) -> Option<String> {
     for (phase, offset) in [("write", 0), ("cross_read", 1)] {
         let Some(lanes) = value[phase]["clients"]
@@ -277,16 +233,52 @@ pub(super) fn load(run: &Run, value: &Value, code: Option<i32>, revision: i64) -
             && value["batch_items"] == batch,
         "load receipt workload or dimensions do not match the invocation",
     )?;
+    require(
+        value["timing_evidence"] == json!({"schema": "forge-quorum-rpc-timing-v1"}),
+        "load receipt lacks supported timing evidence (expected forge-quorum-rpc-timing-v1); use a matching quorum-load",
+    )?;
+    let offered: Vec<_> = (0..run.count).map(|i| run.first + i as u64).collect();
+    let write = timing::phase(run, &value["write"], true, batch, &offered)?;
+    let catalog = &value["catalog"];
+    // The timed reader includes known commits even when the writer lost
+    // its reply. Its plan must match that exact union before reconciliation.
+    let mut accepted = write.confirmed.clone();
+    if !catalog.is_null() {
+        let extra = catalog["committed_without_ack"]
+            .as_array()
+            .filter(|ids| ids.len() <= run.count - accepted.len())
+            .ok_or("invalid committed-without-ack readback plan")?;
+        for id in extra {
+            let id = id
+                .as_u64()
+                .filter(|id| offered.binary_search(id).is_ok())
+                .ok_or("committed-without-ack ID outside the offered plan")?;
+            require(accepted.insert(id), "duplicate committed-without-ack ID")?;
+        }
+    }
+    let accepted: Vec<_> = accepted.into_iter().collect();
+    let read = timing::phase(run, &value["cross_read"], false, 16, &accepted)?;
+    require(
+        value["acknowledged_items"] == write.confirmed.len()
+            && value["verified_items"] == read.confirmed.len()
+            && write
+                .elapsed
+                .checked_add(read.elapsed)
+                .zip(value["wall_ns"].as_u64())
+                .is_some_and(|(waves, wall)| waves <= wall),
+        "reported totals or wall time disagree with the ordered RPC evidence",
+    )?;
     if let Some(refusal) = reported_pressure(run, value) {
         return Err(refusal);
     }
-    let catalog = &value["catalog"];
     let cut = catalog["before_cut"]
         .as_i64()
         .zip(catalog["after_cut"].as_i64());
     require(
-        value["acknowledged_items"] == run.count
-            && value["verified_items"] == run.count
+        write.clean
+            && read.clean
+            && write.confirmed.len() == run.count
+            && read.confirmed.len() == run.count
             && value.get("catalog_error").is_some_and(Value::is_null)
             && catalog["generation"] == 1
             && catalog["placement_revision"] == revision
@@ -312,18 +304,12 @@ pub(super) fn load(run: &Run, value: &Value, code: Option<i32>, revision: i64) -
             && value["reconciliation"]["clients"] == json!([]),
         "load lacked complete measured acknowledgement, receipt inventory or opposite-router readback",
     )?;
-    let write = phase(run, &value["write"], true, batch)?;
-    let read = phase(run, &value["cross_read"], false, 16)?;
-    let expected_rate = (run.count * BYTES) as f64 * 1e9 / write as f64;
+    let expected_rate = (run.count * BYTES) as f64 * 1e9 / write.elapsed as f64;
     require(
-        write
-            .checked_add(read)
-            .zip(value["wall_ns"].as_u64())
-            .is_some_and(|(waves, wall)| waves <= wall)
-            && catalog["acknowledged_commit_bytes_per_second"]
-                .as_f64()
-                .is_some_and(|rate| (rate - expected_rate).abs() <= expected_rate * 1e-12),
-        "load duration or acknowledged byte rate disagrees with the timed waves",
+        catalog["acknowledged_commit_bytes_per_second"]
+            .as_f64()
+            .is_some_and(|rate| (rate - expected_rate).abs() <= expected_rate * 1e-12),
+        "acknowledged byte rate disagrees with the timed write wave",
     )?;
     let clients = catalog["clients"]
         .as_array()

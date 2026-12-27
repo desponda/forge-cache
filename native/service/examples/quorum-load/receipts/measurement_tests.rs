@@ -55,6 +55,90 @@ fn equal_rpc_totals_cannot_hide_replayed_or_misassigned_objects() {
     }
 }
 
+#[test]
+fn successful_latency_pools_calls_across_uneven_lanes() {
+    let mut options = options(9);
+    options.clients = 4;
+    let plan = options.indices();
+    let ports = [19000, 19001, 19000, 19001];
+    let slot = |ns, indices: &[usize], transport, items, rpc_exhaustion| wave::Slot {
+        ns,
+        indices: indices.to_vec(),
+        outcome: rpc::Observation {
+            transport,
+            items,
+            rpc_exhaustion,
+            fatal: None,
+        },
+    };
+    let ok = |ns, indices: &[usize]| {
+        slot(
+            ns,
+            indices,
+            Code::Ok,
+            Some(vec![Code::Ok; indices.len()]),
+            None,
+        )
+    };
+    let lanes = [
+        vec![ok(200, &plan[0])],
+        vec![slot(
+            20,
+            &plan[1],
+            Code::Ok,
+            Some(vec![Code::Ok, Code::Aborted]),
+            None,
+        )],
+        vec![slot(
+            10,
+            &plan[2],
+            Code::ResourceExhausted,
+            None,
+            Some("owner_unary_queue"),
+        )],
+        vec![ok(400, &plan[3][..2]), ok(300, &plan[3][2..])],
+    ];
+    let report = Phase {
+        elapsed: 900,
+        lanes: lanes
+            .into_iter()
+            .enumerate()
+            .map(|(index, slots)| wave::Lane {
+                index,
+                endpoint: index,
+                slots,
+            })
+            .collect(),
+    }
+    .collect(&options, &ports, &plan, 2)
+    .unwrap()
+    .value;
+    assert_eq!(report["rpc_calls"], 5);
+    assert_eq!(report["rpc_ns"], json!({"p50":200,"p95":400,"p99":400}));
+    assert_eq!(report["successful_rpc_calls"], 3);
+    assert_eq!(
+        report["successful_rpc_ns"],
+        json!({"p50":300,"p95":400,"p99":400})
+    );
+    assert_eq!(report["clients"][1]["rpc"]["partial_rpcs"], 1);
+    assert_eq!(
+        report["clients"][2]["rpc"]["rpc_statuses"]["RESOURCE_EXHAUSTED"],
+        1
+    );
+    for client in [1, 2] {
+        assert_eq!(report["clients"][client]["rpc"]["successful_rpc_calls"], 0);
+        assert!(report["clients"][client]["rpc"]["successful_rpc_ns"].is_null());
+    }
+    assert_eq!(
+        report["clients"][3]["rpc"]["samples_ns_sorted"],
+        json!([300, 400])
+    );
+    assert_eq!(
+        report["clients"][3]["rpc"]["successful_rpc_ns"],
+        json!({"p50":300,"p95":400,"p99":400})
+    );
+}
+
 #[tokio::test]
 async fn expired_reconciliation_keeps_exact_unattempted_keys_without_a_channel() {
     let options = options(7);

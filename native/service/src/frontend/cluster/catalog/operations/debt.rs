@@ -11,6 +11,8 @@ use crate::{
 };
 use hyper::header::HeaderValue;
 
+mod group;
+
 const PAIRS: usize = (LIMIT - 4) / 2;
 
 #[derive(Clone, Copy)]
@@ -160,7 +162,11 @@ impl Catalog {
             let snapshot = self.snapshot(&[]).await?;
             require_admitted_revision(&snapshot.epoch, revision)?;
         }
-        for page in items.chunks(PAIRS) {
+        for page in items.chunks(if self.base.striped {
+            credits::PAIRS
+        } else {
+            PAIRS
+        }) {
             let mut keys = vec![record::DEBT_COUNT.to_vec()];
             for &(key, size) in page {
                 if !valid_receipt_size(size, self.large()) {
@@ -245,7 +251,7 @@ impl Catalog {
                 if next != count {
                     writes.push((0, keys[0].clone(), record::count_bytes(next)));
                 }
-                let mut mutation = Self::mutation(&snapshot, writes, usage);
+                let mut mutation = Self::mutation(&snapshot, writes, usage)?;
                 if action {
                     // PAIRS reserves two comparisons per dependency. In
                     // place of a missing-receipt insertion, compare the
@@ -342,15 +348,22 @@ impl Catalog {
             tickets.insert((*k, size), row.revision);
         }
         if verify_pair {
-            let receipts = self.snapshot(&keys).await?;
-            if receipts.epoch.revision != revision {
-                return Err(Status::aborted("repair placement changed"));
-            }
-            if rows.len() as u64 > receipts.usage.blobs {
-                return Err(invalid());
-            }
-            for (ticket, receipt) in rows.iter().zip(&receipts.rows) {
-                self.carried_receipt(ticket, receipt.as_ref())?;
+            let width = if self.base.striped {
+                credits::PAGE
+            } else {
+                LIMIT
+            };
+            for (tickets, batch) in rows.chunks(width).zip(keys.chunks(width)) {
+                let receipts = self.snapshot(batch).await?;
+                if receipts.epoch.revision != revision {
+                    return Err(Status::aborted("repair placement changed"));
+                }
+                if rows.len() as u64 > receipts.usage.blobs {
+                    return Err(invalid());
+                }
+                for (ticket, receipt) in tickets.iter().zip(&receipts.rows) {
+                    self.carried_receipt(ticket, receipt.as_ref())?;
+                }
             }
         } else {
             self.require(&tickets.keys().copied().collect::<Vec<_>>())
@@ -387,7 +400,12 @@ impl Catalog {
             return Err(Status::aborted("repair placement changed"));
         }
         let verify_receipts = self.large() || carries_debt(&epoch);
-        let page_limit = if verify_receipts { PAIRS } else { LIMIT - 4 };
+        let page_limit = match (self.base.striped, verify_receipts) {
+            (true, true) => credits::PAIRS,
+            (true, false) => credits::PAGE,
+            (false, true) => PAIRS,
+            (false, false) => LIMIT - 4,
+        };
         let mut retired = Vec::with_capacity(items.len());
         for page in items.chunks(page_limit) {
             let confirmed = retired.len();

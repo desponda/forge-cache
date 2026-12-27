@@ -20,7 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{task::JoinSet, time::timeout};
-use tonic::{Code, transport::Endpoint};
+use tonic::{
+    Code,
+    transport::{Channel, Endpoint},
+};
 
 const CALLS: usize = 4096;
 const KEYS_PER_LANE: usize = 32;
@@ -141,15 +144,18 @@ async fn start(
 }
 
 pub(super) async fn connect(address: &str) -> Result<Client> {
+    Ok(Client::new(connect_channel(address).await?))
+}
+
+pub(super) async fn connect_channel(address: &str) -> Result<Channel> {
     let limit = Duration::from_secs(5);
-    let channel = timeout(
+    Ok(timeout(
         limit,
         Endpoint::from_shared(address.to_owned())?
             .connect_timeout(limit)
             .connect(),
     )
-    .await??;
-    Ok(Client::new(channel))
+    .await??)
 }
 
 async fn measure(
