@@ -7,7 +7,7 @@ const ITEM_BYTES: u64 = 4096;
 type GroupPlan = (Vec<Result<(), Status>>, Option<Txn>);
 
 impl Catalog {
-    /// The caller keeps its repair turn and has verified two exact owner
+    /// The caller keeps its publication turn and has verified two exact owner
     /// acknowledgements per item. The ordered pins name the entire triple
     /// that issued those proofs, including the missing owner.
     pub(in crate::frontend::cluster) async fn publish_degraded_group(

@@ -31,7 +31,7 @@ async fn publish(
     revision: i64,
     items: &[Blob],
 ) -> Result<Vec<Result<(), Status>>, Status> {
-    let _turn = catalog.batch_repair_turn().await.unwrap();
+    let _turn = catalog.batch_publication_turn().await.unwrap();
     catalog
         .publish_degraded_group(admitted, revision, items)
         .await

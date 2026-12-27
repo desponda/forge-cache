@@ -636,7 +636,7 @@ impl Cluster {
             )
             .await?;
         let _turn = match self.catalog() {
-            Some(catalog) if !debt.is_empty() => Some(catalog.batch_repair_turn().await?),
+            Some(catalog) if !debt.is_empty() => Some(catalog.batch_publication_turn().await?),
             _ => None,
         };
         self.record_mutation_at(debt, replacement, revision).await?;

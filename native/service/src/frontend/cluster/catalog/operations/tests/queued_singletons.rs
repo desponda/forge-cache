@@ -1,5 +1,6 @@
 //! Drive the public batch handler through three occupied writer seats. Owner
 //! barriers keep all admission and epoch interleavings independent of sleeps.
+mod turn;
 use super::{CONFIG, Catalog, Fixture, USAGE_KEY, object, record};
 use crate::{
     ContentAddressableStorage, api,

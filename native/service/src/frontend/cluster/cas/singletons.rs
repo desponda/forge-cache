@@ -248,6 +248,9 @@ impl Cluster {
         if accepted.is_empty() {
             return Ok(rows);
         }
+        // Owner I/O remains parallel. Once this group is ready, do not
+        // race other local writers for the same receipt counters.
+        let _turn = catalog.batch_publication_turn().await?;
         let outcomes = if debt.is_empty() {
             let batches: Vec<_> = accepted.iter().map(|v| vec![*v]).collect();
             catalog
@@ -270,7 +273,6 @@ impl Cluster {
                 .iter()
                 .map(|peer| peer.replica.clone().ok_or_else(unavailable))
                 .collect::<Result<Vec<_>, _>>()?;
-            let _turn = catalog.batch_repair_turn().await?;
             let outcomes = catalog
                 .publish_degraded_group(&pins, revision, &accepted)
                 .await?;
