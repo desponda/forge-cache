@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use std::{future::Future, time::Duration};
 use tokio::time::timeout;
 use tonic::{
-    Code, Request, Status,
+    Code, Request, Response, Status,
     transport::{Channel, Endpoint},
 };
 
@@ -68,13 +68,21 @@ impl Blob {
 pub(super) struct Client(Channel);
 
 fn request<T>(value: T) -> Request<T> {
+    request_with_timeout(value, RPC)
+}
+
+fn request_with_timeout<T>(value: T, budget: Duration) -> Request<T> {
     let mut request = Request::new(value);
-    request.set_timeout(RPC);
+    request.set_timeout(budget);
     request
 }
 
 async fn bounded<T>(operation: impl Future<Output = T>) -> T {
-    timeout(RPC + Duration::from_secs(1), operation)
+    bounded_with_timeout(RPC, operation).await
+}
+
+async fn bounded_with_timeout<T>(budget: Duration, operation: impl Future<Output = T>) -> T {
+    timeout(budget + Duration::from_secs(1), operation)
         .await
         .expect("wire test outer deadline")
 }
@@ -307,31 +315,65 @@ impl Client {
         key: &api::Digest,
         result: &api::ActionResult,
     ) -> Result<api::ActionResult, Status> {
+        self.update_with_timeout(key, result, RPC).await
+    }
+
+    pub(super) async fn update_with_timeout(
+        &self,
+        key: &api::Digest,
+        result: &api::ActionResult,
+        budget: Duration,
+    ) -> Result<api::ActionResult, Status> {
         let mut actions = ActionCacheClient::new(self.0.clone());
-        Ok(bounded(
-            actions.update_action_result(request(api::UpdateActionResultRequest {
+        action_call(
+            budget,
+            api::UpdateActionResultRequest {
                 action_digest: Some(key.clone()),
                 action_result: Some(result.clone()),
                 digest_function: 1,
                 ..Default::default()
-            })),
+            },
+            |request| async move { actions.update_action_result(request).await },
         )
-        .await?
-        .into_inner())
+        .await
     }
 
     pub(super) async fn action(&self, key: &api::Digest) -> Result<api::ActionResult, Status> {
+        self.action_with_timeout(key, RPC).await
+    }
+
+    pub(super) async fn action_with_timeout(
+        &self,
+        key: &api::Digest,
+        budget: Duration,
+    ) -> Result<api::ActionResult, Status> {
         let mut actions = ActionCacheClient::new(self.0.clone());
-        Ok(bounded(
-            actions.get_action_result(request(api::GetActionResultRequest {
+        action_call(
+            budget,
+            api::GetActionResultRequest {
                 action_digest: Some(key.clone()),
                 digest_function: 1,
                 ..Default::default()
-            })),
+            },
+            |request| async move { actions.get_action_result(request).await },
         )
-        .await?
-        .into_inner())
+        .await
     }
+}
+
+async fn action_call<T, F>(
+    budget: Duration,
+    body: T,
+    call: impl FnOnce(Request<T>) -> F,
+) -> Result<api::ActionResult, Status>
+where
+    F: Future<Output = Result<Response<api::ActionResult>, Status>>,
+{
+    Ok(
+        bounded_with_timeout(budget, call(request_with_timeout(body, budget)))
+            .await?
+            .into_inner(),
+    )
 }
 
 pub(super) fn action_result(outputs: &[&Blob], stdout: Option<&Blob>) -> api::ActionResult {
