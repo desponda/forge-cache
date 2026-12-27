@@ -3,7 +3,7 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: ./try-forge [--rust-workspace | --help]
+Usage: ./try-forge [--rust-workspace | --rolling | --help]
        ./try-forge --new-cache DIR
        ./try-forge --resume-cache DIR
        ./try-forge --new-large-cache DIR SPOOL
@@ -11,6 +11,8 @@ Usage: ./try-forge [--rust-workspace | --help]
 
 Run the live-recovery Bazel trial on Linux with three Bazel jobs by default.
 Use --rust-workspace to run the Rust workspace cache trial.
+Use --rolling to rehearse one-copy CAS replacement with Bazel in fresh
+scratch. The trial stops its listeners and keeps evidence (docs/TRY_ROLLING.md).
 Use --new-cache or --resume-cache to run a persistent cache in the foreground.
 The parent of a new cache directory must already exist.
 The large modes accept files up to 128 MiB. SPOOL must be an existing,
@@ -36,6 +38,7 @@ spool_root=
 case "$#:${1-}" in
     0:) mode=recovery ;;
     1:--rust-workspace) mode=workspace ;;
+    1:--rolling) mode=rolling ;;
     2:--new-cache) mode=new-cache; strict=0 ;;
     2:--resume-cache) mode=resume-cache; strict=1 ;;
     3:--new-large-cache) mode=new-large-cache; strict=0 ;;
@@ -84,7 +87,7 @@ check_bazel() {
         esac
     done
 
-    # The Rust runner owns the bounded version check.
+    # The selected trial runner owns the bounded version check.
     magic=$(LC_ALL=C od -A n -t x1 -N 4 "$bazel") || fail 'cannot read the Bazel binary'
     magic=$(printf '%s' "$magic" | LC_ALL=C tr -d '[:space:]')
     if [ "$magic" != 7f454c46 ] || ! LC_ALL=C grep -aFq 'A-server.jar' "$bazel"; then
@@ -168,6 +171,11 @@ if [ "$mode" = workspace ]; then
         fail 'Rust sysroot does not contain an executable bin/rustc'
     native_rustc=$(realpath -- "$sysroot/bin/rustc") || fail 'cannot resolve the Rust compiler'
 fi
+if [ "$mode" = rolling ]; then
+    rolling_runner=$checkout/test/disposable-cache/rolling.sh
+    [ -f "$rolling_runner" ] && [ -x "$rolling_runner" ] ||
+        fail 'test/disposable-cache/rolling.sh must be executable'
+fi
 
 # An explicit host target prevents Cargo configuration from selecting a
 # cross-built executable or leaving a stale native binary at this path.
@@ -184,7 +192,7 @@ build_release() {
     return "$build_status"
 }
 case $mode in
-    new-cache|resume-cache|new-large-cache|resume-large-cache)
+    new-cache|resume-cache|new-large-cache|resume-large-cache|rolling)
         progress 'Preparing the release service with Cargo. A first build can take a while.'
         build_release >&2
         ;;
@@ -195,6 +203,15 @@ case $mode in
 esac
 release=$target_dir/$host/release
 service=$release/forge-service
+
+if [ "$mode" = rolling ]; then
+    [ -f "$service" ] && [ -x "$service" ] || fail 'Cargo did not produce the release service executable'
+    rolling_scratch=$(mktemp -d -- "$scratch/forge-rolling-trial.XXXXXXXX") ||
+        fail 'cannot create private rolling trial scratch'
+    progress "Starting the rolling Bazel trial. Evidence will stay under $rolling_scratch"
+    exec env -i PATH=/usr/bin:/bin LC_ALL=C /bin/bash \
+        "$rolling_runner" "$service" "$bazel" "$rolling_scratch"
+fi
 
 shell_word() {
     # Quote the resume command even when a path contains apostrophes.

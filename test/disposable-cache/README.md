@@ -70,3 +70,31 @@ Check the fixture and its refusal cases without starting Bazel or Forge.
 bash test/disposable-cache/test.sh
 bash test/disposable-cache/test-start.sh
 ```
+
+## Rolling replacement with foreground traffic
+
+Use a prebuilt `quorum-probe` from the service checkout and a private empty
+directory on a separately mounted, writable block-backed filesystem. Keep the
+original stores and evidence in a different empty scratch filesystem. The drill
+uses nine consecutive free loopback ports. It leaves both volumes intact.
+
+```sh
+bash test/disposable-cache/rolling.sh --with-uploads \
+  --with-traffic /absolute/quorum-probe /absolute/candidate-volume/empty \
+  /absolute/forge-service /absolute/bazel /absolute/original-scratch/empty
+bash test/disposable-cache/test-rolling-traffic.sh
+```
+
+Omit `--with-uploads` to disable uploads during the outage builds. The refill
+still uploads after promotion. The traffic mode pins a separate fixture on a
+surviving CAS slot. Each edge repeatedly verifies that record, its three blobs
+and their bytes with no application retries. The trial requires successful
+samples while both edges are prepared, while only one is active, and after both
+are active. Each lane must complete a probe with the same live Bazel child at
+both boundaries during the healthy outage build and during refill.
+
+Inspect `traffic/` under the printed evidence root for per-edge samples,
+Bazel boundaries, volume identities and summaries. A failed probe retains its
+receipt and error. The trial demonstrates sampled service for the surviving
+record and verifies the affected Bazel outputs after replacement. The
+intentional edge restart runs after the foreground readers stop.

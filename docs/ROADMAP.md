@@ -11,9 +11,37 @@ host. The [production gates](PRODUCTION.md) govern promotion. Local loopback,
 multiple guest kernels and independent hardware are three different levels
 of evidence. A passing trial qualifies only the configuration it ran.
 
+## Local and cluster
+
+The product should have two starting points. **Local** gives one developer
+a persistent cache and a way to inspect a build. **Cluster** should let a
+team add storage without changing any Bazel flags or stopping the service.
+An operator should be able to decide which outputs warrant replication
+without choosing a different cluster based on file size.
+
+The [rolling trial](TRY_ROLLING.md) exercises one-copy storage for
+rebuildable outputs. The replicated kit retains three copies and repairs
+a missing one. These are still separate layouts. File size, disk format,
+replication and control state are fixed at provisioning. Changing formats
+requires a [fresh destination](CACHE_MIGRATION.md).
+
+The next cluster acceptance checks are shared across those choices.
+
+1. Add capacity more than once. Keep an old build usable without a bulk
+   rewrite. Bound the additional lookup work after each change.
+2. Mix small files and large streams through the same growing endpoint.
+   Limit memory, spool bytes and verification time under concurrent load.
+3. Fill disks, add empty ones and lose a storage machine during a build.
+   Verify the surviving hits, count local executions and report every
+   interrupted download. Repeat under skew on independent hosts.
+4. Increase the number of storage and metadata shards independently.
+   Measure requests, bytes, device busy time, queueing, tail latency and
+   cost per successful build as capacity grows. Require measured limits
+   and recovery times before making a petabyte-scale claim.
+
 ## Candidate and work in parallel
 
-The target for a team is the [shared catalog](QUORUM.md). Start with
+The replicated path uses the [shared catalog](QUORUM.md). Start with
 two routers at one client address. Each has a RAM budget. Three etcd
 processes share the catalog and three storage nodes hold the files.
 Eligible writes can finish on two copies, with the third recorded for repair. Run the [first rehearsal](TEAM_ACCEPTANCE.md) on a

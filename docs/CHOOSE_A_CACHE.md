@@ -6,16 +6,42 @@ share a physical failure domain.
 
 ## Which setup fits?
 
-| You want to | Start here | Plan for |
-| --- | --- | --- |
-| See a real cache hit | Run [`./try-forge`](FIRST_BUILD.md#try-kiln). | A disposable six-action Bazel project. The trial cleans up after itself. |
-| Speed up repeated local builds | Run [`./try-forge --new-cache DIR`](FIRST_BUILD.md#use-a-persistent-cache) from the checkout. | A foreground router, three owner processes, two write acknowledgements and repair. Choose an absent directory and preserve it between sessions. |
-| Cache large files locally | Run [`./try-forge --new-large-cache DIR SPOOL`](FIRST_BUILD.md#cache-a-project-with-large-file-outputs). | Files through 128 MiB, a local action authority and a separate scratch directory. |
-| Share a standard cache | Run [`./team-cache start`](TEAM_CACHE.md#start-from-source). | Files through 16 MiB. The systemd user kit starts two workers, three etcd voters and three storage owners. |
-| Share large files | Start a fresh [large team](TEAM_CACHE.md#install-the-large-profile) with `FORGE_TEAM_PROFILE=large ./team-cache start`. | Files through 128 MiB. Use dedicated large owners and worker scratch. Both team profiles can append a second storage triple. |
-| Store large, rebuildable outputs once | Use [one-copy large edges](DISPOSABLE_LARGE.md). | Files through 128 MiB. Each edge needs private scratch. Loss of the only copy can interrupt a download. |
-| Trade extra copies for occasional rebuilds | Try a [disposable cache](DISPOSABLE_CACHE.md). | One local action authority and 1, 2, 4 or 8 storage processes. Each digest has one owner. A disk loss can force a rebuild or interrupt a download. |
-| Use a single storage process | Start a [single store](README.md#rust-service). | The cache becomes unavailable when that store goes offline. |
+**Local** keeps the cache on a single Linux machine. Follow
+[the first build](FIRST_BUILD.md#use-a-persistent-cache) to keep a cache
+between sessions. The launcher manages one router and three owner
+processes. A [standalone server](README.md#rust-service) or its
+[Helm chart](../deploy/helm/forge-cache/README.md) uses one process
+and one volume. Losing that process makes the endpoint unavailable.
+
+**Cluster** separates client traffic from the disks holding build outputs.
+[Try losing a disk](TRY_ROLLING.md) with two running frontends first.
+For rebuildable files, [one-copy storage](DISPOSABLE_CACHE.md#independent-action-shards)
+spreads the payloads and action records across separate stores.
+Choose [rolling roots](OWNER_ROTATION.md) when setting up the frontends
+to enable live CAS replacement. For replicated files, the
+[team kit](TEAM_CACHE.md#start-from-source) provides one address,
+two workers and a shared catalog on a single host. It has separate
+[backup and restore](TEAM_RESTORE.md) and [upgrade](TEAM_UPGRADE.md) procedures.
+
+### File size and growth
+
+The standard limit is 16 MiB per file and 3 MiB per batch. For files
+through 128 MiB, provision dedicated owners and private scratch
+from the start. Large files and their small companions can share the
+same endpoint. Choose the [local launcher](FIRST_BUILD.md#cache-a-project-with-large-file-outputs),
+[a fixed one-copy cluster](DISPOSABLE_LARGE.md) or the
+[installed team kit](TEAM_CACHE.md#install-the-large-profile).
+The large team kit has no supported backup or restore workflow.
+
+Standard one-copy storage allows [one live append](DISPOSABLE_GROWTH.md)
+up to eight stores. An enrolled [fixed fleet](DISPOSABLE_FLEET.md)
+can coordinate that change but cannot replace a slot while serving.
+The team kit can grow once, from three to six owners, for
+[standard](TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
+or [large](TEAM_CACHE.md#append-a-large-owner-triple) files.
+Check [catalog headroom](QUORUM_CAPACITY.md) separately with
+`./team-cache summary`. Changing layouts requires fresh state.
+[Check a rollback](CACHE_MIGRATION.md) before switching clients.
 
 ## How many copies will I pay for?
 
@@ -34,7 +60,9 @@ own cost. Neither estimate predicts IOPS or build time.
 
 ## Do I need etcd?
 
-A single server and both persistent local launchers work without etcd.
+A single server, both persistent local launchers and the one-copy cluster
+work without etcd. The one-copy edges agree on a layout and use a
+separate action store for each action shard.
 Choose the [team setup](TEAM_CACHE.md) when multiple routers need to
 publish results and agree on which builds can reuse them.
 
@@ -76,7 +104,11 @@ that copy. Larger files rely on storage even when hot.
 
 ## What happens when an owner stops?
 
-In steady operation, the two-copy policy lets eligible writes use both
+On a one-copy cluster, an unavailable CAS slot can force a local rebuild.
+An affected upload can fail while it is down. A previous hit cannot
+protect the later download if the only copy disappears.
+
+On a replicated team cache, the two-ack policy lets eligible writes use both
 survivors and record the missing copy for repair. While a team expansion
 is pending, writes need all three current copies. Files that move also
 need all three destination copies. A stopped process can block those writes
