@@ -119,7 +119,7 @@ guest_tools() {
 
 examples() {
     cd native/service
-    cargo test --locked --offline --example bazel-evidence --example ram-load \
+    cargo test --locked --offline --example bazel-evidence --example build-io --example ram-load \
       --example replica-reads --example retention-replay --example retention-model \
       --example prefill-replay --example reclaim-replay \
       --example writer-wait-replay --example streamed-owner-cost --example large-trials --example verify-load \
@@ -133,6 +133,8 @@ examples() {
 service_contracts() {
     cd native/service
     cargo build --locked --offline
+    bash ../../test/guest/disposable-owner/build-boundary-test.sh "$PWD/target/debug/forge-service"
+    bash ../../test/guest/disposable-owner/build-io-test.sh
     cargo build --locked --offline --example bazel-evidence --example forge-verify
     target/debug/examples/forge-verify context --check-only
     target/debug/examples/forge-verify context
