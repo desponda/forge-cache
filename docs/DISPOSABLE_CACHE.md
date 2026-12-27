@@ -177,11 +177,12 @@ complete action cannot fit, the lookup returns a miss. The router
 still checks the owners and reports hard errors. Large actions and
 slow consumers can therefore increase local execution.
 
-Keep this option off if owner eviction or access changes must immediately
-prevent new downloads. Any client of the same trusted frontend can read a
-retained digest. A restart clears all reservations. A delayed download,
-a different router or a lost router can still leave the build without
-its output. See the [Bazel check](VERIFICATION.md#download-after-a-hit)
+If owner eviction or access changes must immediately prevent new downloads
+through a frontend, leave both `FORGE_DISPOSABLE_HANDOFF` and
+`FORGE_FRONTEND_RAM_BYTES` disabled there. Any client of the same trusted
+frontend can read a retained digest. A restart clears both caches. A
+delayed download, a different router or a lost router can still leave the
+build without its output. See the [Bazel check](VERIFICATION.md#download-after-a-hit)
 and the [design limits](decisions/0039-action-handoff.md).
 
 ## Replace a lost owner
