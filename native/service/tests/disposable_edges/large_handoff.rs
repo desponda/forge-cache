@@ -104,6 +104,20 @@ async fn observed_download(
     after_hit
 }
 
+async fn checked_action(
+    phase: &str,
+    result: &api::ActionResult,
+    rpc: impl std::future::Future<Output = Result<api::ActionResult, Status>>,
+) -> (Instant, Duration) {
+    let started = Instant::now();
+    let reply = rpc.await;
+    let received = Instant::now();
+    let elapsed = received.duration_since(started);
+    let reply = reply.unwrap_or_else(|error| panic!("{phase} failed after {elapsed:?}: {error:?}"));
+    assert_eq!(&reply, result, "{phase} returned a different action result");
+    (received, elapsed)
+}
+
 async fn exercise(size: usize, live: bool) {
     let root = TestRoot::new().unwrap();
     let layout = root.path().join("window.layout");
@@ -177,7 +191,21 @@ async fn exercise(size: usize, live: bool) {
     let mut writer = Streams::new(&plain, None);
     assert_eq!(writer.upload(&payload).await.unwrap(), payload.size_bytes);
     plain_client.put(&[&sidecar]).await;
-    assert_eq!(plain_client.update(&key, &result).await.unwrap(), result);
+    // Both positive action RPCs verify the entire closure at the owner.
+    // At 128 MiB use the transfer budget so the service's proof deadlines
+    // apply before the test client cancels.
+    let action_budget = if size == LARGE_LIMIT { TRANSFER } else { RPC };
+    let (_, update_elapsed) = checked_action(
+        "action update",
+        &result,
+        plain_client.update_with_timeout(&key, &result, action_budget),
+    )
+    .await;
+    println!(
+        "large_handoff_update_bytes={size} update_ms={} client_budget_ms={}",
+        update_elapsed.as_millis(),
+        action_budget.as_millis(),
+    );
     if !live {
         let competing = payload_digest(size + 1);
         let competing_key = digest(b"competing large download window");
@@ -211,22 +239,12 @@ async fn exercise(size: usize, live: bool) {
             .expect("expired healthy download uses the verified owner path");
         assert_eq!(owner_reads(&owner).await - before, 1);
     }
-    // The maximum-size cold proof streams and seals 128 MiB before the
-    // reply. Give it the fixture's transfer budget so the service's own
-    // proof deadlines apply before the client cancels.
-    let proof_budget = if size == LARGE_LIMIT { TRANSFER } else { RPC };
-    let started = Instant::now();
-    let hit = protected_client
-        .action_with_timeout(&key, proof_budget)
-        .await;
-    let after_hit = Instant::now();
-    let proof_elapsed = after_hit.duration_since(started);
-    assert_eq!(
-        hit.unwrap_or_else(|error| panic!(
-            "action proof failed after {proof_elapsed:?}: {error:?}"
-        )),
-        result,
-    );
+    let (after_hit, proof_elapsed) = checked_action(
+        "action lookup",
+        &result,
+        protected_client.action_with_timeout(&key, action_budget),
+    )
+    .await;
     lose(owner).await;
 
     let mut whole = Streams::new(&protected, None);
@@ -263,7 +281,7 @@ async fn exercise(size: usize, live: bool) {
     println!(
         "large_handoff_proof_bytes={size} proof_ms={} client_budget_ms={}",
         proof_elapsed.as_millis(),
-        proof_budget.as_millis(),
+        action_budget.as_millis(),
     );
     for service in [protected, plain].into_iter().chain(actions) {
         stop(service);
