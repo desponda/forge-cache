@@ -69,8 +69,8 @@ cache=$(realpath -e -- "$cache")
     fail 'scratch and cache must be separate, non-nested directories'
 [[ $(findmnt -n -T "$cache" -o FSTYPE) == ext4 ]] || fail 'cache must be on ext4'
 
-# Validate attribution to one whole virtio disk, including when ext4 is a
-# partition. Keep scratch off that disk and reject unrelated block counters.
+# Attribute device counters only on a dedicated whole virtio disk. A
+# different filesystem number alone cannot rule out shared backing storage.
 disk_stat=
 meter=${evidence%/*}/disk-deltas
 if [[ ${FORGE_COST_DISK_STAT+x} ]]; then
@@ -81,14 +81,18 @@ if [[ ${FORGE_COST_DISK_STAT+x} ]]; then
     disk_path=$(realpath -e -- "${disk_stat%/stat}")
     cache_device=$(stat -c '%Hd:%Ld' -- "$cache")
     cache_path=$(realpath -e -- "/sys/dev/block/$cache_device")
-    [[ $cache_path == "$disk_path" || $cache_path == "$disk_path/"* ]] ||
-        fail 'selected disk does not contain the cache mount'
+    [[ $cache_path == "$disk_path" ]] || fail 'cache requires its own whole virtio disk'
+    for item in "$disk_path"/*/partition "$disk_path"/holders/*; do
+        [[ ! -e $item ]] || fail 'measured disk has a partition or a block device holder'
+    done
+    awk -v device="$cache_device" '$3 == device { n++ } END { exit (n != 1) }' /proc/self/mountinfo ||
+        fail 'expected a single cache device mount'
     scratch_device=$(stat -c '%Hd:%Ld' -- "$scratch")
-    if [[ -e /sys/dev/block/$scratch_device ]]; then
-        scratch_path=$(realpath -e -- "/sys/dev/block/$scratch_device")
-        [[ $scratch_path != "$disk_path" && $scratch_path != "$disk_path/"* ]] ||
-            fail 'scratch shares the measured disk'
-    fi
+    scratch_path=$(realpath -e -- "/sys/dev/block/$scratch_device") ||
+        fail 'scratch requires an independent virtio disk'
+    [[ $scratch_path == */block/vd[a-z] && $scratch_path != "$disk_path" ]] ||
+        fail 'scratch requires a separate whole virtio disk'
+    [[ $(findmnt -n -T "$scratch" -o FSTYPE) == ext4 ]] || fail 'measured scratch must be on ext4'
 fi
 
 router=19090
@@ -209,8 +213,8 @@ uptime_ms() {
 }
 
 disk_snapshot() {
-    sync -f "$cache"
-    head -c 1025 -- "$disk_stat" >"$1"
+    timeout -k 2s 15s sync -f "$cache"
+    timeout -k 1s 5s head -c 1025 -- "$disk_stat" >"$1"
 }
 
 build() {
