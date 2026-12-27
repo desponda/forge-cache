@@ -27,6 +27,12 @@ returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
 
+[Public read bursts](READ_PRESSURE.md) on one-copy routers refused
+one call in 61,440 with bounded waiting. The immediate baseline
+refused 40,530. Successful batch p99 at 16 clients rose from 5.54 to
+10.36 ms. Verify mixed build deadlines with slow owners and larger
+working sets before tuning the queue for sustained load.
+
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier
 limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)

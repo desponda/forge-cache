@@ -723,6 +723,12 @@ segments. A two-ack write policy does not relax this reporting rule.
 
 ## Read concurrency
 
+[One-copy public read admission](decisions/0047-public-read-admission.md)
+queues up to eight ByteStream reads and thirteen batch reads before
+decoding for at most 50 ms. Three batch slots and five other unary
+slots share an eight-response ceiling. Other unary calls can take
+idle batch slots. Streaming writes retain separate transfer admission.
+
 The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full read across eligible callers and retains a transfer permit per reader. [Router fallback](READ_FALLBACK.md) bounds the first-frame wait without simultaneous peer reads. [Parallel scrub](SCRUB_LOAD.md) works one digest at a time and falls back to serial verification when three buffers exceed 16 MiB.
 
 ## Repair progress and revision lifetime
