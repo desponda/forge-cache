@@ -253,7 +253,9 @@ cmp "$root/expected" "$checkout/cargo.args"
     cat >"$rolling_runner" <<'MOCK'
 #!/bin/bash
 set -eu
-[[ $# == 3 && -x $1 && -x $2 && -d $3 && ! -L $3 ]]
+[[ $# == 4 && $1 == --with-growth ]]
+shift
+[[ -x $1 && -x $2 && -d $3 && ! -L $3 ]]
 [[ $PATH == /usr/bin:/bin && $LC_ALL == C ]]
 [[ -z ${BAZELRC+x}${FORGE_STORE+x}${CARGO_NET_OFFLINE+x}${MOCK_SYSROOT+x} ]]
 [[ $(stat -c %a -- "$3" 2>/dev/null || stat -f %Lp "$3") == 700 ]]

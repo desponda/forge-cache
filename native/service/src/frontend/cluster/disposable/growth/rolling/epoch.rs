@@ -7,7 +7,9 @@ use std::fmt::Write as _;
 
 pub(super) type Id = [u8; 32];
 pub(super) type Member = (u16, Id);
-const MAGIC: &str = "forge-disposable-roster-v1";
+const V1: &str = "forge-disposable-roster-v1";
+const V2: &str = "forge-disposable-roster-v2";
+use crate::frontend::cluster::placement::MAX_GROUPS as MAX_SLOTS;
 const ZERO: Id = [0; 32];
 
 pub(super) fn hex(id: Id) -> String {
@@ -28,6 +30,8 @@ pub(in super::super) struct Epoch {
     pub(in super::super) prepared: bool,
     pub(super) change: Change,
     pub(super) owners: Vec<Member>,
+    // Initial width and the result of each append, including a prepared append.
+    pub(super) widths: Vec<usize>,
 }
 
 fn single(entry: &str) -> Result<Member> {
@@ -49,12 +53,15 @@ impl Epoch {
             prepared: false,
             change: Change::Initial,
             owners: map.blobs.clone(),
+            widths: vec![map.blobs.len()],
         }
     }
 
     pub(super) fn append(&self, map: &Layout, fleet: &Fleet, entries: &str) -> Result<Self> {
-        if self.owners.len() != map.blobs.len() || entries.len() > manifest::MAX_BYTES {
-            return Err("one CAS capacity addition is allowed per layout".into());
+        if entries.len() > manifest::MAX_BYTES
+            || self.owners.len() + entries.split(',').count() > MAX_SLOTS
+        {
+            return Err("invalid rolling CAS size or oversized CAS additions".into());
         }
         let added = parse_members(entries)?;
         let mut owners = self.owners.clone();
@@ -94,6 +101,10 @@ impl Epoch {
         if self.prepared {
             return Err("finish the pending roster first".into());
         }
+        let mut widths = self.widths.clone();
+        if change == Change::Append {
+            widths.push(owners.len());
+        }
         let next = Self {
             generation: self
                 .generation
@@ -103,8 +114,9 @@ impl Epoch {
             prepared: true,
             change,
             owners,
+            widths,
         };
-        next.validate(map)?;
+        next.validate(map, fleet)?;
         Ok(next)
     }
 
@@ -123,20 +135,44 @@ impl Epoch {
         match self.change {
             Change::Initial => false,
             Change::Append => {
-                former.owners.len() == map.blobs.len() && self.owners.starts_with(&former.owners)
+                self.widths.split_last().is_some_and(|(&width, history)| {
+                    width == self.owners.len() && history == former.widths.as_slice()
+                }) && self.owners.len() > former.owners.len()
+                    && self.owners.starts_with(&former.owners)
             }
             Change::Replace { slot, old } => {
-                let mut previous = self.owners.clone();
-                previous[slot] = old;
-                previous == former.owners
+                self.widths == former.widths
+                    && self.owners.len() == former.owners.len()
+                    && former.owners.get(slot) == Some(&old)
+                    && self
+                        .owners
+                        .get(slot)
+                        .is_some_and(|&new| !conflicts(new, old))
+                    && self
+                        .owners
+                        .iter()
+                        .zip(&former.owners)
+                        .enumerate()
+                        .all(|(index, (new, prior))| index == slot || new == prior)
             }
         }
     }
 
-    fn validate(&self, map: &Layout) -> Result<()> {
+    pub(super) fn before_append(&self) -> usize {
+        assert_eq!(self.change, Change::Append);
+        self.widths[self.widths.len() - 2]
+    }
+
+    fn validate(&self, map: &Layout, fleet: &Fleet) -> Result<()> {
         let n = map.blobs.len();
-        if !(n..=8).contains(&self.owners.len()) {
+        if !(n..=MAX_SLOTS).contains(&self.owners.len()) {
             return Err("invalid rolling CAS size".into());
+        }
+        if self.widths.first() != Some(&n)
+            || self.widths.last() != Some(&self.owners.len())
+            || self.widths.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("invalid rolling CAS append widths".into());
         }
         for (i, &member) in self.owners.iter().enumerate() {
             if self.owners[..i]
@@ -151,7 +187,7 @@ impl Epoch {
                 );
             }
         }
-        match self.change {
+        let replacement = match self.change {
             Change::Initial if *self == Self::initial(map) => return Ok(()),
             Change::Replace { slot, old }
                 if slot < self.owners.len()
@@ -159,19 +195,48 @@ impl Epoch {
                         .owners
                         .iter()
                         .chain(&map.actions)
-                        .any(|&m| conflicts(m, old)) => {}
-            Change::Append if self.owners.len() > n => {}
+                        .any(|&m| conflicts(m, old))
+                    && (map.blobs.get(slot) == Some(&old)
+                        || !map.blobs.iter().any(|&m| conflicts(m, old))) =>
+            {
+                Some((slot, old))
+            }
+            Change::Append if self.widths.len() > 1 => None,
             _ => return Err("invalid rolling CAS change".into()),
+        };
+        // Every append and every differing original slot implies at least
+        // one change. For a replacement, count the old roster first so a
+        // second replacement of the same original slot still costs a step.
+        let prior_replacements = map
+            .blobs
+            .iter()
+            .enumerate()
+            .filter(|&(slot, original)| {
+                let prior = match replacement {
+                    Some((replaced_slot, old)) if replaced_slot == slot => old,
+                    _ => self.owners[slot],
+                };
+                prior != *original
+            })
+            .count();
+        let changes =
+            self.widths.len() - 1 + prior_replacements + usize::from(replacement.is_some());
+        if self.generation < changes as u64 {
+            return Err("impossible rolling CAS generation".into());
         }
-        if self.generation == 0 || self.parent == ZERO {
-            return Err("missing CAS predecessor".into());
+        if self.parent == ZERO
+            || (self.generation == 1 && self.parent != Self::initial(map).id(map, fleet))
+        {
+            return Err("invalid CAS predecessor".into());
         }
         Ok(())
     }
 
     fn body(&self, map: &Layout, fleet: &Fleet) -> String {
+        // The old record already implies its sole append (if any).
+        let magic = if self.widths.len() > 2 { V2 } else { V1 };
         let mut text = format!(
-            "{MAGIC}\n{} {} {} {}\n",
+            "{magic}\n{} {} {} {}\n",
             hex(map.digest),
             hex(fleet.digest),
             self.generation,
@@ -184,6 +249,13 @@ impl Epoch {
                 slot,
                 old: (port, pin),
             } => writeln!(text, "replace {slot} {port}={}", hex(pin)).unwrap(),
+        }
+        if magic == V2 {
+            text.push_str("widths");
+            for width in &self.widths {
+                write!(text, " {width}").unwrap();
+            }
+            text.push('\n');
         }
         for (i, &(port, pin)) in self.owners.iter().enumerate() {
             if i > 0 {
@@ -215,7 +287,10 @@ impl Epoch {
         }
         let mut lines = std::str::from_utf8(bytes)?.lines();
         let mut line = || lines.next().ok_or("truncated CAS roster");
-        let _magic = line()?;
+        let magic = line()?;
+        if !matches!(magic, V1 | V2) {
+            return Err("unsupported rolling CAS roster format".into());
+        }
         let header: Vec<_> = line()?.split(' ').collect();
         let [_, _, generation, parent] = header.as_slice() else {
             return Err("invalid CAS roster header".into());
@@ -230,18 +305,38 @@ impl Epoch {
             },
             _ => return Err("invalid CAS operation".into()),
         };
+        let mut widths = Vec::new();
+        if magic == V2 {
+            let row = line()?
+                .strip_prefix("widths ")
+                .ok_or("missing CAS append widths")?;
+            if !(3..=MAX_SLOTS).contains(&row.split(' ').count()) {
+                return Err("invalid number of CAS append widths".into());
+            }
+            for entry in row.split(' ') {
+                widths.push(entry.parse()?);
+            }
+        }
         let row = line()?;
-        if row.split(',').count() > 8 {
+        if row.split(',').count() > MAX_SLOTS {
             return Err("too many CAS slots".into());
+        }
+        let owners = parse_members(row)?;
+        if magic == V1 {
+            widths.push(map.blobs.len());
+            if map.blobs.len() != owners.len() {
+                widths.push(owners.len());
+            }
         }
         let result = Self {
             generation: generation.parse()?,
             parent: crate::parse_hash(parent)?,
             change,
-            owners: parse_members(row)?,
+            owners,
             prepared: line()? == "prepared",
+            widths,
         };
-        result.validate(map)?;
+        result.validate(map, fleet)?;
         // Equality covers the domain, identity, canonical numbers, exact
         // member order, final phase, checksum and absence of trailing data.
         if result.encode(map, fleet) != bytes {
@@ -250,3 +345,7 @@ impl Epoch {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+#[path = "epoch/tests.rs"]
+mod tests;
