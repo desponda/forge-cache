@@ -1,18 +1,18 @@
 //! A disposable action is usable only while its whole closure verifies.
 use super::{
-    super::{ranges::Plan, stream::check_disposable_peer},
+    super::{ranges::Plan, stream::check_disposable_pair},
     Disposable,
 };
 use crate::{
     action_record::Edge,
-    actions::{Closure, Stored, action_key, stored_dependencies, validate_publication},
+    actions::{Closure, Stored, action_key, validate_publication},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
         action_cache_server::ActionCache,
     },
     bytestream::transfer,
     frontend::{Frontend, OWNER_TIMEOUT},
-    scope, storage_error,
+    scope,
 };
 use forge_service::store::OBJECT_LIMIT;
 use std::future::Future;
@@ -30,17 +30,16 @@ impl Disposable {
         timeout_at(deadline, async {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
-            verify_closure(closure, recorded, |edge, tree| async move {
-                let peer = self.peer(&edge.0);
-                if local_verify && !tree {
-                    match check_disposable_peer(peer, edge.0, edge.1).await {
-                        Ok(()) => Ok(Some(Vec::new())),
-                        Err(error) if error.code() == Code::NotFound => Ok(None),
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    read_dependency(peer, edge, tree).await
-                }
+            let routes = self.routes();
+            verify_closure(closure, recorded, |edge, tree| {
+                read_dependency_with_fallback(
+                    routes.primary(&edge.0),
+                    routes.secondary(&edge.0),
+                    edge,
+                    tree,
+                    local_verify,
+                    deadline,
+                )
             })
             .await
         })
@@ -49,22 +48,44 @@ impl Disposable {
     }
 }
 
+#[cfg(test)]
 async fn read_dependency(
     peer: &Frontend,
-    (key, size): Edge,
+    edge: Edge,
     tree: bool,
 ) -> Result<Option<Vec<u8>>, Status> {
-    if peer.replica.is_none() {
-        return Err(Status::failed_precondition(
-            "disposable action requires a pinned owner",
-        ));
-    }
-    let plan = if tree {
-        Plan::whole(key, size)
+    read_dependency_with_fallback(
+        peer,
+        None,
+        edge,
+        tree,
+        false,
+        Instant::now() + OWNER_TIMEOUT,
+    )
+    .await
+}
+
+async fn read_dependency_with_fallback(
+    primary: &Frontend,
+    secondary: Option<&Frontend>,
+    (key, size): Edge,
+    tree: bool,
+    local_verify: bool,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>, Status> {
+    let result = if local_verify && !tree {
+        check_disposable_pair(primary, secondary, (key, size), deadline)
+            .await
+            .map(|()| Vec::new())
     } else {
-        Plan::verify_only(key, size, false)
+        let plan = if tree {
+            Plan::whole(key, size)
+        } else {
+            Plan::verify_only(key, size, false)
+        };
+        super::stream::read_verified_pair(primary, secondary, &plan, deadline).await
     };
-    match super::stream::read_verified(peer, &plan).await {
+    match result {
         Err(error) if error.code() == Code::NotFound => Ok(None),
         result => result.map(Some),
     }
@@ -140,18 +161,7 @@ impl ActionCache for Disposable {
         let request = request.into_inner();
         scope(&request.instance_name, request.digest_function, 0)?;
         let (key, size) = action_key(request.action_digest.as_ref())?;
-        let bytes = self
-            .actions
-            .run(move |store| {
-                store
-                    .read()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .get_action(key, size)
-                    .map_err(storage_error)?
-                    .ok_or_else(|| Status::not_found("missing action"))
-            })
-            .await?
-            .into_inner();
+        let bytes = self.actions.get((key, size)).await?;
         let stored = Stored::decode(&bytes)?;
         let closure = Closure::new(&stored.result).map_err(|error| {
             if error.code() == Code::NotFound {
@@ -160,16 +170,12 @@ impl ActionCache for Disposable {
                 error
             }
         })?;
-        let recorded = if stored.edges.is_some() {
-            // Validate the saved graph's size budget and direct-edge
-            // inclusion even if an unavailable Tree prevents expansion.
-            Some(stored_dependencies(&bytes).map_err(storage_error)?)
-        } else {
-            None
-        };
+        if let Some(edges) = &stored.edges {
+            closure.validate_recorded(edges)?;
+        }
         drop(bytes);
         if self
-            .prove_action(closure, recorded.as_deref(), self.local_verify)
+            .prove_action(closure, stored.edges.as_deref(), self.local_verify)
             .await?
             .is_none()
         {
@@ -201,16 +207,8 @@ impl ActionCache for Disposable {
             .await?
             .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
         let bytes = closure.encode(&result)?;
-        self.actions
-            .run(move |store| {
-                store
-                    .write()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .put_action(key, size, &bytes)
-                    .map_err(storage_error)?;
-                Ok(result)
-            })
-            .await
+        self.actions.put((key, size), bytes).await?;
+        Ok(Response::new(result))
     }
 }
 

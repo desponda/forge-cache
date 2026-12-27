@@ -247,13 +247,24 @@ pub(super) async fn check_peer(
     Ok(())
 }
 
-pub(super) async fn check_disposable_peer(
-    peer: &Frontend,
-    key: [u8; 32],
-    size: u64,
+pub(super) async fn check_disposable_pair(
+    primary: &Frontend,
+    alternate: Option<&Frontend>,
+    (key, size): crate::action_record::Edge,
+    request_deadline: Instant,
 ) -> Result<(), Status> {
-    verify_at_owner(peer, &Plan::verify_only(key, size, true), true).await?;
-    Ok(())
+    let deadline = request_deadline.min(Instant::now() + PEER_TIMEOUT);
+    let plan = Plan::verify_only(key, size, true);
+    match (
+        verify_at_owner(primary, &plan, Some(deadline)).await,
+        alternate,
+    ) {
+        (Err(error), Some(peer)) if error.code() == Code::NotFound => {
+            verify_at_owner(peer, &plan, Some(deadline)).await
+        }
+        (result, _) => result,
+    }
+    .map(|_| ())
 }
 
 // The trusted owner performs a fresh whole-object verification. A compact
@@ -261,12 +272,16 @@ pub(super) async fn check_disposable_peer(
 async fn verify_at_owner(
     peer: &Frontend,
     plan: &Plan,
-    disposable: bool,
+    disposable_deadline: Option<Instant>,
 ) -> Result<ReadAttempt, Status> {
     use crate::incoming::{LARGE_REPLICA, REPLICA};
     use crate::wire::forge::migration::v1::Entry;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tower::ServiceExt as _;
+    let disposable = disposable_deadline.is_some();
+    if disposable_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(Status::deadline_exceeded("owner timed out"));
+    }
     let invalid = || Status::data_loss("invalid owner verification receipt");
     let refusal = |error: Status| {
         // Tonic extracts grpc-status before returning an error, but retains
@@ -290,20 +305,11 @@ async fn verify_at_owner(
         peer.unary_channel()?
     };
     let channel = channel.map_response(|reply: hyper::Response<tonic::body::Body>| {
-        // Track wire evidence before tonic can strip a status from the headers.
-        received_headers.store(true, Ordering::Relaxed);
-        let mut types = reply.headers().get_all(hyper::header::CONTENT_TYPE).iter();
-        if reply.status() != hyper::StatusCode::OK
-            || !types
-                .next()
-                .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
-            || types.next().is_some()
-        {
-            invalid().into_http()
-        } else {
-            // The leased owner channel already inspected the initial status.
-            reply
+        // Observe the opening before the gRPC decoder separates status from headers.
+        if disposable {
+            received_headers.store(true, Ordering::Relaxed);
         }
+        completion::receipt(reply)
     });
     let mut client = tonic::client::Grpc::new(channel)
         .max_decoding_message_size(64)
@@ -360,11 +366,9 @@ async fn verify_at_owner(
         }
         Ok(Response::new(()))
     };
-    let outcome = forward_until(
-        check,
-        Instant::now() + payload_peer_timeout(plan.size as u64),
-    )
-    .await;
+    let deadline = disposable_deadline
+        .unwrap_or_else(|| Instant::now() + payload_peer_timeout(plan.size as u64));
+    let outcome = forward_until(check, deadline).await;
     if disposable
         && !received_headers.load(Ordering::Relaxed)
         && outcome
@@ -385,7 +389,7 @@ async fn read_attempt(
     first_budget: Option<Duration>,
 ) -> Result<ReadAttempt, Status> {
     if plan.at_owner {
-        return verify_at_owner(peer, plan, false).await;
+        return verify_at_owner(peer, plan, None).await;
     }
     let now = Instant::now();
     let cutoff = first_budget.map(|budget| now + budget);

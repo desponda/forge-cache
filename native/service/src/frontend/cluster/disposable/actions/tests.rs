@@ -190,14 +190,17 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     let mut owners = vec![healthy.clone(), healthy];
     owners[1 - live_group] = missing;
     let router = Disposable {
+        growth: None,
+        local_verify: false,
         owners: owners.into(),
         placement,
-        actions: Cache::new(Store::open(&dir.0, 1 << 20, 16, 32).unwrap()),
-        local_verify: false,
+        actions: super::super::records::Records::Local(Cache::new(
+            Store::open(&dir.0, 1 << 20, 16, 32).unwrap(),
+        )),
     };
     let absent_blob = (0u8..=255)
         .map(|byte| [byte])
-        .find(|bytes| router.index(&edge(bytes).0) != live_group)
+        .find(|bytes| router.routes().index(&edge(bytes).0) != live_group)
         .unwrap();
     let key = digest(b"action");
     let live = ActionResult {

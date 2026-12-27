@@ -16,9 +16,42 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-pub(super) async fn report(owners: &[Frontend]) -> Result<Value, Box<dyn Error>> {
-    if owners.is_empty() || owners.len() > MAX_GROUPS || !owners.len().is_power_of_two() {
+pub(super) struct Report {
+    pub(super) json: Value,
+    all_writable: bool,
+}
+
+impl Report {
+    pub(super) fn check(&self, require_writable: bool) -> Result<(), &'static str> {
+        if require_writable && !self.all_writable {
+            return Err(
+                "disposable capacity requires every pinned owner to report a writable segment",
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn report(owners: &[Frontend]) -> Result<Report, Box<dyn Error>> {
+    Ok(render(&observe(owners).await?))
+}
+
+pub(super) async fn observe(owners: &[Frontend]) -> Result<Vec<Reading>, Box<dyn Error>> {
+    if !owners.len().is_power_of_two() {
         return Err("expected 1, 2, 4 or 8 disposable owners".into());
+    }
+    probe(owners).await
+}
+
+// An append may contain any positive number of additional owners up to
+// the placement limit. The fixed roster still requires a power of two.
+pub(super) async fn expanded(owners: &[Frontend]) -> Result<Report, Box<dyn Error>> {
+    Ok(render(&probe(owners).await?))
+}
+
+async fn probe(owners: &[Frontend]) -> Result<Vec<Reading>, Box<dyn Error>> {
+    if owners.is_empty() || owners.len() > MAX_GROUPS {
+        return Err("expected one to eight disposable owners".into());
     }
     let deadline = Instant::now() + PROBE_LIMIT;
     let mut pending = JoinSet::new();
@@ -48,10 +81,10 @@ pub(super) async fn report(owners: &[Frontend]) -> Result<Value, Box<dyn Error>>
         let (slot, reading) = result?;
         readings[slot] = reading;
     }
-    Ok(render(&readings))
+    Ok(readings)
 }
 
-fn render(readings: &[Reading]) -> Value {
+fn render(readings: &[Reading]) -> Report {
     let observed = readings.iter().filter(|reading| reading.is_ok()).count();
     // Completeness is reply coverage. Writability and optional file
     // observations are independent.
@@ -78,7 +111,10 @@ fn render(readings: &[Reading]) -> Value {
             Err(status) => json!({ "slot": slot, "status": status, "capacity": null }),
         })
         .collect();
-    json!({
+    let all_writable = readings
+        .iter()
+        .all(|reading| reading.as_ref().is_ok_and(|sample| sample.segment_writable));
+    let json = json!({
         "schema": "forge-disposable-capacity-v1",
         "copies": 1,
         "complete": complete,
@@ -89,7 +125,8 @@ fn render(readings: &[Reading]) -> Value {
             "payload_allocated_bytes": total(|sample| sample.payload_allocated_bytes),
             "index_allocated_bytes": total(|sample| sample.index_allocated_bytes),
         },
-    })
+    });
+    Report { json, all_writable }
 }
 
 fn owner_capacity(sample: &CapacityResponse) -> Value {
@@ -152,8 +189,32 @@ mod tests {
     }
 
     #[test]
+    fn strict_mode_accepts_only_complete_writable_observations() {
+        let writable = sample(None);
+        let mut fenced = writable;
+        fenced.segment_writable = false;
+
+        let ready = render(&[Ok(writable), Ok(writable)]);
+        assert!(ready.check(true).is_ok());
+        assert_eq!(ready.json["totals"]["payload_allocated_bytes"], Value::Null);
+
+        let blocked = render(&[Ok(writable), Ok(fenced)]);
+        assert_eq!(blocked.json["complete"], true);
+        assert!(blocked.check(false).is_ok());
+        assert!(blocked.check(true).is_err());
+
+        for failure in ["identity_mismatch", "timeout", "invalid_response", "busy"] {
+            let incomplete = render(&[Ok(writable), Err(failure)]);
+            assert_eq!(incomplete.json["complete"], false);
+            assert_eq!(incomplete.json["owners"][1]["status"], failure);
+            assert!(incomplete.check(false).is_ok());
+            assert!(incomplete.check(true).is_err());
+        }
+    }
+
+    #[test]
     fn sums_complete_observations_exactly_without_mixing_allocations() {
-        let value = render(&[Ok(sample(Some(u64::MAX))), Ok(sample(Some(1)))]);
+        let value = render(&[Ok(sample(Some(u64::MAX))), Ok(sample(Some(1)))]).json;
         assert_eq!(value["complete"], true);
         assert_eq!(value["copies"], 1);
         assert_eq!(value["observed_owners"], 2);
@@ -170,7 +231,7 @@ mod tests {
 
     #[test]
     fn partial_and_faulted_owners_never_supply_zero_or_aggregate_bytes() {
-        let value = render(&[Ok(sample(Some(0))), Err("identity_mismatch")]);
+        let value = render(&[Ok(sample(Some(0))), Err("identity_mismatch")]).json;
         assert_eq!(value["complete"], false);
         assert_eq!(value["observed_owners"], 1);
         assert_eq!(
@@ -197,7 +258,7 @@ mod tests {
     fn a_fenced_owner_reports_usage_and_preserves_unknown_allocation() {
         let mut fenced = sample(None);
         fenced.segment_writable = false;
-        let value = render(&[Ok(fenced)]);
+        let value = render(&[Ok(fenced)]).json;
         assert_eq!(value["complete"], true);
         assert_eq!(value["owners"][0]["status"], "write_fenced");
         assert_eq!(value["owners"][0]["capacity"]["segment_writable"], false);

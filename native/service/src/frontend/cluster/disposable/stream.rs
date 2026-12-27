@@ -26,7 +26,7 @@ use tokio::{
     sync::OwnedSemaphorePermit,
     time::{Instant, timeout_at},
 };
-use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
+use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 
 #[cfg(test)]
 mod tests;
@@ -38,8 +38,44 @@ fn check_size(size: u64) -> Result<(), Status> {
     Ok(())
 }
 
-pub(super) async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
-    let deadline = Instant::now() + PEER_TIMEOUT;
+#[cfg(test)]
+async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
+    read_verified_pair(peer, None, plan, Instant::now() + PEER_TIMEOUT).await
+}
+
+pub(super) async fn read_verified_pair(
+    primary: &Frontend,
+    secondary: Option<&Frontend>,
+    plan: &Plan,
+    request_deadline: Instant,
+) -> Result<Vec<u8>, Status> {
+    // A second owner shares the first owner's budget, including queueing,
+    // verification and trailers.
+    let deadline = request_deadline.min(Instant::now() + PEER_TIMEOUT);
+    match (
+        read_verified_until(primary, plan, deadline).await,
+        secondary,
+    ) {
+        (Err(error), Some(peer)) if error.code() == Code::NotFound => {
+            read_verified_until(peer, plan, deadline).await
+        }
+        (result, _) => result,
+    }
+}
+
+async fn read_verified_until(
+    peer: &Frontend,
+    plan: &Plan,
+    deadline: Instant,
+) -> Result<Vec<u8>, Status> {
+    if peer.replica.is_none() {
+        return Err(Status::failed_precondition(
+            "disposable read requires a pinned owner",
+        ));
+    }
+    if Instant::now() >= deadline {
+        return Err(Status::deadline_exceeded("owner timed out"));
+    }
     // Only an opening disconnect may count as absence, for both an
     // action dependency and a direct read.
     // A genuine absent object from the owner also fails before it opens a
@@ -127,10 +163,19 @@ impl ByteStream for Disposable {
         } = validate_read(request.get_ref())?;
         check_size(size)?;
         let permit = self.stream_permit().await?;
+        // Owner proof fits within this RPC deadline. Serving the verified
+        // bytes uses its remainder rather than starting a new timeout.
         let deadline = Instant::now() + OWNER_TIMEOUT;
         let mut plan = Plan::whole(key, size);
         plan.retain = start as usize..end as usize;
-        let bytes = read_verified(self.peer(&key), &plan).await?;
+        let routes = self.routes();
+        let bytes = read_verified_pair(
+            routes.primary(&key),
+            routes.secondary(&key),
+            &plan,
+            deadline,
+        )
+        .await?;
         Ok(Response::new(response_frames(bytes, permit, deadline)))
     }
 
@@ -154,7 +199,8 @@ impl ByteStream for Disposable {
                 bytes,
                 _transfer: permit,
             });
-            write_peer(self.peer(&key), name, &payload).await?;
+            let routes = self.routes();
+            write_peer(routes.primary(&key), name, &payload).await?;
             Ok(Response::new(WriteResponse { committed_size }))
         })
         .await
@@ -171,7 +217,15 @@ impl ByteStream for Disposable {
         // There is no session ledger. Only a fresh pinned proof of the whole
         // immutable object establishes completion, with no retained payload.
         let plan = Plan::verify_only(key, size, false);
-        read_verified(self.peer(&key), &plan).await?;
+        let deadline = Instant::now() + PEER_TIMEOUT;
+        let routes = self.routes();
+        read_verified_pair(
+            routes.primary(&key),
+            routes.secondary(&key),
+            &plan,
+            deadline,
+        )
+        .await?;
         Ok(Response::new(QueryWriteStatusResponse {
             committed_size: size as i64,
             complete: true,

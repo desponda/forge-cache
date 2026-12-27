@@ -7,6 +7,7 @@ use super::{
     check_status, connect, fill, fs, large_digest, owner, owner_pin, read_exact, request, router,
     stop, timeout, upload_frames,
 };
+use crate::restart_ports::{release, reserve};
 use api::action_cache_client::ActionCacheClient;
 use sha2::{Digest as _, Sha256};
 use std::time::Duration;
@@ -105,17 +106,24 @@ async fn exercise() {
     let uploads = blobs
         .each_ref()
         .map(|blob| format!("uploads/file-action/{blob}"));
+    let [a, b, c, router_listener] = reserve::<4>().unwrap();
     standard_profile_limit(&root, &uploads[0]).await;
 
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
     let authority = root.store("large-authority").unwrap();
     let dirs =
         std::array::from_fn::<_, 3, _>(|slot| root.store(&format!("large-owner-{slot}")).unwrap());
-    let owners = dirs
-        .each_ref()
-        .map(|dir| owner(&root, dir, 0, QUOTA, false));
+    let owners = [(&dirs[0], a), (&dirs[1], b), (&dirs[2], c)]
+        .map(|(dir, listener)| owner(&root, dir, release(listener), QUOTA, false));
     let peers = owners.each_ref().map(|owner| owner.ready.address.port());
-    let cluster = router(&root, &authority, &spool, 0, peers, false);
+    let cluster = router(
+        &root,
+        &authority,
+        &spool,
+        release(router_listener),
+        peers,
+        false,
+    );
     let address = cluster.ready.address;
     let membership = || {
         ["placement.v1", "members.v1"]

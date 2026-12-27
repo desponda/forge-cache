@@ -127,10 +127,13 @@ async fn owner(wire: Reply) -> (Frontend, JoinHandle<()>) {
 
 fn router(peer: Frontend, dir: &Dir) -> Disposable {
     Disposable {
+        growth: None,
+        local_verify: false,
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),
-        actions: Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap()),
-        local_verify: false,
+        actions: super::super::records::Records::Local(Cache::new(
+            Store::open(&dir.0, 4096, 8, 16).unwrap(),
+        )),
     }
 }
 

@@ -27,6 +27,24 @@ round-robin and cross-read through the next router. The connect, RPC and
 overall deadlines are 4, 10 and 180 seconds. The driver caps CAS messages
 at 96 KiB and reads catalog pages of at most 64 receipts.
 
+## Separate successful calls from fast refusals
+
+Use a matching load and pressure binary. The nested
+`timing_evidence.schema` is `forge-quorum-rpc-timing-v1`.
+Each lane's `rpc.timing_evidence.ordered_calls` follows its request
+plan. A row contains elapsed nanoseconds, the numeric transport code,
+the request-ordered array of item codes or null, and two optional
+indexes into that lane's `call_labels` for a fatal response and a
+transport resource refusal. Preserve `samples_ns_sorted` for checking
+the entire distribution.
+
+`rpc_calls` and `rpc_ns` include refusals. `successful_rpc_calls`
+and `successful_rpc_ns` require a complete successful transport,
+no fatal outcome and success for every expected item. Empty success
+sets have null percentiles. A partially accepted batch still contributes
+each confirmed item to the acknowledgement ledger. See the
+[disk-backed trials](../../../../docs/BATCH_ADMISSION.md).
+
 ## Interpret pressure, readback and reconciliation
 
 The driver requires an empty active catalog and an exact missing set from

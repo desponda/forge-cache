@@ -7,13 +7,37 @@ objects assigned to it. The replicated profiles
 still target three copies, including when they accept two acknowledgements.
 See the [capacity comparison](CHOOSE_A_CACHE.md#how-many-copies-will-i-pay-for).
 
-The profile uses ordinary owner stores and a local authority directory.
+For a single router, use ordinary owner stores and a local authority
+directory. For multiple routers, see [independent action shards](#independent-action-shards).
 Strictly restarting the same stores preserves their contents when the
 underlying filesystem preserves them. A temporary filesystem can disappear
 on reboot. A local disk is still only one copy and is not a recovery source.
 Losing the authority directory also loses its placement and action records.
 Keep the authority and owner directories private and separate from any
 existing cache. Do not point initialization at a standard or quorum catalog.
+Never take hard-linked copies or modify files while an authority is in use.
+The router and replacement tool refuse a shared index, payload file or
+placement manifest before recovering a pending replacement. Stop all
+writers before separating a copy. Preserve the matching receipt and roster.
+
+## Start four shards on one Linux host
+
+Use the [foreground launcher](../test/disposable-cache/start.sh) with a
+private, unused absolute path. It starts four owners and the router. Stop
+with Ctrl-C or SIGTERM. Keep the same base port when restarting.
+
+```sh
+export FORGE_SERVICE=/absolute/path/to/forge-service
+bash test/disposable-cache/start.sh --new "$HOME/forge-local" 19000
+# After a clean stop, use this in place of --new.
+bash test/disposable-cache/start.sh --resume "$HOME/forge-local" 19000
+```
+
+Point Bazel at `--remote_cache=grpc://127.0.0.1:19000`. Resume checks
+the existing stores and the current pinned roster. It refuses an absent
+store. Directory count alone tells you nothing about independent disks.
+For separate mounts, verify the devices and pre-provision them explicitly.
+Use Bash 4.4 or newer, procfs, GNU coreutils, flock and ss.
 
 ## Start a fresh instance
 
@@ -37,8 +61,8 @@ variables. Leave both running. Use strict reopen even on the first start
 after preparation.
 
 ```sh
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-1" 19101
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-2" 19102
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-1" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-2" 19102
 ```
 
 After the selected owners are healthy, initialize the fresh authority with
@@ -58,14 +82,24 @@ A free byte on one owner cannot serve a write assigned to another.
 
 ```sh
 "$FORGE" disposable-capacity "$ROOT/authority"
-"$FORGE" disposable-router "$ROOT/authority" 19000
+"$FORGE" disposable-capacity "$ROOT/authority" --require-writable &&
+  "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
 
-Configure Bazel with `--remote_cache=grpc://127.0.0.1:19000`. Use the
+For a cache-only Bazel trial set `--remote_cache=grpc://127.0.0.1:19000`,
+`--remote_instance_name=`, `--remote_executor=` and
+`--noremote_cache_compression`. Use the
 [read and write outage trial](../test/disposable-cache/README.md) to
 rehearse the tradeoff on a fresh cache. Blobs are limited to 16 MiB.
-Roster changes, online expansion, replacement, retaining volumes and
-router RAM caching are unavailable here.
+Use the plain capacity report for diagnosis. The strict variant prints
+the same fields and exits unsuccessfully if any pinned owner fails to
+answer or reports a write fence. It cannot reserve quota or guarantee a
+subsequent write. Owners must expose the capacity method through
+`FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
+
+The local authority uses fixed slots and ports. Retaining volumes and
+router RAM caching are unavailable here. To add storage online, start
+with [live edges](DISPOSABLE_GROWTH.md) and independent action shards.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -96,13 +130,74 @@ later ByteStream request. If the sole copy disappears after the hit, the
 download can fail. Re-run the build against a working cache or allow local
 execution. Do not use this profile where that loss window is unacceptable.
 
+## Replace a lost owner
+
+This procedure applies only to the single `disposable-router` authority.
+It cannot change the fixed map used by `disposable-edge`.
+
+A replacement starts cold. Keep the action authority on stable storage.
+A lookup rechecks every output. An action with all its data on healthy
+owners can still hit. An action with a missing output can hit again once
+the same bytes have been rebuilt and uploaded.
+
+1. Drain the router and prevent any version of it from starting until
+   replacement and recovery are complete. Fence the old writer, its
+   backing device and any automatic restart. Preserve the old volume
+   separately if possible. Leave the other owners running.
+2. Verify the intended new mount in the same environment that will run
+   the owner. Prepare a fresh private directory on that device. Keep
+   clients and other writers off the candidate. Save the returned pin.
+3. Start the replacement at the original address. The following commands
+   replace slot 0 at port 19101 in the two-owner example. Set `NEW_DIR`
+   to the verified empty directory. For a launcher-managed cache, provision
+   the replacement at the original `$ROOT/owner-$slot` path. The launcher
+   always reopens that path. Stop the launcher first, start all surviving
+   owners manually on their recorded ports in strict mode, and use the
+   recorded port for the candidate. Run the owner in a second terminal.
+
+```sh
+"$FORGE" prepare-member "$NEW_DIR" &&
+  FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$NEW_DIR" 19101
+```
+
+4. Inspect `$ROOT/authority/placement.v1`. The original v1 header denotes
+   generation 1. A v2 header gives the current generation. Select the
+   old pin from the current port row, skipping history. Use the SHA-256
+   of the entire file including the checksum line and final newline.
+   Save all operands before invoking the command. Supply `NEW_PIN` from
+   preparation and compare `OLD_PIN` and the generation to your records.
+
+```sh
+sha256sum "$ROOT/authority/placement.v1"
+"$FORGE" disposable-replace "$ROOT/authority" "$GENERATION" "$ROSTER_SHA256" 0 "$OLD_PIN" "$NEW_PIN"
+"$FORGE" disposable-capacity "$ROOT/authority" --require-writable
+```
+
+5. Confirm the new generation and whole-file digest. Restart the router
+   only after the strict check passes. After a launcher-managed change,
+   stop the manually started owners and use `--resume` with the same
+   base and the expected directory layout.
+
+If interrupted, keep traffic stopped. Retry with the **same saved
+operands**. The exact last change returns its receipt even after refill.
+A receipt establishes the committed identity. The separate capacity
+check establishes current readiness. A mismatched generation or identity,
+invalid receipt, reused pin, or nonempty fresh candidate requires
+investigation. Never repair a mismatch by editing the roster. Even a
+failed command may first resolve a prepared change on strict open.
+The [replacement decision](decisions/0037-disposable-replacement.md)
+describes the 256-change limit and recovery boundaries.
+
 ## Avoid fetching outputs twice on a hit
 
 By default, the router streams each dependency before returning an action.
 Downloading the result later can send those bytes through the router a
 second time. To check file contents at the storage process, start **every**
 pinned standard owner with `FORGE_LOCAL_VERIFY=1`. Then set the same flag
-on `disposable-router`. For the two-owner example, run the following in
+on `disposable-router`, `disposable-edge` or `disposable-live-edge`.
+For live growth, also enable it on every new owner before preparation.
+On a miss the other eligible placement shares the original deadline.
+Keep the action stores unchanged. For a local authority, run the following in
 separate terminals after preparing the stores and initializing the authority.
 
 ```sh
@@ -122,7 +217,7 @@ A router can start while a peer is offline. If a reachable owner lacks the
 verifier, a lookup that needs it returns an error. There is no silent retry
 as a full read. A pin mismatch, invalid proof or interrupted response also
 fails the lookup. The [outage rules](#misses-writes-and-downloads) still
-apply before the owner responds. To roll back, first restart the router
+apply before the owner responds. To roll back, first restart the router or edges
 with the flag unset or `0`. Then disable the verifier on the owners.
 
 See [measuring lookup traffic](VERIFICATION.md#one-copy-action-lookup-traffic)
@@ -135,8 +230,8 @@ directories with `FORGE_REQUIRE_EXISTING_STORE=1`, then restart the router
 with the same authority directory and port:
 
 ```sh
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-1" 19101
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-2" 19102
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-1" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-2" 19102
 "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
 
@@ -149,3 +244,93 @@ profiles. It does not remove digest checks, index and authority writes,
 filesystem metadata or required durability work. Device totals can also
 include other traffic. No measured write-amplification or performance
 claim is established by this guide.
+
+## Independent action shards
+
+For one online CAS expansion, prepare the map and stores below, then
+start live edges with [one control directory](DISPOSABLE_GROWTH.md) or
+[a fixed fleet of directories](DISPOSABLE_FLEET.md). Every serving edge
+must participate from startup. A plain `disposable-edge` keeps the old
+map and would miss newly placed data.
+
+Use this separate layout to share action results between stateless edges
+without tripling payload storage. It is an opt-in, trusted loopback trial.
+Choose 1, 2, 4 or 8 standard CAS owners and 2, 4 or 8 action stores.
+Prepare a new, private directory per store. All pins and ports must be
+distinct. Keep the map outside all store directories. Name it `layout`
+or use a `.layout` suffix, for example `team.layout`. This keeps the map
+separate from store markers and staging files. Bind the action stores
+once, before they hold any records.
+
+```sh
+set -eu
+umask 077
+FORGE=/absolute/path/to/forge-service
+ROOT="$HOME/forge-action-shards-01"
+MAP="$ROOT/layout"
+mkdir "$ROOT"
+for store in cas0 cas1 ac0 ac1
+do
+    mkdir "$ROOT/$store"
+    "$FORGE" prepare-member "$ROOT/$store" > "$ROOT/$store.pin"
+done
+CAS_MEMBERS="19101=$(cat "$ROOT/cas0.pin"),19102=$(cat "$ROOT/cas1.pin")"
+ACTION_MEMBERS="19201=$(cat "$ROOT/ac0.pin"),19202=$(cat "$ROOT/ac1.pin")"
+"$FORGE" disposable-layout "$MAP" "$CAS_MEMBERS" "$ACTION_MEMBERS"
+"$FORGE" disposable-bind "$MAP" 19201 "$ROOT/ac0"
+"$FORGE" disposable-bind "$MAP" 19202 "$ROOT/ac1"
+```
+
+Run each command in its own shell with the same `FORGE`, `MAP` and `ROOT`
+values. Both edges serve Bazel. Keep all four storage listeners private.
+Their startup lines indicate bound ports, not end-to-end readiness.
+
+```sh
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/cas0" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/cas1" 19102
+"$FORGE" disposable-actions "$MAP" 19201 "$ROOT/ac0"
+"$FORGE" disposable-actions "$MAP" 19202 "$ROOT/ac1"
+"$FORGE" disposable-edge "$MAP" 19000
+"$FORGE" disposable-edge "$MAP" 19001
+```
+
+Check CAS storage while both edges are live. Use a shell with the owner
+options unset.
+
+```sh
+"$FORGE" disposable-edge-capacity "$MAP" --require-writable
+```
+
+Each owner must answer for its enrolled identity. The report contains
+one row per CAS slot. Missing observations leave aggregate totals unknown.
+The strict check prints the report and exits nonzero if a slot is missing
+or write-fenced. Run a build through each edge to check action storage.
+The capacity check reads only CAS counters.
+
+For restart, repeat only the listener commands. Keep the exact layout
+and stores paired. The file is created exclusively. Changing a port, pin
+or list order changes the binding. A fresh layout requires fresh stores.
+Stop a failed deployment before replacing it. Never silently remove a
+member from the list. The single-router `disposable-capacity` command
+does not cover this layout.
+
+If a CAS or action volume is lost permanently, `disposable-replace`
+cannot enroll a new disk into this layout. Stop the edges and provision
+a fresh layout on new stores. Expect a cold cache. Keep the old volumes
+isolated if you may still recover the exact set.
+
+Every action goes to one record shard. The edge checks all dependencies
+against their assigned owners even if another edge verified them earlier.
+A refused connection at lookup can become an affected miss. A partial
+reply, wrong pin or invalid record remains an error. While an action
+store is unavailable, other record shards can still serve results whose
+dependencies survive. Published objects have no second copy. Lost
+acknowledgements, a full shard or loss during download can fail a client
+request. Keep a working local build path.
+
+Run the [two-edge trial](VERIFICATION.md#one-copy-action-shards) before
+evaluating this design. It starts an isolated deployment. Check your own
+listeners separately by building through one edge and repeating from a
+clean output base with uploads disabled through the other. Verify the
+remote hits and compare outputs. [Decision 0040](decisions/0040-disposable-action-shards.md)
+explains the routing and failure boundaries.

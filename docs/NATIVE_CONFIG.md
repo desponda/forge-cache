@@ -16,16 +16,80 @@ owners before enrollment.
 - `disposable-router ACTION_DIR PORT` opens that authority. Pass `0` to let
   the OS choose a listener port. The router can start with an enrolled
   owner absent. Blob size is limited to 16 MiB.
-- `disposable-capacity ACTION_DIR` requires the router to be stopped. It
+- `disposable-capacity ACTION_DIR [--require-writable]` requires the router to be stopped. It
   checks the authority receipt and samples the pinned owners. Missing
-  samples leave aggregate capacity unknown.
+  samples leave aggregate capacity unknown. The optional flag makes the
+  same observation fail if any pinned owner is absent or write-fenced.
+- `disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN`
+  changes one identity at its original address. Stop the router, fence the
+  old owner and follow the [replacement procedure](DISPOSABLE_CACHE.md#replace-a-lost-owner).
+  The roster digest covers the whole file, including its final newline.
 
-Run these three commands with `FORGE_` environment variables unset.
+Run these commands with `FORGE_` environment variables unset.
 Among these commands, only `disposable-router` accepts
 `FORGE_DIRECTORY_OUTPUTS` and `FORGE_LOCAL_VERIFY`. Each accepts `0`
 (default) or `1`. Enable [verification on the owners first](DISPOSABLE_CACHE.md#avoid-fetching-outputs-twice-on-a-hit).
 On this router, `FORGE_LOCAL_VERIFY=1` changes only file proofs during
 action lookup. Owner processes retain their own standard configuration.
+
+The mapped one-copy profile adds `disposable-layout FILE CAS_MEMBERS
+ACTION_MEMBERS`, `disposable-bind FILE PORT ACTION_DIR`,
+`disposable-actions FILE PORT ACTION_DIR` and `disposable-edge FILE PORT`.
+Create the file as `layout` or with a `.layout` suffix outside the store
+directories. This keeps publication clear of reserved storage filenames.
+The layout lists are ordered comma-separated `PORT=LOWERCASE_SHA256`
+members. In this group only `disposable-edge` accepts `FORGE_DIRECTORY_OUTPUTS`
+and `FORGE_LOCAL_VERIFY`. Both take `0` or `1`, defaulting to `0`.
+Enable local verification on every CAS owner first. Action stores do
+not participate in checking file contents.
+
+`disposable-edge-capacity FILE [--require-writable]` reads the same layout
+without opening an action store or stopping the edges. It reports pinned
+CAS owner capacity only, using `forge-disposable-capacity-v1`. Start CAS
+owners with `FORGE_PREFILL_SOURCE=1` and run the inspection with all
+`FORGE_*` variables unset. Missing samples leave aggregate capacity
+unknown. The optional flag prints the same report and exits nonzero if
+a CAS owner cannot be sampled or is write-fenced.
+
+For [one live CAS expansion](DISPOSABLE_GROWTH.md), use a private local
+Linux state directory shared by every participating edge. The live
+commands use the same immutable map and action shards. Leave all
+`FORGE_*` settings unset for the live commands. `disposable-live-edge`
+also accepts `FORGE_DIRECTORY_OUTPUTS` and `FORGE_LOCAL_VERIFY` (each
+`0` or `1`). Enable local verification on both original and added owners
+before using it on the edges. Start each added CAS
+owner with `FORGE_PREFILL_SOURCE=1` for the pinned capacity check at
+prepare and activation.
+
+### Live disposable edge fleet
+
+On trusted Linux, use 2–8 independent local state roots with the same
+immutable map. Initialize each fresh root with
+`disposable-live-init FILE ROOT --fleet COUNT`, using the same count on
+every root. Save the lowercase root ID printed by each initializer. Recover
+the same ID from a surviving root before or after binding with the read-only
+`disposable-live-id FILE ROOT` command.
+Bind every root with `disposable-live-bind FILE ROOT ROOT_IDS` and the
+same comma-separated set of distinct root IDs, including its own. Order
+is immaterial. Every bind prints the same fleet digest. Binding the
+same set again is safe. The membership is fixed after binding.
+
+After binding all roots, start or restart each edge with
+`disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`, using the
+original map, durable root and expected fleet digest. Prepare the same
+ordered additions on every root. The prepare and status reports include
+`root_id` and `fleet_sha256`. Save complete stdout reports and transfer
+them between roots through a trusted operator path.
+
+Activate each root with
+`disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...`, supplying
+one file per enrolled root in any order. Each file must describe the
+same prepared or active stage. If activation was interrupted, inspect
+status on every root and use existing active reports together with the
+remaining prepared reports. Preserve each original root. Once all
+roots are active, supply one active report from each root to
+`disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...`. Both commands
+report the local active state. Verification leaves it unchanged.
 
 ## Quorum lab
 
@@ -446,7 +510,7 @@ The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_
 | --- | --- | --- | --- |
 | `FORGE_LARGE_ACTION_ACKS` | Unset (3) | `2` or `3` | Shared large local quorum router or pool with `FORGE_MIRROR_ACKS=2`. [One unavailable owner](LARGE_TEAM.md#opt-in-to-action-publication-with-one-owner-unavailable) may be omitted on file-only updates after two complete proofs and durable repair. All other roles reject the setting. |
 | `FORGE_NEAR_OWNER_IDS` | Unset (regular rotation) | 1–24 comma-separated, distinct, nonzero owner IDs, each 64 lowercase hex digits | Local `quorum-router` and `quorum-pool` only. [Prefer nearby copies](QUORUM.md#prefer-reads-near-a-router) among equally healthy owners. Unmatched pins have no effect. |
-| `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Standard owners and local authorities, dedicated large owners and the explicit large `cluster` authority, and standard or large loopback quorum routers and pools. Shared large serving roles use it for action lookup file proofs and require it for `FORGE_LARGE_REPAIR_VERIFY=1`. Standard quorum grow/resume and replace/rebuild workers also accept it. Large coordinators, guest routers, edges, single-owner frontends, retaining stores and other quorum commands reject enablement. |
+| `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Standard owners, local authorities, `disposable-router`, `disposable-edge`, `disposable-live-edge`, dedicated large owners and the explicit large `cluster` authority, and standard or large loopback quorum routers and pools. Shared large serving roles use it for action lookup file proofs and require it for `FORGE_LARGE_REPAIR_VERIFY=1`. Standard quorum grow/resume and replace/rebuild workers also accept it. Large coordinators, guest routers, static and live cluster edges, single-owner frontends, retaining stores and other quorum commands reject enablement. |
 | `FORGE_LARGE_REPAIR_VERIFY` | Unset (`0`, streamed checks) | `0` or `1` | Local loopback `quorum-router` and `quorum-pool`. `0` keeps the default repair policy. `1` requires a shared large two-ack catalog and `FORGE_LOCAL_VERIFY=1` on the serving process and its owners. Changes proof for durable repair tickets above 16 MiB after the source is sealed. |
 | `FORGE_CLUSTER_SPOOL_DIR` | Unset (standard profile) | Existing absolute scratch directory separate from cache stores and bootstrap | Public use is limited to `cluster`, `local-cluster`, large serving `quorum-router`/`quorum-pool`, and large coordinators `quorum-grow`, `quorum-resume`, `quorum-replace` and `quorum-rebuild`; pool workers receive a private slot directory from the pool. Quorum use requires the immutable large profile. A direct large router requires an empty canonical absolute directory for its exclusive spool lease. A large pool requires a private absolute parent with distinct private `worker-0` and `worker-1` directories and leases one per worker. A large copy worker uses one bounded file up to 128 MiB in its own empty canonical absolute directory. Keep each process's scratch separate from bootstrap, cache stores and other process scratch. Large quorum roles require `FORGE_MIRROR_ACKS=2`; `O_TMPFILE` and read-only reopen through `/proc/self/fd` must work. Standard quorum commands reject the setting. |
 | `FORGE_CLUSTER_DASHBOARD` | Unset (`0`, disabled) | `0` or `1` | `1` requires `cluster`, `cluster-current` or `local-cluster`, plus a valid `FORGE_INVENTORY_PORT`. Enables read-only views on that loopback listener. Invalid values are rejected before startup. |
@@ -673,7 +737,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "disposable-init ACTION_DIR OWNER_PORT...", "disposable-router ACTION_DIR PORT", "disposable-capacity ACTION_DIR [--require-writable]", "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "disposable-bind FILE PORT ACTION_DIR", "disposable-actions FILE PORT ACTION_DIR", "disposable-edge FILE PORT", "disposable-edge-capacity FILE [--require-writable]", "disposable-live-init FILE ROOT", "disposable-live-edge FILE ROOT PORT", "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]", "disposable-live-activate FILE ROOT STAGE_SHA256", "disposable-live-status FILE ROOT", "disposable-live-capacity FILE ROOT [--require-writable]", "disposable-live-init FILE ROOT --fleet COUNT", "disposable-live-id FILE ROOT", "disposable-live-bind FILE ROOT ROOT_IDS", "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256", "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...", "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
@@ -699,7 +763,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_LARGE_ACTION_ACKS", "role": "local shared large quorum-router and quorum-pool workers", "default": "unset (3)", "accepted": "2 or 3", "restrictions": "Requires a shared large two-ack catalog. Only active file-only publications may omit one owner after a fresh connection failure, two exact proofs and durable ticket renewal", "source": "native/service/src/frontend/cluster/catalog.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "FORGE_LARGE_ACTION_ACKS must be 2 or 3" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "FORGE_LARGE_ACTION_ACKS requires a shared large catalog" }] },
     { "name": "FORGE_NEAR_OWNER_IDS", "role": "local quorum-router and quorum-pool workers", "default": "unset", "accepted": "1 to 24 distinct nonzero lowercase owner IDs in hex, comma separated", "restrictions": "Rank reads on a verified placement only. Other roles reject this setting. Unknown pins are inert", "source": "native/service/src/frontend/cluster/catalog.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_NEAR_OWNER_IDS requires a local quorum router or pool" }, { "file": "native/service/src/frontend/cluster/catalog/nearby.rs", "text": "FORGE_NEAR_OWNER_IDS must list 1 to 24 distinct lowercase nonzero owner IDs" }] },
-    { "name": "FORGE_LOCAL_VERIFY", "role": "standard and dedicated large owners, local cluster authorities, standard and large loopback quorum routers and pools, and standard quorum copy workers", "default": "0", "accepted": "0 or 1", "restrictions": "Enable every large owner before the authority or shared serving role and enable proposed successors before changing placement. Shared large serving roles use it for action lookup file proofs and require it for FORGE_LARGE_REPAIR_VERIFY=1. All large coordinators and large guest roles require it unset or 0. Standard quorum-grow and quorum-resume including guest-lab aliases, and standard quorum-replace and quorum-rebuild support it. Guest routers, other quorum commands, standalone frontends, edges and retaining stores refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "FORGE_LOCAL_VERIFY is unsupported for this quorum role" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY" }, { "file": "native/service/src/guest/large.rs", "text": "large guest catalog requires FORGE_LOCAL_VERIFY off" }] },
+    { "name": "FORGE_LOCAL_VERIFY", "role": "standard and dedicated large owners, local cluster authorities, disposable-router, disposable-edge, standard and large loopback quorum routers and pools, and standard quorum copy workers", "default": "0", "accepted": "0 or 1", "restrictions": "Enable every large owner before the authority or shared serving role and enable proposed successors before changing placement. Shared large serving roles use it for action lookup file proofs and require it for FORGE_LARGE_REPAIR_VERIFY=1. All large coordinators and large guest roles require it unset or 0. Standard quorum-grow and quorum-resume including guest-lab aliases, and standard quorum-replace and quorum-rebuild support it. Guest routers, other quorum commands, standalone frontends, static and live cluster edges and retaining stores refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "FORGE_LOCAL_VERIFY is unsupported for this quorum role" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY" }, { "file": "native/service/src/guest/large.rs", "text": "large guest catalog requires FORGE_LOCAL_VERIFY off" }] },
     { "name": "FORGE_LARGE_REPAIR_VERIFY", "role": "local loopback quorum-router and quorum-pool", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "Other commands and guest dispatch refuse either explicit value. 0 keeps the default repair policy. 1 requires a shared large two-ack catalog and FORGE_LOCAL_VERIFY=1 on the serving process and all owners. Only durable repair tickets above 16 MiB use owner-local proof after a full verified source is sealed; uploads still carry every byte and invalid or ambiguous proof cannot retire a ticket", "source": "native/service/src/frontend/cluster/catalog.rs" },
     { "name": "FORGE_CLUSTER_SPOOL_DIR", "role": "local cluster authority, large quorum serving router/pool, and large quorum-grow, quorum-resume, quorum-replace and quorum-rebuild coordinators; the pool starts its workers with private slot directories", "default": "unset (standard profile)", "accepted": "existing absolute scratch directory separate from cache stores, bootstrap and other process scratch", "restrictions": "quorum use requires the immutable large profile and FORGE_MIRROR_ACKS=2; a direct large quorum-router requires an empty canonical directory for its exclusive spool lease; a large quorum-pool requires distinct private worker-0 and worker-1 directories under its scratch parent; each large quorum copy coordinator requires its own empty canonical directory and uses one bounded file up to 128 MiB; large scratch requires O_TMPFILE and read-only reopening through /proc/self/fd; local-cluster scratch stays outside its root and role directories", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_SPOOL_DIR requires cluster, local-cluster, a large quorum router or a large quorum copy worker" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "standard quorum commands do not use FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "large quorum routers and copy workers require FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "large quorum scratch requires an empty absolute scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "quorum-pool requires one absolute scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "quorum-pool requires FORGE_MIRROR_ACKS=2" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "standard quorum-pool cannot use a scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "large quorum-pool requires FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch requires an absolute path without parent traversal" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch requires private directories owned by its effective UID" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch slots must be distinct directories" }] },
     { "name": "FORGE_EDGE_REPAIR", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "requires two acknowledgements on the authority and edge", "source": "native/service/src/frontend/cluster.rs" },

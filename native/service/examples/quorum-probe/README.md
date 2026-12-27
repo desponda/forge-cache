@@ -39,6 +39,8 @@ then replaces it under the same action key and verifies the final record.
 `action-hit` checks only the complete final `GetActionResult` reply for each
 seeded record. It sends no client CAS requests and reports zero `verified_bytes`.
 Run `verify` separately to establish that the referenced bytes are downloadable.
+Use `action-miss` to require `NOT_FOUND` from the action lookup alone. The
+command does not check whether any of its outputs still exist.
 
 `verify` requires the exact final action, raw batch and stream bytes, a matching
 nonzero range, completed upload sizes, and exact presence including rejection

@@ -48,6 +48,11 @@ isolates concurrent CAS clients. Repeat on durable media with traffic
 from real builds, including ByteStream writes, cancellation, a slow voter,
 different router counts and queues at their limits. Report declined
 items and ambiguous outcomes alongside latency for successful requests.
+Check [disk-backed write admission](BATCH_ADMISSION.md) for head-of-line
+blocking, mixed request sizes and queued cancellations. Confirm that
+claimed groups retain their writer charges after disconnect and that
+repair catches up while foreground writes continue. Preserve raw
+RPC outcomes and the actual number of items committed during overload.
 The [loopback endpoint drills](QUORUM_DRILL.md) check a switch between
 requests and an interrupted read. Require an explicit failed first RPC,
 a verified whole read through the standby and a successful cold audit.
@@ -132,8 +137,28 @@ For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity an
 ## Disposable data
 
 The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
-experiments. It has one action authority, fixed placement and no repair.
-Keep the shared service gates separate. Before using replaceable disks
+experiments. They have no repair.
+The local router owns one action index. [Replacing a lost volume](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+requires stopping that router, fencing the former owner and verifying a
+fresh mount. Keep the index on stable storage. Rehearse interruption at
+each commit boundary, rollback of either file, candidate reuse and lost
+client reads. Keep other writers out until the new pin is committed.
+
+The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
+has one authority per action shard. [Live growth](DISPOSABLE_GROWTH.md)
+allows one CAS append. Each group of edges needs one local lock domain.
+A [fixed fleet](DISPOSABLE_FLEET.md) coordinates groups using trusted
+operator transfers. This assumes all serving edges participate, control
+state survives and no root is cloned or rolled back. An absent member
+can block activation or confirmation indefinitely. Test process loss,
+delayed reports, full disks and recovery on independent hosts. Measure
+alternate reads, duplicate uploads and client latency during mixed
+placement. Prove safe replacement of a permanently lost root before
+relying on this path for unattended operation.
+The layout cannot use the local router's
+replacement procedure. Verify both action and payload loss, including
+hot-key skew, saturation and restart with no new writes. Keep the shared
+service gates separate. Before using replaceable disks
 at scale, measure how many local recomputations, upload warnings, failed
 downloads and retries each removal causes. Include disk-full responses,
 cold restart, loss immediately after a hit and complete erasure of one

@@ -106,3 +106,116 @@ fn action_lookup_requires_exact_replacement() {
     broken.stderr_digest = None;
     assert!(check_action("get", Ok(broken), &latest).is_err());
 }
+
+// The earlier shell oracle inferred an action miss from a whole-record
+// verification failure. A hit followed by a missing payload looks the same
+// at that boundary. Give every RPC after GetActionResult a NotFound status.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn action_probes_require_the_exact_lookup_outcome_without_fetching_outputs() {
+    use prost::Message as _;
+    use tokio::net::TcpListener;
+    use tonic::codegen::{Bytes, http};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Reply {
+        Final,
+        Superseded,
+        FailedTrailers,
+        Missing,
+        Unavailable,
+    }
+
+    async fn trial(mode: &str, reply: Reply) -> (Result<Value>, Vec<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(socket).await.unwrap();
+            let mut calls = Vec::new();
+            while let Some(request) = conn.accept().await {
+                let (request, mut send) = request.unwrap();
+                let method = request.uri().path().rsplit('/').next().unwrap();
+                calls.push(method.to_string());
+                assert!(calls.len() <= 2);
+                let status = match (method, reply) {
+                    ("GetActionResult", Reply::Unavailable) => "14",
+                    ("GetActionResult", Reply::Missing) => "5",
+                    ("GetActionResult", _) => "0",
+                    _ => "5",
+                };
+                let headers = http::Response::builder().header("content-type", "application/grpc");
+                if status == "0" {
+                    let mut stream = send
+                        .send_response(headers.body(()).unwrap(), false)
+                        .unwrap();
+                    let msg = Record::new(1)
+                        .result(reply == Reply::Superseded)
+                        .encode_to_vec();
+                    let mut frame = vec![0];
+                    frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&msg);
+                    stream.send_data(Bytes::from(frame), false).unwrap();
+                    let mut trailers = http::HeaderMap::new();
+                    let final_status = if reply == Reply::FailedTrailers {
+                        "14"
+                    } else {
+                        "0"
+                    };
+                    trailers.insert("grpc-status", http::HeaderValue::from_static(final_status));
+                    stream.send_trailers(trailers).unwrap();
+                } else {
+                    send.send_response(
+                        headers.header("grpc-status", status).body(()).unwrap(),
+                        true,
+                    )
+                    .unwrap();
+                }
+            }
+            calls
+        });
+        let options = Options::parse([mode, &port.to_string(), "1", "1"]).unwrap();
+        let result = run(options).await;
+        (result, peer.await.unwrap())
+    }
+
+    timeout(Duration::from_secs(8), async {
+        let (whole, methods) = trial("verify", Reply::Final).await;
+        assert_eq!(methods, ["GetActionResult", "FindMissingBlobs"]);
+        assert!(
+            whole
+                .unwrap_err()
+                .to_string()
+                .contains("Some requested entity was not found")
+        );
+        for reply in [
+            Reply::Final,
+            Reply::Superseded,
+            Reply::FailedTrailers,
+            Reply::Missing,
+            Reply::Unavailable,
+        ] {
+            for (mode, expected) in [
+                ("action-hit", Reply::Final),
+                ("action-miss", Reply::Missing),
+            ] {
+                let (report, methods) = trial(mode, reply).await;
+                assert_eq!(methods, ["GetActionResult"]);
+                if reply != expected {
+                    assert!(report.is_err(), "{mode} accepted a conflicting response");
+                    continue;
+                }
+                let report = report.unwrap();
+                assert_eq!(report["mode"], mode);
+                assert_eq!(
+                    report["missing_records"],
+                    u64::from(reply == Reply::Missing)
+                );
+                assert_eq!(report["verified_records"], u64::from(reply == Reply::Final));
+                assert_eq!(report["verified_bytes"], 0);
+            }
+        }
+    })
+    .await
+    .expect("action probe trial timed out");
+}

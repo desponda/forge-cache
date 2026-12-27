@@ -58,10 +58,18 @@ Metadata read pages and publication pages are individually consistent.
 [Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
 ambiguous commits and usage accounting. For concurrent CAS batch writes,
 [one router can commit several sets of receipts together](decisions/0029-batch-publication.md).
+At most three [active batch writers](decisions/0038-router-write-admission.md)
+per router share the four outbound body slots with other unary calls.
 Every request retains its own quota decision and proof of owner writes.
-A batch with a missing owner publishes its repair obligations separately.
-During an
-[online append](decisions/0019-online-catalog-growth.md) the original
+When full, a router can group up to eight queued, distinct fresh
+singletons of at most 4 KiB on one initial triple. It obtains one
+complete response per responding owner. A stalled pre-dispatch placement
+check releases each expired caller while keeping a later caller eligible.
+After owner replies, each group waits up to 250 ms for an exclusive
+turn in the local publication queue. Each admitted degraded item gets
+its own repair obligation in the same transaction as its receipt.
+
+During an [online append](decisions/0019-online-catalog-growth.md) the original
 bootstrap remains unchanged. A prepared route requires moving uploads to
 reach the next triple first and the current triple second. A worker verifies
 the receipts through a fixed count and revision, then conditionally commits
@@ -296,11 +304,39 @@ transfer slots with ordinary ByteStream calls. The default streams leaf
 data without retaining it. With `FORGE_LOCAL_VERIFY=1` the pinned standard
 owner checks the file and returns its exact digest and size for this
 lookup only. The router requires a single receipt, matching pin and
-successful completion within the same bounded walk. Tree expansion and
+successful completion within the same bounded walk. A live edge can
+try the other placement only after absence and within the remaining
+deadline. Corruption or a malformed receipt ends the lookup. Tree expansion and
 publication still require bytes. A range request verifies the full object and
 retains the requested slice. The permit follows the returned bytes.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
-loss after a hit and why the roster stays fixed.
+loss after a hit and fixed shard assignment.
+
+[Offline replacement](decisions/0037-disposable-replacement.md) preserves
+every slot and port. It changes one pin in a checksummed roster. The action
+index records the exact successor before the rename and accepts it only
+after a directory sync. A restart can recover either side of an interrupted
+change. Existing actions still have to prove their complete outputs.
+No payload moves during replacement.
+
+[Decision 0040](decisions/0040-disposable-action-shards.md) adds a
+separate static layout for multiple disposable edges. Each edge resolves
+one record shard by action digest and one CAS owner per output digest.
+The record store checks the pinned layout. The edge proves the output
+closure after the record lookup releases the index. Each edge can opt in
+to fresh file proofs on the CAS owners. The action shard returns only the
+stored record and closure. The two placements
+can use different shard counts. Neither uses a shared quota counter.
+
+[Live disposable edges](decisions/0044-edge-growth.md) support one
+CAS append. Two local file locks coordinate all edges using the same
+directory. In a [fleet](DISPOSABLE_FLEET.md) the operator transfers
+placement reports between two to eight independent directories. Every
+member must have adopted dual reads before any switches its writes.
+A prepared edge can read an active edge's writes and vice versa. A moved
+digest has one alternate read destination. Requests capture pinned routes
+in RAM and never open the state directory. Both views share admission
+limits. The action map and its pinned stores stay fixed.
 
 ## Static cluster mode
 

@@ -1,9 +1,12 @@
 //! Black-box REAPI oracle for a loopback quorum lab.
 //!
-//! quorum-probe seed|verify|action-hit|unavailable|missing|read-only|owner-outage PORT FIRST COUNT
+//! quorum-probe seed|verify|action-hit|action-miss|unavailable|missing|read-only|owner-outage PORT FIRST COUNT
 //! quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT
 //! quorum-probe race ROUTER_PORT SECOND_PORT COUNT
 //! quorum-probe owner-audit OWNER_PORT FIRST COUNT
+//!
+//! action-miss requires GetActionResult itself to return NOT_FOUND. It makes
+//! no statement about whether the original outputs remain in the CAS.
 //!
 //! Use the same primary ID range for seed, verify and read-only. Give
 //! unavailable a fresh, disjoint primary range. After recovery run missing
@@ -48,7 +51,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: quorum-probe seed|verify|action-hit|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
+const USAGE: &str = "usage: quorum-probe seed|verify|action-hit|action-miss|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
 const PHASE: Duration = Duration::from_secs(240);
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -60,6 +63,7 @@ enum Mode {
     Seed,
     Verify,
     ActionHit,
+    ActionMiss,
     Unavailable,
     Missing,
     ReadOnly,
@@ -73,6 +77,7 @@ impl Mode {
             Self::Seed => "seed",
             Self::Verify => "verify",
             Self::ActionHit => "action-hit",
+            Self::ActionMiss => "action-miss",
             Self::Unavailable => "unavailable",
             Self::Missing => "missing",
             Self::ReadOnly => "read-only",
@@ -96,6 +101,7 @@ impl Options {
             "seed" => Mode::Seed,
             "verify" => Mode::Verify,
             "action-hit" => Mode::ActionHit,
+            "action-miss" => Mode::ActionMiss,
             "unavailable" => Mode::Unavailable,
             "missing" => Mode::Missing,
             "read-only" => Mode::ReadOnly,
@@ -239,8 +245,10 @@ async fn check_record(
                 &result,
             )?;
         }
-        Mode::Missing => {
-            client.check_blobs(&record, Visibility::Absent).await?;
+        Mode::Missing | Mode::ActionMiss => {
+            if mode == Mode::Missing {
+                client.check_blobs(&record, Visibility::Absent).await?;
+            }
             expect_error(
                 "GetActionResult",
                 client.action(&record.action).await?,

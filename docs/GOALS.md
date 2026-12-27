@@ -12,12 +12,39 @@ The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
-after the original store returned. Measure device I/O and cost per
-completed build under repeated loss. An outage between a hit and its
+after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+keeps the other shards and the action index. In a four-owner Bazel
+trial the first combined build with an empty replacement reused one
+action and rebuilt one. Both actions hit after cold reopen. Measure
+device I/O and cost per completed build under repeated loss. An outage between a hit and its
 download remains a client-visible risk. [Fresh owner verification](VERIFICATION.md#one-copy-action-lookup-traffic)
 reduced loopback traffic on 32 action lookups from about 5.57 MB to
 58.8 kB in two Linux guests. Check end-to-end builds with output
 downloads, real network latency and competing verification work.
+
+[Independent action shards](VERIFICATION.md#one-copy-action-shards)
+separate public edges from fixed one-copy metadata and payload stores.
+After a cold restart in [six guests](../test/guest/disposable/README.md),
+both edges returned four hits each. With one action guest stopped each
+returned two hits and two misses. All four payloads survived. Measure
+the extra metadata hop, skew and recomputation on separate hosts before
+recommending this layout for shared use.
+
+[Live growth](DISPOSABLE_GROWTH.md) adds CAS slots to the multi-edge
+layout once. Two local edges expanded from one to three owners without
+rebinding their listeners. A [Bazel trial](VERIFICATION.md#grow-live-disposable-edges)
+added a second owner with zero uploads on warm reads. An edit put two
+files on that new owner. [Independent groups of edges](DISPOSABLE_FLEET.md)
+can coordinate using a fixed roster and one report per group. Measure
+skew, the extra probes on old data, and recovery after losing a control
+disk on separate hardware. Both placements must remain provisioned.
+
+[Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
+1,024 objects accounted for in eight short runs on one guest. Earlier
+limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)
+reduced guest write counts in both orders of an additional eight-run
+comparison. Recovery took longer. Repeat on separate devices, including
+single-client traffic, mixed request sizes and a stalled owner.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures

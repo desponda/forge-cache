@@ -1,5 +1,6 @@
 //! Dashboard coverage against exact, independently seeded large-owner stores.
 use super::*;
+use crate::restart_ports::{release, reserve};
 use hyper::Method;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
@@ -18,7 +19,14 @@ const LIMITS: [[usize; 3]; 3] = [
 const PARENT_PARTS: usize = DEFAULT_SIZE.div_ceil(CHUNK);
 const PARENT_STORED: usize = CHUNK + DEFAULT_SIZE % CHUNK;
 
-fn launch_owner(root: &TestRoot, dir: &Path, port: u16, slot: usize, inventory: bool) -> Service {
+fn launch_owner(
+    root: &TestRoot,
+    dir: &Path,
+    port: u16,
+    slot: usize,
+    inventory: bool,
+    strict: bool,
+) -> Service {
     let [bytes, objects, parts] = LIMITS[slot];
     let mut command = root.owner(dir, port);
     command
@@ -27,7 +35,7 @@ fn launch_owner(root: &TestRoot, dir: &Path, port: u16, slot: usize, inventory: 
         .env("FORGE_LARGE_INVENTORY", if inventory { "1" } else { "0" })
         .env(
             "FORGE_REQUIRE_EXISTING_STORE",
-            if port == 0 { "0" } else { "1" },
+            if strict { "1" } else { "0" },
         )
         .env("FORGE_MAX_BYTES", bytes.to_string())
         .env("FORGE_MAX_OBJECTS", objects.to_string())
@@ -153,7 +161,10 @@ async fn large_dashboard_reports_pinned_capacity_inventory_and_partial_visibilit
 async fn exercise() {
     let root = TestRoot::new().unwrap();
     let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
-    let [first, second, third] = std::array::from_fn(|i| launch_owner(&root, &dirs[i], 0, i, true));
+    let [third_port] = reserve::<1>().expect("reserve restarting owner port");
+    let first = launch_owner(&root, &dirs[0], 0, 0, true, false);
+    let second = launch_owner(&root, &dirs[1], 0, 1, true, false);
+    let third = launch_owner(&root, &dirs[2], release(third_port), 2, true, false);
     let owners = [&first, &second, &third].map(|child| child.ready.address);
     let ports = owners.map(|address| address.port());
     let actions = root.path().join("authority");
@@ -314,7 +325,7 @@ async fn exercise() {
 
     // The same enrolled store remains reachable without the opt-in, but its
     // absent capacity RPC must not be interpreted as a zero-usage owner.
-    let third = launch_owner(&root, &dirs[2], ports[2], 2, false);
+    let third = launch_owner(&root, &dirs[2], ports[2], 2, false, true);
     owner_pin(connect(owners[2]).await, Some(&pin)).await;
     let capacity = timeout(Duration::from_secs(10), async {
         loop {
