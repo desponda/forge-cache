@@ -312,8 +312,12 @@ async fn exercise() {
     });
     verify(&fleet, &active);
     let launch = |i, port| {
-        root.start(fleet.edge_command(i, port), START)
-            .expect("rolling edge ready")
+        let mut cmd = fleet.edge_command(i, port);
+        if i == 1 {
+            cmd.env("FORGE_FRONTEND_RAM_BYTES", "65536")
+                .env("FORGE_FRONTEND_RAM_COALESCE", "1");
+        }
+        root.start(cmd, START).expect("rolling edge ready")
     };
     let edge_ports = [&edge_left, &edge_right].map(port);
     let live = [edge_left, edge_right]
@@ -342,6 +346,7 @@ async fn exercise() {
     let old_action = action_result(&[&old], None);
     // During the second prepare this output is written only to slot 1.
     // After expansion its current write destination is slot 4.
+    let historic_hot = witness("hot stream from the first added owner", &maps, moved);
     let lost_key = digest(b"rolling expansion action on the retired slot");
     let lost_action = action_result(&[&before[1]], None);
     edges[0].put(&[&old, &stable]).await;
@@ -432,7 +437,7 @@ async fn exercise() {
         active = [leader, follower];
         verify(&fleet, &active);
         if generation == 1 {
-            edges[1].put(&[&middle]).await;
+            edges[1].put(&[&middle, &historic_hot]).await;
             direct(&direct_reads, &middle, Some(1)).await;
             residents.push((&middle, 1));
         }
@@ -449,9 +454,17 @@ async fn exercise() {
         assert_eq!(edge.action(&lost_key).await.unwrap(), lost_action);
     }
 
+    direct(&direct_reads, &historic_hot, Some(1)).await;
+    edges[1].stream(&historic_hot, 0, 0, Code::Ok).await;
+
     // Replace a destination introduced by the first append. Historical
     // fallback can still use slot zero and slot three after losing slot one.
     lose(owners.remove(1)).await;
+    edges[1].stream(&historic_hot, 1, 4, Code::Ok).await;
+    edges[1]
+        .read(&[&historic_hot, &before[1]], &[Code::Ok; 2])
+        .await;
+    edges[0].stream(&historic_hot, 0, 0, Code::NotFound).await;
     let replacement_dir = root.store("cas-replacement").unwrap();
     let replacement_pin = prepare(&replacement_dir);
     assert!(!pins.contains(&replacement_pin));
@@ -510,6 +523,7 @@ async fn exercise() {
         let client = Client::new(edge);
         mixed(&client, &residents, absent, Some(1)).await;
         client.read(&[&refill], &[Code::Ok]).await;
+        client.stream(&historic_hot, 0, 0, Code::NotFound).await;
         assert_eq!(client.action(&action_key).await.unwrap(), action);
         assert_eq!(client.action(&old_key).await.unwrap(), old_action);
         assert_eq!(

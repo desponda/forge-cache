@@ -25,6 +25,10 @@ const PROBATION_SLOTS: usize = 4096;
 const MAX_FLIGHTS: usize = 4;
 
 type Key = ([u8; 32], u64);
+// Only completed bytes are independent of placement. An in-flight
+// miss belongs to the ordered source pins selected by that read.
+type SourcePins = [Option<hyper::header::HeaderValue>; 8];
+type FlightKey = (Key, SourcePins);
 type FillResult = Result<Bytes, Status>;
 type FillFuture = Pin<Box<dyn Future<Output = FillResult> + Send>>;
 
@@ -149,7 +153,7 @@ struct Clock {
     capacity: usize,
     counts: Option<Counts>,
     probation: Option<Probation>,
-    flights: Vec<(Key, Weak<SharedFlight>)>,
+    flights: Vec<(FlightKey, Weak<SharedFlight>)>,
 }
 
 pub(super) struct Cache(Mutex<Clock>, bool);
@@ -197,6 +201,15 @@ impl Cache {
     ) -> io::Result<Option<Arc<Self>>> {
         let coalesces =
             parse_coalescing(std::env::var_os("FORGE_FRONTEND_RAM_COALESCE").as_deref())?;
+        Self::with_policy(capacity, admission, observed, coalesces)
+    }
+
+    pub(super) fn with_policy(
+        capacity: u64,
+        admission: Admission,
+        observed: bool,
+        coalesces: bool,
+    ) -> io::Result<Option<Arc<Self>>> {
         validate_capacity(capacity)?;
         if capacity == 0 {
             return Ok(None);
@@ -291,7 +304,22 @@ impl Cache {
     where
         F: Future<Output = FillResult> + Send + 'static,
     {
+        self.coalesce_from(range, deadline, SourcePins::default(), load)
+            .await
+    }
+
+    pub(super) async fn coalesce_from<F>(
+        &self,
+        range: &ReadRange,
+        deadline: Instant,
+        sources: SourcePins,
+        load: impl FnOnce(ReadRange) -> F,
+    ) -> FillResult
+    where
+        F: Future<Output = FillResult> + Send + 'static,
+    {
         let key = (range.key, range.size);
+        let route = (key, sources);
         let flight = {
             let mut clock = self.0.lock().unwrap();
             // A fill may have completed since the initial cache lookup.
@@ -304,7 +332,7 @@ impl Cache {
             if let Some(flight) = clock
                 .flights
                 .iter()
-                .find(|(digest, _)| *digest == key)
+                .find(|(existing, _)| *existing == route)
                 .and_then(|(_, flight)| flight.upgrade())
             {
                 if let Some(counts) = &mut clock.counts {
@@ -312,7 +340,7 @@ impl Cache {
                 }
                 flight
             } else {
-                clock.flights.retain(|(digest, _)| *digest != key);
+                clock.flights.retain(|(existing, _)| *existing != route);
                 if clock.flights.len() >= MAX_FLIGHTS {
                     return Err(Status::resource_exhausted(
                         "frontend fill capacity exhausted",
@@ -325,7 +353,7 @@ impl Cache {
                     end: range.end,
                 });
                 let flight = Arc::new(AsyncMutex::new(Flight::Pending(Box::pin(future))));
-                clock.flights.push((key, Arc::downgrade(&flight)));
+                clock.flights.push((route.clone(), Arc::downgrade(&flight)));
                 flight
             }
         };
@@ -341,7 +369,7 @@ impl Cache {
                     .lock()
                     .unwrap()
                     .flights
-                    .retain(|(digest, _)| *digest != key);
+                    .retain(|(existing, _)| *existing != route);
                 *state = Flight::Finished(result);
             }
             let Flight::Finished(result) = &*state else {
@@ -570,6 +598,99 @@ mod tests {
         drop(driver);
         assert!(release.send(Ok(Bytes::from_static(b"abc"))).is_ok());
         assert_eq!(waiter.await.unwrap(), b"abc"[..]);
+        assert!(cache.0.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coalescing_distinguishes_active_and_prepared_owner_pairs() {
+        let cache = Cache::configured(1024, Admission::SecondHit, true)
+            .unwrap()
+            .unwrap();
+        let range = range(1, 3);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pin = hyper::header::HeaderValue::from_static;
+        let path = |pins: &[&'static str]| std::array::from_fn(|i| pins.get(i).map(|p| pin(p)));
+        let base = path(&["old"]);
+        let prepared = path(&["old", "new"]);
+        let active = path(&["new", "old"]);
+        let (release, gate) = oneshot::channel();
+        let mut first = Box::pin(
+            cache.coalesce_from(&range, deadline, base, |_| async { gate.await.unwrap() }),
+        );
+        park(first.as_mut()).await;
+        let (finish, pending) = oneshot::channel();
+        let mut second = Box::pin(cache.coalesce_from(
+            &range,
+            deadline,
+            prepared.clone(),
+            |_| async { pending.await.unwrap() },
+        ));
+        park(second.as_mut()).await;
+        assert_eq!(cache.0.lock().unwrap().flights.len(), 2);
+        release.send(Err(Status::not_found("old owner"))).unwrap();
+        assert_eq!(first.await.unwrap_err().code(), tonic::Code::NotFound);
+        // Completing the first view must not detach the second one.
+        let mut joined = Box::pin(cache.coalesce_from(&range, deadline, prepared, |_| async {
+            panic!("duplicate prepared read")
+        }));
+        park(joined.as_mut()).await;
+        let fresh = cache.coalesce_from(&range, deadline, active, |_| {
+            ready(Ok(Bytes::from_static(b"new")))
+        });
+        assert_eq!(fresh.await.unwrap(), b"new"[..]);
+        finish
+            .send(Err(Status::unavailable("held source")))
+            .unwrap();
+        assert_eq!(second.await.unwrap_err().code(), tonic::Code::Unavailable);
+        assert_eq!(joined.await.unwrap_err().code(), tonic::Code::Unavailable);
+        assert!(cache.0.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coalescing_keys_include_the_last_historical_pin() {
+        let cache = Cache::configured(1024, Admission::FirstHit, true)
+            .unwrap()
+            .unwrap();
+        let range = ReadRange {
+            key: Sha256::digest(b"abc").into(),
+            ..range(1, 3)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let path = |oldest| {
+            let pins = ["primary", "intermediate", oldest];
+            std::array::from_fn(|i| {
+                pins.get(i)
+                    .map(|pin| hyper::header::HeaderValue::from_static(pin))
+            })
+        };
+        let (release, gate) = oneshot::channel();
+        let stale = cache.clone();
+        let mut pending =
+            Box::pin(
+                cache.coalesce_from(&range, deadline, path("old"), |range| async move {
+                    stale
+                        .fill_verified(&range, deadline, async { gate.await.unwrap() })
+                        .await
+                }),
+            );
+        park(pending.as_mut()).await;
+        let replacement = cache.clone();
+        assert_eq!(
+            cache
+                .coalesce_from(&range, deadline, path("replacement"), |range| async move {
+                    replacement
+                        .fill_verified(&range, deadline, ready(Ok(b"abc".to_vec())))
+                        .await
+                })
+                .await
+                .unwrap(),
+            b"abc"[..]
+        );
+        release
+            .send(Err(Status::data_loss("old proof failed")))
+            .unwrap();
+        assert_eq!(pending.await.unwrap_err().code(), tonic::Code::DataLoss);
+        assert_eq!(cache.lookup((range.key, range.size)).unwrap(), b"abc"[..]);
         assert!(cache.0.lock().unwrap().flights.is_empty());
     }
 

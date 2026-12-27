@@ -30,6 +30,8 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 #[derive(Clone)]
 struct Disposable {
+    // One resident budget per public process, independent of owner count.
+    ram: Option<Arc<crate::frontend::ram::Cache>>,
     owners: Arc<[Frontend]>,
     placement: Arc<Placement>,
     actions: records::Records,
@@ -46,6 +48,19 @@ impl Disposable {
             return routes;
         }
         Routes::base(self.owners.clone(), self.placement.clone())
+    }
+
+    // A protected download cannot wait for a recency fill. Keep leases
+    // separate and never publish handoff bytes to the recency cache.
+    fn cached_read(
+        &self,
+        edge: crate::action_record::Edge,
+        hot: impl FnOnce(prost::bytes::Bytes) -> prost::bytes::Bytes,
+    ) -> Option<prost::bytes::Bytes> {
+        self.handoff
+            .as_ref()
+            .and_then(|hold| hold.lookup(edge))
+            .or_else(|| self.ram.as_ref()?.lookup(edge).map(hot))
     }
 
     fn transport(&self) -> &Frontend {
@@ -71,6 +86,17 @@ impl Capabilities for Disposable {
     }
 }
 
+fn ram_setting(setting: &std::ffi::OsStr) -> bool {
+    matches!(
+        setting.to_str(),
+        Some(
+            "FORGE_FRONTEND_RAM_BYTES"
+                | "FORGE_FRONTEND_RAM_ADMISSION"
+                | "FORGE_FRONTEND_RAM_COALESCE"
+        )
+    )
+}
+
 pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
     // Do not silently reinterpret a replicated or retaining configuration
     // as a disposable one. Directory output parsing is configured in main.
@@ -80,7 +106,8 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
                 name,
                 "disposable-router" | "disposable-edge" | "disposable-live-edge"
             ) && (setting == "FORGE_DIRECTORY_OUTPUTS"
-                || setting == "FORGE_DISPOSABLE_HANDOFF"))
+                || setting == "FORGE_DISPOSABLE_HANDOFF"
+                || ram_setting(&setting)))
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
@@ -165,6 +192,7 @@ fn configured_handoff(large: bool) -> Result<Option<handoff::Handoff>> {
 // shards reachable. Never rebuild the route from that subset.
 async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let handoff = configured_handoff(map.large)?;
     let spool = large::scratch(map.large, scratch)?;
     let actions = records::Records::remote(&map)?;
@@ -176,6 +204,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
         return Err("edge cannot listen on a storage or action port".into());
     }
     let service = Disposable {
+        ram,
         growth: None,
         spool,
         handoff,
@@ -192,6 +221,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
 
 async fn run(dir: &str, port: u16) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let handoff = configured_handoff(false)?;
     let (roster, mut store, authority) = Authority::open(dir)?;
     let placement = Placement::initial(roster.len())?;
@@ -207,6 +237,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     // Dial lazily on restart so an absent volume cannot block healthy shards.
     // Every data request carries the identity enrolled for its exact slot.
     let service = Disposable {
+        ram,
         growth: None,
         spool: None,
         owners: roster.connect()?.into(),

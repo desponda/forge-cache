@@ -4,6 +4,9 @@
 //! replies, with admission refusals reported separately.
 #![forbid(unsafe_code)]
 
+#[path = "router-hot/origin.rs"]
+mod origin;
+
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
 }
@@ -47,7 +50,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Cas = ContentAddressableStorageClient<Channel>;
 type Stream = ByteStreamClient<Channel>;
 
-const USAGE: &str = "router-hot OFF_PORT ON_PORT [PAIRS=1..4 [ON_METRICS_PORT]]";
+const USAGE: &str =
+    "router-hot OFF_PORT ON_PORT [PAIRS=1..4 [ON_METRICS_PORT | --owners OFF_METRICS ON_METRICS]]";
 const WORKLOAD: &str = "forge-router-hot-v1";
 const CALL: Duration = Duration::from_secs(5);
 const CELL: Duration = Duration::from_secs(30);
@@ -288,7 +292,7 @@ async fn lane(
     samples
 }
 
-async fn hits(port: u16) -> Result<u64> {
+async fn metrics(port: u16) -> Result<String> {
     let text = timeout(CALL, async {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let host = if port == 80 {
@@ -306,10 +310,14 @@ async fn hits(port: u16) -> Result<u64> {
         Ok::<_, std::io::Error>(text)
     })
     .await??;
-    hits_count(&text)
+    Ok(metrics_body(&text)?.to_string())
 }
 
-fn hits_count(text: &str) -> Result<u64> {
+async fn hits(port: u16) -> Result<u64> {
+    hits_count(&metrics(port).await?)
+}
+
+fn metrics_body(text: &str) -> Result<&str> {
     let (headers, body) = text
         .split_once("\r\n\r\n")
         .filter(|(headers, body)| headers.len() <= 1020 && body.len() <= METRICS_BODY)
@@ -329,6 +337,10 @@ fn hits_count(text: &str) -> Result<u64> {
     {
         return Err("ambiguous router metrics response length".into());
     }
+    Ok(body)
+}
+
+fn hits_count(body: &str) -> Result<u64> {
     let mut values = body
         .lines()
         .filter_map(|line| line.strip_prefix("forge_cache_frontend_ram_hits_total "));
@@ -432,11 +444,31 @@ async fn measure(
     }))
 }
 
-fn arguments(mut args: impl Iterator<Item = String>) -> Result<([u16; 2], u8, Option<u16>)> {
+struct Trial {
+    ports: [u16; 2],
+    pairs: u8,
+    metrics: Option<u16>,
+    owners: Option<[u16; 2]>,
+}
+
+fn arguments(mut args: impl Iterator<Item = String>) -> Result<Trial> {
     let off = args.next().ok_or(USAGE)?.parse()?;
     let on = args.next().ok_or(USAGE)?.parse()?;
     let pairs = args.next().map(|n| n.parse()).transpose()?.unwrap_or(1);
-    let metrics = args.next().map(|port| port.parse()).transpose()?;
+    let mut metrics = None;
+    let mut owners = None;
+    match args.next().as_deref() {
+        Some("--owners") => {
+            let a = args.next().ok_or(USAGE)?.parse()?;
+            let b = args.next().ok_or(USAGE)?.parse()?;
+            if [0, off, on].contains(&a) || [0, off, on, a].contains(&b) {
+                return Err(USAGE.into());
+            }
+            owners = Some([a, b]);
+        }
+        Some(port) => metrics = Some(port.parse()?),
+        None => {}
+    }
     if off == 0
         || on == 0
         || off == on
@@ -446,12 +478,22 @@ fn arguments(mut args: impl Iterator<Item = String>) -> Result<([u16; 2], u8, Op
     {
         return Err(USAGE.into());
     }
-    Ok(([off, on], pairs, metrics))
+    Ok(Trial {
+        ports: [off, on],
+        pairs,
+        metrics,
+        owners,
+    })
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
-    let ([off, on], pairs, metrics) = arguments(env::args().skip(1))?;
+    let Trial {
+        ports: [off, on],
+        pairs,
+        metrics,
+        owners,
+    } = arguments(env::args().skip(1))?;
     let corpus = corpus();
     let fingerprint = corpus.iter().fold(Sha256::new(), |mut hash, blob| {
         hash.update(blob.digest.hash.as_bytes());
@@ -483,9 +525,45 @@ async fn main() -> Result<()> {
             for path in [Path::Full, Path::Partial, Path::Batch] {
                 for arm in order {
                     let connections = &channels[arm][..clients];
+                    let owner = owners.map(|ports| ports[arm]);
+                    let before = match owner {
+                        Some(port) => Some((port, origin::sample(port).await?)),
+                        None => None,
+                    };
                     warm(connections[0].clone(), &corpus).await?;
+                    let warmed = if let Some((port, previous)) = before {
+                        let after = origin::sample(port).await?;
+                        let delta = after.delta(previous)?;
+                        // The first warmup admits the entire corpus on
+                        // second hit. Later warmups must stay local.
+                        let first = pair == 1 && clients == LANES[0] && matches!(path, Path::Full);
+                        delta.verify(
+                            if arm == 0 || first {
+                                2 * KEYS as u64
+                            } else {
+                                0
+                            },
+                            u64::from(arm == 0),
+                        )?;
+                        Some((port, after, delta))
+                    } else {
+                        None
+                    };
                     let mut result =
                         measure(connections, &corpus, path, [None, metrics][arm]).await?;
+                    if let Some((port, after, warmup)) = warmed {
+                        let delta = origin::sample(port).await?.delta(after)?;
+                        let served = result["verified_calls"]
+                            .as_u64()
+                            .ok_or("missing verified count")?;
+                        let expected = if arm == 0 { served } else { 0 };
+                        match path {
+                            Path::Batch => delta.verify(0, expected)?,
+                            Path::Full | Path::Partial => delta.verify(expected, 0)?,
+                        }
+                        result["owner_warmup"] = warmup.json();
+                        result["owner_timed"] = delta.json();
+                    }
                     result["workload"] = json!(WORKLOAD);
                     result["pair"] = json!(pair);
                     result["ram"] = json!(if arm == 0 { "off" } else { "on" });
@@ -536,6 +614,11 @@ mod tests {
         let response = |length: usize, body: &str| {
             format!("HTTP/1.0 200 OK\r\nContent-Length: {length}\r\n\r\n{body}")
         };
+        assert!(parse(&["19000", "19001", "2", "--owners", "19002", "19003"]).is_ok());
+        for tail in [["19000", "19002"], ["19002", "19002"], ["19002", "0"]] {
+            assert!(parse(&["19000", "19001", "2", "--owners", tail[0], tail[1]]).is_err());
+        }
+        let hits_count = |text: &str| hits_count(metrics_body(text)?);
         assert_eq!(hits_count(&response(row.len(), row)).unwrap(), 42);
         assert!(hits_count(&response(row.len() + 1, row)).is_err());
         assert!(hits_count(&response(row.len() * 2, &row.repeat(2))).is_err());

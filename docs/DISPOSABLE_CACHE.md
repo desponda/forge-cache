@@ -101,9 +101,11 @@ answer or reports a write fence. It cannot reserve quota or guarantee a
 subsequent write. Owners must expose the capacity method through
 `FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
 
-The local authority uses fixed slots and ports. Retaining volumes and
-router RAM caching are unavailable here. To add storage online, start
-with [live edges](DISPOSABLE_GROWTH.md) and independent action shards.
+The local authority uses fixed slots and ports. To add storage online,
+start with [live edges](DISPOSABLE_GROWTH.md) and independent action
+shards. The router, fixed edges and live edges can each
+[cache verified reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+Reserve a separate budget for each serving process.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -127,6 +129,12 @@ finish a cache-only build with a failed-upload warning. A write must
 receive the selected owner's exact successful acknowledgement before it
 can be acknowledged. An unavailable owner is not a successful write and
 must not produce a published ActionResult.
+
+The optional router RAM cache affects eligible CAS read responses only. It
+does not bypass ActionCache output-closure verification, change
+`FindMissingBlobs`, `QueryWriteStatus` or mutations, or populate from an
+upload. A warm byte read may survive an owner outage while resident, but an
+ActionResult lookup still follows its normal proof path.
 
 Bazel may download outputs after accepting an ActionResult. The lookup
 checks the referenced bytes at that time. By default it reserves no
@@ -156,6 +164,12 @@ An additional download does not extend the window. Another fully
 verified action hit can renew it. A fresh action lookup must still
 contact storage, and `FindMissingBlobs` still describes owner availability.
 
+You can also enable the [recency cache](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+Downloads check the action window first. Its bytes do not enter the
+recency cache, and recency pressure cannot shorten the window. After it
+expires, a digest already resident in the recency cache may still be read.
+Plan memory for both budgets when enabled together.
+
 Each action must fit **32 distinct digests and 16 MiB** in total,
 including Tree records, files and logs. Repeated references count once.
 Each frontend has **256 slots and 64 MiB** for these buffers combined,
@@ -165,11 +179,12 @@ complete action cannot fit, the lookup returns a miss. The router
 still checks the owners and reports hard errors. Large actions and
 slow consumers can therefore increase local execution.
 
-Keep this option off if owner eviction or access changes must immediately
-prevent new downloads. Any client of the same trusted frontend can read a
-retained digest. A restart clears all reservations. A delayed download,
-a different router or a lost router can still leave the build without
-its output. See the [Bazel check](VERIFICATION.md#download-after-a-hit)
+If owner eviction or access changes must immediately prevent new downloads
+through a frontend, leave both `FORGE_DISPOSABLE_HANDOFF` and
+`FORGE_FRONTEND_RAM_BYTES` disabled there. Any client of the same trusted
+frontend can read a retained digest. A restart clears both caches. A
+delayed download, a different router or a lost router can still leave the
+build without its output. See the [Bazel check](VERIFICATION.md#download-after-a-hit)
 and the [design limits](decisions/0039-action-handoff.md).
 
 ## Replace a lost owner

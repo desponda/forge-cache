@@ -84,9 +84,23 @@ async fn exercise() {
         &map,
         ["roll-a", "roll-b"].map(|name| root.path().join(name)),
     );
+    let mut invalid = fleet.edge_command(0, 0);
+    invalid
+        .arg("--spool")
+        .arg(&spools[0])
+        .env("FORGE_FRONTEND_RAM_BYTES", "268435457");
+    let rejected = invalid.output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("268435456"));
+    assert_empty(&spools[0]);
     let launch = |i| {
         let mut cmd = fleet.edge_command(i, 0);
         cmd.arg("--spool").arg(&spools[i]);
+        if i == 1 {
+            cmd.env("FORGE_FRONTEND_RAM_BYTES", "1024")
+                .env("FORGE_FRONTEND_RAM_COALESCE", "1");
+        }
         root.start(cmd, START).unwrap()
     };
     let edges = [0, 1].map(launch);
@@ -94,6 +108,25 @@ async fn exercise() {
     let mut writer = Stream::single(&edges[0], None).await;
     let mut reader = Stream::single(&edges[1], None).await;
     let files = moved_files();
+    let maps = [2, 3, 4].map(|count| {
+        let mut map = Placement::initial(2).unwrap();
+        for _ in 2..count {
+            map = map.append(1).unwrap();
+        }
+        map
+    });
+    let on_route = |label, route| {
+        (0..4096)
+            .map(|i: u32| Blob::new(format!("{label} {i:08}").as_bytes()))
+            .find(|blob| {
+                let key: [u8; 32] = Sha256::digest(&blob.data).into();
+                maps.each_ref().map(|map| map.route(&key)) == route
+            })
+            .expect("deterministic sidecar witness")
+    };
+    let intermediate = on_route("intermediate hot sidecar".to_owned(), [1, 2, 3]);
+    let pressure = on_route("x".repeat(1015), [0; 3]);
+    assert_eq!(pressure.data.len(), 1024);
     let sidecar = Blob::new(b"one buffered sidecar shared by all three action cohorts");
     clients[0].put(&[&sidecar]).await;
     let action_keys = [0, 1, 2].map(|i| digest(format!("repeated large action {i}").as_bytes()));
@@ -121,6 +154,7 @@ async fn exercise() {
     let first = promote(&fleet, 1, &roster[..3], &first, false);
     reader.read(&files[0].0, Code::Ok).await;
     writer.upload(&files[1].0, files[1].1).await;
+    clients[0].put(&[&intermediate]).await;
     assert_eq!(
         clients[0]
             .update(&action_keys[1], &actions[1])
@@ -196,7 +230,7 @@ async fn exercise() {
         .into_iter()
         .enumerate()
         .map(|(i, port)| start_owner(i, port));
-    let owners: Vec<_> = owners.collect();
+    let mut owners: Vec<_> = owners.collect();
     let authorities = [0, 1].map(|i| authority(&root, &map, action_ports[i], &action_dirs[i]));
     let edges = [0, 1].map(launch);
     for (i, edge) in edges.iter().enumerate() {
@@ -208,6 +242,29 @@ async fn exercise() {
             stream.read(file, Code::Ok).await;
         }
     }
+    let [cold, hot] = edges.each_ref().map(Client::new);
+    for (slot, owner) in owners.iter().enumerate() {
+        Client::new(owner)
+            .read(
+                &[&intermediate],
+                &[if slot == 2 { Code::Ok } else { Code::NotFound }],
+            )
+            .await;
+    }
+    hot.stream(&intermediate, 0, 0, Code::Ok).await;
+    lose(owners.remove(2)).await;
+    hot.stream(&intermediate, 2, 8, Code::Ok).await;
+    hot.read(&[&intermediate], &[Code::Ok]).await;
+    cold.read(&[&intermediate], &[Code::NotFound]).await;
+    assert_eq!(
+        hot.action(&action_keys[1]).await.unwrap_err().code(),
+        Code::NotFound
+    );
+    let mut uncached_large = Stream::single(&edges[1], None).await;
+    uncached_large.read(&files[1].0, Code::NotFound).await;
+    cold.put(&[&pressure]).await;
+    hot.stream(&pressure, 0, 0, Code::Ok).await;
+    hot.stream(&intermediate, 0, 0, Code::NotFound).await;
     assert_eq!(fs::read(&map).unwrap(), original_map);
     edges
         .into_iter()

@@ -25,10 +25,10 @@ owners before enrollment.
   old owner and follow the [replacement procedure](DISPOSABLE_CACHE.md#replace-a-lost-owner).
   The roster digest covers the whole file, including its final newline.
 
-Run these commands with `FORGE_` environment variables unset.
-The router also accepts `FORGE_DIRECTORY_OUTPUTS=0` or `1` and the
-[optional download window](DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download).
-The window is off by default. Owners never inherit its setting.
+Leave `FORGE_` variables unset for initialization and maintenance.
+The serving router accepts `FORGE_DIRECTORY_OUTPUTS=0` or `1`, the
+three [read cache settings](ROUTER_RAM.md#disposable-one-copy-router-and-edge),
+and the [optional download window](DISPOSABLE_CACHE.md#keep-outputs-for-immediate-download).
 Owner processes retain their own standard configuration.
 
 The mapped one-copy profile adds `disposable-layout FILE CAS_MEMBERS
@@ -41,8 +41,9 @@ to an empty private directory. The standard layout rejects `--spool`.
 Create the file as `layout` or with a `.layout` suffix outside the store
 directories. This keeps publication clear of reserved storage filenames.
 The layout lists are ordered comma-separated `PORT=LOWERCASE_SHA256`
-members. The `disposable-edge` command accepts `FORGE_DIRECTORY_OUTPUTS=0`
-or `1`. On standard layouts it can also enable `FORGE_DISPOSABLE_HANDOFF=1`.
+members. Only `disposable-edge` accepts the directory-output and RAM
+settings. A standard edge also accepts `FORGE_DISPOSABLE_HANDOFF=1`.
+Each edge has its own budget.
 
 `disposable-edge-capacity FILE [--require-writable]` reads the same layout
 without opening an action store or stopping the edges. It reports pinned
@@ -54,14 +55,14 @@ and serving work without inventory. Run the inspection with all
 unknown. The optional flag prints the same report and exits nonzero if
 a CAS owner cannot be sampled or is write-fenced.
 
-For [one live CAS expansion](DISPOSABLE_GROWTH.md), use a private local
+For [live CAS expansion](DISPOSABLE_GROWTH.md), use a private local
 Linux state directory shared by every edge in the group, or use fleet
 roots as described below. Both root modes support standard and large
-layouts and preserve the original map and action shards. Leave
-`FORGE_*` settings unset except for `FORGE_DIRECTORY_OUTPUTS=0` or `1` on
-`disposable-live-edge`. On standard layouts the edge also accepts
-`FORGE_DISPOSABLE_HANDOFF=0` or `1`. Large layouts reject an enabled
-handoff. Start each added standard CAS owner with
+layouts and preserve the original map and action shards.
+On `disposable-live-edge`, the directory output setting and the three
+[frontend RAM settings](ROUTER_RAM.md#disposable-one-copy-router-and-edge)
+apply to either layout. The action handoff setting can be enabled only
+on a standard layout. Leave other `FORGE_*` settings unset. Start each added standard CAS owner with
 `FORGE_PREFILL_SOURCE=1` for pinned capacity checks at prepare and
 activation. Start dedicated large CAS owners, including additions, with
 `FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1` for large live growth.
@@ -537,10 +538,10 @@ reject the three RAM settings, even when set to zero.
 
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
-| `FORGE_FRONTEND_RAM_BYTES` | `0` (disabled) | `0`–`268435456` bytes | Single-upstream frontends and [serving routers](ROUTER_RAM.md). Storage owners ignore this setting. Bounds the optional volatile read cache. It does not change owner storage quotas or durability. |
-| `FORGE_FRONTEND_RAM_ADMISSION` | `first-hit` | `first-hit`, `second-hit` | Single-upstream frontends and [serving routers](ROUTER_RAM.md). Storage owners ignore this setting. Selects admission for the optional RAM cache. The value is validated even when the byte budget is zero. |
-| `FORGE_FRONTEND_RAM_COALESCE` | `0` | `0` or `1` | Single-upstream frontends and serving routers. Enables [overlapping whole ByteStream reads](RAM_COALESCING.md) with a positive RAM budget. The value is validated even when the byte budget is zero. |
-| `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Single-upstream frontend only. Binds loopback HTTP metrics at `/metrics` on a port distinct from the owner. Routers reject this setting and use `FORGE_INVENTORY_PORT`. |
+| `FORGE_FRONTEND_RAM_BYTES` | `0` (disabled) | `0`–`268435456` bytes | Single-upstream frontends, [serving routers and disposable edges](ROUTER_RAM.md). Storage owners ignore this setting. Bounds the optional volatile read cache. It does not change owner storage quotas or durability. |
+| `FORGE_FRONTEND_RAM_ADMISSION` | `first-hit` | `first-hit`, `second-hit` | Single-upstream frontends, [serving routers and disposable edges](ROUTER_RAM.md). Storage owners ignore this setting. Selects admission for the optional RAM cache. The value is validated even when the byte budget is zero. |
+| `FORGE_FRONTEND_RAM_COALESCE` | `0` | `0` or `1` | Single-upstream frontends, serving routers and disposable edges. Enables [overlapping whole ByteStream reads](RAM_COALESCING.md) with a positive RAM budget. The value is validated even when the byte budget is zero. |
+| `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Single-upstream frontend only. Binds loopback HTTP metrics at `/metrics` on a port distinct from the owner. Routers reject this setting. Replicated routers use `FORGE_INVENTORY_PORT`. One-copy routers and edges have no metrics listener. |
 | `FORGE_SHARE_READS` | `0` | `0` or `1` | Frontend only. Enables sharing concurrent singleton batch reads before owner dispatch. Cluster router rejects it; the storage owner does not use it. |
 
 The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRACK_OWNERS`, `FORGE_RETENTION`, `FORGE_MAX_BYTES`, `FORGE_MAX_PARTS`, `FORGE_MAX_OBJECTS`, `FORGE_MIN_FREE_BYTES`, `FORGE_REQUIRE_EXISTING_STORE`, `FORGE_LARGE_BLOBS`, `FORGE_LARGE_INVENTORY` and `FORGE_CLUSTER_SPOOL_DIR` whenever present. Keep storage and frontend settings in separate process environments.
@@ -798,9 +799,9 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_RETENTION", "role": "standard storage owner", "default": "unset (off)", "accepted": "off, fifo or second-chance", "restrictions": "frontend and router reject it; prefill source must be disabled", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_PREFILL_SOURCE", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 is incompatible with retention; frontend, router and local-cluster parent reject it; supervised standard owner children receive 1", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_REUSE_GAPS", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires a dedicated pinned CAS owner with strict reopen and prefill, a clean tail and no stored actions, incompatible with retention, tracking and directory outputs", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_FRONTEND_RAM_BYTES", "role": "frontend or serving router", "default": "0", "accepted": "0-268435456 bytes", "restrictions": "volatile cache only", "source": "native/service/src/frontend/ram.rs" },
-    { "name": "FORGE_FRONTEND_RAM_ADMISSION", "role": "frontend or serving router", "default": "first-hit", "accepted": "first-hit or second-hit", "restrictions": "validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
-    { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend or serving router", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
+    { "name": "FORGE_FRONTEND_RAM_BYTES", "role": "frontend, serving router or disposable edge", "default": "0", "accepted": "0-268435456 bytes", "restrictions": "volatile cache only", "source": "native/service/src/frontend/ram.rs" },
+    { "name": "FORGE_FRONTEND_RAM_ADMISSION", "role": "frontend, serving router or disposable edge", "default": "first-hit", "accepted": "first-hit or second-hit", "restrictions": "validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
+    { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend, serving router or disposable edge", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_LARGE_ACTION_ACKS", "role": "local shared large quorum-router and quorum-pool workers", "default": "unset (3)", "accepted": "2 or 3", "restrictions": "Requires a shared large two-ack catalog. Only active file-only publications may omit one owner after a fresh connection failure, two exact proofs and durable ticket renewal", "source": "native/service/src/frontend/cluster/catalog.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_LARGE_ACTION_ACKS requires a local quorum router or pool" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "FORGE_LARGE_ACTION_ACKS must be 2 or 3" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "FORGE_LARGE_ACTION_ACKS requires a shared large catalog" }] },

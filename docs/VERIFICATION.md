@@ -52,6 +52,30 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## One-copy RAM reads
+
+Run the [fixed router and edge comparison](DISPOSABLE_RAM.md#paired-hot-read-trial)
+with two independent stores. Retain all cells and verify owner counters
+separately during warm-up and measurement.
+
+Exercise verified full, range and batch reads before and after stopping
+the owner. Check that the other edge starts cold, a digest at the wrong
+size misses, duplicate batch positions count once for second-hit admission,
+and incomplete replies never become resident. Cancel the first reader of
+a shared fetch and retain a response slice after dropping the stream.
+After expansion, fill from the previous owner and repeat after losing it.
+Hold a miss from the original owner across activation. A new read after
+an acknowledged upload must get the added owner's bytes, even while the
+old miss remains pending. Only coalesce requests for the same owner pair
+in the same order. On a large edge, verify a small object and require
+a miss on a file larger than 16 MiB even with a 32 MiB RAM budget.
+
+```sh
+cd native/service
+cargo test --locked --offline --bin forge-service -- disposable::
+cargo test --locked --offline --test disposable_router --test disposable_edges -- hot_reads hot_owner_loss hot_growth hot_large hot_phase
+```
+
 ## Download after a hit
 
 The following commands use an isolated unprivileged Linux account,
@@ -94,6 +118,11 @@ to check an old-only payload after live expansion. Stop its only owner
 after the lookup. A fresh connection to the same process can still
 read the file. Another edge misses and a new action lookup misses.
 The default profile has no download guarantee after a hit.
+The same filter includes a combined-cache arm that checks eligible whole
+reads after owner loss. Fresh action proofs must still miss. The unit
+tests check independent pressure and held sidecar slices. The
+`disposable_edges rolling_hot` filter checks that both features together
+still require a fresh copy at the replacement pin for a new action hit.
 
 ## Grow live disposable edges
 
@@ -431,6 +460,19 @@ The last command checks that a late miss or an unclassified server
 failure on the middle owner stops the lookup. The oldest copy must
 receive no request, and the spool reservation must be available again.
 These cases use loopback processes on one host.
+
+The repeated standard and mixed-size append cases also warm RAM through
+an intermediate owner, then compare RAM-enabled and RAM-disabled edges
+after losing it. Require fresh action verification to miss and preserve
+the other files. The mixed-size case checks a 1 KiB RAM budget under
+pressure, a large stream miss and refusal of an oversized RAM setting.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact rolling_expand::rolling_fleet_repeated_appends_preserve_historical_placements
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service coalescing_keys_include_the_last_historical_pin
+```
 
 ## Protected large receipt retirement
 

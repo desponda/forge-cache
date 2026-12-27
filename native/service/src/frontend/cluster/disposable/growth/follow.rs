@@ -107,6 +107,7 @@ pub(super) async fn serve(
     port: u16,
     scratch: Option<&Path>,
 ) -> Result<()> {
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let handoff = super::super::configured_handoff(map.large)?;
     let spool = large::scratch(map.large, scratch)?;
@@ -130,6 +131,7 @@ pub(super) async fn serve(
         actions,
         growth: Some(switch.clone()),
         spool,
+        ram,
         handoff,
     };
     unchanged(path, &map)?;

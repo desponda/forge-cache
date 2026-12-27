@@ -17,7 +17,7 @@ fn moved_output() -> Blob {
     panic!("no output witness moving from CAS slot 0 to CAS slot 2");
 }
 
-async fn exercise() {
+async fn exercise(hot_enabled: bool) {
     let Shards {
         root,
         layout,
@@ -33,6 +33,10 @@ async fn exercise() {
         cmd.arg("0");
         if enabled {
             cmd.env("FORGE_DISPOSABLE_HANDOFF", "1");
+            if hot_enabled {
+                cmd.env("FORGE_FRONTEND_RAM_BYTES", "65536")
+                    .env("FORGE_FRONTEND_RAM_COALESCE", "1");
+            }
         }
         root.start(cmd, START).expect("start live edge")
     });
@@ -63,17 +67,25 @@ async fn exercise() {
         .read(&[&output], &[Code::NotFound])
         .await;
     let stage = prepared["stage_sha256"].as_str().unwrap();
-    let active: Value = serde_json::from_str(&setup(live("activate").arg(stage))).unwrap();
-    let mut expected_active = prepared;
-    expected_active["phase"] = Value::from("active");
-    assert_eq!(active, expected_active);
-
-    // Activation confirms both edges adopted the active map. The first
-    // lookup happens now, so no pre-cutover handoff can satisfy this test.
+    let activate = || {
+        let active: Value = serde_json::from_str(&setup(live("activate").arg(stage))).unwrap();
+        let mut expected_active = prepared.clone();
+        expected_active["phase"] = Value::from("active");
+        assert_eq!(active, expected_active);
+    };
+    if !hot_enabled {
+        activate();
+    }
     timeout(Duration::from_secs(5), async {
         let admitted = Client::new(&handoff);
         assert_eq!(admitted.action(&key).await.unwrap(), expected);
         drop(admitted);
+
+        // With both modes on, the read follows a cutover that happened
+        // after the hit. No client has warmed the recency cache.
+        if hot_enabled {
+            activate();
+        }
 
         let mut old = old;
         let address = old.ready.address;
@@ -94,6 +106,7 @@ async fn exercise() {
             other.ready_for(&[&output], &[&output]).await;
             other.stream(&output, 0, 0, Code::NotFound).await;
         },);
+        fresh.read(&[&output, &output], &[Code::Ok; 2]).await;
         fresh.ready_for(&[&output], &[&output]).await;
         miss(&fresh, &key).await;
     })
@@ -110,9 +123,16 @@ async fn exercise() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disposable_live_handoff_survives_loss_of_old_only_copy() {
-    timeout(Duration::from_secs(90), exercise())
+    timeout(Duration::from_secs(90), exercise(false))
         .await
         .expect("live handoff fixture deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disposable_live_hot_cache_does_not_bypass_handoff_on_owner_loss() {
+    timeout(Duration::from_secs(90), exercise(true))
+        .await
+        .expect("combined cache fixture deadline");
 }
 
 #[test]

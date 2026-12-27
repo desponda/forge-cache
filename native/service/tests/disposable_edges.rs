@@ -49,6 +49,16 @@ mod codec {
 #[path = "cluster_contract/wire_client.rs"]
 mod wire_client;
 
+#[path = "disposable_edges/hot_growth.rs"]
+mod hot_growth;
+#[path = "disposable_edges/hot_large.rs"]
+mod hot_large;
+#[path = "disposable_edges/hot_owner_loss.rs"]
+mod hot_owner_loss;
+#[path = "disposable_edges/hot_phase.rs"]
+mod hot_phase;
+#[path = "disposable_edges/hot_reads.rs"]
+mod hot_reads;
 #[path = "disposable_edges/large_actions.rs"]
 mod large_actions;
 #[path = "disposable_edges/large_append.rs"]
@@ -247,6 +257,8 @@ mod rolling_fenced;
 mod rolling_growth;
 #[path = "disposable_edges/rolling_guard.rs"]
 mod rolling_guard;
+#[path = "disposable_edges/rolling_hot.rs"]
+mod rolling_hot;
 #[path = "disposable_edges/rolling_loss.rs"]
 mod rolling_loss;
 #[path = "disposable_edges/rolling_proof.rs"]

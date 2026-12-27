@@ -161,6 +161,7 @@ async fn observed_owner(
 
 fn router(peer: Frontend, dir: &Dir) -> Disposable {
     Disposable {
+        ram: None,
         growth: None,
         spool: None,
         owners: Arc::from([peer]),
@@ -323,6 +324,55 @@ async fn rf1_transport_refusal_is_a_read_miss() {
         .unwrap_err();
     assert_eq!(failure.code(), Code::NotFound, "{failure:?}");
 }
+
+#[tokio::test]
+async fn hot_joined_read_survives_driver_cancellation_and_releases_both_slots() {
+    use crate::frontend::ram;
+    use std::{future::poll_fn, task::Poll};
+
+    let dir = Dir::new();
+    let (peer, task) = owner(Reply::Exact).await;
+    let mut router = router(peer, &dir);
+    let cache = ram::Cache::with_policy(4096, ram::Admission::FirstHit, true, true)
+        .unwrap()
+        .unwrap();
+    router.ram = Some(cache.clone());
+    let slots = &router.transport().transfers;
+    let available = slots.available_permits();
+    // On the current-thread executor the fake owner cannot respond until
+    // both cold client futures have reached the first I/O suspension.
+    let mut driver = Box::pin(router.read(read_request(PAYLOAD, 0, 0)));
+    let mut joined = Box::pin(router.read(read_request(PAYLOAD, 0, 0)));
+    poll_fn(|cx| {
+        assert!(driver.as_mut().poll(cx).is_pending());
+        assert!(joined.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(slots.available_permits(), available - 2);
+    assert_eq!(cache.snapshot().unwrap().counts.coalesced_joins, 1);
+    drop(driver);
+    assert_eq!(slots.available_permits(), available - 1);
+    let mut reply = timeout(Duration::from_secs(6), joined)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    let data = reply.next().await.unwrap().unwrap().data;
+    assert_eq!(data.as_ref(), PAYLOAD);
+    assert!(reply.next().await.is_none());
+    assert_eq!(slots.available_permits(), available - 1);
+    drop(data);
+    assert_eq!(slots.available_permits(), available);
+    let snapshot = cache.snapshot().unwrap();
+    assert_eq!(snapshot.counts.verified_fills, 1);
+    assert_eq!(snapshot.resident_bytes, PAYLOAD.len());
+    task.abort();
+}
+
+mod hot;
+
+mod eviction;
 
 #[tokio::test]
 async fn historical_homes_stop_on_the_first_hit_or_definitive_error() {

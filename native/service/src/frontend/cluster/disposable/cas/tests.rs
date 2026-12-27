@@ -201,6 +201,8 @@ fn only_typed_transport_failure_can_become_a_missing_shard() {
     );
 }
 
+mod hot;
+
 #[tokio::test]
 async fn disposable_batch_read_requests_each_digest_once_and_keeps_all_positions() {
     use crate::{
@@ -310,6 +312,7 @@ async fn disposable_batch_read_requests_each_digest_once_and_keeps_all_positions
 
     let dir = Dir::new();
     let router = Disposable {
+        ram: None,
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),
         growth: None,

@@ -311,6 +311,19 @@ before returning a hit. It cannot serve an action lookup. Only exact
 batch and ByteStream downloads can use the verified copy. Each distinct
 batch miss goes to storage once per request. A range miss verifies the full
 object and retains the requested slice. The permit follows the returned bytes.
+
+One-copy routers and edges can also use a
+[process-local recency cache](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+Only verified public CAS reads can populate it. Downloads consult the
+action window before the recency cache or owner. The two budgets remain
+independent. Neither store participates in presence, upload status,
+mutations, or fresh action proofs. ByteStream permits follow the last
+slice and recency-backed batch hits copy each distinct item once. Both
+options default off and verified bytes can outlive their owner.
+A cold coalesced live read captures one routing view for its entire
+proof. Its sharing key includes every eligible pinned source in order,
+so changing even the oldest eligible pin prevents sharing a pending fill.
+
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and fixed shard assignment.
 

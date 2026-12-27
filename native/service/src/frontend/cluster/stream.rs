@@ -375,7 +375,11 @@ pub(super) async fn open_replica(
     peer: &Frontend,
     plan: &Plan,
 ) -> Result<Streaming<ReadResponse>, Status> {
-    let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
+    // A successful trailer cannot turn a gateway error into a verified read.
+    use tower::ServiceExt as _;
+    let channel = peer
+        .request_channel(&peer.read_bodies, "owner read queue full")?
+        .map_response(completion::receipt);
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
     let input = client
         .read(ReadRequest {
