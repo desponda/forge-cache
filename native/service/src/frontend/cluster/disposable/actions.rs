@@ -1,5 +1,5 @@
 //! A disposable action is usable only while its whole closure verifies.
-use super::{super::ranges::Plan, Disposable, handoff::Stage};
+use super::{super::ranges::Plan, Disposable, Routes, handoff::Stage};
 use crate::{
     action_record::Edge,
     actions::{Closure, OutputProfile, Stored, action_key, validate_publication},
@@ -12,9 +12,31 @@ use crate::{
     scope,
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
+
+impl Routes {
+    // Slot numbers survive both expansion and replacement. An append keeps
+    // existing pins, but a different pin invalidates evidence from that
+    // slot. During dual reads either owner could have supplied the bytes.
+    fn still_covers(&self, earlier: &Self, closure: &Closure) -> bool {
+        if Arc::ptr_eq(&self.owners, &earlier.owners) {
+            return true;
+        }
+        let unchanged = |slot: usize| {
+            self.owners
+                .get(slot)
+                .is_some_and(|peer| peer.replica == earlier.owners[slot].replica)
+        };
+        closure
+            .payloads()
+            .chain(closure.descriptors())
+            .all(|(key, _)| {
+                unchanged(earlier.index(&key)) && earlier.other(&key).is_none_or(unchanged)
+            })
+    }
+}
 
 impl Disposable {
     fn action_profile(&self) -> OutputProfile {
@@ -36,7 +58,7 @@ impl Disposable {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
             let routes = self.routes();
-            verify_closure(
+            let verified = verify_closure(
                 closure,
                 self.action_profile(),
                 recorded,
@@ -51,7 +73,12 @@ impl Disposable {
                     )
                 },
             )
-            .await
+            .await?;
+            // Do not return a hit or start a publication using proof
+            // retired while another dependency was still in flight.
+            Ok(verified.filter(|proof| {
+                self.growth.is_none() || self.routes().still_covers(&routes, proof)
+            }))
         })
         .await
         .map_err(|_| Status::deadline_exceeded("disposable action proof timed out"))?

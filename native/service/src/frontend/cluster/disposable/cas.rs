@@ -500,8 +500,14 @@ impl ContentAddressableStorage for Disposable {
         // continue to share the router's ordinary bounded unary budget.
         let routes = self.routes();
         let groups = assign(routes.owners.len(), |key| routes.index(key), valid);
-        for (peer, positions) in routes.owners.iter().zip(groups) {
+        for (slot, (peer, positions)) in routes.owners.iter().zip(groups).enumerate() {
             if positions.is_empty() {
+                continue;
+            }
+            if routes.blocked_write == Some(slot) {
+                for position in positions {
+                    outcomes[position] = Code::Unavailable;
+                }
                 continue;
             }
             let query = api::BatchUpdateBlobsRequest {
