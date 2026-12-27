@@ -96,6 +96,22 @@ impl<'a> Source<'a> {
         Ok(())
     }
 
+    /// A stopped copy on a different group is not authority to sweep that
+    /// group. Use the same weighted history as the active routing table.
+    pub(super) fn check_large_items(&self, catalog: &Catalog, items: &[(Key, u64)]) -> Result<()> {
+        let history = self.epoch.routes.current.placements(&catalog.base.groups)?;
+        let current = history
+            .last()
+            .ok_or("large sweep requires a current placement")?;
+        if items
+            .iter()
+            .any(|(key, _)| current.route(key) != self.slot / 3)
+        {
+            return Err("every sweep digest must route to the stopped owner's group".into());
+        }
+        Ok(())
+    }
+
     /// Require both surviving peers of the stopped large owner to prove
     /// their exact profile-bound identities within one probe budget.
     pub(super) async fn large_survivors(&self) -> Result<()> {

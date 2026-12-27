@@ -190,6 +190,7 @@ async fn sweep_large(
     use forge_service::store::LargeRetirement;
     let next = epoch.routes.large_barrier()?;
     let source = Source::member(catalog, epoch, port)?;
+    source.check_large_items(catalog, items)?;
     source.large_survivors().await?;
     check(catalog, epoch, items.iter().copied(), None).await?;
     // Keep the exclusive lease through the publication barrier. Recheck

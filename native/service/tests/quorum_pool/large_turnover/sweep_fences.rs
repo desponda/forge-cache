@@ -240,6 +240,14 @@ async fn exercise_sweep_fences() -> Result<()> {
     assert_eq!(protected["receipt_serial"], 1);
     owner.rejects(&voters, base_revision, args(&orphan))?;
     other.rejects(&voters, enabled, args(&orphan))?;
+    // Even a locally absent digest in another group invalidates the whole
+    // cohort. The valid local orphan must survive alongside an unchanged CONFIG.
+    let foreign = blob_in_group("other-group-missing", other_group);
+    owner.rejects(
+        &voters,
+        enabled,
+        args(&orphan).into_iter().chain(args(&foreign.digest)),
+    )?;
     // Normal large-store recovery could trim these unpublished bytes.
     // A foreign identity must be refused before any recovery cut.
     {

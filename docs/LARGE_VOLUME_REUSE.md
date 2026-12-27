@@ -24,16 +24,22 @@ uses a separate command and format.
 - Install a binary that supports sparse large volumes before sweeping.
   The first actual removal persists the new owner format on that volume
   while keeping its original member pin. This is a one-way format change.
-  Keep the existing large-owner settings and quotas for the sweep and restart. Do not use standard
-  gap-reuse flags, recreate the volume, or roll the owner back to a binary
-  that lacks the new format.
+  Keep the existing large-owner settings and quotas for the sweep and restart.
+  Do not use standard gap-reuse flags, recreate the volume, or roll the owner
+  back to a binary that lacks the new format.
 
 Set `service` and `CONFIG` to the absolute executable and original bootstrap
-paths. Run the catalog commands with the enrolled acknowledgement setting.
+paths. Set the three quota variables below to the values from the stopped
+owner's configuration. Defaults are 1,073,741,824 bytes, 65,536 objects and
+262,144 parts. Keep the enrolled acknowledgement setting.
 
 ```sh
 quorum() {
-    env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$service" "$@"
+    env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+        FORGE_MAX_BYTES="${FORGE_MAX_BYTES:?set owner byte limit}" \
+        FORGE_MAX_OBJECTS="${FORGE_MAX_OBJECTS:?set owner object limit}" \
+        FORGE_MAX_PARTS="${FORGE_MAX_PARTS:?set owner part limit}" \
+        "$service" "$@"
 }
 quorum quorum-status "$CONFIG"
 quorum quorum-capacity "$CONFIG"
@@ -70,8 +76,9 @@ quorum quorum-large-sweep "$CONFIG" "$GENERATION" "$REVISION" \
 
 The command holds the segment and index exclusively. It verifies the enrolled
 member before any recovery cut and audits the local store. It checks the
-pinned survivors and absence of both receipt and repair ticket before and
-after advancing the CONFIG revision. The barrier fences old acknowledgements.
+pinned survivors before and after the audit. It requires the receipt and
+repair ticket to be absent before and after advancing the CONFIG revision.
+The barrier fences old acknowledgements.
 An upload accepted by the surviving owners after the fresh absence check
 must record repair debt for the stopped owner. Writes needing all three
 copies can fail during this window.
@@ -121,8 +128,9 @@ its end down to 4 KiB boundaries. This reserves every block that contains
 any live data, even when a neighboring extent was removed. Only new
 uploads over 16 MiB and through 128 MiB can use the gap. They try it before
 appending and write only missing chunks. The writes and payload sync
-precede manifest publication. A read lease pins the existing segment
-locations and makes the gap unavailable while held. Reads leave the payload
+precede manifest publication. Read leases block retirement and trimming.
+Reopen proved the gap was outside all live manifests before serving reads,
+so new readers can continue during reuse. Reads leave the payload
 allocation unchanged.
 
 The sum of free bytes across all gaps cannot determine admission. If the
