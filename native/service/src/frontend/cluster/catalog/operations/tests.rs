@@ -15,6 +15,7 @@ mod group_quota;
 mod large_actions;
 mod large_grace;
 mod large_proof_race;
+mod logical_admission;
 mod pressure_count;
 mod pressure_fences;
 mod protected_lookup;
