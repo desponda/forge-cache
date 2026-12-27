@@ -141,10 +141,15 @@ client reads. Keep other writers out until the new pin is committed.
 
 The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
 has one authority per action shard. [Live growth](DISPOSABLE_GROWTH.md)
-requires every edge to use the same local lock domain. It supports one
-CAS append. Measure alternate reads and duplicate uploads, verify the
-adoption barrier during process loss, and rehearse recovery from lost
-control state. Do not use this protocol to coordinate different hosts.
+allows one CAS append. Each group of edges needs one local lock domain.
+A [fixed fleet](DISPOSABLE_FLEET.md) coordinates groups using trusted
+operator transfers. This assumes all serving edges participate, control
+state survives and no root is cloned or rolled back. An absent member
+can block activation or confirmation indefinitely. Test process loss,
+delayed reports, full disks and recovery on independent hosts. Measure
+alternate reads, duplicate uploads and client latency during mixed
+placement. Prove safe replacement of a permanently lost root before
+relying on this path for unattended operation.
 The layout cannot use the local router's
 replacement procedure. Verify both action and payload loss, including
 hot-key skew, saturation and restart with no new writes. Keep the shared

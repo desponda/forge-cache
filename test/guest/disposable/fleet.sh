@@ -146,7 +146,8 @@ fleet_run() {
             fleet_rc=0
             fleet_cli refuse activate "$fleet_stage" "$out/fleet-prepare.out" "$out/fleet-prepare.out" || fleet_rc=$?
             [ "$fleet_rc" -eq 1 ] && [ ! -s "$out/fleet-refuse.out" ] &&
-                [ -s "$out/fleet-refuse.err" ] || fail "fleet accepted duplicate or failed unexpectedly (exit $fleet_rc)"
+                grep -Fxq 'Error: "invalid or repeated disposable growth receipt"' "$out/fleet-refuse.err" ||
+                fail "fleet accepted duplicate or failed unexpectedly (exit $fleet_rc)"
             fleet_cli status status || fail 'fleet status after refusal failed'
             fleet_report status prepared
             emit REFUSED

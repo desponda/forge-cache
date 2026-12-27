@@ -54,6 +54,16 @@ ROOT_ID_B=$("$FORGE" disposable-live-init "$FILE" "$ROOT" --fleet 2)
 printf '%s\n' "$ROOT_ID_B" > "$RECEIPTS/b-root-id"
 ```
 
+If an initializer reply was lost, recover the ID on that host using the
+same map and surviving state directory. This works before or after binding
+and confirms durability without changing the records. A missing, damaged
+or foreign identity is refused. Preserve the state directory if recovery
+fails.
+
+```sh
+"$FORGE" disposable-live-id "$FILE" "$ROOT"
+```
+
 Transfer both ID files to each host. Run the following on both.
 
 ```sh

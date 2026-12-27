@@ -140,6 +140,12 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
             println!("{:x}", Output::<Sha256>::from(member.local));
             return Ok(());
         }
+        ("disposable-live-id", []) => {
+            let id = State::root_id(&map, root)?;
+            unchanged(path, &map)?;
+            println!("{:x}", Output::<Sha256>::from(id));
+            return Ok(());
+        }
         ("disposable-live-bind", [members]) => {
             let digest = State::bind(&map, root, members)?;
             unchanged(path, &map)?;

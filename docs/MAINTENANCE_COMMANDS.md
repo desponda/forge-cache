@@ -110,6 +110,14 @@ service=native/service/target/release/forge-service
 "$service" disposable-live-verify "$LAYOUT_FILE" "$FLEET_ROOT" "$STAGE_SHA256" "$ACTIVE_A" "$ACTIVE_B"
 ```
 
+If the initializer reply was lost, recover the root ID from the existing
+fleet root before or after binding.
+
+```bash
+service=native/service/target/release/forge-service
+"$service" disposable-live-id "$LAYOUT_FILE" "$FLEET_ROOT"
+```
+
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
 foreground with `FORGE_MIRROR_ACKS=2` and a nonzero port. A surviving router
@@ -354,6 +362,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "disposable-edge-capacity", "usage": "disposable-edge-capacity FILE [--require-writable]", "prefix": ["disposable-edge-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-live-init-fleet", "usage": "disposable-live-init FILE ROOT --fleet COUNT", "prefix": ["disposable-live-init"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
     { "id": "disposable-live-init", "usage": "disposable-live-init FILE ROOT", "prefix": ["disposable-live-init"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-id", "usage": "disposable-live-id FILE ROOT", "prefix": ["disposable-live-id"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/disposable_edges/fleet_refusals.rs", "text": "fleet_recovers_root_id_without_mutating_enrollment" }] },
     { "id": "disposable-live-bind", "usage": "disposable-live-bind FILE ROOT ROOT_IDS", "prefix": ["disposable-live-bind"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
     { "id": "disposable-live-edge-fleet", "usage": "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256", "prefix": ["disposable-live-edge"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
     { "id": "disposable-live-edge", "usage": "disposable-live-edge FILE ROOT PORT", "prefix": ["disposable-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },

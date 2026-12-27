@@ -212,9 +212,11 @@ claim is established by this guide.
 
 ## Independent action shards
 
-For one online CAS expansion, follow the [live-edge guide](DISPOSABLE_GROWTH.md)
-after preparing the map and stores below. The plain `disposable-edge`
-command continues to use the original layout.
+For one online CAS expansion, prepare the map and stores below, then
+start live edges with [one control directory](DISPOSABLE_GROWTH.md) or
+[a fixed fleet of directories](DISPOSABLE_FLEET.md). Every serving edge
+must participate from startup. A plain `disposable-edge` keeps the old
+map and would miss newly placed data.
 
 Use this separate layout to share action results between stateless edges
 without tripling payload storage. It is an opt-in, trusted loopback trial.

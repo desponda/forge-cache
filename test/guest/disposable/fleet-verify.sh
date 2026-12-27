@@ -54,23 +54,45 @@ for phase in fresh reopen; do
     done
 done
 
-# Independently bind the base and stage digests to the announced disk pins.
+# Layout, roster and inner stage are sealed over their respective bodies.
+sealed_record() (
+    body_sha=$("$@" | hash)
+    "$@"
+    printf 'sha256 %s\n' "${body_sha%% *}"
+)
+
+# Derive expected digests from the archived inputs. The transcript checks
+# below bind those inputs to the individual guest pins and root identities.
 base_body() {
     printf 'forge-disposable-layout-v1\n'
     awk 'NR==1 {print "cas " $0} NR==2 {print "actions " $0}' fresh/bin/members
 }
-base_seal=$(base_body | hash); base_seal=${base_seal%% *}
-base_sha=$({ base_body; printf 'sha256 %s\n' "$base_seal"; } | hash)
+base_sha=$(sealed_record base_body | hash)
 base_sha=${base_sha%% *}
+
+# The archive keeps slot order. The sealed fleet roster sorts raw IDs.
+sorted_roots=$(awk -F, '
+function id(v) { return length(v)==64 && v !~ /[^0-9a-f]/ && v !~ /^0+$/ }
+NR!=1 || NF!=2 || !id($1) || !id($2) || ("x" $1)==("x" $2) { exit 1 }
+{ print (("x" $1)<("x" $2) ? $0 : $2 "," $1) }
+' fresh/bin/roots) || fail 'invalid fleet root roster'
+fleet_body() {
+    printf 'forge-disposable-live-fleet-v1\nbase %s\nroots %s\n' "$base_sha" "$sorted_roots"
+}
+fleet_sha=$(sealed_record fleet_body | hash)
+fleet_sha=${fleet_sha%% *}
+
 stage_body() {
     printf 'forge-disposable-live-stage-v1\nbase %s\nadd ' "$base_sha"
     cat fresh/bin/candidate
 }
-stage_seal=$(stage_body | hash); stage_seal=${stage_seal%% *}
-stage_sha=$({ stage_body; printf 'sha256 %s\n' "$stage_seal"; } | hash)
+stage_sha=$({
+    printf 'forge-disposable-fleet-stage-v1\nfleet %s\n' "$fleet_sha"
+    sealed_record stage_body
+} | hash)
 stage_sha=${stage_sha%% *}
 
-awk -v base="$base_sha" -v stage="$stage_sha" '
+awk -v base="$base_sha" -v fleet="$fleet_sha" -v stage="$stage_sha" '
 function bad(message) {
     print "disposable fleet verify: " FILENAME ":" FNR ": " message > "/dev/stderr"
     failed=1
@@ -98,7 +120,7 @@ function receipt(p, s, kind,    file,line,n,i,field,parts,k,seen,want) {
     want["\"base_sha256\""]="\"" base "\""
     want["\"stage_sha256\""]="\"" stage "\""
     want["\"root_id\""]="\"" roots[p,s] "\""
-    want["\"fleet_sha256\""]="\"" fleet[p] "\""
+    want["\"fleet_sha256\""]="\"" fleet "\""
     want["\"original_owners\""]="2"
     want["\"target_owners\""]="3"
     want["\"moved_buckets\""]="21845"
@@ -127,7 +149,7 @@ function rows(p,step,first,last,seed,    i) {
 }
 function repeated(n,    i,text) { for(i=0;i<n;i++) text=text " PROBE"; return text }
 BEGIN {
-    if (!hex(base) || !hex(stage)) bad("invalid expected hashes")
+    if (!hex(base) || !hex(fleet) || !hex(stage)) bad("invalid expected hashes")
     id[1]=1; id[2]=2; id[3]=8; id[4]=12; id[5]=25
     ac[1]=0; ac[2]=1; ac[3]=1; ac[4]=0; ac[5]=0
     cas[1]=0; cas[2]=1; cas[3]=0; cas[4]=1; cas[5]=2
@@ -192,10 +214,7 @@ host && /^HOST_/ {
             bad("invalid " kind)
         if (kind=="PIN") pin[p,s]=v
         if (kind=="ROOT") roots[p,s]=v
-        if (kind=="BOUND") {
-            if (fleet[p]!="" && fleet[p]!=v) bad("fleet digest differs across edges")
-            fleet[p]=v
-        }
+        if (kind=="BOUND" && ("x" v)!=("x" fleet)) bad("fleet binding differs from enrolled roots")
         if (kind=="READY" && v!=base) bad("layout digest differs from roster")
     } else if (kind=="PREPARED" || kind=="ACTIVE") {
         v=substr($5,6)
@@ -217,8 +236,7 @@ END {
         } else if (hs[p]!=h " active-1 active-2" suffix && hs[p]!=h " active-2 active-1" suffix)
             bad("reopen host event order differs")
         if (!hex(roots[p,1]) || !hex(roots[p,2]) || roots[p,1]==roots[p,2] ||
-            roots[p,1]!=roots["fresh",1] || roots[p,2]!=roots["fresh",2] ||
-            !hex(fleet[p]) || fleet[p]!=fleet["fresh"]) bad("fleet identity changed")
+            roots[p,1]!=roots["fresh",1] || roots[p,2]!=roots["fresh",2]) bad("fleet identity changed")
         exact(p "/bin/roots",roots[p,1] "," roots[p,2])
         exact(p "/bin/candidate","19103=" pin[p,7])
         file=p "/bin/members"

@@ -13,6 +13,22 @@ impl State {
         Self::create_record(map, root, &identity.encode(map.digest))
     }
 
+    // The initializer may have exited after linking the record. Confirm
+    // durability before another root can bind this recovered ID.
+    pub(in super::super) fn root_id(map: &Layout, root: &Path) -> Result<[u8; 32]> {
+        let state = Self::directory(map, root)?;
+        let identity = state
+            .identity()?
+            .ok_or("root ID is only available for fleet growth roots")?;
+        if let Some((bytes, file)) = state.read(MEMBERS)? {
+            Fleet::decode(map.digest, &identity, &bytes)?;
+            file.sync_all()?;
+        }
+        state.directory.sync_all()?;
+        state.check()?;
+        Ok(identity.local)
+    }
+
     pub(in super::super) fn bind(map: &Layout, root: &Path, entries: &str) -> Result<[u8; 32]> {
         let state = Self::directory(map, root)?;
         let identity = state

@@ -261,3 +261,79 @@ async fn fleet_refuses_incomplete_conflicting_or_aliased_enrollment_and_receipts
         .await
         .expect("fleet refusal deadline");
 }
+
+#[test]
+fn fleet_recovers_root_id_without_mutating_enrollment() {
+    let scratch = TestRoot::new().unwrap();
+    let [map, foreign, a, b, local, missing, alias] = [
+        "layout",
+        "foreign.layout",
+        "a",
+        "b",
+        "local",
+        "missing",
+        "alias",
+    ]
+    .map(|name| scratch.path().join(name));
+    let cas_pin = "11".repeat(32);
+    let action_pins = ["22".repeat(32), "33".repeat(32)];
+    for (file, port) in [(&map, 19101), (&foreign, 19102)] {
+        setup(
+            command()
+                .arg("disposable-layout")
+                .arg(file)
+                .arg(format!("{port}={cas_pin}"))
+                .arg(member_list([19201, 19202], &action_pins)),
+        );
+    }
+    let map_bytes = fs::read(&map).unwrap();
+
+    refuses(&mut fleet_command("id", &map, &missing));
+    assert!(!missing.exists());
+    setup(&mut fleet_command("init", &map, &local));
+    let local_saved = snapshot(&local);
+    refuses(&mut fleet_command("id", &map, &local));
+    assert_eq!(snapshot(&local), local_saved);
+
+    let id = hex_line(fleet_command("init", &map, &a).args(["--fleet", "2"]));
+    let other = hex_line(fleet_command("init", &map, &b).args(["--fleet", "2"]));
+    assert_ne!(id, other);
+    let unbound = snapshot(&a);
+    // The initializer reply could have been lost. A new process can
+    // recover the ID without publishing a roster or a replacement root.
+    assert_eq!(hex_line(&mut fleet_command("id", &map, &a)), id);
+    refuses(&mut fleet_command("id", &foreign, &a));
+    refuses(command().arg("disposable-live-id").arg(&map));
+    refuses(fleet_command("id", &map, &a).arg("extra"));
+    std::os::unix::fs::symlink(&a, &alias).unwrap();
+    refuses(&mut fleet_command("id", &map, &alias));
+    assert_eq!(snapshot(&a), unbound);
+
+    let identity = a.join("identity");
+    let original = fs::read(&identity).unwrap();
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    for bytes in [&original[..original.len() - 1], &damaged[..]] {
+        fs::write(&identity, bytes).unwrap();
+        let saved = snapshot(&a);
+        refuses(&mut fleet_command("id", &map, &a));
+        assert_eq!(snapshot(&a), saved);
+    }
+    fs::remove_file(&identity).unwrap();
+    refuses(&mut fleet_command("id", &map, &a));
+    assert!(snapshot(&a).is_empty());
+    fs::write(&identity, original).unwrap();
+
+    let roots = format!("{id},{other}");
+    for root in [&a, &b] {
+        hex_line(fleet_command("bind", &map, root).arg(&roots));
+    }
+    let bound = snapshot(&a);
+    assert_eq!(hex_line(&mut fleet_command("id", &map, &a)), id);
+    assert_eq!(snapshot(&a), bound);
+    fs::write(a.join("members"), b"damaged roster\n").unwrap();
+    let damaged = snapshot(&a);
+    refuses(&mut fleet_command("id", &map, &a));
+    assert_eq!(snapshot(&a), damaged);
+    assert_eq!(fs::read(map).unwrap(), map_bytes);
+}

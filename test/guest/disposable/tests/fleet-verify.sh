@@ -13,8 +13,12 @@ trap 'rm -rf -- "$work"' 0
 trap 'exit 1' HUP INT TERM
 
 hex() { printf '%064d' "$1"; }
-root_id() { hex "$((40 + $1))"; }
-hash() { shasum -a 256 | cut -d ' ' -f 1; }
+# Slot order is the reverse of canonical roster order. These decimal-looking
+# IDs differ below the precision of an awk number.
+root_id() { printf '8%063d' "$((3 - $1))"; }
+hash() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1
+}
 uuid() { printf 'ca5e0000-0000-4000-800%d-%012d' "$1" "$2"; }
 
 cas="19101=$(hex 3),19102=$(hex 4)"
@@ -23,8 +27,15 @@ candidate="19103=$(hex 7)"
 map_body() { printf 'forge-disposable-layout-v1\ncas %s\nactions %s\n' "$cas" "$actions"; }
 base=$( { map_body; printf 'sha256 %s\n' "$(map_body | hash)"; } | hash)
 stage_body() { printf 'forge-disposable-live-stage-v1\nbase %s\nadd %s\n' "$base" "$candidate"; }
-stage=$( { stage_body; printf 'sha256 %s\n' "$(stage_body | hash)"; } | hash)
-fleet=$(hex 84)
+inner_stage() { stage_body; printf 'sha256 %s\n' "$(stage_body | hash)"; }
+roster_body() {
+    printf 'forge-disposable-live-fleet-v1\nbase %s\nroots %s,%s\n' "$base" "$(root_id 2)" "$(root_id 1)"
+}
+fleet=$( { roster_body; printf 'sha256 %s\n' "$(roster_body | hash)"; } | hash)
+fleet_stage() {
+    { printf 'forge-disposable-fleet-stage-v1\nfleet %s\n' "$1"; inner_stage; } | hash
+}
+stage=$(fleet_stage "$fleet")
 
 receipt() {
     printf '{"base_sha256":"%s","fleet_sha256":"%s","moved_buckets":21845,"original_owners":2,"phase":"%s","root_id":"%s","stage_sha256":"%s","target_owners":3,"total_buckets":65536}\n' \
@@ -151,9 +162,11 @@ if ! sh "$verify" "$work/clean" >"$work/output" 2>&1; then
 fi
 
 for fault in missing-prepare duplicate-prepare duplicate-receipt replay-active wrong-edge-slot wrong-ac-slot wrong-cas-slot \
-    missing-candidate-audit partial-active-marker early-mixed-marker early-mixed-probe missing-all-active; do
+    missing-candidate-audit partial-active-marker early-mixed-marker early-mixed-probe missing-all-active \
+    forged-fleet inner-stage; do
     lab=$work/$fault
     cp -R -- "$work/clean" "$lab"
+    diagnostic=
     case $fault in
         missing-prepare)
             rewrite "$lab/fresh/node2.log" '/^DLAB_PREPARED / { next } { print }'
@@ -195,11 +208,21 @@ for fault in missing-prepare duplicate-prepare duplicate-receipt replay-active w
         missing-all-active)
             rm -- "$lab/fresh/bin/all-active"
             ;;
+        forged-fleet)
+            # Both roots agree on the false digest and every receipt carries
+            # a stage ID correctly calculated for that false digest.
+            (fleet=$(hex 84); stage=$(fleet_stage "$fleet"); fixture "$lab")
+            diagnostic='fleet binding differs from enrolled roots'
+            ;;
+        inner-stage)
+            (stage=$(inner_stage | hash); fixture "$lab")
+            diagnostic='unexpected receipt field "stage_sha256"'
+            ;;
     esac
     rc=0
     sh "$verify" "$lab" >"$work/output" 2>&1 || rc=$?
-    if [ "$rc" -ne 1 ]; then
-        echo "expected fleet verifier rejection for $fault (exit 1), got $rc" >&2
+    if [ "$rc" -ne 1 ] || { [ -n "$diagnostic" ] && ! grep -Fq "$diagnostic" "$work/output"; }; then
+        echo "unexpected fleet verifier result for $fault (exit $rc)" >&2
         cat "$work/output" >&2
         exit 1
     fi

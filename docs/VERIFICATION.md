@@ -74,6 +74,30 @@ candidate identity fails the second probe and that truncated state
 prevents cold reopen. This local test does not measure throughput or
 coordination across hosts.
 
+Run the [Bazel drill](../test/disposable-cache/live-growth.sh) as an
+unprivileged Linux user with Bazel 7.6.1, six free loopback ports starting
+at 19000, and a service binary built from the same checkout.
+
+```sh
+scratch=$(mktemp -d)
+bash test/disposable-cache/live-growth.sh \
+  "$PWD/native/service/target/release/forge-service" "$(command -v bazel)" "$scratch"
+```
+
+A Linux guest with two edges and two action shards started with one CAS
+store. Builds with uploads disabled reused both actions before, during
+and after adding a second store. The new store stayed empty until an edit.
+The edit reused one action and ran one. A fresh output base on the other
+edge then hit twice. After the original CAS process stopped, that edge
+retrieved both edited files from the new store in a one-action build.
+This checks placement of the edit. Old-only data still needs its owner.
+
+For independent control directories use the [seven-guest rehearsal](../test/guest/disposable/README.md#optional-seven-guest-fleet-growth).
+Require identical membership on both edges, refusal of duplicate receipts
+while one edge is still on the base, reads through mixed placements,
+direct owner checks and a cold reopen with the same pins. Preserve both
+console directories on failure. These guests share one physical machine.
+
 ## One-copy action shards
 
 Use a fresh scratch directory owned by an unprivileged Linux user.

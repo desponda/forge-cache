@@ -29,9 +29,12 @@ recommending this layout for shared use.
 
 [Live growth](DISPOSABLE_GROWTH.md) adds CAS slots to the multi-edge
 layout once. Two local edges expanded from one to three owners without
-rebinding their listeners. Require read and write cost under skew, new
-uploads during a transition, and recovery after lost state before
-considering wider use. Both placements stay provisioned.
+rebinding their listeners. A [Bazel trial](VERIFICATION.md#grow-live-disposable-edges)
+added a second owner with zero uploads on warm reads. An edit put two
+files on that new owner. [Independent groups of edges](DISPOSABLE_FLEET.md)
+can coordinate using a fixed roster and one report per group. Measure
+skew, the extra probes on old data, and recovery after losing a control
+disk on separate hardware. Both placements must remain provisioned.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures

@@ -2,10 +2,14 @@
 
 Add storage once to a running disposable cache. Start with live edges and
 an immutable action-shard layout. Grow from one owner to three, for
-example, without restarting either edge or copying existing blobs. It is for one trusted Linux host
-whose edge processes share one private local state directory. The state
-directory uses local Linux advisory locks. It does not coordinate edges on
-different hosts or on a network filesystem.
+example, without restarting either edge or copying existing blobs.
+
+Choose the control layout **before** starting edges. This guide uses one
+private state directory on one trusted Linux host. For two to eight
+independent directories, use the [fleet procedure](DISPOSABLE_FLEET.md)
+from initialization onward. Each directory uses local advisory locks.
+Keep it on stable local storage, even with disposable payload disks.
+Do not share it over a network filesystem.
 
 The action-shard map and action-store roster stay unchanged. The target can
 contain at most eight CAS owners, including the original owners. New owners

@@ -47,9 +47,25 @@ on the other placement. There is no claim of a hit after losing the only
 copy, no rollback, and no support for publishing another plan over the
 first.
 
-The operator must preserve the layout and control directory on stable
-local storage. File locks on a single host cannot establish an ordering
-across different hosts. A future distributed protocol must provide that
-ordering before expanding this deployment model. See the
-[runbook](../DISPOSABLE_GROWTH.md) and
-[checks](../VERIFICATION.md#grow-live-disposable-edges).
+## Independent groups of edges
+
+Keep the layout and control state on stable local storage. File locks
+only coordinate processes on the same host. For two to eight groups,
+initialize one durable root per group and bind all roots to the same
+ordered membership before serving. Each stage includes the roster
+digest. Activation requires a report from every enrolled root covering
+the same base, roster and stage. A prepared report proves that local
+edges adopted dual reads. An active report is also sufficient, allowing
+a lost response to be resolved by checking status and resuming. Require
+all active reports to declare completion.
+
+These reports rely on trusted transfer, a fixed set of participants and
+monotonic local records. Never serve a restored, copied or reset root.
+An unavailable member can stall the change. Do not infer that a silent
+member has stopped serving. A host quorum alone could let a base-only
+edge miss a new write. A shared placement service with fenced leases
+would allow membership changes but adds another service to operate.
+This protocol keeps coordination off the request path and accepts a
+manual barrier and no membership changes. See the [single-root
+guide](../DISPOSABLE_GROWTH.md), [fleet guide](../DISPOSABLE_FLEET.md)
+and [checks](../VERIFICATION.md#grow-live-disposable-edges).

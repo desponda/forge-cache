@@ -92,6 +92,7 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-edge",
     "disposable-edge-capacity",
     "disposable-live-init",
+    "disposable-live-id",
     "disposable-live-bind",
     "disposable-live-edge",
     "disposable-live-prepare",
@@ -907,6 +908,7 @@ FORGE=/another/path/to/forge-service
                 "disposable-live-bind",
                 "disposable-live-bind FILE ROOT ROOT_IDS",
             ),
+            ("disposable-live-id", "disposable-live-id FILE ROOT"),
             (
                 "disposable-live-edge-fleet",
                 "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256",
@@ -934,6 +936,8 @@ FORGE=/another/path/to/forge-service
              disposable-live-init FILE ROOT --group 2
              disposable-live-bind FILE ROOT
              disposable-live-bind FILE ROOT ROOT_IDS EXTRA
+             disposable-live-id FILE
+             disposable-live-id FILE ROOT EXTRA
              disposable-live-edge FILE ROOT PORT --fleet
              disposable-live-edge FILE ROOT PORT --group FLEET_SHA256",
             DISPOSABLE_GROWTH_GUIDE,
@@ -945,6 +949,8 @@ FORGE=/another/path/to/forge-service
                 "unsupported disposable-live-init-fleet option",
                 "missing arguments for disposable-live-bind: got 3, need 4",
                 "extra arguments for disposable-live-bind: got 5, max 4",
+                "missing arguments for disposable-live-id: got 2, need 3",
+                "extra arguments for disposable-live-id: got 4, max 3",
                 "missing arguments for disposable-live-edge-fleet: got 5, need 6",
                 "unsupported disposable-live-edge-fleet option",
             ]

@@ -312,12 +312,15 @@ The record store checks the pinned layout. The edge proves the output
 closure after the record lookup releases the index. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
-[Live disposable edges](decisions/0044-edge-growth.md) can share a
-single append on one Linux host. Two file locks fence the switch from
-base writes to final writes. Requests capture pinned routes in RAM and
-never open the state directory. A moved digest has one alternate read
-destination. The old and new views share admission limits. The immutable
-action-store map remains the authority for every action digest.
+[Live disposable edges](decisions/0044-edge-growth.md) support one
+CAS append. Two local file locks coordinate all edges using the same
+directory. In a [fleet](DISPOSABLE_FLEET.md) the operator transfers
+placement reports between two to eight independent directories. Every
+member must have adopted dual reads before any switches its writes.
+A prepared edge can read an active edge's writes and vice versa. A moved
+digest has one alternate read destination. Requests capture pinned routes
+in RAM and never open the state directory. Both views share admission
+limits. The action map and its pinned stores stay fixed.
 
 ## Static cluster mode
 
