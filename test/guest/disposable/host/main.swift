@@ -3,10 +3,13 @@ import Foundation
 import Virtualization
 
 enum Phase: String {
-    case fresh, reopen
+    case fresh, reopen, steady
 }
 
-private let lost = 4 // AC0, slot 5
+enum Mode: String {
+    case base, fleet = "--fleet", rolling = "--rolling"
+}
+
 private let markers = ["members", "go", "ac0-cut", "routes-closed", "finish"]
 
 private struct Guest {
@@ -26,9 +29,13 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     private let bin: URL
     private let disks: [URL]
     private let ids: [String]
+    private let slots: [Int]
     private let lock: FileHandle
     private let lan: LAN
     private let fleet: Fleet?
+    private let rotation: Rotation?
+    private let steady: SteadyEvidence?
+    private let lost: Int?
     private var guests: [Guest] = []
     private let start = DispatchTime.now()
     private var members = false
@@ -42,7 +49,8 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     private var failed = false
     private var signals: [DispatchSourceSignal] = []
 
-    init(root input: URL, phase: Phase, fleetMode: Bool) throws {
+    init(root input: URL, phase: Phase, mode: Mode) throws {
+        try require(phase != .steady || mode == .rolling, "steady boot requires --rolling")
         try directory(input)
         let root = input.resolvingSymlinksInPath()
         let descriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -53,13 +61,19 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         }
         lock = guardFile
         self.phase = phase
-        fleet = fleetMode ? Fleet(phase: phase) : nil
-        let slots = fleetMode ? 7 : 6
+        fleet = mode == .base ? nil : Fleet(phase: phase)
+        rotation = mode == .rolling ? Rotation(phase: phase) : nil
+        let slots = phase == .steady ? SteadyEvidence.slots : Array(1...(mode == .base ? 6 : 7))
+        self.slots = slots
+        lost = phase == .reopen && mode != .fleet ? slots.firstIndex(of: mode == .rolling ? 3 : 5) : nil
         let run = root.appendingPathComponent(phase.rawValue)
         let bin = run.appendingPathComponent("bin")
         self.bin = bin
         try directory(run)
         try directory(bin)
+        let steady = phase == .steady ? try SteadyEvidence(root: root, bin: bin) : nil
+        self.steady = steady
+        if phase == .steady { try absent(run.appendingPathComponent("node3.log")) }
         let kernel = root.appendingPathComponent("Image")
         let initrd = root.appendingPathComponent("initrd")
         try regular(kernel, limit: 256 << 20)
@@ -69,32 +83,38 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
                         executable: !name.hasSuffix(".sh"))
         }
         for name in markers { try absent(bin.appendingPathComponent(name)) }
-        if fleetMode {
+        if mode != .base {
             try regular(bin.appendingPathComponent("fleet.sh"), limit: 128 << 10)
             for name in Fleet.markers { try absent(bin.appendingPathComponent(name)) }
+        }
+        if mode == .rolling {
+            try regular(bin.appendingPathComponent("rolling.sh"), limit: 128 << 10)
+            for name in Rotation.markers { try absent(bin.appendingPathComponent(name)) }
         }
 
         let images = root.appendingPathComponent("images")
         try directory(images)
         var diskPaths: [URL] = []
         var diskIDs: [String] = []
-        for slot in 1...slots {
+        for slot in slots {
             let node = images.appendingPathComponent("node\(slot)")
             try directory(node)
             let disk = node.appendingPathComponent("disk.img")
             diskPaths.append(disk)
-            diskIDs.append(try diskID(disk))
+            let id = try diskID(disk)
+            try steady?.checkDisk(id, slot: slot)
+            diskIDs.append(id)
             try absent(run.appendingPathComponent("node\(slot).log"))
         }
-        try require(Set(diskIDs).count == slots, "disk images must be distinct")
+        try require(Set(diskIDs).count == slots.count, "disk images must be distinct")
         disks = diskPaths
         ids = diskIDs
 
-        let sockets = try (1...slots).map { _ in try nicPair() }
-        lan = LAN(sockets.map(\.bridge))
+        let sockets = try slots.map { _ in try nicPair() }
+        lan = LAN(sockets.map(\.bridge), slots: slots)
         super.init()
         for (index, disk) in diskPaths.enumerated() {
-            let slot = index + 1
+            let slot = slots[index]
             let serial = try SerialCapture(run.appendingPathComponent("node\(slot).log"))
             let config = VZVirtualMachineConfiguration()
             config.cpuCount = slot <= 2 ? 2 : 1
@@ -102,7 +122,11 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
             let loader = VZLinuxBootLoader(kernelURL: kernel)
             loader.initialRamdiskURL = initrd
             loader.commandLine = "console=hvc0 quiet rdinit=/forge-init panic=0 forgeid=\(slot) forgephase=\(phase.rawValue)"
-            if fleetMode { loader.commandLine += " forgefleet=1" }
+            switch mode {
+            case .base: break
+            case .fleet: loader.commandLine += " forgefleet=1"
+            case .rolling: loader.commandLine += " forgefleet=2"
+            }
             config.bootLoader = loader
             config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
             let share = VZVirtioFileSystemDeviceConfiguration(tag: "tests")
@@ -132,7 +156,7 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
 
     func run() {
         event("HOST_PHASE phase=\(phase.rawValue)")
-        for (index, id) in ids.enumerated() { event("HOST_DISK slot=\(index + 1) id=\(id)") }
+        for (slot, id) in zip(slots, ids) { event("HOST_DISK slot=\(slot) id=\(id)") }
         for number in [SIGINT, SIGTERM] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -143,13 +167,13 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 250) {
             self.fail(Failure("phase exceeded 250 seconds"), status: 124)
         }
-        for (index, guest) in guests.enumerated() {
+        for (slot, guest) in zip(slots, guests) {
             guest.vm.start { result in
                 switch result {
                 case .success:
                     if self.failed && guest.vm.canStop { guest.vm.stop { _ in } }
                 case .failure(let error):
-                    self.fail(Failure("slot \(index + 1) failed to start: \(error)"))
+                    self.fail(Failure("slot \(slot) failed to start: \(error)"))
                 }
             }
         }
@@ -163,6 +187,7 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     }
 
     private func mark(_ name: String, _ bytes: Data = Data()) throws {
+        try steady?.checkMarker(name, bytes)
         try publish(bin.appendingPathComponent(name), bytes)
         event("HOST_MARK name=\(name)")
     }
@@ -177,10 +202,11 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     }
 
     private func observe(_ line: String, _ index: Int) throws {
+        let slot = slots[index]
         if line.hasPrefix("FORGE_VM_EXIT") {
             try require(line == "FORGE_VM_EXIT=0" && finish && guests[index].done
                         && !guests[index].exited && !(cut && index == lost),
-                        "slot \(index + 1) invalid guest exit: \(line)")
+                        "slot \(slot) invalid guest exit: \(line)")
             guests[index].exited = true
             return
         }
@@ -189,16 +215,23 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
                      "DLAB_CLOSED", "DLAB_DEGRADED", "DLAB_DONE"]
         guard let first = fields.first else { return }
         let kind = String(first)
-        let fleetTag = Fleet.tags[kind]
-        let fleetEvent = fleetTag != nil || Fleet.bare.contains(kind)
-        guard kinds.contains(kind) || (fleet != nil && fleetEvent) else { return }
-        let tagged = kind == "DLAB_PIN" || kind == "DLAB_READY" || fleetTag != nil
-        guard fields.count == (tagged ? 5 : 4),
-              fields[1] == "slot=\(index + 1)",
+        let enrollment = kind == "DLAB_ROOT" || kind == "DLAB_BOUND"
+        let fleetTag = fleet != nil && (rotation == nil || enrollment) ? Fleet.tags[kind] : nil
+        let fleetEvent = fleetTag != nil || (fleet != nil && rotation == nil && Fleet.bare.contains(kind))
+        let rotationTag = rotation != nil ? Rotation.tags[kind] : nil
+        let rotationEvent = rotationTag != nil || (rotation != nil && Rotation.bare.contains(kind))
+        let probe = rotation != nil && kind == "DLAB_PROBE"
+        guard kinds.contains(kind) || fleetEvent || rotationEvent || probe else {
+            if rotation != nil { throw Failure("unexpected rolling serial event from slot \(slot)") }
+            return
+        }
+        let tagged = kind == "DLAB_PIN" || kind == "DLAB_READY" || fleetTag != nil || rotationTag != nil
+        guard fields.count == (probe ? 12 : (tagged ? 5 : 4)),
+              fields[1] == "slot=\(slot)",
               let boot = field(fields[2], "boot="),
               UUID(uuidString: boot)?.uuidString.lowercased() == boot,
               fields[3] == "phase=\(phase.rawValue)" else {
-            throw Failure("slot \(index + 1) malformed \(kind)")
+            throw Failure("slot \(slot) malformed \(kind)")
         }
         if kind == "DLAB_BOOT" {
             try require(guests[index].boot == nil && !guests.contains { $0.boot == boot },
@@ -207,9 +240,20 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
             return
         }
         try require(guests[index].boot == boot && !guests[index].exited
-                    && !(cut && index == lost), "unexpected lifecycle evidence from slot \(index + 1)")
+                    && !(cut && index == lost), "unexpected lifecycle evidence from slot \(slot)")
+        if let rotation, rotationEvent {
+            try rotation.observe(kind, from: slot - 1, json: rotationTag.flatMap { field(fields[4], $0) },
+                                 go: go, mark: mark)
+            return
+        }
+        if let rotation, probe {
+            try rotation.observeProbe(fields[4...].joined(separator: " "), from: slot - 1)
+            return
+        }
         if let fleet, fleetEvent {
-            try fleet.observe(kind, index, value: fleetTag.flatMap { field(fields[4], $0) },
+            let value = fleetTag.flatMap { field(fields[4], $0) }
+            if kind == "DLAB_BOUND" { try rotation?.checkBinding(value, roots: fleet.roots) }
+            try fleet.observe(kind, slot - 1, value: value,
                               members: members, layout: guests[index].layout, go: go,
                               mark: { try self.mark($0, $1) })
             return
@@ -217,40 +261,51 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         switch kind {
         case "DLAB_PIN":
             let pin = field(fields[4], "pin=")
-            try require(index >= 2 && !members && guests[index].pin == nil
+            try require(slot >= 3 && !members && guests[index].pin == nil
                         && hex(pin) && (fleet == nil || pin != String(repeating: "0", count: 64))
+                        && (steady == nil || pin != steady?.retiredPin)
                         && !guests.contains { $0.pin == pin }, "invalid storage pin")
             guests[index].pin = pin
         case "DLAB_READY":
             let layout = field(fields[4], "layout=")
+            try rotation?.checkLayout(layout)
             try require(members && guests[index].layout == nil && hex(layout)
-                        && (fleet?.ready(index) ?? true)
+                        && (fleet?.ready(slot - 1) ?? true)
                         && guests.allSatisfy { $0.layout == nil || $0.layout == layout },
-                        "invalid or different layout at slot \(index + 1)")
+                        "invalid or different layout at slot \(slot)")
             guests[index].layout = layout
         case "DLAB_CHECKED":
-            try require(index == 0 && go && !checked && (fleet?.allActive ?? true),
+            try require(phase != .steady && slot == 1 && go && !checked
+                        && (rotation != nil || (fleet?.allActive ?? true)),
                         "unexpected healthy probe")
+            try rotation?.finishProbes()
             checked = true
         case "DLAB_CLOSED":
-            try require(index < 2 && cut && !guests[index].closed, "unexpected relay closure")
+            try require(slot <= 2 && cut && !guests[index].closed, "unexpected relay closure")
             guests[index].closed = true
         case "DLAB_DEGRADED":
-            try require(index == 0 && routesClosed && !degraded, "unexpected degraded probe")
+            try require(slot == 1 && routesClosed && !degraded, "unexpected degraded probe")
+            try rotation?.finishProbes()
             degraded = true
+            try rotation?.substitute(mark: mark)
         case "DLAB_DONE":
-            try require(finish && !guests[index].done, "unexpected completion from slot \(index + 1)")
+            try require(finish && !guests[index].done, "unexpected completion from slot \(slot)")
             guests[index].done = true
         default:
             throw Failure("unhandled lifecycle event")
         }
     }
 
+    private func pin(at slot: Int) -> String? {
+        slots.firstIndex(of: slot).flatMap { guests[$0].pin }
+    }
+
     private func advance() throws {
-        if !members, let cas0 = guests[2].pin, let cas1 = guests[3].pin,
-           let ac0 = guests[4].pin, let ac1 = guests[5].pin {
+        if !members, let cas0 = steady?.retiredPin ?? pin(at: 3), let cas1 = pin(at: 4),
+           let ac0 = pin(at: 5), let ac1 = pin(at: 6) {
             if fleet != nil {
-                guard let candidate = guests[6].pin else { return }
+                guard let candidate = pin(at: 7) else { return }
+                rotation?.configure(cas0: cas0, cas1: cas1, ac0: ac0, ac1: ac1, candidate: candidate)
                 try mark("candidate", Data("19103=\(candidate)\n".utf8))
             }
             try mark("members", Data("19101=\(cas0),19102=\(cas1)\n19201=\(ac0),19202=\(ac1)\n".utf8))
@@ -260,40 +315,50 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
             try mark("go")
             go = true
         }
-        if fleet == nil && checked && phase == .reopen && !cutting {
-            try forceStopAC0()
+        if checked && !cutting, let lost {
+            try forceStopOwner(at: lost)
         }
         if cut && !routesClosed && guests[0].closed && guests[1].closed {
+            try rotation?.beginProbes(.down)
             try mark("routes-closed")
             routesClosed = true
         }
-        let complete = fleet != nil || phase == .fresh ? checked : degraded
+        let complete: Bool
+        if phase == .fresh {
+            complete = checked
+        } else if let rotation {
+            complete = rotation.restored
+        } else {
+            complete = fleet != nil ? checked : degraded
+        }
         if !finish && complete {
             try mark("finish")
             finish = true
         }
     }
 
-    private func forceStopAC0() throws {
+    private func forceStopOwner(at lost: Int) throws {
         let vm = guests[lost].vm
+        let slot = slots[lost]
+        let cutMarker = rotation == nil ? "ac0-cut" : "cas0-cut"
         try require(vm.canStop && vm.state == .running && !guests[lost].stopped,
-                    "slot 5 is not running at the cut")
+                    "slot \(slot) is not running at the cut")
         cutting = true
-        event("HOST_CUT_REQUEST slot=5")
+        event("HOST_CUT_REQUEST slot=\(slot)")
         lan.exclude(lost)
         vm.stop { error in
             guard !self.failed else { return }
             do {
                 if let error { throw error }
-                try require(vm.state == .stopped, "slot 5 did not stop")
+                try require(vm.state == .stopped, "slot \(slot) did not stop")
                 self.guests[lost].stopped = true
-                self.event("HOST_CUT_CONFIRMED slot=5")
-                try self.mark("ac0-cut")
+                self.event("HOST_CUT_CONFIRMED slot=\(slot)")
+                try self.mark(cutMarker)
                 self.cut = true
             } catch { self.fail(error) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-            if !self.cut { self.fail(Failure("slot 5 force-stop deadline"), status: 124) }
+            if !self.cut { self.fail(Failure("slot \(slot) force-stop deadline"), status: 124) }
         }
     }
 
@@ -306,7 +371,7 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
                 try serial.poll { try self.observe($0, index) }
                 if guests[index].stopped && serial.drained && !(cut && index == lost) {
                     try require(guests[index].done && guests[index].exited && !serial.partialProtocolLine,
-                                "slot \(index + 1) stopped without clean completion")
+                                "slot \(slots[index]) stopped without clean completion")
                 }
             }
             try advance()
@@ -325,7 +390,7 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     func guestDidStop(_ vm: VZVirtualMachine) {
         guard !failed, let index = guests.firstIndex(where: { $0.vm === vm }) else { return }
         if cutting && index == lost { return } // only the stop completion confirms the cut
-        guard finish else { fail(Failure("slot \(index + 1) stopped before finish")); return }
+        guard finish else { fail(Failure("slot \(slots[index]) stopped before finish")); return }
         guests[index].stopped = true
         lan.exclude(index)
     }
@@ -349,12 +414,12 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
 do {
     umask(0o077)
     let args = CommandLine.arguments
-    let fleetMode = args.count == 4 && args[3] == "--fleet"
-    guard args.count == 3 || fleetMode, let phase = Phase(rawValue: args[2]) else {
-        throw Failure("usage: host LAB fresh|reopen [--fleet]")
+    let mode = args.count == 4 ? Mode(rawValue: args[3]) : .base
+    guard (3...4).contains(args.count), let mode, (args.count == 3 || mode != .base),
+          let phase = Phase(rawValue: args[2]), phase != .steady || mode == .rolling else {
+        throw Failure("usage: host LAB fresh|reopen [--fleet|--rolling] | host LAB steady --rolling")
     }
-    let lab = try Lab(root: URL(fileURLWithPath: args[1], isDirectory: true), phase: phase,
-                      fleetMode: fleetMode)
+    let lab = try Lab(root: URL(fileURLWithPath: args[1], isDirectory: true), phase: phase, mode: mode)
     lab.run()
     dispatchMain()
 } catch {

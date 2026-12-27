@@ -120,6 +120,56 @@ reopened the same seven disks and repeated all ten lookups and the
 direct owner checks. This measured functional behavior with synthetic
 requests. It did not measure throughput or loss of a control disk.
 
+## Replace a live one-copy slot
+
+Run the [rolling procedure](OWNER_ROTATION.md) on Linux with a service
+built from this checkout, Bazel 7.6.1 on the path, and nine free loopback
+ports from 19000. The tests use disposable data. Keep their evidence
+directories separate.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --test-threads=1
+service="$PWD/native/service/target/release/forge-service"
+bash test/disposable-cache/rolling.sh "$service" "$(command -v bazel)" "$(mktemp -d)"
+bash test/disposable-cache/rolling.sh --with-uploads "$service" "$(command -v bazel)" "$(mktemp -d)"
+```
+
+Require both roots to agree after repeated replacements before and after
+an append. Pause one listener and verify that confirmation waits. Refuse
+conflicting successors, recovery from the wrong predecessor, malformed
+reports and a nonempty replacement. Exercise losing the selected disk
+itself. Hold a lookup and an action update between Tree and file checks.
+Neither may use a proof retired during the wait. Four incomplete streams
+to a prepared slot must release capacity for unrelated reads and writes.
+
+In an ARM64 Linux guest, both actions hit before loss. With uploads off,
+the healthy target hit and the other executed locally. With uploads on,
+a separate run killed the CAS process. The combined build had one remote
+hit, one local execution and a warning for the missing slot. After the
+blank disk took over, one local execution refilled it. Both actions hit
+on the other running frontend and on each reopened frontend. Each phase
+used a new Bazel output base with no remote retries. Check the output
+count, size, digest and execution log at every step.
+
+The [guest trial](../test/guest/disposable/README.md#replace-a-lost-cas-guest)
+uses a separate Linux kernel and ext4 image per service. Two runs exercised
+different proposal leaders. Each frontend first served all four actions
+after a cold boot. Stopping the first CAS guest produced exactly two hits
+and two misses per frontend. Two uploads restored the missing records.
+All eight edge lookups hit. The new owner returned 316,195 bytes directly.
+
+A separate repeat cold-booted the six surviving guests once more. The
+retired disk remained disconnected. Without seeding, the two edges served
+eight hits. Direct pinned reads accounted for 656,973 bytes across twelve
+blobs. The opposite disk reported each of those twelve blobs absent.
+An earlier version of the verifier incorrectly expected payload bytes
+on a miss. Its independent positive control failed. The corrected checks
+require zero bytes on misses and also reject an absent third boot.
+
+These guests share a host. The tests do not establish a recovery time
+objective, protection during a client download or recovery of a control disk.
+
 ## One-copy action shards
 
 Use a fresh scratch directory owned by an unprivileged Linux user.

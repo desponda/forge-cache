@@ -51,6 +51,13 @@ pub(super) fn require(
         expected.push((format!("{active}\n"), prepared_line));
     }
 
+    compare(expected, paths)
+}
+
+pub(super) fn compare(mut expected: Vec<(String, Option<String>)>, paths: &[String]) -> Result<()> {
+    if expected.len() != paths.len() {
+        return Err("expected one receipt per enrolled root".into());
+    }
     for path in paths {
         let bytes = read(path)?;
         let Some(index) = expected.iter().position(|(active, prepared)| {
