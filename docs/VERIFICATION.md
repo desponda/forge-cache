@@ -12,6 +12,34 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin fo
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_cli
 ```
 
+## Receipt queries for repeated actions
+
+Run from `native/service` on Linux.
+
+```sh
+cargo test --offline --locked --features guest-lab --bin forge-service -- \
+  catalog::operations::tests::hint catalog::hints action_read_cost \
+  protected_lookup action_lookup_batch
+```
+
+The pinned client talks to fixture voters. Count fresh reads, owner
+proofs and all attempted mutations. For one and sixteen outputs, require
+three transactions on the cold lookup, two on the repeat, no voter
+mutations and a fresh owner proof in each case. The paired action and
+download fixture checks three consecutive hits in each configuration.
+It counts seven voter transactions for the actions alone. Downloads
+have their own work. These counts measure requests. Disk activity and
+latency need separate measurements.
+
+Exercise a maximum-size action with sixteen receipts through cold, warm
+and marked CONFIG reads. Replace an action while the old receipts still
+exist. Test a changed dependency set at the same hinted revision, missing
+and damaged receipts, an unpublished large replacement and a change to
+seventeen outputs. After a protected mark, new hits must stop before
+owner I/O and prior clients must still be able to download. Also change
+placement after the final owner read and require the fence to reject
+the hit.
+
 ## Small action dependency verification
 
 Run the pinned owner and fake-voter fixtures with one offline job.

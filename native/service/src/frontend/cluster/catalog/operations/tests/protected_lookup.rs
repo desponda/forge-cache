@@ -1,4 +1,7 @@
 //! A protected mark must fence action proofs without withdrawing CAS bytes.
+#[path = "hint_protected.rs"]
+mod hint_protected;
+
 use super::*;
 use crate::{
     api::{self, action_cache_server::ActionCache},

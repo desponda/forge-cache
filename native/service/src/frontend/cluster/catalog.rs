@@ -8,9 +8,11 @@ pub(crate) use inventory::inventory as quorum_inventory;
 mod client;
 mod config;
 pub(super) mod growth;
+mod hints;
 mod large;
 mod nearby;
 mod operations;
+pub(super) use operations::ActionLookup;
 mod turnover;
 pub(crate) use turnover::run as quorum_turnover;
 mod reclaim;
@@ -60,6 +62,7 @@ pub(super) struct Catalog {
     client: Client,
     // Process-local, never carries payloads or durable metadata across revisions.
     publications: operations::gather::Gather,
+    hints: hints::Hints,
     config: Vec<u8>,
     fingerprint: [u8; 32],
     base: Config,
@@ -102,6 +105,7 @@ impl Catalog {
         Ok(Self {
             client,
             publications: Default::default(),
+            hints: Default::default(),
             config,
             fingerprint,
             base,

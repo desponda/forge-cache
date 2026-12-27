@@ -8,6 +8,11 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Repeated file-only action lookups](VERIFICATION.md#receipt-queries-for-repeated-actions)
+needed two voter transactions after a three-transaction cold hit in the
+tested configurations. Every hit still verified the owner. Measure real
+voter CPU, queueing and bytes under churn and many concurrent routers.
+
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
 was forcibly stopped. The HTTP/2 connection stayed open and both routers
