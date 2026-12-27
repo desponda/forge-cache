@@ -328,7 +328,7 @@ The record store checks the pinned layout. The edge proves the output
 closure after the record lookup releases the index. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
-[Live disposable edges](decisions/0044-edge-growth.md) support one
+[Ordinary live roots](decisions/0044-edge-growth.md) support one
 CAS append on a standard or large layout. Two local file locks coordinate edges
 using the same directory. In a [fleet](DISPOSABLE_FLEET.md) the operator
 transfers placement reports between two to eight independent directories. Every
@@ -343,9 +343,10 @@ profile into the map and action shard bindings. A [live append](DISPOSABLE_LARGE
 uses the original map digest to select the same profile on every new
 owner. Prepare and activation require each added owner to pass both a
 capability check and a writable inventory check. Each edge leases a private spool bounded to
-two files and 256 MiB. A moved digest has at most two typed owner pins
-in its read snapshot. An opening miss permits one alternate read within
-the same transfer budget and deadline. The edge seals a ByteStream
+two files and 256 MiB. On ordinary roots a moved digest has at most two
+typed owner pins. Rolling roots can retain more eligible pins after
+successive additions. Opening misses can try earlier owners, one at a
+time, within the same transfer budget and deadline. The edge seals a ByteStream
 upload before choosing its single write destination. It checks the
 complete owner reply and terminal status
 before serving a range. File proofs stream and discard payload bytes.

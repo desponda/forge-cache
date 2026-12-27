@@ -136,10 +136,11 @@ service=native/service/target/release/forge-service
 ```
 
 The [rolling procedure](OWNER_ROTATION.md) uses a separate initializer
-and fresh durable roots on a standard layout. It supports replacing a
-single fenced CAS slot and one capacity append. Keep the prior active reports until every group
-has adopted the same successor. The procedure shows both commands in
-order and covers loss of a selected replacement.
+and fresh durable roots on a standard or large layout. It supports
+replacing one fenced CAS slot at a time and adding storage repeatedly
+up to eight CAS slots. Keep the prior active reports until every group
+has adopted the same successor. [Upgrade all participants](OWNER_ROTATION.md#add-capacity)
+before preparing a second addition.
 
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the

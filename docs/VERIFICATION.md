@@ -319,8 +319,9 @@ sh test/guest/disposable/tests/verify.sh
 ## One-copy large outputs
 
 Run on Linux as an unprivileged user with standalone Bazel 7.6.1. Use
-an empty scratch directory on ext4 with at least 2 GiB free and six free
-loopback ports starting at 19000. Use absolute executable paths. From
+six free loopback ports starting at 19000. Set `EXT4_ROOT` to the absolute
+path of a writable ext4 directory with at least 2 GiB free for each run.
+Set `BAZEL` to the absolute path of the standalone binary. From
 the checkout root with the default Cargo target directory, run
 
 ```sh
@@ -331,8 +332,9 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges -- --ignored --exact large_transfer::disposable_large_transfer_at_128_mib
 cargo build --locked --offline --release --manifest-path native/service/Cargo.toml --bin forge-service
+scratch=$(mktemp -d "${EXT4_ROOT:?}/forge-large-outputs.XXXXXXXX") &&
 bash test/disposable-cache/large-outputs.sh \
-  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$scratch"
 ```
 
 The ignored test runs the full 128 MiB transfer and recovery case.
@@ -364,8 +366,9 @@ Run the large transfer tests above, then use a second empty ext4
 directory for the [Bazel append drill](../test/disposable-cache/large-growth.sh).
 
 ```sh
+scratch=$(mktemp -d "${EXT4_ROOT:?}/forge-large-growth.XXXXXXXX") &&
 bash test/disposable-cache/large-growth.sh \
-  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$scratch"
 ```
 
 The seed build uploads two outputs. Five fresh output bases must return

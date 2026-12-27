@@ -118,11 +118,12 @@ of one generation.
 To replace a permanently fenced slot, start a new empty pinned store. Run
 `disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...`
 on the lowest root ID first with the current active head and reports from
-all roots. Every follower adds the leader's prepared report last. For
-the optional single append use
+all roots. Every follower adds the leader's prepared report last.
+For each [addition](OWNER_ROTATION.md#add-capacity) run
 `disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT...` in the same
-order. Activate and verify with the **new** head and exact reports for
-that head. See the [fenced completion rules](OWNER_ROTATION.md#if-the-selected-candidate-is-lost)
+order. Rolling fleets can grow repeatedly up to eight CAS slots. Upgrade
+all participants before preparing a second addition. Activate and verify
+with the **new** head and exact reports for that head. See the [fenced completion rules](OWNER_ROTATION.md#if-the-selected-candidate-is-lost)
 if a selected replacement disappears.
 
 ## Quorum lab

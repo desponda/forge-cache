@@ -1,5 +1,9 @@
 # 0048. Replace a fenced one-copy disk while serving
 
+[Decision 0052](0052-repeated-growth.md) extends this original procedure
+to repeated additions and large layouts. It replaces the single-append
+limit and the two-view read rule described below.
+
 ## Decision
 
 Offer [rolling roots](../OWNER_ROTATION.md) at creation time for a
