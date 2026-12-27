@@ -344,3 +344,6 @@ async fn exercise() {
         stop(service);
     }
 }
+
+#[path = "rolling_stages/capacity.rs"]
+mod capacity;
