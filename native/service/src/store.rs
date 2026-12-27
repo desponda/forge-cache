@@ -1,3 +1,6 @@
+mod action_pressure;
+#[cfg(test)]
+mod action_pressure_tests;
 mod replicas;
 use forge_storage::{
     segment::{Location, Segment},
@@ -21,7 +24,9 @@ type Key = [u8; 32];
 #[cfg(test)]
 static SPAWN_FENCE: Mutex<()> = Mutex::new(());
 
-/// Outcome of a bounded admission attempt. Tail and Gap identify the removed object.
+/// Outcome of a bounded admission attempt. Tail and Gap name the removed
+/// object and the refill path. A disposable slot replacement can append at
+/// the existing tail without releasing any payload blocks.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Placement {
     Stored,
@@ -35,6 +40,7 @@ pub const LARGE_OBJECT_LIMIT: usize = 128 << 20;
 pub const STORE_SEGMENT_FILE: &str = "payload.v1.seg";
 pub const STANDARD_INDEX_FILE: &str = "index.v1.redb";
 pub const LARGE_INDEX_FILE: &str = "index.large.v1.redb";
+pub const DISPOSABLE_INDEX_FILE: &str = "index.disposable.v1.redb";
 
 /// A buffered upload that owns its bytes and optionally records their validation.
 pub struct BatchInput {
@@ -175,6 +181,9 @@ pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
 pub use retention_metrics::{RetentionCounters, RetentionMonitor};
 
 mod dependencies;
+mod disposable;
+#[cfg(test)]
+mod disposable_mixed;
 use dependencies::{Decode, Dependencies};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +191,7 @@ enum StoreFormat {
     Standard,
     Large,
     Mapping,
+    Disposable,
 }
 
 impl StoreFormat {
@@ -190,6 +200,7 @@ impl StoreFormat {
             Self::Standard => STANDARD_INDEX_FILE,
             Self::Large => LARGE_INDEX_FILE,
             Self::Mapping => "index.mapping.v1.redb",
+            Self::Disposable => DISPOSABLE_INDEX_FILE,
         }
     }
 }
@@ -270,6 +281,7 @@ pub struct Store {
     // Some, including an empty range, means the sparse format is durable.
     large_gap: Option<std::ops::Range<u64>>,
     owners: Option<Box<Owners>>,
+    action_window: Option<Box<action_pressure::Window>>,
     gap_reuse: bool,
     #[cfg(test)]
     input_work: replicas::InputWork,
@@ -487,7 +499,7 @@ impl Store {
 
     pub fn object_limit(&self) -> usize {
         match self.format {
-            StoreFormat::Standard | StoreFormat::Mapping => OBJECT_LIMIT,
+            StoreFormat::Standard | StoreFormat::Mapping | StoreFormat::Disposable => OBJECT_LIMIT,
             StoreFormat::Large => LARGE_OBJECT_LIMIT,
         }
     }
@@ -554,6 +566,7 @@ impl Store {
             StoreFormat::Standard,
             StoreFormat::Large,
             StoreFormat::Mapping,
+            StoreFormat::Disposable,
         ] {
             if other != format && store_file(&dir.join(other.index_name()))?.is_some() {
                 return Err(Error::new(
@@ -587,8 +600,10 @@ impl Store {
                     .map_err(Error::other)?;
                 let mut tx = db.begin_write().map_err(Error::other)?;
                 tx.set_durability(Durability::Immediate);
-                if format == StoreFormat::Mapping {
-                    member::initialize_mapping(&tx)?;
+                match format {
+                    StoreFormat::Mapping => member::initialize_mapping(&tx)?,
+                    StoreFormat::Disposable => member::initialize_disposable(&tx)?,
+                    _ => {}
                 }
                 tx.open_table(OBJECTS).map_err(Error::other)?;
                 tx.open_table(CHUNKS).map_err(Error::other)?;
@@ -634,6 +649,9 @@ impl Store {
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
                 let member = member::read_for(&tx, format)?;
+                if format == StoreFormat::Disposable {
+                    disposable::check_index(&tx)?;
+                }
                 if let OpenMode::Retiring { expected } = &mode
                     && member != Some(*expected)
                 {
@@ -735,6 +753,7 @@ impl Store {
             },
             indexed_bytes: None,
             owners: None,
+            action_window: None,
             gap_reuse: false,
             #[cfg(test)]
             input_work: replicas::InputWork::default(),
@@ -975,8 +994,9 @@ impl Store {
                         missing.push((hash, part));
                     }
                 }
-                // Choose one location for the entire missing set. Even if a
-                // prefix fits at EOF, a gap placement must not advance EOF.
+                // Ordinary placements use one location for the entire
+                // missing set. Only a dedicated single-object refill may
+                // place a whole chunk prefix in a gap and append the rest.
                 if unique_bytes <= limit.saturating_sub(end) {
                     end += unique_bytes;
                 } else {
@@ -995,7 +1015,17 @@ impl Store {
                             Err(error) => return Err(error),
                         }
                     }
-                    if !gap_write.stage(eligible_gap, &mut missing, start, unique_bytes) {
+                    if self.format == StoreFormat::Disposable
+                        && items.len() == 1
+                        && let Some(suffix) = gap_write.stage_split(
+                            eligible_gap,
+                            limit.saturating_sub(end),
+                            &mut missing,
+                            unique_bytes,
+                        )
+                    {
+                        end += suffix;
+                    } else if !gap_write.stage(eligible_gap, &mut missing, start, unique_bytes) {
                         missing.truncate(start);
                         results.push(Err(full()));
                         continue;
@@ -1119,12 +1149,13 @@ impl Store {
     }
 
     fn admit_action(&mut self, key: Key, size: u64, data: &[u8]) -> io::Result<()> {
+        self.require_non_disposable()?;
         self.payload.ensure_writable()?;
         if data.len() > ACTION_LIMIT {
             return Err(Error::new(ErrorKind::InvalidInput, "action exceeds 1 MiB"));
         }
         // Exclusive ownership makes this verified read stable until commit.
-        let old = self.get_action(key, size)?;
+        let old = self.read_action(key, size)?;
         let marker = if matches!(crate::action_record::split(data), Ok((_, Some(_)))) {
             member::missing_tree_marker(&self.index()?.begin_read().map_err(Error::other)?)?
         } else {
@@ -1142,13 +1173,14 @@ impl Store {
         } else {
             None
         };
+        let mut turnover = None;
         let committed_bytes = {
             let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
             let (count, bytes) = action_usage(&usage)?;
-            let count = count
+            let mut count = count
                 .checked_add(u64::from(old.is_none()))
                 .ok_or_else(full)?;
-            let bytes = bytes
+            let mut bytes = bytes
                 .checked_sub(old.as_ref().map_or(0, |v| v.len() as u64))
                 .ok_or_else(corrupt)?
                 .checked_add(data.len() as u64)
@@ -1164,6 +1196,19 @@ impl Store {
                 .ok_or_else(corrupt)?
                 .value()
                 .0;
+            if let Some(window) = &self.action_window {
+                if self.owners.is_some() || objects != 0 || parts != 0 || !self.payload.is_empty() {
+                    return Err(corrupt());
+                }
+                turnover = Some(window.stage(
+                    &tx,
+                    (key, size),
+                    old.as_ref().map(|v| v.len() as u64),
+                    data.len() as u64,
+                    &mut count,
+                    &mut bytes,
+                )?);
+            }
             if count > self.max_objects.saturating_sub(objects)
                 || count > self.max_parts.saturating_sub(parts)
                 || bytes > self.max_bytes.saturating_sub(self.payload.len())
@@ -1184,6 +1229,12 @@ impl Store {
         }
         let mut owners = self.owners.take();
         self.commit(tx)?;
+        if let Some(plan) = turnover {
+            self.action_window
+                .as_mut()
+                .expect("staged action window")
+                .apply(plan, (key, size), data.len() as u64);
+        }
         if let Some(owners) = &mut owners {
             owners.action_bytes = committed_bytes;
         }
@@ -1199,6 +1250,14 @@ impl Store {
     }
 
     pub fn get_action(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
+        let data = self.read_action(key, size)?;
+        if let (Some(window), Some(payload)) = (&self.action_window, &data) {
+            window.fetched((key, size), payload.len() as u64)?;
+        }
+        Ok(data)
+    }
+
+    fn read_action(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let table = match tx.open_table(ACTIONS) {
             Ok(table) => table,

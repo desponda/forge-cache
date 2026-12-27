@@ -104,13 +104,13 @@ mod tests {
 
     fn setup() -> (Layout, Stage, Fleet) {
         let map = Layout {
-            large: false,
+            profile: crate::frontend::cluster::disposable::layout::Profile::Standard,
             digest: [1; 32],
             blobs: vec![(19101, [2; 32])],
             actions: vec![(19201, [3; 32])],
         };
         let stage = Stage {
-            large: map.large,
+            profile: map.profile,
             id: [4; 32],
             added: vec![(19102, [5; 32])],
         };

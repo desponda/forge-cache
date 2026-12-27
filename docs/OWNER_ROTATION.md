@@ -1,7 +1,7 @@
 # Replace a lost disk while two frontends keep serving
 
-Use this procedure for a **rolling one-copy fleet** with a standard or large
-layout on a trusted Linux deployment. A replacement changes one CAS
+Use this procedure for a **rolling one-copy fleet** with a standard, large
+or turnover layout on a trusted Linux deployment. A replacement changes one CAS
 destination. It starts empty. The other disks keep their contents. A client
 rebuilds outputs that existed only on the lost
 disk. An affected upload can warn or fail during the outage. Losing a disk
@@ -102,6 +102,10 @@ For a large layout use `prepare-member --large "$NEW_DIR"` and start the owner w
 `FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=1`.
 Use those settings for appended owners too. Both prepare and activate
 verify the typed pin, large capability and writable inventory.
+For a [turnover layout](DISPOSABLE_CACHE.md#grow-or-replace-turnover-owners-while-serving),
+use `prepare-member --disposable "$NEW_DIR"` and start it with
+`disposable-owner "$NEW_DIR" "$NEW_PORT" MAX_BYTES MAX_OBJECTS MAX_PARTS`.
+The turnover pin and writable accounting are required at both steps.
 
 Wait for the candidate to announce its loopback address. Selection checks
 the pin, writability and empty store. Take `CURRENT_HEAD` and `OLD_PIN` from
@@ -169,7 +173,7 @@ replica and runs no background repair.
 
 ## Add capacity
 
-Add storage more than once, in batches of **one to eight owners**, up to **1,024 CAS slots total**. A standard or large
+Add storage more than once, in batches of **one to eight owners**, up to **1,024 CAS slots total**. A
 rolling fleet can grow from one to two, then four, then five stores at
 the original client addresses. Its action stores and control roots stay
 fixed. There is no automatic copy or disk drain.

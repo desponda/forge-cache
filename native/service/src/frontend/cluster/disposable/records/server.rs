@@ -1,5 +1,6 @@
 //! Local, pinned action metadata service. The edge proves the output closure
 //! against CAS before publication and again before returning a public hit.
+use super::super::ActionTurnover;
 use super::{
     ActionRecords, ActionRecordsServer, Edge, Layout, MAX_WIRE, Placement, Record, Result,
     authority, query, validate,
@@ -92,7 +93,12 @@ impl ActionRecords for Records {
     }
 }
 
-pub(in super::super) async fn run(layout: &Layout, port: u16, dir: &str) -> Result<()> {
+pub(in super::super) async fn run(
+    layout: &Layout,
+    port: u16,
+    dir: &str,
+    turnover: Option<ActionTurnover>,
+) -> Result<()> {
     let mut shutdown = Shutdown::install()?;
     let (slot, &(_, member)) = layout
         .actions
@@ -102,6 +108,9 @@ pub(in super::super) async fn run(layout: &Layout, port: u16, dir: &str) -> Resu
         .ok_or("port is not assigned to an action shard")?;
     let placement = Placement::initial(layout.actions.len())?;
     let mut store = authority::open(layout, port, dir)?;
+    if let Some(turnover) = turnover {
+        store.enable_action_turnover(turnover.max_actions, turnover.max_bytes)?;
+    }
     let (uncertain, failure) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = uncertain.send(());
@@ -115,7 +124,7 @@ pub(in super::super) async fn run(layout: &Layout, port: u16, dir: &str) -> Resu
         placement: std::sync::Arc::new(placement),
         pin: MetadataValue::try_from(header.as_bytes())?,
         cache: Cache::new(store),
-        profile: if layout.large {
+        profile: if layout.profile == super::super::layout::Profile::Large {
             OutputProfile::Large
         } else {
             OutputProfile::Standard

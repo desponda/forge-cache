@@ -3,6 +3,8 @@
 mod model;
 #[path = "rolling_scale/rotation.rs"]
 mod rotation;
+#[path = "rolling_scale/typed.rs"]
+mod typed;
 
 use super::{
     large_fixture::{prepare_large, refused, start_large},

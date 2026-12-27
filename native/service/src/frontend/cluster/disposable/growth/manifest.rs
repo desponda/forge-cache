@@ -29,7 +29,7 @@ pub(super) fn decode(map: &Layout, bytes: &[u8]) -> Result<Stage> {
         .and_then(|line| line.strip_prefix("add "))
         .ok_or("missing disposable live stage additions")?;
     Ok(Stage {
-        large: map.large,
+        profile: map.profile,
         added: additions(map, entries)?,
         id: Sha256::digest(bytes).into(),
     })
@@ -133,7 +133,7 @@ mod tests {
 
     fn map() -> Layout {
         Layout {
-            large: false,
+            profile: crate::frontend::cluster::disposable::layout::Profile::Standard,
             digest: BASE,
             blobs: vec![(19101, [1; 32])],
             actions: vec![(19081, [2; 32]), (19082, [3; 32])],

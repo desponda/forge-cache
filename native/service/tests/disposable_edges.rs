@@ -2,6 +2,10 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
+#[path = "disposable_edges/action_turnover.rs"]
+mod action_turnover;
+#[path = "disposable_edges/cas_window.rs"]
+mod cas_window;
 #[path = "disposable_edges/fleet_adoption.rs"]
 mod fleet_adoption;
 #[path = "disposable_edges/fleet_partitions.rs"]
@@ -271,6 +275,8 @@ mod rolling_scale;
 mod rolling_stages;
 #[path = "disposable_edges/rolling_support.rs"]
 mod rolling_support;
+#[path = "disposable_edges/rolling_turnover.rs"]
+mod rolling_turnover;
 #[path = "disposable_edges/rolling_upload.rs"]
 mod rolling_upload;
 

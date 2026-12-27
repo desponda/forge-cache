@@ -2,7 +2,7 @@
 //! requests on that view. Take the next guard before releasing this one.
 //! A stopped watcher can delay an operation but cannot endorse it.
 use super::super::{Placement, Routes, Switch, paths::Paths, switch::connect_members};
-use super::{Change, Epoch, Layout, Result, State, unchanged};
+use super::{Change, Epoch, Layout, Profile, Result, State, unchanged};
 use std::{
     fs::File,
     future::Future,
@@ -71,7 +71,7 @@ impl Root {
 
 struct Listener {
     base: Routes,
-    large: bool,
+    profile: Profile,
     port: u16,
     switch: Arc<Switch>,
 }
@@ -91,7 +91,7 @@ impl Listener {
                 peers.extend(connect_members(
                     std::slice::from_ref(member),
                     self.base.owners.first(),
-                    self.large,
+                    self.profile,
                 )?);
             }
         }
@@ -112,7 +112,7 @@ pub(in super::super) fn attach(
     port: u16,
     switch: Arc<Switch>,
 ) -> Result<impl Future<Output = ()> + Send + 'static> {
-    let large = map.large;
+    let profile = map.profile;
     let root = Arc::new(Root {
         initial: base.paths.base()?,
         map,
@@ -121,7 +121,7 @@ pub(in super::super) fn attach(
     });
     let listener = Listener {
         base,
-        large,
+        profile,
         port,
         switch,
     };

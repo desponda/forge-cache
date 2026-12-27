@@ -139,6 +139,23 @@ For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity an
 
 ## Disposable data
 
+For [one-copy CAS turnover](DISPOSABLE_CACHE.md#reuse-a-fixed-amount-of-cas-space),
+measure device reads, writes, flushes and busy time per successful build
+while rotating the full working set. Count failed admissions and local
+rebuild time. Interrupt writes after retirement, after the gap write,
+during append and at index commit. Verify retained bytes, cold restart
+and safe misses. The [rolling pressure fixture](VERIFICATION.md#rolling-one-copy-cas-turnover)
+checks retained historical homes, typed refusal, exact capacity reporting,
+and two process losses with the enrolled edges still running. Sustained
+turnover on independent devices and the hit-to-download race remain open.
+
+Qualify [action-shard pressure](VERIFICATION.md#action-turnover-under-pressure)
+at a fixed disk budget. Count successful builds, recomputation, refused
+writes, metadata syncs and CAS occupancy through several complete
+rotations. Measure startup time and memory at both caps. A full CAS
+volume can still reject writes after action metadata is retired. Repeat
+with real projects and independent hosts before recommending defaults.
+
 The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
 experiments. They have no repair.
 The local router owns one action index. [Replacing a lost volume](DISPOSABLE_CACHE.md#replace-a-lost-owner)

@@ -9,6 +9,7 @@ mod growth;
 mod handoff;
 mod large;
 mod layout;
+mod profiles;
 mod records;
 #[cfg(test)]
 mod recovery_tests;
@@ -16,11 +17,13 @@ mod replacement;
 mod replacement_probe;
 mod roster;
 mod stream;
+mod turnover;
 
 use super::{Capabilities, Frontend, Placement, api, connect_owner, members};
 use crate::{Cache, incoming, scope};
 use authority::Authority;
 use growth::Routes;
+use layout::Profile;
 use roster::Roster;
 use std::{error::Error, net::Ipv4Addr, path::Path, sync::Arc};
 use tokio::net::TcpListener;
@@ -151,10 +154,16 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             Roster::create(dir, ports).await
         }
         ("disposable-router", [dir, port]) => run(dir, port.parse()?).await,
-        ("disposable-layout", [file, blobs, actions]) => layout::Layout::create(Path::new(file), blobs, actions),
-        ("disposable-large-layout", [file, blobs, actions]) => large::create(Path::new(file), blobs, actions).await,
+        ("disposable-layout", [file, blobs, actions]) => Profile::Standard.create(Path::new(file), blobs, actions).await,
+        ("disposable-large-layout", [file, blobs, actions]) => Profile::Large.create(Path::new(file), blobs, actions).await,
+        ("disposable-turnover-layout", [file, blobs, actions]) => Profile::Turnover.create(Path::new(file), blobs, actions).await,
+        ("disposable-owner", [dir, port, bytes, objects, parts]) => turnover::run(dir, parse_port(port)?, bytes, objects, parts).await,
         ("disposable-bind", [file, port, dir]) => records::bind(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir),
-        ("disposable-actions", [file, port, dir]) => records::run(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir).await,
+        ("disposable-actions", [file, port, dir, options @ ..]) => {
+            let turnover = parse_action_turnover(options)?;
+            let port = parse_port(port)?;
+            records::run(&layout::Layout::load(Path::new(file))?, port, dir, turnover).await
+        }
         ("disposable-edge", [file, port]) => edge(layout::Layout::load(Path::new(file))?, parse_port(port)?, None).await,
         ("disposable-edge", [file, port, flag, dir]) if flag == "--spool" => {
             edge(layout::Layout::load(Path::new(file))?, parse_port(port)?, Some(Path::new(dir))).await
@@ -169,8 +178,8 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
         {
             let path = Path::new(file);
             let map = layout::Layout::load(path)?;
-            let peers = large::connect(&Roster::checked(map.blobs)?, map.large)?;
-            let report = if map.large {
+            let peers = map.profile.connect(&Roster::checked(map.blobs)?)?;
+            let report = if map.profile == Profile::Large {
                 capacity::report_profile(&peers, crate::migration::Profile::Large).await?
             } else {
                 capacity::report(&peers).await?
@@ -195,7 +204,7 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             report.check(!options.is_empty())?;
             Ok(())
         }
-        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT [--spool DIR] | disposable-edge-capacity FILE [--require-writable] | disposable-live-init FILE ROOT | disposable-live-init FILE ROOT --fleet COUNT | disposable-live-bind FILE ROOT ROOT_IDS | disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR] | disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...] | disposable-live-activate FILE ROOT STAGE_SHA256 | disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-status FILE ROOT [--roster] | disposable-live-capacity FILE ROOT [--require-writable]".into()),
+        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES] | disposable-edge FILE PORT [--spool DIR] | disposable-edge-capacity FILE [--require-writable] | disposable-live-init FILE ROOT | disposable-live-init FILE ROOT --fleet COUNT | disposable-live-bind FILE ROOT ROOT_IDS | disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR] | disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...] | disposable-live-activate FILE ROOT STAGE_SHA256 | disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-status FILE ROOT [--roster] | disposable-live-capacity FILE ROOT [--require-writable]".into()),
     }
 }
 
@@ -207,10 +216,38 @@ fn parse_port(value: &str) -> Result<u16> {
     Ok(port)
 }
 
-fn configured_handoff() -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+struct ActionTurnover {
+    max_actions: u64,
+    max_bytes: u64,
+}
+
+fn parse_action_turnover(options: &[String]) -> Result<Option<ActionTurnover>, &'static str> {
+    let (actions, bytes) = match options {
+        [] => return Ok(None),
+        [flag, actions, bytes] if flag == "--turnover" => (actions, bytes),
+        _ => return Err("expected --turnover MAX_ACTIONS MAX_BYTES"),
+    };
+    let limit = |text: &str, max| {
+        text.parse::<u64>()
+            .ok()
+            .filter(|value| (1..=max).contains(value) && value.to_string() == text)
+    };
+    Ok(Some(ActionTurnover {
+        max_actions: limit(actions, 65_536)
+            .ok_or("MAX_ACTIONS must be a canonical decimal in 1..=65536")?,
+        max_bytes: limit(bytes, 1 << 30)
+            .ok_or("MAX_BYTES must be a canonical decimal in 1..=1073741824")?,
+    }))
+}
+
+fn configured_handoff(profile: Profile) -> Result<bool> {
     match std::env::var_os("FORGE_DISPOSABLE_HANDOFF").as_deref() {
         None => Ok(false),
         Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" && profile == Profile::Turnover => {
+            Err("FORGE_DISPOSABLE_HANDOFF is unsupported on turnover layouts".into())
+        }
         Some(value) if value == "1" => Ok(true),
         _ => Err("FORGE_DISPOSABLE_HANDOFF must be 0 or 1".into()),
     }
@@ -222,8 +259,10 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
     let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
-    let handoff = configured_handoff()?;
-    let spool = large::scratch(map.large, scratch)?;
+    map.profile
+        .check_read_options(local_verify, ram.is_some())?;
+    let handoff = configured_handoff(map.profile)?;
+    let spool = large::scratch(map.profile == Profile::Large, scratch)?;
     let handoff = handoff.then(|| handoff::Handoff::with_spool(spool.clone()));
     let actions = records::Records::remote(&map)?;
     let blobs = Roster::checked(map.blobs)?;
@@ -238,7 +277,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
         growth: None,
         spool,
         handoff,
-        owners: large::connect(&blobs, map.large)?.into(),
+        owners: map.profile.connect(&blobs)?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
         local_verify,
@@ -255,7 +294,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
-    let handoff = configured_handoff()?.then(handoff::Handoff::new);
+    let handoff = configured_handoff(Profile::Standard)?.then(handoff::Handoff::new);
     let (roster, mut store, authority) = Authority::open(dir)?;
     let placement = Placement::initial(roster.len())?;
     let (notify, failed) = tokio::sync::oneshot::channel();
@@ -288,5 +327,79 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     tokio::select! {
         result = crate::serve(shutdown, listener, service, admission, None) => result,
         Ok(()) = failed => Err("uncertain disposable action commit, restart required".into()),
+    }
+}
+
+#[cfg(test)]
+mod action_turnover_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<ActionTurnover>, &'static str> {
+        parse_action_turnover(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn action_turnover_requires_an_explicit_exact_suffix() {
+        assert_eq!(parse(&[]).unwrap(), None);
+        for (actions, bytes, max_actions, max_bytes) in
+            [("1", "1", 1, 1), ("65536", "1073741824", 65_536, 1 << 30)]
+        {
+            assert_eq!(
+                parse(&["--turnover", actions, bytes]).unwrap(),
+                Some(ActionTurnover {
+                    max_actions,
+                    max_bytes
+                })
+            );
+        }
+        for args in [
+            &["--turnover"][..],
+            &["--turnover", "1"],
+            &["--turnover", "1", "1", "extra"],
+            &["--other", "1", "1"],
+        ] {
+            assert_eq!(
+                parse(args),
+                Err("expected --turnover MAX_ACTIONS MAX_BYTES")
+            );
+        }
+    }
+
+    #[test]
+    fn action_turnover_rejects_noncanonical_or_out_of_range_limits() {
+        for value in [
+            "",
+            "0",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e1",
+            "１",
+            "18446744073709551616",
+        ] {
+            assert!(
+                parse(&["--turnover", value, "1"])
+                    .unwrap_err()
+                    .starts_with("MAX_ACTIONS")
+            );
+            assert!(
+                parse(&["--turnover", "1", value])
+                    .unwrap_err()
+                    .starts_with("MAX_BYTES")
+            );
+        }
+        assert!(
+            parse(&["--turnover", "65537", "1"])
+                .unwrap_err()
+                .starts_with("MAX_ACTIONS")
+        );
+        assert!(
+            parse(&["--turnover", "1", "1073741825"])
+                .unwrap_err()
+                .starts_with("MAX_BYTES")
+        );
     }
 }

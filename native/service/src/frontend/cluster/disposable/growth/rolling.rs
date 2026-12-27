@@ -4,9 +4,9 @@
 mod epoch;
 pub(super) mod watch;
 use super::{
-    Fleet, Layout, Result, State, capacity, large, receipts, switch, unchanged, wait_guard,
+    Fleet, Layout, Profile, Result, State, capacity, receipts, switch, unchanged, wait_guard,
 };
-use crate::migration::Profile;
+use crate::migration;
 pub(super) use epoch::Epoch;
 use epoch::{Change, Id, hex};
 use serde_json::{Value, json};
@@ -153,7 +153,7 @@ impl Control<'_> {
             }
         }
         if !reachable.is_empty() {
-            verify_destinations(&reachable, next.prepared, self.map.large).await?;
+            verify_destinations(&reachable, next.prepared, self.map.profile).await?;
         }
         unchanged(self.path, self.map)?;
         self.state.commit(self.map, current, next)
@@ -163,28 +163,16 @@ impl Control<'_> {
 async fn verify_destinations(
     members: &[epoch::Member],
     require_empty: bool,
-    large: bool,
+    profile: Profile,
 ) -> Result<()> {
-    let candidates = switch::connect_members(members, None, large)?;
-    let profile = if large {
-        // These fresh CLI peers share one unary pool. Capabilities take
-        // a permit immediately, so do not race a whole append against
-        // that smaller pool. Queue time counts toward the probe budget.
-        let width = candidates
-            .first()
-            .ok_or("missing CAS candidate")?
-            .unary
-            .available_permits()
-            .max(1);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        for group in candidates.chunks(width) {
-            tokio::time::timeout_at(deadline, large::check_peers(group)).await??;
-        }
-        Profile::Large
+    let candidates = switch::connect_members(members, None, profile)?;
+    profile.check_peers(&candidates).await?;
+    let capacity_profile = if profile == Profile::Large {
+        migration::Profile::Large
     } else {
-        Profile::Standard
+        migration::Profile::Standard
     };
-    for reading in capacity::probe(&candidates, profile).await? {
+    for reading in capacity::probe(&candidates, capacity_profile).await? {
         let sample = reading.map_err(|_| "could not confirm pinned CAS candidate")?;
         if !sample.segment_writable {
             return Err("CAS candidate is not writable".into());
@@ -279,8 +267,8 @@ pub(super) async fn command(
             control.observed(&current).await?;
             // Include candidates in the read inventory. Never claim full
             // write readiness while a slot is blocked or routing is split.
-            let peers = switch::connect_members(&current.owners, None, map.large)?;
-            let sample = capacity::expanded(&peers, map.large).await?;
+            let peers = switch::connect_members(&current.owners, None, map.profile)?;
+            let sample = capacity::expanded(&peers, map.profile == Profile::Large).await?;
             control.confirm(&current)?;
             println!(
                 "{}",

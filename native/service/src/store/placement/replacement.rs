@@ -254,6 +254,7 @@ impl Store {
     }
 
     pub(in crate::store) fn require_no_replacement(&self) -> io::Result<()> {
+        self.require_non_disposable()?;
         if self.replacement_state()?.active.is_some() {
             return Err(refused(
                 "an unresolved mirror replacement fences this operation",

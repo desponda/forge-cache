@@ -9,7 +9,7 @@ fn fixture() -> (Layout, Fleet) {
     (
         Layout {
             digest: [0x11; 32],
-            large: false,
+            profile: super::super::super::Profile::Standard,
             blobs: vec![(19101, [2; 32])],
             actions: vec![(19201, [0xa; 32]), (19202, [0xb; 32])],
         },
@@ -335,5 +335,38 @@ fn maximum_rolling_record_fits_without_relaxing_legacy_limits() -> Result<()> {
     invalid.owners.push((19999, [19; 32]));
     invalid.widths.push(ROLLING_LIMIT + 1);
     assert!(Epoch::decode(&map, &fleet, &invalid.encode(&map, &fleet)).is_err());
+    let (mut typed, _) = fixture();
+    typed.digest = [0x55; 32];
+    typed.profile = super::super::super::Profile::Turnover;
+    assert!(Epoch::decode(&typed, &fleet, &invalid.encode(&typed, &fleet)).is_err());
+    Ok(())
+}
+
+#[test]
+fn typed_layout_uses_the_same_wide_heads_and_refuses_foreign_records() -> Result<()> {
+    use super::super::super::Profile;
+
+    let (standard, fleet) = fixture();
+    let (mut map, _) = fixture();
+    map.digest = [0x55; 32];
+    map.profile = Profile::Turnover;
+    let genesis = Epoch::initial(&map);
+    let additions = (2..=9)
+        .map(|slot| member(19100 + u16::from(slot), slot + 20))
+        .collect::<Vec<_>>();
+    let eight = genesis.append(&map, &fleet, &additions[..7].join(","))?;
+    let eight = activate(&eight, &map, &fleet);
+    let nine = eight.append(&map, &fleet, &additions[7])?;
+    let bytes = nine.encode(&map, &fleet);
+    assert_eq!(nine.widths, [1, 8, 9]);
+    assert!(bytes.starts_with(b"forge-disposable-roster-v3\n"));
+    assert_eq!(Epoch::decode(&map, &fleet, &bytes)?, nine);
+    assert!(Epoch::decode(&standard, &fleet, &bytes).is_err());
+    let text = std::str::from_utf8(&bytes)?;
+    let (body, _) = text.rsplit_once("sha256 ").unwrap();
+    for magic in [V1, V2, "forge-disposable-roster-v4"] {
+        let unsupported = manifest::finish(body.replacen(V3, magic, 1));
+        assert!(Epoch::decode(&map, &fleet, &unsupported).is_err());
+    }
     Ok(())
 }

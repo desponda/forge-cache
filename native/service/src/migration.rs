@@ -55,6 +55,7 @@ pub(crate) struct Catalog {
     cache: Cache,
     budget: Arc<Semaphore>,
     profile: Profile,
+    turnover: bool,
 }
 
 impl Catalog {
@@ -63,6 +64,14 @@ impl Catalog {
             cache,
             budget: Arc::new(Semaphore::new(1)),
             profile,
+            turnover: false,
+        }
+    }
+
+    pub(crate) fn turnover_capacity(cache: Cache) -> Self {
+        Self {
+            turnover: true,
+            ..Self::new(cache, Profile::Standard)
         }
     }
 
@@ -97,6 +106,9 @@ impl Migration for Catalog {
         &self,
         request: Request<ListRequest>,
     ) -> Result<Response<ListResponse>, Status> {
+        if self.turnover {
+            return Err(Status::unimplemented("turnover CAS exposes capacity only"));
+        }
         if !request.metadata().contains_key(incoming::REPLICA) {
             return Err(Status::failed_precondition(
                 "expected a pinned migration request",

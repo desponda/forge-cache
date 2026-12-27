@@ -21,6 +21,16 @@ two eligible homes above eight slots. The 1,024-slot placement model needs
 separate qualification for open connections, resource pressure and hit loss
 on multiple hosts.
 
+[One-copy CAS turnover](VERIFICATION.md#one-copy-cas-turnover) has a
+two-object Bazel trial for verifying exact outputs after eviction and
+reopen. The [rolling fixtures](VERIFICATION.md#rolling-one-copy-cas-turnover)
+check typed replacements, two live additions under pressure and the first
+wide transition on the original listener addresses. The
+[combined pressure fixture](VERIFICATION.md#rolling-cas-and-action-turnover-together)
+checks 64 replacements and strict reopen with independent action quotas.
+Next measure admissions, misses and rebuild time on a representative
+working set with independent volumes.
+
 The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
@@ -71,6 +81,14 @@ one call in 61,440 with bounded waiting. The immediate baseline
 refused 40,530. Successful batch p99 at 16 clients rose from 5.54 to
 10.36 ms. Verify mixed build deadlines with slow owners and larger
 working sets before tuning the queue for sustained load.
+
+[Action turnover](VERIFICATION.md#action-turnover-under-pressure) kept
+two edges serving a two-record shard after a third publication and cold
+reopen. A frequently read record survived 128 further admissions and
+eight reopens in a storage test. Measure the rebuild cost of cold
+ordering after restart. The [combined pressure fixture](VERIFICATION.md#rolling-cas-and-action-turnover-together)
+checks independent CAS and record evictions across a live append and cold
+reopen. Measure device writes and recomputation with both limits enabled.
 
 [Rolling clusters](OWNER_ROTATION.md#add-capacity) can add CAS slots
 repeatedly, up to eight. [Two frontends](VERIFICATION.md#successive-online-additions)

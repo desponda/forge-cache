@@ -25,9 +25,31 @@ pub(super) struct Demand {
     missing: u64,
     chunks: usize,
     reused: BTreeMap<Key, u64>,
+    // Unique chunks in manifest order for the disposable placement
+    // preview. A victim may own the last reference to an incoming chunk.
+    ordered: Vec<(Key, u64)>,
 }
 
 impl Demand {
+    pub(super) fn fits_released_gap(
+        &self,
+        victim: &Victim,
+        gap: Option<(u64, u64)>,
+        append: u64,
+        needed: u64,
+    ) -> bool {
+        gap_reuse::split_refill(
+            gap,
+            append,
+            needed,
+            self.ordered.iter().filter_map(|(hash, len)| {
+                (!self.reused.contains_key(hash) || victim.exclusive.binary_search(hash).is_ok())
+                    .then_some(*len)
+            }),
+        )
+        .is_some()
+    }
+
     // A chunk already in the store can become missing when the selected
     // object leaves. Count distinct payloads once and ordered parts in full.
     pub(super) fn after_removal(&self, victim: &Victim, free_parts: u64) -> Option<u64> {
@@ -65,6 +87,9 @@ impl Store {
             if !seen.insert(hash) {
                 continue;
             }
+            if self.format == StoreFormat::Disposable {
+                demand.ordered.push((hash, part.len() as u64));
+            }
             if let Some(row) = chunks.get(&hash).map_err(Error::other)? {
                 self.verify_reused(hash, part, row.value())?;
                 demand.reused.insert(hash, part.len() as u64);
@@ -73,13 +98,28 @@ impl Store {
                 demand.chunks += 1;
             }
         }
-        // Don't delete an object solely to make space in the metadata.
+        // Ordinary volumes never sacrifice an object just for metadata.
+        // A typed one-copy volume can spend an object or part slot, but
+        // only after an item-level refusal and a complete demand check.
         let append = self
             .max_bytes
             .saturating_sub(action_bytes)
             .saturating_sub(self.payload.len());
-        if demand.chunks > 64
-            || demand.missing <= append
+        if demand.chunks > 64 {
+            return Ok(None);
+        }
+        if self.format == StoreFormat::Disposable {
+            if demand.missing <= append
+                || owners.gap.is_some_and(|(lo, hi)| hi - lo >= demand.missing)
+            {
+                let objects = snapshot.open_table(OBJECTS).map_err(Error::other)?;
+                if objects.len().map_err(Error::other)? < self.max_objects
+                    && demand.parts <= self.max_parts.saturating_sub(owners.parts)
+                {
+                    return Ok(None);
+                }
+            }
+        } else if demand.missing <= append
             || owners.gap.is_some_and(|(lo, hi)| hi - lo >= demand.missing)
         {
             return Ok(None);
@@ -153,10 +193,13 @@ impl Store {
         let Some(demand) = self.replacement_demand(&mut input)? else {
             return Ok(Placement::Full);
         };
+        let target = if self.format == StoreFormat::Disposable {
+            Target::Disposable(&demand)
+        } else {
+            Target::Admission(&demand, join)
+        };
         for candidate in candidates.into_iter().take(4) {
-            if let Some((_, placement)) =
-                self.evict_tracked(candidate, demand.missing, Target::Admission(&demand, join))?
-            {
+            if let Some((_, placement)) = self.evict_tracked(candidate, demand.missing, target)? {
                 self.refill_gap(input)?;
                 return Ok(placement);
             }

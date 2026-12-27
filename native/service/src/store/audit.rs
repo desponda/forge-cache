@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 // Bound owner tracking and logical verification even with a larger Store limit.
-const MAX_ROWS: u64 = 262144;
+pub(super) const MAX_ROWS: u64 = 262144;
 
 #[derive(Debug)]
 pub struct Audit {

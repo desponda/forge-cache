@@ -284,6 +284,9 @@ impl Store {
         {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid replica batch"));
         }
+        for target in targets.iter() {
+            target.require_non_disposable()?;
+        }
         let mut prepared = Vec::with_capacity(items.len());
         for &(key, data) in items {
             prepared.push(Prepared::new(key, data)?);
