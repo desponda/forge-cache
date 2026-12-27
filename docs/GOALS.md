@@ -8,6 +8,11 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Repeated file-only action lookups](VERIFICATION.md#receipt-queries-for-repeated-actions)
+needed two voter transactions after a three-transaction cold hit in the
+tested configurations. Every hit still verified the owner. Measure real
+voter CPU, queueing and bytes under churn and many concurrent routers.
+
 [Packed scratch replay](PACKED_UPLOADS.md) reduced owner read calls from
 14,880 to 8,343 in four write-only pairs. All eight trials recorded 250
 device writes. Measure the combined read view and packed replay under
