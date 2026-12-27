@@ -41,7 +41,10 @@ impl Store {
         if self.gap_reuse {
             self.owners.as_ref().and_then(|owners| owners.gap)
         } else {
-            None
+            self.large_gap
+                .as_ref()
+                .filter(|span| !span.is_empty())
+                .map(|span| (span.start, span.end))
         }
     }
 }
@@ -54,14 +57,29 @@ type Chunk<'a> = (Key, &'a [u8]);
 pub(super) struct GapWrite<'a> {
     chunks: Vec<Chunk<'a>>,
     bytes: u64,
+    sparse: bool,
 }
 
 impl<'a> GapWrite<'a> {
+    pub(super) fn for_store(store: &Store) -> Self {
+        Self {
+            sparse: store.large_gap.is_some(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn fits(&self, gap: Option<(u64, u64)>, count: usize, bytes: u64) -> bool {
         gap.is_some_and(|(lo, hi)| {
-            self.chunks.len() + count <= MAX_CHUNKS
-                && self.bytes + bytes <= MAX_BYTES
-                && (self.bytes + bytes).next_multiple_of(BLOCK) <= hi.saturating_sub(lo)
+            let total = self.bytes + bytes;
+            let count = self.chunks.len() + count;
+            let fits = if self.sparse {
+                // One legal buffered request (a batch is smaller). The
+                // admission loop independently charges every manifest part.
+                total <= OBJECT_LIMIT as u64 && count as u64 <= large_retire::MAX_PARTS
+            } else {
+                total <= MAX_BYTES && count <= MAX_CHUNKS
+            };
+            fits && total.next_multiple_of(BLOCK) <= hi.saturating_sub(lo)
         })
     }
 
@@ -112,6 +130,23 @@ impl<'a> GapWrite<'a> {
             (next < hi).then_some((next, hi))
         })
     }
+}
+
+/// A chunk is at most 256 KiB. Each group must fit both segment limits
+/// even when a buffered object needs more than one group.
+pub(super) fn write_groups(
+    window: &mut forge_storage::segment::AppendWindow<'_>,
+    chunks: &[Chunk<'_>],
+    bytes: u64,
+) -> io::Result<()> {
+    let group_size = if bytes > MAX_BYTES { 16 } else { MAX_CHUNKS };
+    let mut slices = Vec::with_capacity(group_size.min(chunks.len()));
+    for group in chunks.chunks(group_size) {
+        slices.clear();
+        slices.extend(group.iter().map(|&(_, part)| part));
+        window.write_group(&slices)?;
+    }
+    Ok(())
 }
 
 pub(super) fn insert_locations(

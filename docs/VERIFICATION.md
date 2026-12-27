@@ -23,6 +23,26 @@ data, one fewer receipt, a routed miss and successful republication.
 See [the operator procedure](LARGE_RECEIPT_PRESSURE.md). These runs
 exercise catalog headroom only.
 
+## Retire and refill a dedicated large owner
+
+Follow the [large volume procedure](LARGE_VOLUME_REUSE.md) with three
+disposable owners. Use the test environment from the [protected large
+withdrawal checks](#protected-large-receipt-retirement). From the root:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib -- sparse_ buffered_gap gap_reuse
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib large_retirement
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test quorum_pool -- large_sweep_ --ignored --test-threads=1
+```
+
+Require the same pinned member after reopen, readable live data, absence
+of the retired manifest and no file growth on the interior refill.
+The wrong group, a mixed selection or a reachable receipt must reject
+the entire sweep without changing owner files or the catalog.
+Exercise both the staged and buffered cases. After a short append in a
+batch that already synced the gap, require strict reopen to expose
+neither new object, retain prior data and admit the exact retry.
+
 ## Offline cache costs
 
 Run the [synthetic comparison](CACHE_COST.md) and check the signed change
