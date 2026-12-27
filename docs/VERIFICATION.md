@@ -528,8 +528,9 @@ cargo test --offline --locked --features guest-lab --bin forge-service -- \
 ```
 
 The pinned client talks to fixture voters. Count fresh reads, owner
-proofs and all attempted mutations. For one and sixteen outputs, require
-three transactions on the cold lookup, two on the repeat, no voter
+proofs and all attempted mutations. A cold miss for an unpublished action
+uses one voter transaction and contacts no owners. For one and sixteen
+outputs, require three transactions on the cold lookup, two on the repeat, no voter
 mutations and a fresh owner proof in each case. The paired action and
 download fixture checks three consecutive hits in each configuration.
 It counts seven voter transactions for the actions alone. Downloads

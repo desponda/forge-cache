@@ -183,11 +183,6 @@ async fn repeat_file_action_hit_saves_one_read_only_transaction_and_reproves_out
         };
         let dependencies: Vec<_> = files.iter().map(|file| file.blob).collect();
         fixture.catalog.publish(&dependencies).await.unwrap();
-        fixture
-            .catalog
-            .put_action(ACTION, 0, &result.encode_to_vec())
-            .await
-            .unwrap();
 
         let mut router =
             base_router(Arc::new(Catalog::new(&fixture.catalog.base).unwrap())).unwrap();
@@ -230,6 +225,18 @@ async fn repeat_file_action_hit_saves_one_read_only_transaction_and_reproves_out
             .await
             .expect("bounded action lookup")
         };
+
+        let before = fixture.ledger().calls;
+        assert_eq!(lookup().await.unwrap_err().code(), Code::NotFound);
+        let after = fixture.ledger().calls;
+        assert_eq!(after.reads, before.reads + 1, "cold missing action");
+        assert_eq!(after.writes, before.writes);
+        assert_eq!(owner.proof_count(), 0);
+        fixture
+            .catalog
+            .put_action(ACTION, 0, &result.encode_to_vec())
+            .await
+            .unwrap();
 
         let writes = fixture.ledger().calls.writes;
         for (stage, admission_reads) in [("cold", 2), ("repeat", 1), ("repeat again", 1)] {
