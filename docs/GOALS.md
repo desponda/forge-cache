@@ -58,6 +58,12 @@ returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
 
+[Public read bursts](READ_PRESSURE.md) on one-copy routers refused
+one call in 61,440 with bounded waiting. The immediate baseline
+refused 40,530. Successful batch p99 at 16 clients rose from 5.54 to
+10.36 ms. Verify mixed build deadlines with slow owners and larger
+working sets before tuning the queue for sustained load.
+
 [Rolling clusters](OWNER_ROTATION.md#add-capacity) can add CAS slots
 repeatedly, up to eight. [Two frontends](VERIFICATION.md#successive-online-additions)
 preserved reads across additions, replacement and cold reopen. A separate

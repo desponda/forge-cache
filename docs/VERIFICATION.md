@@ -1,5 +1,18 @@
 # Verification and benchmark protocol
 
+## Public read pressure
+
+Run the [paired replay](READ_PRESSURE.md#reproduce) and compare all
+cells including refusals. Then exercise cancellation, saturated reads,
+deadline handoff, uploads and retained response frames on Linux.
+
+```sh
+cd native/service
+cargo test --locked --bin forge-service incoming::
+cargo test --locked --test disposable_router --test disposable_edges \
+  --test router_ram_backpressure --test transport_pressure --test disposable_integrity
+```
+
 ## Mixed upload replay
 
 Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh

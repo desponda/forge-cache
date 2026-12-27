@@ -219,8 +219,13 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
     if shutdown.requested().await {
         return Ok(());
     }
+    let admission = if map.large {
+        Default::default()
+    } else {
+        incoming::AdmissionLayer::public_reads()
+    };
     println!("{addr}");
-    crate::serve(shutdown, listener, service, Default::default(), None).await
+    crate::serve(shutdown, listener, service, admission, None).await
 }
 
 async fn run(dir: &str, port: u16) -> Result<()> {
@@ -257,7 +262,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     authority.check_name()?;
     println!("{address}");
     tokio::select! {
-        result = crate::serve(shutdown, listener, service, Default::default(), None) => result,
+        result = crate::serve(shutdown, listener, service, incoming::AdmissionLayer::public_reads(), None) => result,
         Ok(()) = failed => Err("uncertain disposable action commit, restart required".into()),
     }
 }
