@@ -1,6 +1,7 @@
 //! Fresh whole-object authentication followed by bounded range delivery.
 use super::{
-    CHUNKS, Key, LARGE_OBJECT_LIMIT, OBJECT_LIMIT, OBJECTS, Store, USAGE, corrupt, trim_range,
+    CHUNKS, Key, LARGE_OBJECT_LIMIT, LargeSnapshot, OBJECT_LIMIT, OBJECTS, Store, USAGE, corrupt,
+    trim_range,
 };
 use forge_storage::{
     segment::{Location, SegmentReader},
@@ -20,7 +21,7 @@ const MAX_PARTS: usize = LARGE_OBJECT_LIMIT / MIN_CHUNK;
 pub const LARGE_READ_BUFFER_LIMIT: usize = 128 << 10;
 
 /// A verified slice of an append-only object. The segment lease excludes
-/// extent reuse and retains the writer lock through the last read.
+/// extent reuse through the last read.
 pub struct LargeRead {
     reader: SegmentReader,
     locations: Vec<Location>,
@@ -50,6 +51,59 @@ impl Store {
         range: Range<usize>,
         live: impl Fn() -> bool,
     ) -> io::Result<Option<LargeRead>> {
+        ReadSource::Store(self).streamed(key, size, range, live)
+    }
+
+    /// Capture a small range from the bytes used for full authentication.
+    /// The result remains private until the entire manifest and digest pass.
+    pub fn large_read_buffered_while(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+        live: impl Fn() -> bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        ReadSource::Store(self).buffered(key, size, range, live)
+    }
+}
+
+impl LargeSnapshot {
+    /// Authenticate a large read against the pinned committed prefix.
+    pub fn large_read_while(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+        live: impl Fn() -> bool,
+    ) -> io::Result<Option<LargeRead>> {
+        ReadSource::Snapshot(self).streamed(key, size, range, live)
+    }
+
+    /// Capture a bounded slice only after full authentication at the pinned cut.
+    pub fn large_read_buffered_while(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+        live: impl Fn() -> bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        ReadSource::Snapshot(self).buffered(key, size, range, live)
+    }
+}
+
+enum ReadSource<'a> {
+    Store(&'a Store),
+    Snapshot(&'a LargeSnapshot),
+}
+
+impl ReadSource<'_> {
+    fn streamed(
+        self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+        live: impl Fn() -> bool,
+    ) -> io::Result<Option<LargeRead>> {
         let Some((reader, locations)) =
             self.authenticate_large_read(key, size, &range, live, |_| {})?
         else {
@@ -64,10 +118,8 @@ impl Store {
         }))
     }
 
-    /// Capture a small range from the bytes used for full authentication.
-    /// The result remains private until the entire manifest and digest pass.
-    pub fn large_read_buffered_while(
-        &self,
+    fn buffered(
+        self,
         key: Key,
         size: u64,
         range: Range<usize>,
@@ -101,7 +153,7 @@ impl Store {
     }
 
     fn authenticate_large_read(
-        &self,
+        self,
         key: Key,
         size: u64,
         range: &Range<usize>,
@@ -117,7 +169,9 @@ impl Store {
                 "invalid large blob size or range",
             ));
         }
-        self.require_large_append_only()?;
+        if let Self::Store(store) = &self {
+            store.require_large_append_only()?;
+        }
         let check = || {
             if live() {
                 Ok(())
@@ -126,11 +180,36 @@ impl Store {
             }
         };
         check()?;
-        let Some((locations, committed_end)) = self.large_locations(key, size as usize, check)?
-        else {
-            return Ok(None);
+        let (reader, locations) = match self {
+            Self::Store(store) => {
+                let tx = store.index()?.begin_read().map_err(Error::other)?;
+                let end = || {
+                    let end = committed_end(&tx)?;
+                    if end > store.payload.len() {
+                        return Err(corrupt());
+                    }
+                    Ok(end)
+                };
+                let Some((locations, end)) =
+                    Self::large_locations(&tx, key, size as usize, check, end)?
+                else {
+                    return Ok(None);
+                };
+                (store.payload.committed_reader(end)?, locations)
+            }
+            Self::Snapshot(snapshot) => {
+                let end = committed_end(&snapshot.tx)?;
+                if end != snapshot.end {
+                    return Err(corrupt());
+                }
+                let Some((locations, _)) =
+                    Self::large_locations(&snapshot.tx, key, size as usize, check, || Ok(end))?
+                else {
+                    return Ok(None);
+                };
+                (snapshot.reader.clone(), locations)
+            }
         };
-        let reader = self.payload.committed_reader(committed_end)?;
         let mut whole = Sha256::new();
         let mut runs = locations.chunk_by(|left, right| left == right).peekable();
         while let Some(run) = runs.next() {
@@ -165,12 +244,12 @@ impl Store {
     }
 
     fn large_locations(
-        &self,
+        tx: &redb::ReadTransaction,
         key: Key,
         size: usize,
         check: impl Fn() -> io::Result<()>,
+        end: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<Option<(Vec<Location>, u64)>> {
-        let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let Some(record) = objects.get(&key).map_err(Error::other)? else {
             return Ok(None);
@@ -186,15 +265,7 @@ impl Store {
         {
             return Err(corrupt());
         }
-        let usage = tx.open_table(USAGE).map_err(Error::other)?;
-        let (_, committed_end) = usage
-            .get(0)
-            .map_err(Error::other)?
-            .ok_or_else(corrupt)?
-            .value();
-        if committed_end > self.payload.len() {
-            return Err(corrupt());
-        }
+        let committed_end = end()?;
         let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
         let mut locations = Vec::with_capacity(keys.len());
         let mut remaining = size;
@@ -226,6 +297,16 @@ impl Store {
         }
         Ok(Some((locations, committed_end)))
     }
+}
+
+fn committed_end(tx: &redb::ReadTransaction) -> io::Result<u64> {
+    let usage = tx.open_table(USAGE).map_err(Error::other)?;
+    let (_, end) = usage
+        .get(0)
+        .map_err(Error::other)?
+        .ok_or_else(corrupt)?
+        .value();
+    Ok(end)
 }
 
 impl LargeRead {
@@ -399,6 +480,93 @@ mod tests {
         let mut eof = fixture.range(SIZE..SIZE).unwrap().unwrap();
         assert!(eof.next_chunk().unwrap().is_none());
         assert!(eof.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_keeps_committed_object_and_prefix_after_append() {
+        let mut fixture = Fixture::new();
+        let snapshot = fixture.store.large_snapshot().unwrap();
+        let next_tail = [10; TAIL.len()];
+        let location = fixture.store.payload.append(&next_tail).unwrap();
+        let mut manifest = fixture.manifest.clone();
+        *manifest.last_mut().unwrap() = location.digest;
+        let head = prefix();
+        let mut whole = Sha256::new();
+        whole.update(&head);
+        let repeated = vec![7; MAX_CHUNK];
+        for _ in 0..REPEATS {
+            whole.update(&repeated);
+        }
+        whole.update(vec![8; MAX_CHUNK]);
+        whole.update(next_tail);
+        let next_key = Key::from(whole.finalize());
+        let tx = fixture.store.db.begin_write().unwrap();
+        tx.open_table(CHUNKS)
+            .unwrap()
+            .insert(&location.digest, (location.offset, location.len))
+            .unwrap();
+        tx.open_table(OBJECTS)
+            .unwrap()
+            .insert(&next_key, (SIZE as u32, manifest.as_flattened()))
+            .unwrap();
+        tx.open_table(USAGE)
+            .unwrap()
+            .insert(0, (2 * manifest.len() as u64, fixture.store.payload.len()))
+            .unwrap();
+        fixture.store.commit(tx).unwrap();
+
+        let tail = SIZE - TAIL.len()..SIZE;
+        assert!(
+            snapshot
+                .large_read_while(next_key, SIZE as u64, tail.clone(), || true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture
+                .store
+                .large_read_buffered_while(next_key, SIZE as u64, tail.clone(), || true)
+                .unwrap()
+                .unwrap(),
+            next_tail
+        );
+        assert_eq!(
+            snapshot
+                .large_read_buffered_while(fixture.key, SIZE as u64, tail.clone(), || true)
+                .unwrap()
+                .unwrap(),
+            TAIL
+        );
+        let mut read = snapshot
+            .large_read_while(fixture.key, SIZE as u64, tail, || true)
+            .unwrap()
+            .unwrap();
+        drop(snapshot);
+        assert_eq!(read.next_chunk().unwrap().unwrap(), TAIL);
+        assert!(read.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_refuses_mixed_cut_cancellation_and_corrupted_tail() {
+        let fixture = Fixture::new();
+        let mut snapshot = fixture.store.large_snapshot().unwrap();
+        let end = snapshot.end;
+        snapshot.end += 1;
+        let read = |key, live| snapshot.large_read_buffered_while(key, SIZE as u64, 0..1, || live);
+        assert_eq!(
+            read(fixture.key, true).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read([0; 32], true).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        snapshot.end = end;
+        let read =
+            |live| snapshot.large_read_buffered_while(fixture.key, SIZE as u64, 0..1, || live);
+        assert_eq!(read(false).unwrap_err().kind(), ErrorKind::Interrupted);
+        fixture.overwrite(3, 0);
+        assert_eq!(read(true).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 
     #[test]

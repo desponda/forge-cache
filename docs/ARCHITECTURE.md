@@ -1,5 +1,24 @@
 # Architecture
 
+A protected shared-large catalog can [sweep one stopped owner](LARGE_VOLUME_REUSE.md)
+after receipt retirement. An exclusive audit establishes last references
+under a catalog barrier. The durable index loses those references before
+a suffix can be trimmed. Strict reopen derives one inward-aligned free
+span from authenticated live extents. New large writes can reuse only
+the known-free span and must sync payload before publishing references.
+Pinned readers never see a formerly referenced extent overwritten.
+
+During final staged admission a dedicated large owner makes a temporary
+[committed read view](OWNER_READ_CONCURRENCY.md) available to concurrent
+CAS readers and pinned verifiers. The exclusive writer still serializes
+publication. A reader takes its revision once and cannot borrow a withdrawn
+view through the whole-object flight table.
+
+[Device accounting](DEVICE_IO.md) runs offline. The economics report
+uses matched whole-device snapshots. The optional [Bazel trial](BAZEL_DEVICE_IO.md)
+keeps separate per-volume build and between-build windows through
+withdrawal and replacement. Counters never enter serving metadata.
+
 The offline [build comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference)
 weights both cache runs with one local execution log. Only unique matching
 actions in all three logs contribute to the paired delta. It retains one

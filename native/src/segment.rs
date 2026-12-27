@@ -268,22 +268,7 @@ impl Segment {
 
     /// Check every location, including chunks outside a partial read.
     pub fn validate_manifest(&self, locations: &[Location], size: usize) -> io::Result<()> {
-        let invalid = || Error::new(ErrorKind::InvalidData, "invalid manifest");
-        if !(1..=16 << 20).contains(&size) {
-            return Err(invalid());
-        }
-        let mut total = 0;
-        for loc in locations {
-            validate_range(self.end, loc)?;
-            total += loc.len as usize;
-            if total > size {
-                return Err(invalid());
-            }
-        }
-        if total != size {
-            return Err(invalid());
-        }
-        Ok(())
+        validate_manifest(self.end, locations, size)
     }
 
     /// Read adjacent immutable chunks directly into one object buffer.
@@ -367,7 +352,8 @@ fn location(offset: u64, data: &[u8]) -> Location {
     }
 }
 
-/// Reads are bounded by the segment length at snapshot creation.
+/// A pinned segment view. Clones share the file lock and the same end offset.
+#[derive(Clone)]
 pub struct SegmentReader {
     file: Arc<File>,
     end: u64,
@@ -402,6 +388,25 @@ fn validate_range(limit: u64, loc: &Location) -> io::Result<()> {
             .is_none_or(|end| end > limit)
     {
         return Err(Error::new(ErrorKind::InvalidData, "invalid chunk range"));
+    }
+    Ok(())
+}
+
+fn validate_manifest(limit: u64, locations: &[Location], size: usize) -> io::Result<()> {
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid manifest");
+    if !(1..=16 << 20).contains(&size) {
+        return Err(invalid());
+    }
+    let mut total = 0;
+    for loc in locations {
+        validate_range(limit, loc)?;
+        total += loc.len as usize;
+        if total > size {
+            return Err(invalid());
+        }
+    }
+    if total != size {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -489,6 +494,12 @@ fn failed_append_fences_publication_and_reserves_tail_until_reopen() {
         assert_eq!(segment.read_many(manifest, 4).unwrap(), b"kept");
         assert_eq!(
             segment
+                .read_verified_range(manifest, 4, kept.digest, 1..3)
+                .unwrap(),
+            b"ep"
+        );
+        assert_eq!(
+            reader
                 .read_verified_range(manifest, 4, kept.digest, 1..3)
                 .unwrap(),
             b"ep"

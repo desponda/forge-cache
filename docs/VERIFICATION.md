@@ -1,5 +1,23 @@
 # Verification and benchmark protocol
 
+## Committed reads during admission
+
+From `native/service` on Linux, run the storage, RPC and trial fixtures.
+
+```sh
+cargo test --offline --locked --lib -- store::large_snapshot:: store::snapshot:: store::large_read::
+cargo test --offline --locked --bin forge-service -- bytestream::view bytestream::batch_view_tests local_verify::
+cargo test --offline --locked --example streamed-owner-cost -- contention::
+```
+
+Hold admission after the inner commit, with the exclusive backend lock
+still held. Require a read of the prior object and a miss for the new one.
+Verify whole batches, presence, write status, member identity and the
+first read after release. Cover two queued writers, commit failure,
+unwind, cancellation, wrong identity, extent bounds and corruption outside
+a requested range. Reproduce [the mixed trial](READ_CONTENTION.md) with
+pinned service binaries. Include every skipped slot in the outcomes.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with
@@ -58,6 +76,39 @@ after repair and after restart. The strict seed and its cross-router hit
 must finish while the same replacement worker holds its claim. With no
 spare, the two survivors must first publish the large output and keep the
 expected repair tickets until a verified replacement can take over.
+
+## Retire and refill a dedicated large owner
+
+Follow the [large volume procedure](LARGE_VOLUME_REUSE.md) with three
+disposable owners. Use the test environment from the [protected large
+withdrawal checks](#protected-large-receipt-retirement). From the root:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib sparse_
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib large_retirement
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test quorum_pool -- large_sweep_ --ignored --test-threads=1
+```
+
+Require the same pinned member after reopen, readable live data, absence
+of the retired manifest and no file growth on the interior refill.
+The wrong group, a mixed selection or a reachable receipt must reject
+the entire sweep without changing owner files or the catalog.
+
+## Device operations per successful build
+
+On Linux, run the [matched window](DEVICE_IO.md) and the
+[five-volume capture](BAZEL_DEVICE_IO.md). The two fixture scripts only
+need synthetic inputs. The full build rehearsal requires disposable
+mounts. Reconcile each device's build and between-build intervals.
+Reject a partial run and preserve any reported busy-time overrun.
+
+```sh
+bash test/guest/disposable-owner/build-boundary-test.sh
+bash test/guest/disposable-owner/build-io-test.sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib io_window
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example build-io
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_pressure
+```
 
 ## Offline cache costs
 

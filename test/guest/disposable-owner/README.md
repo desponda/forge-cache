@@ -62,6 +62,29 @@ Use the process exit status as well as the final line. A failed, interrupted
 or timed-out run establishes no recovery result. Inspect its actor logs,
 status and inventories. A repeat needs fresh owner and spare directories.
 
+## Optional guest device I/O capture
+
+Set `FORGE_BUILD_IO=1` on the **runner invocation**. If your launcher
+clears its environment, pass the setting after `env -i`. Leave it unset
+for a run without capture. Keep the same external supervisor and
+`cut-ready` mount-withdrawal procedure.
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_BUILD_IO=1 \
+  timeout --signal=TERM --kill-after=25s 750s \
+  "$checkout/test/guest/disposable-owner/run.sh" --disposable \
+  "$forge" "$bazel" "$etcd" "$etcdctl" \
+  "$stable" "$owner1" "$owner2" "$owner3" "$spare"
+```
+
+The runner samples guest block counters around the same twelve builds and
+writes `build-io.tsv` to the printed evidence directory. Keep the raw file
+with the runner exit status and withdrawal record. Use successful runs
+with complete captures for comparison. See the [device I/O guide](../../../docs/BAZEL_DEVICE_IO.md)
+for decoding the receipt, coverage between builds, and exclusions.
+The counters include other activity on the measured devices, such as
+repair and delayed writeback.
+
 ## What counts as a pass
 
 The two routers use the same catalog and keep RAM caching disabled.

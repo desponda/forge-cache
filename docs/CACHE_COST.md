@@ -158,3 +158,35 @@ The candidate pays less per GB and spends $0.25 more per successful build.
 Equal hit counts leave the mix of action durations open. Reported reference
 times can overlap, and the missing second has no paired estimate. Keep the
 observed cost delta separate from the hit-time delta and any modeled price.
+
+## Compare device work with spend per successful build
+
+Use the [Linux device I/O capture](DEVICE_IO.md) for the same window as the
+spend and build outcomes. Match devices, storage layer, concurrency,
+workload phases and drain policy between arms. Keep failed attempts, retries
+and their costs in the window. With matching coverage, compare read and
+write completions, bytes and flushes per successful build. Report completed
+data IOPS alongside RPC p99, upload queue time and refusals to see whether
+the same load takes more service time or waits longer.
+
+For the [12-build disposable-owner drill](BAZEL_DEVICE_IO.md), use the
+verified `build-io` report to break down the observed guest device activity:
+
+- `owners`, `stable` and `phases` cover the before/after windows around
+  Bazel. Keep the shared stable disk separate from the owner disks.
+- `observed` spans each device's first before sample through its final
+  after sample. `between` sums the gaps from one after sample to the next
+  before sample on that device. The same breakdown is available per slot.
+  The observed totals already include the between-build activity. The
+  withdrawn slot has only two observed builds, and its later I/O is unknown.
+- Per-role data operations divide by the 12 successful builds. Per-slot
+  operations divide by that slot's observed build count. Busy fraction and
+  mean in-flight I/O divide by summed device time in the selected scope.
+  A zero denominator leaves the ratio unknown. Compare these averages
+  with client latency and refusal counts at the same offered load.
+
+Recovery, background activity and delayed writeback can contribute both
+during and between builds. Activity before the first sample or after the
+last is outside the observed span. Pair these device observations with
+separately collected actual spend over a matched accounting window. Use
+billed usage and charges for cost comparisons.

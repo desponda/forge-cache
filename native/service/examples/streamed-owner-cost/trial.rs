@@ -26,6 +26,7 @@ use tonic::transport::Endpoint;
 
 const VERSION: &str = "streamed-owner-cost-v1";
 const USAGE: &str = "[FORGE_COST_BLOCK_STAT=1] streamed-owner-cost FORGE_SERVICE [--case=16|16+37|64+37|128]\n\
+                    FORGE_COST_BLOCK_STAT=1 streamed-owner-cost contention FORGE_SERVICE --dedicated-volume read|write|mixed|fresh|fresh-mixed\n\
                     FORGE_COST_BLOCK_STAT=1 streamed-owner-cost writeback FORGE_SERVICE --dedicated-volume\n\
                     streamed-owner-cost duplicate FORGE_SERVICE 4|128 1|4 hot|disjoint\n\
                     streamed-owner-cost fresh FORGE_SERVICE 1|4|8\n\
@@ -118,6 +119,17 @@ pub(super) async fn start(
     store: &Path,
     reopen: bool,
 ) -> Result<(Server, Client)> {
+    let (owner, client, _) = launch(binary, root, store, reopen, false).await?;
+    Ok((owner, client))
+}
+
+pub(super) async fn launch(
+    binary: &Path,
+    root: &Arc<TrialDir>,
+    store: &Path,
+    reopen: bool,
+    contention: bool,
+) -> Result<(Server, Client, String)> {
     let mut command = Server::command(binary, &root.0);
     command
         .arg(store)
@@ -126,6 +138,14 @@ pub(super) async fn start(
         .env("FORGE_MAX_BYTES", MAX_SEGMENT.to_string())
         .env("FORGE_MAX_OBJECTS", "8")
         .env("FORGE_MAX_PARTS", "16384");
+    if contention {
+        // Both seeds plus eight distinct 64 MiB objects, including all
+        // minimum-sized CDC parts. Keep this profile fixed across controls.
+        command
+            .env("FORGE_MAX_BYTES", (768 * MIB).to_string())
+            .env("FORGE_MAX_OBJECTS", "16")
+            .env("FORGE_MAX_PARTS", "65536");
+    }
     if reopen {
         command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
     }
@@ -154,7 +174,7 @@ pub(super) async fn start(
     let client = Client::new(channel)
         .max_decoding_message_size(workload::MAX_READ_FRAME + 16)
         .max_encoding_message_size(workload::MAX_READ_FRAME + 256);
-    Ok((server, client))
+    Ok((server, client, format!("http://{address}")))
 }
 
 async fn phase(
@@ -361,18 +381,19 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     if args.next_if(|arg| arg == "audit-fresh").is_some() {
         return crate::audit_fresh::run(args);
     }
-    let writeback = args.next_if(|arg| arg == "writeback").is_some();
-    let repetition = !writeback && args.next_if(|arg| arg == "duplicate").is_some();
-    let fresh = !writeback && !repetition && args.next_if(|arg| arg == "fresh").is_some();
+    let profile = args.next_if(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("contention" | "writeback" | "duplicate" | "fresh")
+        )
+    });
     let work = async {
-        if writeback {
-            crate::writeback::run(args).await
-        } else if repetition {
-            crate::duplicate::run(args).await
-        } else if fresh {
-            crate::fresh::run(args).await
-        } else {
-            execute(Options::parse(args)?).await
+        match profile.as_deref().and_then(|arg| arg.to_str()) {
+            Some("contention") => crate::contention::run(args).await,
+            Some("writeback") => crate::writeback::run(args).await,
+            Some("duplicate") => crate::duplicate::run(args).await,
+            Some("fresh") => crate::fresh::run(args).await,
+            _ => execute(Options::parse(args)?).await,
         }
     };
     let mut interrupt = signal(SignalKind::interrupt())?;
