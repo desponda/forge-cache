@@ -1,7 +1,7 @@
 //! A shared phase guard covers the entire time an edge can admit new
 //! requests on that view. Take the next guard before releasing this one.
 //! A stopped watcher can delay an operation but cannot endorse it.
-use super::super::{Routes, Switch, switch::connect_members};
+use super::super::{Placement, Routes, Switch, paths::Paths, switch::connect_members};
 use super::{Change, Epoch, Layout, Result, State, unchanged};
 use std::{
     fs::File,
@@ -13,12 +13,14 @@ use std::{
 
 struct Root {
     map: Layout,
+    initial: Arc<Placement>,
     path: PathBuf,
     state: State,
 }
 
 struct Installed {
     epoch: Epoch,
+    paths: Paths,
     file: Arc<File>,
     _guard: File,
 }
@@ -34,7 +36,13 @@ impl Root {
         if self.state.changed(&file)? {
             return Err("rolling CAS changed while acquiring the adoption guard".into());
         }
+        let paths = Paths::replay(
+            self.initial.clone(),
+            &epoch.widths,
+            epoch.prepared && epoch.change == Change::Append,
+        )?;
         Ok(Installed {
+            paths,
             epoch,
             file: Arc::new(file),
             _guard: guard,
@@ -63,12 +71,14 @@ impl Root {
 
 struct Listener {
     base: Routes,
+    large: bool,
     port: u16,
     switch: Arc<Switch>,
 }
 
 impl Listener {
-    fn install(&self, view: &Epoch, previous: Option<&Epoch>) -> Result<()> {
+    fn install(&self, current: &Installed, previous: Option<&Epoch>) -> Result<()> {
+        let view = &current.epoch;
         if view.owners.iter().any(|&(p, _)| p == self.port) {
             return Err("rolling replacement and edge share a port".into());
         }
@@ -81,6 +91,7 @@ impl Listener {
                 peers.extend(connect_members(
                     std::slice::from_ref(member),
                     self.base.owners.first(),
+                    self.large,
                 )?);
             }
         }
@@ -88,12 +99,8 @@ impl Listener {
             Change::Replace { slot, .. } if view.prepared => Some(slot),
             _ => None,
         };
-        self.switch.install_roster(
-            &self.base,
-            peers,
-            view.prepared && view.change == Change::Append,
-            blocked,
-        )
+        self.switch
+            .install_roster(peers, current.paths.clone(), blocked)
     }
 }
 
@@ -105,21 +112,28 @@ pub(in super::super) fn attach(
     port: u16,
     switch: Arc<Switch>,
 ) -> Result<impl Future<Output = ()> + Send + 'static> {
+    let large = map.large;
     let root = Arc::new(Root {
+        initial: base.paths.writes.clone(),
         map,
         path: path.to_owned(),
         state,
     });
-    let listener = Listener { base, port, switch };
+    let listener = Listener {
+        base,
+        large,
+        port,
+        switch,
+    };
     let mut current = root.load()?;
-    listener.install(&current.epoch, None)?;
+    listener.install(&current, None)?;
     Ok(async move {
         let mut reported = false;
         loop {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let observation = root.poll(&current).await.and_then(|next| {
                 if let Some(next) = next {
-                    listener.install(&next.epoch, Some(&current.epoch))?;
+                    listener.install(&next, Some(&current.epoch))?;
                     current = next;
                 }
                 Ok(())

@@ -29,13 +29,17 @@ The standard limit is 16 MiB per file and 3 MiB per batch. For files
 through 128 MiB, provision dedicated owners and private scratch
 from the start. Large files and their small companions can share the
 same endpoint. Choose the [local launcher](FIRST_BUILD.md#cache-a-project-with-large-file-outputs),
-[a fixed one-copy cluster](DISPOSABLE_LARGE.md) or the
+[a one-copy cluster](DISPOSABLE_LARGE.md) or the
 [installed team kit](TEAM_CACHE.md#install-the-large-profile).
 The large team kit has no supported backup or restore workflow.
 
-Standard one-copy storage allows [one live append](DISPOSABLE_GROWTH.md)
-up to eight stores. An enrolled [fixed fleet](DISPOSABLE_FLEET.md)
-can coordinate that change but cannot replace a slot while serving.
+For one-copy storage, enroll [rolling roots](OWNER_ROTATION.md) at setup
+to add capacity repeatedly or replace a failed disk. Both file sizes
+support up to eight CAS stores. Each addition can increase the number of
+stores checked on a miss. [Check the upgrade boundary](OWNER_ROTATION.md#add-capacity)
+before a second addition. Existing [ordinary roots](DISPOSABLE_GROWTH.md)
+and [fixed fleets](DISPOSABLE_FLEET.md) allow only one addition and
+cannot switch to rolling roots in place.
 The team kit can grow once, from three to six owners, for
 [standard](TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
 or [large](TEAM_CACHE.md#append-a-large-owner-triple) files.

@@ -1,4 +1,4 @@
-//! A valid large layout must never acquire live placement state.
+//! Local and fleet controls bind the layout profile as well as member pins.
 use super::*;
 use sha2::{Digest as _, Sha256};
 use std::fs;
@@ -17,22 +17,8 @@ fn identity_only(root: &Path) -> Vec<u8> {
     fs::read(root.join("identity")).unwrap()
 }
 
-// Model a prior initializer that accepted the large map. Keep the record
-// from a working standard enrollment, change only its layout binding, and
-// reseal it independently so a digest mismatch cannot explain refusal.
-fn rebind_fixture(root: &Path, standard: &str, large: &str) -> Vec<u8> {
-    let record = String::from_utf8(identity_only(root)).unwrap();
-    let (body, _) = record.rsplit_once("sha256 ").expect("sealed identity");
-    let field = format!("base {standard}\n");
-    assert!(body.lines().any(|line| line == field.trim_end()));
-    let body = body.replacen(&field, &format!("base {large}\n"), 1);
-    let bytes = format!("{body}sha256 {:x}\n", Sha256::digest(body.as_bytes())).into_bytes();
-    fs::write(root.join("identity"), &bytes).unwrap();
-    bytes
-}
-
 #[test]
-fn disposable_large_never_enrolls_in_live_growth() {
+fn disposable_large_cannot_adopt_a_standard_control_or_candidate() {
     let scratch = TestRoot::new().unwrap();
     let [base_dir, candidate_dir, ac_a, ac_b] =
         ["base", "candidate", "ac-a", "ac-b"].map(|name| scratch.store(name).unwrap());
@@ -73,15 +59,30 @@ fn disposable_large_never_enrolls_in_live_growth() {
     let large_sha = format!("{:x}", Sha256::digest(&large_bytes));
     assert_ne!(standard_sha, large_sha);
 
+    // An enrolled large rolling root binds the large layout digest even
+    // when a standard map names the same ports and raw pin strings.
+    let rolling = rolling_support::Fleet::enroll(
+        &large,
+        ["rolling-a", "rolling-b"].map(|name| scratch.path().join(name)),
+    );
+    for (i, root) in rolling.roots.iter().enumerate() {
+        let before = setup(&mut rolling.command(i, "status"));
+        let row = rolling_support::report(&before);
+        rolling.check(i, &row, "active", 0);
+        assert_eq!(row["base_sha256"], large_sha);
+        refuses(&mut fleet_command("status", &standard, root));
+        refuses(&mut fleet_command("id", &standard, root));
+        refuses(&mut rolling.edge_command(i, 0));
+        assert_eq!(setup(&mut rolling.command(i, "status")), before);
+    }
+
     let local = scratch.path().join("local-state");
     let fleet = scratch.path().join("fleet-state");
     for (state, flags) in [(&local, &[][..]), (&fleet, &["--fleet", "2"][..])] {
-        refuses(fleet_command("init", &large, state).args(flags));
-        assert!(
-            !state.try_exists().unwrap(),
-            "refused init created {state:?}"
-        );
         setup(fleet_command("init", &standard, state).args(flags));
+        let before = identity_only(state);
+        refuses(fleet_command("init", &large, state).args(flags));
+        assert_eq!(identity_only(state), before);
     }
 
     let second = scratch.path().join("second-fleet-state");
@@ -89,20 +90,28 @@ fn disposable_large_never_enrolls_in_live_growth() {
     let first_id = setup(&mut fleet_command("id", &standard, &fleet));
     let ids = format!("{},{}", first_id.trim_end(), second_id.trim_end());
     setup(fleet_command("bind", &standard, &second).arg(&ids));
-    let unbound = rebind_fixture(&fleet, &standard_sha, &large_sha);
+    let unbound = identity_only(&fleet);
     refuses(&mut fleet_command("id", &large, &fleet));
     refuses(fleet_command("bind", &large, &fleet).arg(&ids));
     assert_eq!(identity_only(&fleet), unbound);
 
-    let local_identity = rebind_fixture(&local, &standard_sha, &large_sha);
+    let local_identity = identity_only(&local);
     refuses(&mut fleet_command("status", &large, &local));
     refuses(fleet_command("edge", &large, &local).arg("0"));
     refuses(fleet_command("prepare", &large, &local).arg(&added));
     assert_eq!(identity_only(&local), local_identity);
     assert_eq!(fs::read(&large).unwrap(), large_bytes);
 
+    // A fresh root can enroll the large layout but cannot accept a standard
+    // candidate even with the correct port, identity and capacity service.
+    let live = scratch.path().join("large-state");
+    setup(&mut fleet_command("init", &large, &live));
+    let large_identity = identity_only(&live);
+    refuses(&mut fleet_command("status", &standard, &live));
+    refuses(fleet_command("prepare", &large, &live).arg(&added));
+    assert_eq!(identity_only(&live), large_identity);
+
     // The same candidate is live and eligible under the standard profile.
-    rebind_fixture(&local, &large_sha, &standard_sha);
     let report = setup(fleet_command("prepare", &standard, &local).arg(&added));
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["phase"], "prepared");
