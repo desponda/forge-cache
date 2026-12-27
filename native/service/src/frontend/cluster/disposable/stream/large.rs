@@ -8,9 +8,9 @@ use std::sync::Arc;
 use tokio::time::Instant;
 use tonic::{Code, Response, Status, codegen::BoxStream};
 
-pub(super) async fn read(
-    primary: &Frontend,
-    alternate: Option<&Frontend>,
+pub(super) async fn read<'a>(
+    primary: &'a Frontend,
+    alternatives: impl IntoIterator<Item = &'a Frontend>,
     range: ReadRange,
     permit: OwnedSemaphorePermit,
     lease: &SpoolLease,
@@ -30,11 +30,14 @@ pub(super) async fn read(
     };
     // Strict replay turns post-opening NotFound into DataLoss. An opening
     // miss has already released its scratch reservation when it returns.
-    let payload = match (fetch(primary).await, alternate) {
-        (Err(error), Some(peer)) if error.code() == Code::NotFound => fetch(peer).await?,
-        (result, _) => result?,
-    };
-    let output = match payload {
+    let mut payload = fetch(primary).await;
+    for peer in alternatives {
+        if !matches!(&payload, Err(error) if error.code() == Code::NotFound) {
+            break;
+        }
+        payload = fetch(peer).await;
+    }
+    let output = match payload? {
         replay_fetch::ReadPayload::Spooled(spool) => {
             replay_response::stream(spool, retain, transfer, until)
         }

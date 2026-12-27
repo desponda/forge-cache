@@ -2,7 +2,7 @@
 
 Use this opt-in Linux profile for a trusted loopback cache with one durable
 CAS destination per write. Start fixed edges for an unchanging layout
-or [live edges](#add-capacity-while-serving) for one future expansion.
+or [live edges](#add-capacity-while-serving) for future expansion.
 Both use a fixed set of action shards. Use fresh stores and a fresh map.
 Use [rolling enrollment](OWNER_ROTATION.md#set-up-the-fleet-once) if the
 live fleet must also replace lost CAS slots.
@@ -100,7 +100,7 @@ env -i PATH="$PATH" "$FORGE" disposable-live-edge "$MAP" "$STATE" 19001 --spool 
 
 For multiple host groups use [fleet enrollment](DISPOSABLE_FLEET.md)
 from the beginning. Choose [rolling roots](OWNER_ROTATION.md) at enrollment
-if you plan to replace a fenced slot. On each edge place `--fleet FLEET_SHA256` before
+for multiple additions or to replace a fenced slot. On each edge place `--fleet FLEET_SHA256` before
 `--spool DIR`. Collect reports from all enrolled roots at each barrier.
 
 Prepare a third large store and leave it running in a separate shell.
@@ -129,7 +129,7 @@ env -i PATH="$PATH" "$FORGE" disposable-live-capacity "$MAP" "$STATE"
 Keep every original volume in service. An append moves write
 destinations without copying existing payloads. A key whose destination
 changed may still exist only on the old disk. The edge can check the
-other placement on a clean opening miss. Failed integrity checks and
+eligible earlier placements on clean opening misses, under one deadline. Failed integrity checks and
 interrupted replies stop the request. Each upload uses one destination
 selected after verification. An upload still arriving at activation can
 therefore finish on the new owner. A later upload of the same digest

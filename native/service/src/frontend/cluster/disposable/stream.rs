@@ -171,7 +171,7 @@ impl ByteStream for Disposable {
         {
             return large::read(
                 routes.primary(&range.key),
-                routes.alternatives(&range.key).next(),
+                routes.alternatives(&range.key),
                 range,
                 permit,
                 lease,
