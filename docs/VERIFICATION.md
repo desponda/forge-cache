@@ -109,6 +109,13 @@ requests. It did not measure throughput or loss of a control disk.
 
 ## Replace a live one-copy slot
 
+Use [the one-command trial](TRY_ROLLING.md) to exercise the replacement
+from Bazel. To check live reads, use the [traffic fixture](../test/disposable-cache/README.md#rolling-replacement-with-foreground-traffic).
+Two ARM64 guest runs with uploads enabled and disabled completed 128
+and 132 exact probes respectively. Both frontends served the surviving
+action during staggered activation. For measured writes, use
+[the separate disk trial](TRY_ROLLING.md#measure-outage-and-refill).
+
 Run the [rolling procedure](OWNER_ROTATION.md) on Linux with a service
 built from this checkout, Bazel 7.6.1 on the path, and nine free loopback
 ports from 19000. The tests use disposable data. Keep their evidence

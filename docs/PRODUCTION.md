@@ -156,6 +156,12 @@ alternate reads, duplicate uploads and client latency during mixed
 placement. Prove safe replacement of a permanently lost root before
 relying on this path for unattended operation.
 The layout cannot use the local router's replacement procedure.
+The [rolling trial](TRY_ROLLING.md#measure-outage-and-refill) samples a
+healthy action while a client rebuilds. Repeat with simultaneous clients,
+uneven shard load and near-full disks. Count failed builds, upload
+warnings and retries alongside device activity. Repeat on independent
+machines with a lost action store before drawing availability conclusions.
+
 With [rolling roots](OWNER_ROTATION.md), the operator can retire a
 permanently fenced CAS slot while other slots serve. The operator must
 keep every control root and all action stores. Rehearse loss of a

@@ -86,57 +86,60 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 
 ## Choose a deployment
 
-| Start here | What runs | When to use it |
+Start with where you want to run Kiln.
+
+| | Start here | What to expect |
 | --- | --- | --- |
-| [Single disk](docs/README.md#rust-service) · [Helm](deploy/helm/forge-cache/README.md) | One server and one volume | Keep the setup small when a cache outage is acceptable. |
-| [Standard disposable shards](docs/DISPOSABLE_CACHE.md) | One write destination per blob across up to eight stores. [Add capacity once](docs/DISPOSABLE_GROWTH.md) while one group of edges or an enrolled [fleet](docs/DISPOSABLE_FLEET.md) keeps serving. | Save space on rebuildable files through 16 MiB. A missing disk can force a local rebuild. |
-| [One-copy large outputs](docs/DISPOSABLE_LARGE.md) | Multiple edges with private spools, independent action shards and one dedicated large owner per digest | Cache rebuildable files through 128 MiB on a fixed roster. A lost owner can force a rebuild. |
-| [Persistent local cache](docs/FIRST_BUILD.md#use-a-persistent-cache) | One router, a local action store and three managed owners | Reuse builds and rehearse an owner restart on one Linux host. |
-| [Standard team cache](docs/TEAM_CACHE.md#start-from-source) | One endpoint, two router workers, three etcd voters and an initial storage triple | Share files through 16 MiB. Rehearse repair, [backup and restore](docs/TEAM_RESTORE.md), and [upgrades](docs/TEAM_UPGRADE.md) with the systemd user kit. |
-| [Local cache for large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated large owners and separate scratch | Cache files through 128 MiB. The [Bazel trial](docs/VERIFICATION.md#persistent-large-files) checked a 128 MiB output and its 31-byte companion after a clean restart. |
-| [Large team cache](docs/TEAM_CACHE.md#install-the-large-profile) | The same shared endpoint with a fresh large catalog, dedicated owners and private worker scratch | Share files through 128 MiB. [Verify a hit after restart](docs/FIRST_BUILD.md#verify-an-installed-large-team-cache). The large profile has no supported backup or restore workflow. |
+| **Local** | [Cache your own project](#cache-your-own-project) | One Linux host, persistent storage and a dashboard. Restart the cache and check that the next build reuses your work. |
+| **Cluster** | [Try a disk replacement](docs/TRY_ROLLING.md) | Keep two frontends running. Lose a storage node, rebuild only the affected target and bring an empty disk into service at the same client addresses. |
 
-A storage triple keeps three copies of each distinct blob in its group.
-[Compare capacity and failure behavior](docs/CHOOSE_A_CACHE.md#how-many-copies-will-i-pay-for)
-before deciding which outputs justify replication.
+### Local
 
-To move from one disk or a local cache to the team setup, provision a
-fresh team catalog and owner volumes. Seed the new endpoint from a build
-and verify a warm hit before switching clients. The installed team kit
-supports one live append from three to six owners at the same client
-address. Check headroom and finish repairs before growing a
-[standard team](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
-or a [large team](docs/TEAM_CACHE.md#append-a-large-owner-triple).
+Run `./try-forge --new-cache DIR` for a persistent project cache. The
+launcher manages three storage processes on one host. For a single
+process and one volume, use the [standalone server](docs/README.md#rust-service)
+or its [Helm chart](deploy/helm/forge-cache/README.md).
+
+### Cluster
+
+Start with `./try-forge --rolling` to rehearse a failure on one Linux host.
+This is an isolated Bazel trial. It leaves no service running.
+
+For a longer trial, choose how to handle a missing disk.
+
+- **Rebuild missing outputs.** [Store one copy](docs/OWNER_ROTATION.md)
+  per file. Keep healthy shards online while replacing a lost disk.
+  A build can still fail if a file disappears after a cache hit.
+- **Keep serving from another copy.** The [team kit](docs/TEAM_CACHE.md#start-from-source)
+  runs two routers behind one address and keeps three copies of each
+  distinct blob. It needs a shared catalog and more storage.
+  [Compare capacity and failure behavior](docs/CHOOSE_A_CACHE.md#how-many-copies-will-i-pay-for).
+
+**Plan before provisioning.** These layouts have different on-disk state.
+Moving between them requires a fresh destination and a
+[staged migration](docs/CACHE_MIGRATION.md). Online growth is limited to
+[one addition up to eight stores](docs/OWNER_ROTATION.md#add-capacity)
+for a standard rolling cluster or [three to six owners](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
+for the installed team kit. Files over 16 MiB need a
+[large-file layout](docs/CHOOSE_A_CACHE.md#which-setup-fits) from the start.
+
+Both walkthroughs use a single physical host. Separate hosts, sustained
+turnover and much larger clusters are [qualification work](docs/ROADMAP.md).
 
 ### What survives a failure?
 
-A single-store cache becomes unavailable while its server is down.
-With mirrors, a surviving owner can serve a verified copy. Outside a
-pending expansion, the two-copy policy can accept eligible uploads on
-two owners and record the missing copy for repair. In both large-file
-profiles, publishing a new action
-requires three verified copies of each dependency. [Recovery rules](docs/CHOOSE_A_CACHE.md#what-happens-when-an-owner-stops)
-
-In the team kit, the surviving worker can accept new connections while
-its peer restarts. Clients on the failed connection must reconnect.
-Two of three etcd processes must be available to use the shared catalog.
-If two stop, a request can fail even with every file on disk.
-[Local setups work without etcd](docs/CHOOSE_A_CACHE.md#do-i-need-etcd). The
-[deferred-download trial](docs/VERIFICATION.md#deferred-bazel-downloads)
-verified all 16 downloads after one owner stopped between action lookup
-and file fetch, with router RAM disabled. The
-[large-file trial](docs/VERIFICATION.md#stop-a-storage-owner-between-lookup-and-download)
-verified a 128 MiB output and its companion after the same kind of interruption.
-These trials cover process loss on one host. Independent hardware, power-loss recovery and sustained
-pressure remain [production gates](docs/PRODUCTION.md).
+With one copy, expect a miss when the only owner is down. With three
+copies, a surviving owner can serve verified bytes. Any client that
+loses an open connection must reconnect. The team kit also needs
+two of its three catalog voters. Review [failure behavior](docs/CHOOSE_A_CACHE.md#what-happens-when-an-owner-stops)
+and [recovery trials](docs/VERIFICATION.md#deferred-bazel-downloads)
+before relying on either policy.
 
 ### Before sizing a cache
 
-Standard blobs are limited to 16 MiB, with a 3 MiB aggregate batch limit.
-The team catalog caps live usage at 65,536 blob receipts, 16,384 actions,
-64 MiB of encoded action data and 4,096 outstanding repair tickets. Check
-catalog headroom separately from owner disk space with `./team-cache summary`.
-[Capacity guide](docs/QUORUM_CAPACITY.md)
+Check [catalog limits](docs/QUORUM_CAPACITY.md) separately from disk
+capacity. Adding storage does not lift the team catalog's limit of 65,536
+blob receipts and 16,384 actions.
 
 ## Build and contribute
 
