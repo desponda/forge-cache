@@ -30,7 +30,7 @@ under an existing parent. The first launch compiles the service with Cargo.
 ```
 
 Keep this directory on persistent local storage if it must survive a host
-reboot; tmpfs and ephemeral mounts do not preserve the cache.
+reboot. Neither tmpfs nor ephemeral storage guarantees persistence.
 
 Wait for `127.0.0.1:19092 inventory=127.0.0.1:<port>`. Keep the launcher
 running, then [build one target from your Bazel workspace](docs/FIRST_BUILD.md#cache-a-build-from-your-project).
