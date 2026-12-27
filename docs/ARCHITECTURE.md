@@ -1,5 +1,13 @@
 # Architecture
 
+A protected shared-large catalog can [sweep one stopped owner](LARGE_VOLUME_REUSE.md)
+after receipt retirement. An exclusive audit establishes last references
+under a catalog barrier. The durable index loses those references before
+a suffix can be trimmed. Strict reopen derives one inward-aligned free
+span from authenticated live extents. New large writes can reuse only
+the known-free span and must sync payload before publishing references.
+Pinned readers never see a formerly referenced extent overwritten.
+
 During final staged admission a dedicated large owner makes a temporary
 [committed read view](OWNER_READ_CONCURRENCY.md) available to concurrent
 CAS readers and pinned verifiers. The exclusive writer still serializes

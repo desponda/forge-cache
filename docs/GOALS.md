@@ -24,9 +24,10 @@ Measure across routers and longer mixed traffic before sizing a cluster.
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
 also exercised action and publication fences, rebuild exclusion and
 cancellation. At most 16 receipts can retire per minute before scan time.
-The next capacity gates are faster withdrawal and physical space reuse
-without copying retained payloads. Keep the owner sweep disabled for
-large stores until interrupted recovery and shared extents are proven.
+The [stopped-owner sweep](LARGE_VOLUME_REUSE.md) also refilled an
+interior gap on a dedicated v5 large owner without extending its segment.
+The next gates are buffered small refills, faster withdrawal, persistent
+storage interruption tests and sustained service during maintenance.
 
 [Exact large repeats](REPEAT_UPLOAD_COST.md) avoided a temporary file
 while rechecking client and resident data. Five paired Linux trials with
