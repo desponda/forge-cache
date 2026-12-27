@@ -32,8 +32,9 @@ action and rebuilt one. Both actions hit after cold reopen.
 
 The [optional download window](VERIFICATION.md#download-after-a-hit)
 keeps small verified outputs in one frontend for five seconds from
-publication. Measure the effect of reservation misses on completed
-builds. A late read or change of frontend can still lose the output.
+publication. The [large edge option](DISPOSABLE_LARGE.md#keep-a-large-output-for-immediate-download)
+can also hold one verified large output in its bounded scratch. Measure
+reservation misses, edge scratch I/O and their effect on completed builds. A late read or change of frontend can still lose the output.
 
 [Fresh owner verification](VERIFICATION.md#one-copy-action-lookup-traffic)
 reduced loopback traffic on 32 action lookups from about 5.57 MB to

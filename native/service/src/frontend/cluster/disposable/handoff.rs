@@ -1,16 +1,20 @@
 //! Short-lived delivery of an already verified disposable action closure.
 //! Only successful action proof may publish. A cached entry is never proof
 //! of current owner health or of another action's dependencies.
-use crate::action_record::Edge;
+use crate::{
+    action_record::Edge,
+    frontend::spool_lease::{Reservation as SpoolReservation, SpoolFile, SpoolLease},
+};
+use forge_service::store::LARGE_OBJECT_LIMIT;
 use prost::bytes::Bytes;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::Instant,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    time::{Instant, sleep_until},
 };
 
 const HIT_BYTES: u64 = 16 << 20;
@@ -28,10 +32,26 @@ struct Inner {
     entries: Mutex<BTreeMap<Edge, Published>>,
     payload_budget: Arc<Semaphore>,
     entry_budget: Arc<Semaphore>,
+    spool: Option<SpoolLease>,
+    expiry: Option<Arc<Notify>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(expiry) = &self.expiry {
+            expiry.notify_one();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Payload {
+    Buffered(Bytes),
+    File(Arc<SpoolFile>),
 }
 
 struct Published {
-    bytes: Bytes,
+    payload: Payload,
     expires: Instant,
 }
 
@@ -40,13 +60,13 @@ struct Reservation {
     _entry: OwnedSemaphorePermit,
 }
 
-struct Payload {
+struct BufferedAllocation {
     // Release the allocation before making its budget available.
     bytes: Vec<u8>,
     _reservation: Reservation,
 }
 
-impl AsRef<[u8]> for Payload {
+impl AsRef<[u8]> for BufferedAllocation {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
@@ -60,20 +80,34 @@ pub(super) struct Stage {
 
 struct Piece {
     edge: Edge,
-    bytes: Bytes,
-    // Present until a verified buffer becomes the owner of this charge.
-    pending: Option<Reservation>,
+    state: Staged,
+}
+
+enum Staged {
+    Buffer(Reservation),
+    File(SpoolReservation),
+    Ready(Payload),
+    Failed,
 }
 
 impl Handoff {
     pub(super) fn new() -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                entries: Mutex::new(BTreeMap::new()),
-                payload_budget: Arc::new(Semaphore::new(PAYLOAD_BYTES)),
-                entry_budget: Arc::new(Semaphore::new(ENTRIES)),
-            }),
+        Self::with_spool(None)
+    }
+
+    pub(super) fn with_spool(spool: Option<SpoolLease>) -> Self {
+        let expiry = spool.as_ref().map(|_| Arc::new(Notify::new()));
+        let inner = Arc::new(Inner {
+            entries: Mutex::new(BTreeMap::new()),
+            payload_budget: Arc::new(Semaphore::new(PAYLOAD_BYTES)),
+            entry_budget: Arc::new(Semaphore::new(ENTRIES)),
+            spool,
+            expiry: expiry.clone(),
+        });
+        if let Some(expiry) = expiry {
+            tokio::spawn(reap(Arc::downgrade(&inner), expiry));
         }
+        Self { inner }
     }
 
     pub(super) fn begin_direct(&self, edges: impl Iterator<Item = Edge>) -> Option<Stage> {
@@ -91,6 +125,7 @@ impl Handoff {
         let mut distinct = [([0; 32], 0); HIT_ENTRIES];
         let mut count = 0;
         let mut total = 0u64;
+        let mut has_file = false;
         for &edge in edges {
             if let Some(prior) = distinct[..count].iter().find(|prior| prior.0 == edge.0) {
                 if *prior != edge {
@@ -100,7 +135,14 @@ impl Handoff {
             }
             *distinct.get_mut(count)? = edge;
             count += 1;
-            total = total.checked_add(edge.1).filter(|&sum| sum <= HIT_BYTES)?;
+            if edge.1 > HIT_BYTES {
+                if has_file || edge.1 > LARGE_OBJECT_LIMIT as u64 || self.inner.spool.is_none() {
+                    return None;
+                }
+                has_file = true;
+            } else {
+                total = total.checked_add(edge.1).filter(|&sum| sum <= HIT_BYTES)?;
+            }
         }
 
         let mut entries = self.inner.entries.lock().ok()?;
@@ -108,30 +150,27 @@ impl Handoff {
         entries.retain(|_, entry| entry.expires > now);
         let mut pieces = Vec::with_capacity(count);
         for &edge in &distinct[..count] {
-            let (bytes, pending) = match entries.get(&edge) {
-                Some(entry) => (entry.bytes.clone(), None),
-                None => {
-                    let entry = self.inner.entry_budget.clone().try_acquire_owned().ok()?;
+            let state = if let Some(entry) = entries.get(&edge) {
+                Staged::Ready(entry.payload.clone())
+            } else {
+                let entry = self.inner.entry_budget.clone().try_acquire_owned().ok()?;
+                if edge.1 > HIT_BYTES {
+                    let spool = self.inner.spool.as_ref()?;
+                    Staged::File(spool.reserve_handoff(edge.1, entry).ok()?)
+                } else {
                     let payload = self
                         .inner
                         .payload_budget
                         .clone()
                         .try_acquire_many_owned(edge.1 as u32)
                         .ok()?;
-                    (
-                        Bytes::new(),
-                        Some(Reservation {
-                            _payload: payload,
-                            _entry: entry,
-                        }),
-                    )
+                    Staged::Buffer(Reservation {
+                        _payload: payload,
+                        _entry: entry,
+                    })
                 }
             };
-            pieces.push(Piece {
-                edge,
-                bytes,
-                pending,
-            });
+            pieces.push(Piece { edge, state });
         }
         // A partial reservation drops on failure. Its permits release
         // without taking the entries lock, even for the last Bytes clone.
@@ -146,31 +185,106 @@ impl Handoff {
         self.lookup_with(edge, Instant::now)
     }
 
+    pub(super) fn spool(&self, edge: Edge) -> Option<Arc<SpoolFile>> {
+        let entries = self.inner.entries.lock().ok()?;
+        let entry = entries.get(&edge)?;
+        match &entry.payload {
+            Payload::File(file) if entry.expires > Instant::now() => Some(file.clone()),
+            _ => None,
+        }
+    }
+
     fn lookup_with(&self, edge: Edge, clock: impl FnOnce() -> Instant) -> Option<Bytes> {
         let entries = self.inner.entries.lock().ok()?;
         let entry = entries.get(&edge)?;
-        (entry.expires > clock()).then(|| entry.bytes.clone())
+        match &entry.payload {
+            Payload::Buffered(bytes) if entry.expires > clock() => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+}
+
+// One task per enabled large edge. A weak reference lets shutdown drop all
+// resident spools. Inner wakes the worker once more on drop so it can exit.
+async fn reap(inner: Weak<Inner>, expiry: Arc<Notify>) {
+    loop {
+        let wake = expiry.notified();
+        let next = {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let Ok(mut entries) = inner.entries.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            entries.retain(|_, entry| entry.expires > now);
+            entries.values().map(|entry| entry.expires).min()
+        };
+        if let Some(next) = next {
+            tokio::select! {
+                () = wake => {}
+                () = sleep_until(next) => {}
+            }
+        } else {
+            wake.await;
+        }
     }
 }
 
 impl Stage {
+    pub(super) fn captures_file(&self) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece.state, Staged::File(_)))
+    }
+
     pub(super) fn needs(&self, edge: Edge) -> bool {
         self.pieces
             .iter()
-            .any(|piece| piece.edge == edge && piece.pending.is_some())
+            .any(|piece| piece.edge == edge && matches!(piece.state, Staged::Buffer(_)))
+    }
+
+    fn piece(&mut self, edge: Edge) -> Option<&mut Staged> {
+        self.pieces
+            .iter_mut()
+            .find(|piece| piece.edge == edge)
+            .map(|piece| &mut piece.state)
+    }
+
+    pub(super) fn take_spool(&mut self, edge: Edge) -> Option<SpoolReservation> {
+        let piece = self.piece(edge)?;
+        if !matches!(piece, Staged::File(_)) {
+            return None;
+        }
+        let Staged::File(reservation) = std::mem::replace(piece, Staged::Failed) else {
+            unreachable!()
+        };
+        Some(reservation)
+    }
+
+    pub(super) fn accept_file(&mut self, edge: Edge, file: Arc<SpoolFile>) {
+        if let Some(piece) = self.piece(edge)
+            && matches!(piece, Staged::Failed)
+            && file.len() == edge.1
+        {
+            *piece = Staged::Ready(Payload::File(file));
+        } else {
+            self.failed = true;
+        }
     }
 
     pub(super) fn accept(&mut self, edge: Edge, bytes: Vec<u8>) -> bool {
         if !self.failed
             && bytes.len() as u64 == edge.1
             && bytes.capacity() == bytes.len()
-            && let Some(piece) = self.pieces.iter_mut().find(|piece| piece.edge == edge)
-            && let Some(reservation) = piece.pending.take()
+            && let Some(piece) = self.piece(edge)
+            && matches!(piece, Staged::Buffer(_))
+            && let Staged::Buffer(reservation) = std::mem::replace(piece, Staged::Failed)
         {
-            piece.bytes = Bytes::from_owner(Payload {
+            *piece = Staged::Ready(Payload::Buffered(Bytes::from_owner(BufferedAllocation {
                 bytes,
                 _reservation: reservation,
-            });
+            })));
             return true;
         }
         self.failed = true;
@@ -182,7 +296,12 @@ impl Stage {
     }
 
     fn publish_with(self, clock: impl FnOnce() -> Instant) -> bool {
-        if self.failed || self.pieces.iter().any(|piece| piece.pending.is_some()) {
+        if self.failed
+            || self
+                .pieces
+                .iter()
+                .any(|piece| !matches!(piece.state, Staged::Ready(_)))
+        {
             return false;
         }
         let Ok(mut entries) = self.inner.entries.lock() else {
@@ -191,14 +310,21 @@ impl Stage {
         let now = clock();
         let expires = now + LIFETIME;
         entries.retain(|_, entry| entry.expires > now);
-        for Piece { edge, bytes, .. } in self.pieces {
+        for Piece { edge, state } in self.pieces {
+            let Staged::Ready(payload) = state else {
+                unreachable!("checked stage before publishing");
+            };
             // Another proof may have published while this stage was in
             // flight. Renew its exact bytes and release the duplicate.
             if let Some(entry) = entries.get_mut(&edge) {
                 entry.expires = expires;
             } else {
-                entries.insert(edge, Published { bytes, expires });
+                entries.insert(edge, Published { payload, expires });
             }
+        }
+        drop(entries);
+        if let Some(expiry) = &self.inner.expiry {
+            expiry.notify_one();
         }
         true
     }

@@ -93,9 +93,14 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
         OutputProfile::Standard,
         None,
         None,
-        |item, descriptor| {
+        |item, intent| {
+            let descriptor = matches!(intent, Retain::Buffer);
             calls.borrow_mut().push((item, descriptor));
-            ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
+            ready(Ok(Some(Proof::Buffered(if descriptor {
+                tree.clone()
+            } else {
+                Vec::new()
+            }))))
         },
     )
     .await
@@ -119,14 +124,15 @@ async fn disposable_action_proves_tree_leaves_and_logs_once_and_preserves_hard_e
         OutputProfile::Standard,
         edges.as_deref(),
         None,
-        |item, descriptor| {
+        |item, intent| {
+            let descriptor = matches!(intent, Retain::Buffer);
             calls.push((item, descriptor));
             ready(if descriptor {
                 Ok(None)
             } else if item == edge(err) {
                 Err(Status::data_loss("corrupt stderr"))
             } else {
-                Ok(Some(Vec::new()))
+                Ok(Some(Proof::Buffered(Vec::new())))
             })
         },
     )
@@ -165,9 +171,14 @@ async fn large_action_reproves_a_saved_large_tree_leaf() {
     };
     let large = OutputProfile::Large;
     let mut calls = Vec::new();
-    let read = |item, descriptor| {
+    let read = |item, intent| {
+        let descriptor = matches!(intent, Retain::Buffer);
         calls.push((item, descriptor));
-        ready(Ok(Some(if descriptor { tree.clone() } else { Vec::new() })))
+        ready(Ok(Some(Proof::Buffered(if descriptor {
+            tree.clone()
+        } else {
+            Vec::new()
+        }))))
     };
     let publication = verify_closure(
         Closure::with_profile(&result, large).unwrap(),
@@ -187,7 +198,8 @@ async fn large_action_reproves_a_saved_large_tree_leaf() {
     closure.validate_recorded(saved).unwrap();
 
     let mut calls = Vec::new();
-    let error = verify_closure(closure, large, Some(saved), None, |item, descriptor| {
+    let error = verify_closure(closure, large, Some(saved), None, |item, intent| {
+        let descriptor = matches!(intent, Retain::Buffer);
         calls.push((item, descriptor));
         ready(if descriptor {
             Ok(None)
@@ -270,19 +282,20 @@ async fn disposable_action_fallback_requires_a_clean_miss() {
     let (fallback, serving) = peer(Reply::Healthy).await;
     let payload = edge(b"live");
     let (missing, absent) = peer(Reply::Missing).await;
-    assert_eq!(
+    assert!(matches!(
         read_dependency_with_fallback(
             &missing,
             Some(&fallback),
             payload,
+            Retain::VerifyOnly,
             false,
-            false,
+            None,
             Instant::now() + OWNER_TIMEOUT,
         )
         .await
         .unwrap(),
-        Some(Vec::new())
-    );
+        Some(Proof::Buffered(bytes)) if bytes.is_empty()
+    ));
     absent.abort();
 
     for (reply, code) in [
@@ -295,12 +308,13 @@ async fn disposable_action_fallback_requires_a_clean_miss() {
             &primary,
             Some(&fallback),
             payload,
+            Retain::VerifyOnly,
             false,
-            false,
+            None,
             Instant::now() + OWNER_TIMEOUT,
         )
         .await;
-        assert_eq!(result.unwrap_err().code(), code);
+        assert_eq!(result.err().unwrap().code(), code);
         task.abort();
     }
     serving.abort();

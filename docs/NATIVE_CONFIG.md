@@ -47,9 +47,9 @@ directories. This keeps publication clear of reserved storage filenames.
 The layout lists are ordered comma-separated `PORT=LOWERCASE_SHA256`
 members. Only `disposable-edge` accepts the directory-output, local
 verification and RAM read settings. Enable local verification on every
-CAS owner first. Action stores do not verify file contents. A standard
-edge also accepts `FORGE_DISPOSABLE_HANDOFF=1`. Each edge has its own RAM
-read budget.
+CAS owner first. Action stores do not verify file contents.
+Both fixed layouts accept `FORGE_DISPOSABLE_HANDOFF=1`.
+Each edge has its own RAM read budget.
 
 `disposable-edge-capacity FILE [--require-writable]` reads the same layout
 without opening an action store or stopping the edges. It reports pinned
@@ -69,8 +69,8 @@ layouts and preserve the original map and action shards. Leave
 directory outputs, local verification and the three
 [RAM read settings](ROUTER_RAM.md#disposable-one-copy-router-and-edge)
 apply to either layout. Enable Verify on every CAS owner that can supply
-historical outputs before enabling it on an edge. The action handoff can
-be enabled only on a standard layout. Start each added standard CAS owner with
+historical outputs before enabling it on an edge. Both live layouts can
+enable the action handoff. Start each added standard CAS owner with
 `FORGE_PREFILL_SOURCE=1` for pinned capacity checks at prepare and
 activation. Start dedicated large CAS owners, including additions, with
 `FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1` for large live growth.
@@ -497,7 +497,7 @@ The owner opens its local CAS store. A cluster router opens a local action store
 | `FORGE_MAX_OBJECTS` | `65536` | Unsigned count | Owner store or router action store. Counts each stored CAS object and action result. Frontend rejects it. |
 | `FORGE_MAX_PARTS` | `262144` | Unsigned count | Owner store or router action store. Counts every manifest reference, including repeats, and one part per action result. Frontend rejects it. Keep at or below `262144` when using bounded offline reclaim or ownership tracking. |
 | `FORGE_MIN_FREE_BYTES` | `0` (disabled) | Unsigned byte count | Storage owner only. Samples free space for foreground writes and refuses if it cannot measure the available bytes. The dedicated large profile also charges staged uploads. Frontend and cluster router reject it. |
-| `FORGE_DISPOSABLE_HANDOFF` | Unset (`0`) | `0` or `1` | Can be enabled on `disposable-router` and standard `disposable-edge` or `disposable-live-edge`. A hit retains up to 32 digests and 16 MiB for five seconds from publication. Each process holds at most 256 reservations and 64 MiB of payload. Closures that cannot fit miss. |
+| `FORGE_DISPOSABLE_HANDOFF` | Unset (`0`) | `0` or `1` | Can be enabled on `disposable-router` and `disposable-edge` or `disposable-live-edge`. A hit retains up to 32 digests and 16 MiB for five seconds from publication. Each process holds at most 256 reservations and 64 MiB of buffered payload. A [large edge](DISPOSABLE_LARGE.md#keep-a-large-output-for-immediate-download) can also retain one payload up to 128 MiB within its existing scratch budget. Closures that cannot fit miss. |
 | `FORGE_DIRECTORY_OUTPUTS` | Unset (`0`) | `0` or `1` | Enables new Tree action records at the writing owner or action authority. Upgrade all writers, readers and offline tools before enabling. Existing directory actions remain readable when disabled. The first directory record changes storage compatibility. |
 | `FORGE_LOCAL_CREATE_NEW` | `0` | `0` or `1` | Supervised local cluster. Claim a fresh private directory after all ports are reserved. Mutually exclusive with strict reopen. |
 | `FORGE_REQUIRE_EXISTING_STORE` | Unset (`0`) | `0` or `1` | Serving owner and cluster authority. `1` requires the regular file pair for the selected profile. A non-retaining owner requires its persisted member ID. An authority requires the committed layout, membership and a matching receipt in the action index. |
@@ -798,7 +798,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_PARTS", "role": "owner and cluster router local stores", "default": "262144", "accepted": "unsigned count", "restrictions": "frontend rejects it; reclaim and tracking require at most 262144", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write; large scratch admission includes outstanding unwritten reservations", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_DISPOSABLE_HANDOFF", "role": "disposable-router and standard fixed or live disposable edges", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "One process and five seconds from publication. Owner eviction can leave verified bytes accessible.", "source": "native/service/src/frontend/cluster/disposable.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DISPOSABLE_HANDOFF requires disposable-router or a standard disposable edge" }, { "file": "native/service/src/frontend/cluster/disposable.rs", "text": "FORGE_DISPOSABLE_HANDOFF must be 0 or 1" }] },
+    { "name": "FORGE_DISPOSABLE_HANDOFF", "role": "disposable-router and fixed or live disposable edges", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "One process and five seconds from publication. Owner eviction can leave verified bytes accessible.", "source": "native/service/src/frontend/cluster/disposable.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DISPOSABLE_HANDOFF requires disposable-router or a disposable edge" }, { "file": "native/service/src/frontend/cluster/disposable.rs", "text": "FORGE_DISPOSABLE_HANDOFF must be 0 or 1" }] },
     { "name": "FORGE_DIRECTORY_OUTPUTS", "role": "owner or action authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "Upgrade all participants before enabling new directory publications. Old binaries cannot open upgraded action stores.", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DIRECTORY_OUTPUTS must be 0 or 1" }] },
     { "name": "FORGE_LOCAL_CREATE_NEW", "role": "supervised local cluster", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires a new private directory after port checks and is incompatible with strict reopen", "source": "native/service/src/local_cluster.rs" },
     { "name": "FORGE_REQUIRE_EXISTING_STORE", "role": "serving owner and cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires the regular file pair for the selected profile, a persisted member identity on a non-retaining owner, and a matching membership receipt on an authority; frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

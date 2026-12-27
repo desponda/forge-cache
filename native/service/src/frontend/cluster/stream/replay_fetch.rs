@@ -5,7 +5,7 @@ use crate::{
     bytestream::{FRAME, ReadRange},
     frontend::{
         Frontend, completion, disconnected, forward_until,
-        spool_lease::{Reservation, SpoolFile, SpoolLease},
+        spool_lease::{Reservation, SpoolFile, SpoolLease, SpoolWriter, capacity_error},
     },
     wire::google::bytestream::{ReadRequest, ReadResponse, byte_stream_client::ByteStreamClient},
 };
@@ -218,6 +218,87 @@ async fn seal(
         writer.seal(key).map_err(seal_error)
     })
     .await
+}
+
+enum Capture {
+    Spool(SpoolWriter),
+    Digest(Sha256),
+}
+
+impl Capture {
+    async fn push(
+        self,
+        offset: u64,
+        data: Bytes,
+        transfer: &Arc<OwnedSemaphorePermit>,
+        until: Instant,
+    ) -> Result<Self, Status> {
+        match self {
+            Self::Spool(writer) => {
+                blocking(transfer, until, move || {
+                    match writer
+                        .append_or_drain(offset, &data)
+                        .map_err(scratch_error)?
+                    {
+                        Ok(writer) => Ok(Self::Spool(writer)),
+                        Err(hash) => Ok(Self::Digest(hash)),
+                    }
+                })
+                .await
+            }
+            Self::Digest(mut hash) => {
+                hash.update(&data);
+                Ok(Self::Digest(hash))
+            }
+        }
+    }
+}
+
+// One strict owner proof also fills the handoff spool. Opening misses leave
+// the reservation available to the next eligible home. Local capacity loss
+// drains the same source and still checks every byte and the terminal status.
+pub(in crate::frontend::cluster) async fn handoff(
+    peer: &Frontend,
+    key: [u8; 32],
+    size: u64,
+    reservation: &mut Option<Reservation>,
+    transfer: &Arc<OwnedSemaphorePermit>,
+    until: Instant,
+) -> Result<Option<Arc<SpoolFile>>, Status> {
+    check_source(peer, size)?;
+    let mut input = ReplicaInput::open(peer, key, size, until, true).await?;
+    let reservation = reservation
+        .take()
+        .expect("handoff reservation before opening");
+    let mut capture = blocking(transfer, until, move || match reservation.create() {
+        Ok(writer) => Ok(Capture::Spool(writer)),
+        Err(error) if capacity_error(&error) => Ok(Capture::Digest(Sha256::new())),
+        Err(error) => Err(scratch_error(error)),
+    })
+    .await?;
+    while let Some((offset, data)) = input.next().await? {
+        capture = capture.push(offset, data, transfer, until).await?;
+        if input.count.is_multiple_of(16) {
+            tokio::task::yield_now().await;
+        }
+    }
+    input.finish().await?;
+    match capture {
+        Capture::Spool(writer) => {
+            blocking(transfer, until, move || match writer.seal(key) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if capacity_error(&error) => Ok(None),
+                Err(error) => Err(seal_error(error)),
+            })
+            .await
+        }
+        Capture::Digest(hash) => {
+            if <[u8; 32]>::from(hash.finalize()) != key {
+                return Err(Status::data_loss("invalid replica digest"));
+            }
+            Ok(None)
+        }
+    }
 }
 
 pub(in crate::frontend::cluster) enum ReadPayload {

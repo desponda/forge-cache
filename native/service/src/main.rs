@@ -585,8 +585,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     {
         return Err(
-            "FORGE_DISPOSABLE_HANDOFF requires disposable-router or a standard disposable edge"
-                .into(),
+            "FORGE_DISPOSABLE_HANDOFF requires disposable-router or a disposable edge".into(),
         );
     }
     if !matches!(args.as_slice(), [_, command, _, _]

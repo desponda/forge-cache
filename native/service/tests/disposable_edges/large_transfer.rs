@@ -331,3 +331,6 @@ async fn disposable_large_transfer_at_128_mib() {
     .await
     .expect("bounded maximum-size disposable fixture");
 }
+
+#[path = "large_handoff.rs"]
+mod handoff;

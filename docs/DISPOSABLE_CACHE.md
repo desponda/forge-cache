@@ -151,14 +151,14 @@ start the router with the following setting after enrollment.
 FORGE_DISPOSABLE_HANDOFF=1 "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
 
-Standard `disposable-edge` and `disposable-live-edge` processes accept
-the same setting. Enable it on each frontend and keep a build on one
-process for lookup and download. Each process has an independent
-budget. Large layouts reject the option.
+Fixed and live disposable edges accept the same setting. Enable it on
+each frontend and keep a build on one process for lookup and download.
+Each process has an independent budget. [Large edges](DISPOSABLE_LARGE.md#keep-a-large-output-for-immediate-download)
+can reserve one large output in scratch alongside small companions.
 
 Before returning a hit the frontend verifies every output on its enrolled
-owner. It holds the verified bytes in RAM for **five seconds from
-publication**. A matching ByteStream or batch read in that window can
+owner. It holds the verified bytes for **five seconds from publication**.
+Small outputs use RAM. A matching ByteStream or batch read in that window can
 finish even if the owner disappears. Ranges share the verified allocation.
 An additional download does not extend the window. Another fully
 verified action hit can renew it. A fresh action lookup must still
@@ -170,8 +170,8 @@ recency cache, and recency pressure cannot shorten the window. After it
 expires, a digest already resident in the recency cache may still be read.
 Plan memory for both budgets when enabled together.
 
-Each action must fit **32 distinct digests and 16 MiB** in total,
-including Tree records, files and logs. Repeated references count once.
+Each standard action must fit **32 distinct digests and 16 MiB** in
+total, including Tree records, files and logs. Repeated references count once.
 Each frontend has **256 slots and 64 MiB** for these buffers combined,
 including reservations during proof and slices still held by responses.
 Allow extra memory for RPCs, metadata and allocation overhead. If a

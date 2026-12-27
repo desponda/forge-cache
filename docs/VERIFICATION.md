@@ -555,6 +555,36 @@ a held 64 KiB prefix whose upload finishes after activation, and a
 restart with the original owner offline. The prefix check needs access
 to the fixture child's `/proc` file descriptors.
 
+## Large one-copy download window
+
+Use Linux with a local filesystem supporting the
+[large edge spool](DISPOSABLE_LARGE.md#keep-a-large-output-for-immediate-download).
+The fixed test captures 16 MiB + 37 bytes and a small companion. It
+checks owner read counts around complete on/off downloads and requires
+the second distinct large action to miss while the first file is held.
+It verifies that an expired healthy download returns to the owner.
+Then kill the sole owner after a hit. Verify exact full and ranged
+downloads, duplicate small batch results, a fresh action miss, a miss
+on another edge and expiry. The live test repeats loss and expiry at
+exactly 128 MiB. Unit tests check an expired file held by an outstanding
+slice, cancellation and one remaining foreground slot.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service -- handoff
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges fixed_large_handoff -- --show-output
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges live_large_handoff_at_128_mib
+```
+
+In the healthy comparison both lookups require two owner streams
+because owner-local verification is off. The default full download
+requires one additional origin stream and the protected download
+requires zero. The known full payload length gives the transferred
+payload bytes for that extra stream. This excludes HTTP/2 framing
+and gives no measurement of disk writes or build latency.
+
 ## Replace and expand a large rolling fleet
 
 Run the mixed-size case on Linux with local scratch supporting the
