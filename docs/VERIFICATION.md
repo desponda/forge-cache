@@ -89,6 +89,10 @@ starts at publication, before the client sees the hit.
 Wire tests separately cover ranges, mixed batches, unavailable outputs,
 fresh lookup during an outage, expiry and admission limits. Unit tests
 exercise held slices, partial and duplicate reservations and cancellation.
+Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test disposable_edges handoff::`
+to check an old-only payload after live expansion. Stop its only owner
+after the lookup. A fresh connection to the same process can still
+read the file. Another edge misses and a new action lookup misses.
 The default profile has no download guarantee after a hit.
 
 ## Grow live disposable edges
