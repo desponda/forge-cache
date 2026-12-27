@@ -20,9 +20,12 @@ download remains a client-visible risk.
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
 also exercised action and publication fences, rebuild exclusion and
 cancellation. At most 16 receipts can retire per minute before scan time.
-The next capacity gates are faster withdrawal and physical space reuse
-without copying retained payloads. Keep the owner sweep disabled for
-large stores until interrupted recovery and shared extents are proven.
+The [stopped-owner sweep](LARGE_VOLUME_REUSE.md) also refilled an
+interior gap on a dedicated v5 large owner without extending its segment.
+A public 8 KiB buffered refill also reused the full owner's interior
+after withdrawal. An interrupted mixed write preserved the live data.
+The next gates are faster withdrawal, persistent
+storage interruption tests and sustained service during maintenance.
 
 A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
 published a new 16 MiB output and action with the large file opt-in.

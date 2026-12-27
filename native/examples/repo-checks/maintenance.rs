@@ -70,6 +70,7 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-turnover",
     "quorum-large-turnover",
     "quorum-sweep",
+    "quorum-large-sweep",
     "quorum-inventory",
     "quorum-retire-action",
     "quorum-action-pressure",
@@ -1021,6 +1022,9 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
         let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
         let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        assert!(usage.split(" | ").any(|form| {
+            form == "quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ..."
+        }));
         let guide = "docs/QUORUM_TURNOVER.md";
         assert!(GUIDES.contains(&guide));
         let forms = list(&data, "forms").unwrap();
@@ -1047,6 +1051,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             "quorum-turnover-cancel",
             "quorum-turnover-retire",
             "quorum-sweep",
+            "quorum-large-sweep",
         ] {
             assert!(scan.documented.contains(id), "{id}");
             assert!(
@@ -1064,6 +1069,10 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         for (head, group) in [
             ("quorum-turnover mark CONFIG 1 15", " HASH SIZE CREATED"),
             ("quorum-sweep CONFIG 1 15 PORT DIRECTORY", " HASH SIZE"),
+            (
+                "quorum-large-sweep CONFIG 1 15 PORT DIRECTORY",
+                " HASH SIZE",
+            ),
         ] {
             for count in 1..=16 {
                 scan.shell(&format!("{head}{}", group.repeat(count)), guide);
@@ -1090,13 +1099,16 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
              quorum-turnover mark CONFIG 1 15\n\
              quorum-turnover mark CONFIG 1 15 H1 N1 C1 H2 N2\n\
              quorum-sweep CONFIG 1 15 PORT DIRECTORY\n\
-             quorum-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2",
+             quorum-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2\n\
+             quorum-large-sweep CONFIG 1 15 PORT DIRECTORY\n\
+             forge-service quorum-large-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2",
             guide,
         );
         scan.shell(
             &format!(
-                "quorum-turnover mark CONFIG 1 15{}\nquorum-sweep CONFIG 1 15 PORT DIRECTORY{}",
+                "quorum-turnover mark CONFIG 1 15{}\nquorum-sweep CONFIG 1 15 PORT DIRECTORY{}\nquorum-large-sweep CONFIG 1 15 PORT DIRECTORY{}",
                 " HASH SIZE CREATED".repeat(17),
+                " HASH SIZE".repeat(17),
                 " HASH SIZE".repeat(17),
             ),
             guide,
@@ -1117,8 +1129,11 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "incomplete group of 3 arguments for quorum-turnover-mark",
                 "missing arguments for quorum-sweep: got 6, need 8",
                 "incomplete group of 2 arguments for quorum-sweep",
+                "missing arguments for quorum-large-sweep: got 6, need 8",
+                "incomplete group of 2 arguments for quorum-large-sweep",
                 "extra arguments for quorum-turnover-mark: got 56, max 53",
                 "extra arguments for quorum-sweep: got 40, max 38",
+                "extra arguments for quorum-large-sweep: got 40, max 38",
             ]
             .map(|error| format!("{guide}: {error}"))
         );
@@ -1134,7 +1149,9 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             errors: Vec::new(),
         };
         scan.shell(
-            "quorum-turnover enable CONFIG 1 15\nquorum-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE",
+            "quorum-turnover enable CONFIG 1 15\n\
+             quorum-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE\n\
+             quorum-large-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE",
             DOC,
         );
         assert_eq!(
@@ -1142,6 +1159,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             [
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-turnover",
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-sweep",
+                "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-large-sweep",
             ],
         );
     }
