@@ -127,7 +127,12 @@ For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity an
 
 The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
 experiments. It has one action authority, fixed placement and no repair.
-Keep the shared service gates separate. Before using replaceable disks
+[Replacing a lost volume](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+requires a stopped authority, fence on the former owner and a verified
+fresh mount. Keep the authority on stable storage and keep other writers
+out until the new pin is committed. Rehearse loss before and after each
+commit boundary, rollback of either file, candidate reuse and interrupted
+client reads. Keep the shared service gates separate. Before using replaceable disks
 at scale, measure how many local recomputations, upload warnings, failed
 downloads and retries each removal causes. Include disk-full responses,
 cold restart, loss immediately after a hit and complete erasure of one

@@ -12,8 +12,9 @@ The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
-after the original store returned. Measure device I/O and cost per
-completed build under repeated loss. An outage between a hit and its
+after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+keeps the other shards and the action index. Measure device I/O and cost
+per completed build under repeated loss. An outage between a hit and its
 download remains a client-visible risk.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned

@@ -11,8 +11,11 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service disposable::
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_actions --test disposable_integrity --test disposable_router \
-  --test disposable_capacity --test disposable_enrollment
+  --test disposable_capacity --test disposable_enrollment \
+  --test disposable_ready --test disposable_replace --test disposable_replace_cli \
+  --test disposable_replace_path
 bash test/disposable-cache/test.sh
+bash test/disposable-cache/test-start.sh
 ```
 
 The failure cases include incomplete enrollment, a valid foreign roster,
@@ -23,6 +26,15 @@ build after strict reopen. The combined build must succeed with one
 local action and one remote hit. Accept upload warnings only for the
 stopped slot and require the failed output digest. Check all four
 materialized outputs by length and hash.
+
+The [replacement procedure](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+has separate tests for two consecutive owner changes, interrupted prepares
+and renames, generation and pin rollback, incomplete observations and a
+write-fenced segment. A held candidate reply lets the path test move the
+authority and substitute a second directory. Require refusal with no
+change to the substitute and strict reopen of the original. The process test keeps the action index, restores
+only the missing CAS data, and requires the old action to hit after a
+cold restart. Synthetic on-disk states do not simulate drive power loss.
 
 ## Protected large receipt retirement
 
@@ -3158,7 +3170,7 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 commands and fixture paths, and the native configuration inventory.
 Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
 
-The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the three
+The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the four
 usage forms and accepts only rosters of 1, 2, 4 or 8 owners. Run it with:
 
 ```sh
