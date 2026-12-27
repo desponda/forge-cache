@@ -3101,6 +3101,14 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 commands and fixture paths, and the native configuration inventory.
 Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
 
+The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the three
+usage forms and accepts only rosters of 1, 2, 4 or 8 owners. Run it with:
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example repo-checks disposable_cli_checks_exact_usage_and_roster_arity
+```
+
 On Linux, build the default service executable and run the real fixtures. They
 generate fixture data in the local temporary directory. Use IPv4 loopback, a
 writable local filesystem with spare space, and `/bin/kill`. The operator

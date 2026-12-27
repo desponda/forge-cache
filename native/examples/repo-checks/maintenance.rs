@@ -8,6 +8,7 @@ use std::{
 };
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const DISPOSABLE_GUIDE: &str = "docs/DISPOSABLE_CACHE.md";
 const ACTION_PRESSURE_GUIDE: &str = "docs/LARGE_ACTION_PRESSURE.md";
 const RECEIPT_PRESSURE_GUIDE: &str = "docs/LARGE_RECEIPT_PRESSURE.md";
 const GUIDES: &[&str] = &[
@@ -35,6 +36,7 @@ const GUIDES: &[&str] = &[
     DOC,
     "docs/LIVE_GROWTH.md",
     "docs/LOCAL_CLUSTER.md",
+    DISPOSABLE_GUIDE,
 ];
 // Standalone operator verbs. Keep recognition independent
 // of the usage and inventory so removing both still exposes stale examples.
@@ -77,6 +79,9 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-resume",
     "cluster-current",
     "local-cluster",
+    "disposable-init",
+    "disposable-router",
+    "disposable-capacity",
     "grow",
     "finish-growth",
     "enroll",
@@ -260,6 +265,13 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
+        } else if let Some(counts) = form["argCounts"].as_array()
+            && !counts.iter().any(|allowed| allowed.as_u64() == Some(count))
+        {
+            self.issue(
+                file,
+                &format!("unsupported argument count for {id}: got {count}"),
+            );
         } else if let (Some(min), Some(width)) = (min, form["argGroupSize"].as_u64())
             && width > 1
             && !(count - min).is_multiple_of(width)
@@ -355,7 +367,7 @@ impl<'a> Scan<'a> {
         // These procedures take the service path from their setup.
         match file {
             ACTION_PRESSURE_GUIDE => aliases.insert("FORGE", "forge-service"),
-            RECEIPT_PRESSURE_GUIDE => aliases.insert("service", "forge-service"),
+            RECEIPT_PRESSURE_GUIDE | DISPOSABLE_GUIDE => aliases.insert("service", "forge-service"),
             _ => None,
         };
         let mut joined: Vec<String> = Vec::new();
@@ -494,6 +506,23 @@ impl<'a> Scan<'a> {
                     &format!("invalid argument group size or bounds for {id}"),
                 );
             }
+            if let Some(counts) = form.get("argCounts") {
+                let valid = counts.as_array().is_some_and(|counts| {
+                    let first = counts.first().and_then(Value::as_u64);
+                    let last = counts.last().and_then(Value::as_u64);
+                    first.is_some()
+                        && first == min
+                        && last == max
+                        && counts.iter().all(|count| count.as_u64().is_some())
+                        && counts
+                            .windows(2)
+                            .all(|pair| pair[0].as_u64() < pair[1].as_u64())
+                        && form.get("argGroupSize").is_none()
+                });
+                if !valid {
+                    self.issue(DOC, &format!("invalid discrete argument counts for {id}"));
+                }
+            }
             for evidence in list(form, "evidence")? {
                 let name = field(evidence, "file")?;
                 let expected = field(evidence, "text")?;
@@ -567,6 +596,69 @@ pub(super) fn check(root: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disposable_cli_checks_exact_usage_and_roster_arity() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms: list(&data, "forms").unwrap(),
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        for expected in [
+            "disposable-init ACTION_DIR OWNER_PORT...",
+            "disposable-router ACTION_DIR PORT",
+            "disposable-capacity ACTION_DIR",
+        ] {
+            assert!(usage.split(" | ").any(|command| command == expected));
+        }
+        scan.guide(doc, DOC);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for id in [
+            "disposable-init",
+            "disposable-router",
+            "disposable-capacity",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+        }
+        for owner_count in 0..=9 {
+            scan.shell(
+                &format!(
+                    "disposable-init ACTION_DIR{}",
+                    (1..=owner_count)
+                        .map(|port| format!(" {port}"))
+                        .collect::<String>()
+                ),
+                DISPOSABLE_GUIDE,
+            );
+            assert_eq!(
+                std::mem::take(&mut scan.errors).len(),
+                usize::from(![1, 2, 4, 8].contains(&owner_count)),
+                "owner count {owner_count}",
+            );
+        }
+        scan.shell(
+            "forge-service disposable-router ACTION_DIR\n\
+             disposable-router ACTION_DIR 0 EXTRA\n\
+             disposable-capacity\n\
+             disposable-capacity ACTION_DIR EXTRA",
+            DISPOSABLE_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "missing arguments for disposable-router: got 2, need 3",
+                "extra arguments for disposable-router: got 4, max 3",
+                "missing arguments for disposable-capacity: got 1, need 2",
+                "extra arguments for disposable-capacity: got 3, max 2",
+            ]
+            .map(|error| format!("{DISPOSABLE_GUIDE}: {error}")),
+        );
+    }
 
     #[test]
     fn selects_full_usage_after_launcher_specific_error() {
