@@ -15,12 +15,20 @@ remained a remote hit, including with uploads enabled. Both hit again
 after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
 keeps the other shards and the action index. In a four-owner Bazel
 trial the first combined build with an empty replacement reused one
-action and rebuilt one. Both actions hit after cold reopen. Measure
-device I/O and cost per completed build under repeated loss. An outage between a hit and its
-download remains a client-visible risk. [Fresh owner verification](VERIFICATION.md#one-copy-action-lookup-traffic)
+action and rebuilt one. Both actions hit after cold reopen. An outage
+between a hit and its download remains a client-visible risk.
+
+[Fresh owner verification](VERIFICATION.md#one-copy-action-lookup-traffic)
 reduced loopback traffic on 32 action lookups from about 5.57 MB to
 58.8 kB in two Linux guests. Check end-to-end builds with output
 downloads, real network latency and competing verification work.
+
+In a [four-boot Bazel trial](BAZEL_BUILD_COST.md#four-fresh-boots-with-version-2),
+each cold plus edited build pair averaged 2,173.5 guest device writes
+and 1,979 busy ms with one copy versus 6,901 and 5,353 with three.
+The profiles have different failure behavior and routing. Repeat with
+concurrent builds, loss and turnover, counting queue latency,
+recomputation and unsuccessful builds.
 
 [Independent action shards](VERIFICATION.md#one-copy-action-shards)
 separate public edges from fixed one-copy metadata and payload stores.
