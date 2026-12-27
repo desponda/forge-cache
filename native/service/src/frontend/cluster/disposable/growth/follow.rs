@@ -108,6 +108,7 @@ pub(super) async fn serve(
     scratch: Option<&Path>,
 ) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let handoff = super::super::configured_handoff(map.large)?;
     let spool = large::scratch(map.large, scratch)?;
     let fixed = if state.rolling() {
         None
@@ -129,6 +130,7 @@ pub(super) async fn serve(
         actions,
         growth: Some(switch.clone()),
         spool,
+        handoff,
     };
     unchanged(path, &map)?;
     let follow: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =

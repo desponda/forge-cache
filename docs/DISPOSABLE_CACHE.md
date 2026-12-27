@@ -121,18 +121,56 @@ timeouts, other transport errors, corruption, a wrong owner pin, unsupported
 data, admission refusal or a malformed response. Those failures remain
 errors.
 
-There is no copy to fall back to and no repair path. If the only owner for a
-digest is unavailable, the profile cannot serve that digest. Bazel can still
+There is no second storage owner or repair path. By default, when
+the owner for a digest goes away its downloads miss. Bazel can still
 finish a cache-only build with a failed-upload warning. A write must
 receive the selected owner's exact successful acknowledgement before it
 can be acknowledged. An unavailable owner is not a successful write and
 must not produce a published ActionResult.
 
 Bazel may download outputs after accepting an ActionResult. The lookup
-checks the referenced bytes at that time, but there is no lease across the
-later ByteStream request. If the sole copy disappears after the hit, the
+checks the referenced bytes at that time. By default it reserves no
+bytes for the later ByteStream request. If the sole copy disappears after the hit, the
 download can fail. Re-run the build against a working cache or allow local
 execution. Do not use this profile where that loss window is unacceptable.
+
+## Keep outputs for immediate download
+
+For builds that download small outputs promptly through the same router,
+start the router with the following setting after enrollment.
+
+```sh
+FORGE_DISPOSABLE_HANDOFF=1 "$FORGE" disposable-router "$ROOT/authority" 19000
+```
+
+Standard `disposable-edge` and `disposable-live-edge` processes accept
+the same setting. Enable it on each frontend and keep a build on one
+process for lookup and download. Each process has an independent
+budget. Large layouts reject the option.
+
+Before returning a hit the frontend verifies every output on its enrolled
+owner. It holds the verified bytes in RAM for **five seconds from
+publication**. A matching ByteStream or batch read in that window can
+finish even if the owner disappears. Ranges share the verified allocation.
+An additional download does not extend the window. Another fully
+verified action hit can renew it. A fresh action lookup must still
+contact storage, and `FindMissingBlobs` still describes owner availability.
+
+Each action must fit **32 distinct digests and 16 MiB** in total,
+including Tree records, files and logs. Repeated references count once.
+Each frontend has **256 slots and 64 MiB** for these buffers combined,
+including reservations during proof and slices still held by responses.
+Allow extra memory for RPCs, metadata and allocation overhead. If a
+complete action cannot fit, the lookup returns a miss. The router
+still checks the owners and reports hard errors. Large actions and
+slow consumers can therefore increase local execution.
+
+Keep this option off if owner eviction or access changes must immediately
+prevent new downloads. Any client of the same trusted frontend can read a
+retained digest. A restart clears all reservations. A delayed download,
+a different router or a lost router can still leave the build without
+its output. See the [Bazel check](VERIFICATION.md#download-after-a-hit)
+and the [design limits](decisions/0039-action-handoff.md).
 
 ## Replace a lost owner
 
