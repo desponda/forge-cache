@@ -39,9 +39,11 @@ stop reconstruction mid-copy and resume against the published placement.
    preserved both deferred downloads on one connection after a hit.
    A [second run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial)
    kept two streams open and repaired a new upload after same-disk rejoin.
-   Exercise an entire build under pressure on independent hosts. Bound
-   failure time with no spare, then [rebuild online](QUORUM_REPLACE.md#when-a-local-disk-disappears)
-   with a repair bandwidth limit.
+   The [five-volume trial](../test/guest/disposable-owner/README.md)
+   withdrew an ext4 filesystem and published another result under the
+   strict policy during a paced rebuild. Exercise prolonged failure with
+   no spare on independent hosts. Measure failed builds and wire traffic
+   throughout [online replacement](QUORUM_REPLACE.md#when-a-local-disk-disappears).
 2. **Keep results usable through turnover.** The [manual withdrawal
    trial](VERIFICATION.md#delayed-downloads-during-retirement) covers a
    delayed download, cancellation and a restarted worker. Test slow
@@ -58,7 +60,7 @@ stop reconstruction mid-copy and resume against the published placement.
    existing execution service separately from cache-only reuse.
 
 Use successful builds as the unit of comparison. Include an optimized
-chunking baseline, measured recomputation, storage wear, replica traffic and
+chunking baseline, measured recomputation, device operations, replica traffic and
 recovery overhead in the [cost trial](decisions/0030-replaceable-data-volumes.md#compare-equal-service-levels).
 Test clustered chunk sharing and alternate copy counts separately. A lower
 acknowledgement threshold still targets three stored copies.
@@ -115,8 +117,9 @@ working set larger than RAM, and writes during repair and growth.
 | User question | Required measurements |
 | --- | --- |
 | Is the build faster? | End-to-end wall time, verified remote hits, local fallbacks, completed bytes per second, RPC p50/p95/p99, retries and refusals. |
-| What did storage pay? | Device bytes read and written, logical bytes accepted, unique new payload, metadata, staging, replication, repair, flushes, network traffic and the shutdown drain. Count a zero-ingest warm phase in absolute bytes. |
-| Can a popular artifact wear out the disk? | Repeated verified reads with maintenance isolated. Require zero payload refresh and zero persistent recency writes. Attribute any other writes. |
+| What did storage cost per successful build? | [Device operations](BAZEL_DEVICE_IO.md) inside and between builds, bytes read and written, logical bytes accepted, unique new payload, metadata, staging, replication, repair, flushes, network traffic and the shutdown drain. Count a zero-ingest warm phase in absolute bytes. |
+| Do hot reads add writes? | Repeated verified reads with maintenance isolated. Require zero payload refresh and zero persistent recency writes. Attribute any other writes. |
+| Can a read finish while uploads compete for the disk? | Schedule reads during uploads. Count every missed arrival. Compare lock wait, device time in flight, operations per build, tail latency and completed uploads before adding hardware. |
 | Can a larger team add capacity? | Hold load per storage host constant, then hold total load constant. Vary routers and groups independently. Report useful throughput, worst group headroom, p99, moved bytes, foreground interruptions and time to full redundancy. |
 
 The standard profile has a 16 MiB object limit and the current placement

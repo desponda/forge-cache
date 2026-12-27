@@ -499,6 +499,11 @@ retrying. Follow [index sync recovery](VERIFICATION.md#index-sync-failures).
 
 ## Capacity and recovery
 
+[Device accounting](DEVICE_IO.md) runs offline. The economics report
+uses matched whole-device snapshots. The optional [Bazel trial](BAZEL_DEVICE_IO.md)
+keeps separate per-volume build and between-build windows through
+withdrawal and replacement. Counters never enter serving metadata.
+
 Both server roles [admit requests before protobuf decoding](decisions/0004-rust-reapi.md#transport-admission). Eight unary calls and eight ByteStream reads can hold response buffers independently per process. An exhausted pool returns RESOURCE_EXHAUSTED. Each response holds one permit until both the producing body and all queued data slices finish. The wrapper releases its own reference on trailers, end of stream or error, even if the transport keeps the wrapper alive. An outstanding data slice keeps its reference and remains subject to drain enforcement. If response bytes or a body remain charged for 45 seconds, a periodic check closes the whole connection. Other RPCs multiplexed on it can also fail. Check publication before retrying a write. ByteStream writes use transfer admission before polling upload messages. The frontend also [charges outgoing unary bodies](decisions/0006-frontend-storage.md#loopback-prototype) against its four owner calls until both the client call and retained request data are released. If a unary, Read or upload permit remains charged for 45 seconds from dispatch, the frontend retires the shared owner channel. This can interrupt other calls. It never replays writes.
 
 The byte budget covers segment length plus live encoded action bytes. Separate limits bound objects and ordered references. Each action consumes a slot in both limits. Writes that need more than the remaining budget fail. Allow additional space for the index, pinned revisions and temporary files.

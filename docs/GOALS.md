@@ -8,6 +8,19 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Five-device measurements](BAZEL_DEVICE_IO.md#three-trials-with-a-lost-owner)
+found 35.75–36.00 owner operations per successful build including
+between-build work. Three 12-build runs each had nine remote hits.
+Separate the client and voter disks, measure peak queueing and test
+whether grouping small rebuild copies reduces owner syncs.
+
+The [five-disk Bazel trial](../test/guest/disposable-owner/README.md)
+published an edit while one filesystem was absent and a second edit during
+a live rebuild. The blank replacement served all three results alone.
+Two of those hits also passed after a full restart with both survivors
+stopped again. Repeat on separate hosts under sustained traffic and
+measure bytes moved, failures and time to restore redundancy.
+
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
 was forcibly stopped. The HTTP/2 connection stayed open and both routers

@@ -59,6 +59,11 @@ fn report(before: &Log, after: &Log, hash: &str, size: u64) -> Result<Value, Str
             })
         })
     };
+    let identity = |log: &Log, producer: &Action| {
+        log.digest_claims
+            .identity(producer)
+            .map(|(hash, size)| json!({"sha256": hash, "size": size.to_string()}))
+    };
     let inputs = compare_inputs(prior, next, ROW_LIMIT);
     let changes: Vec<_> = inputs
         .iter()
@@ -72,6 +77,8 @@ fn report(before: &Log, after: &Log, hash: &str, size: u64) -> Result<Value, Str
     let changed = |before: Option<[u8; 32]>, after: Option<[u8; 32]>| Some(before? != after?);
     Ok(json!({
         "schema": "forge-explain-output-v1",
+        "before_action": identity(before, prior),
+        "after_action": identity(after, next),
         "output": {"sha256": hash, "size": size.to_string()},
         "before_output": before.prior_output.as_ref().map(|(hash, size)| {
             json!({"sha256": hash, "size": size.to_string()})

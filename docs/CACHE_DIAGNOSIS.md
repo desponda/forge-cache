@@ -132,6 +132,38 @@ These observations describe the two logs. They do not establish why a
 remote request missed, whether the output was published, or where a
 verified copy is available.
 
+### Check the producer action in a shared catalog
+
+The `forge-explain-output-v1` report adds top-level `before_action` and
+`after_action` fields.
+Each is `null` or an action identity of the form
+`{"sha256":"<lowercase SHA-256>","size":"<canonical decimal>"}`.
+The before value comes from the matched producer in `before.json`; the
+after value comes from the selected producer in `after.json`. They identify
+actions, not the selected output in `output`.
+
+A non-null value requires one canonical action digest on the correct
+producer and passing all-log uniqueness checks. Duplicate or ambiguous
+claims are not resolved by choosing a row; `null` means no unique identity
+was established for that side, not that the action or output is absent.
+Missing or ambiguous output producers still cause a nonzero exit and no
+report. Older binaries may omit both fields entirely; absence is not JSON
+`null`, so rerun the command with a binary that emits them.
+
+To check an identity in shared-catalog metadata, match both its `sha256`
+and `size` against rows from the `actions` inventory. Use the original
+bootstrap file and its enrolled acknowledgement setting:
+
+```sh
+FORGE_MIRROR_ACKS="$ACKS" "$service" quorum-inventory "$CONFIG" actions 16 -
+```
+
+Follow exact `next_cursor` values to finish that pinned scan. Restart from
+`-` after a CONFIG change, compaction, or invalid cursor, and do not mix
+pages from separate scans. See the [inventory guide](QUORUM_INVENTORY.md)
+for paging rules. A matching row is catalog evidence only: inventory does
+not read replicas or prove that a download succeeds.
+
 For a minimal generated-input example, add these rules to a disposable
 workspace and create a source file named `message.txt`:
 

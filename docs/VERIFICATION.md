@@ -1,5 +1,40 @@
 # Verification and benchmark protocol
 
+## Build through owner filesystem loss
+
+Run the [five-volume guest procedure](../test/guest/disposable-owner/README.md)
+with a fresh disposable Linux guest and a supervisor that can withdraw the
+second guest filesystem. The runner first rejects two roots on one device,
+a hidden file on the spare and a directory replaced at the same path.
+It then checks three owner pins, two routers and three voters through an
+abrupt owner stop, filesystem withdrawal, a new identity at the old port,
+reconstruction and cold reopen.
+
+Require twelve successful Bazel invocations with three local seeds and nine
+remote hits. `explain --output` must link each seed and its first hit to
+the exact action hash and size in the catalog. Compare the action and
+receipt rows after publication,
+after repair and after restart. The strict seed and its cross-router hit
+must finish while the same replacement worker holds its claim. With no
+spare, the two survivors must first publish the large output and keep the
+expected repair tickets until a verified replacement can take over.
+
+## Device operations per successful build
+
+On Linux, run the [matched window](DEVICE_IO.md) and the
+[five-volume capture](BAZEL_DEVICE_IO.md). The two fixture scripts only
+need synthetic inputs. The full build rehearsal requires disposable
+mounts. Reconcile each device's build and between-build intervals.
+Reject a partial run and preserve any reported busy-time overrun.
+
+```sh
+bash test/guest/disposable-owner/build-boundary-test.sh
+bash test/guest/disposable-owner/build-io-test.sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib io_window
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example build-io
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_pressure
+```
+
 ## Offline cache costs
 
 Run the [synthetic comparison](CACHE_COST.md) and check the signed change
