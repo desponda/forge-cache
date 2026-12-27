@@ -61,20 +61,24 @@ async fn short_batch_wait_is_scoped_to_quorum_and_not_presence_lookups() {
     for authority in [remote, Authority::Local(Cache::new(store))] {
         let mut route = router(shards.clone(), authority, false);
         assert!(matches!(route.batch_kind(), WaveKind::Lookup));
+        assert!(matches!(route.batch_write_kind(), WaveKind::Lookup));
         assert!(matches!(route.unary_kind(), WaveKind::Lookup));
 
         route.waves = Some(Arc::new(Waves::default()));
         check_budget(|| route.batch_kind(), 100);
+        check_budget(|| route.batch_write_kind(), 100);
         check_budget(|| route.unary_kind(), 100);
     }
     for two_copy in [false, true] {
         let mut route = quorum(two_copy);
-        // Enrolling the quorum authority selects the short wait in both ACK
-        // profiles. Presence discovery keeps its existing unary policy.
+        // Both acknowledgement policies reserve a longer budget only on
+        // writes. Reads and presence discovery keep their own deadlines.
         check_budget(|| route.batch_kind(), 25);
+        check_budget(|| route.batch_write_kind(), 250);
         assert!(matches!(route.unary_kind(), WaveKind::Lookup));
         route.waves = Some(Arc::new(Waves::default()));
         check_budget(|| route.batch_kind(), 25);
+        check_budget(|| route.batch_write_kind(), 250);
         check_budget(|| route.unary_kind(), 100);
     }
 }

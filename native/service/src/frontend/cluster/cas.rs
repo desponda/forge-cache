@@ -292,6 +292,18 @@ impl Cluster {
         }
     }
 
+    // A durable update can already have synced replicas when another
+    // caller occupies the next owner slot. Keep one absolute queue
+    // deadline through all replicas and any staging placement. A slow
+    // disk must not grant a fresh wait on each member.
+    fn batch_write_kind(&self) -> WaveKind {
+        if self.catalog().is_some() {
+            WaveKind::AdmittedUnary(Instant::now() + Duration::from_millis(250))
+        } else {
+            self.unary_kind()
+        }
+    }
+
     async fn read_group(
         &self,
         group: usize,
@@ -802,7 +814,7 @@ impl ContentAddressableStorage for Cluster {
                 }
             }
         }
-        let kind = route.batch_kind();
+        let kind = route.batch_write_kind();
         let (writer, revision) = if let Some(group) = route.replacement_group()
             && !groups[group].is_empty()
         {
