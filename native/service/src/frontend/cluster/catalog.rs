@@ -115,7 +115,7 @@ impl Catalog {
         Ok(Self {
             client,
             publications: Default::default(),
-            batch_writers: Arc::new(tokio::sync::Semaphore::new(4)),
+            batch_writers: Arc::new(tokio::sync::Semaphore::new(3)),
             config,
             fingerprint,
             base,
