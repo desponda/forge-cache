@@ -319,7 +319,9 @@ finish repair before depending on restored redundancy.
   imply catalog physical-byte shrinkage or recover owner disk capacity.
   The default remains unchanged. Drain old binaries before enabling v5 and
   prevent them from reopening the catalog, since older binaries refuse v5.
-  Reclaim and sweep remain unsupported. Do not mix standard and large owners
+  [Large owner sweep](LARGE_VOLUME_REUSE.md) is a separate command for
+  one stopped owner. Standard reclaim and sweep remain unsupported.
+  Do not mix standard and large owners
   or use retention, owner tracking, prefill or edges.
 - `FORGE_LOCAL_VERIFY` stays off unless explicitly enabled on every large
   owner before the serving router or pool. Its scope is fresh action lookup

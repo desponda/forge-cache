@@ -193,6 +193,39 @@ async fn sweep(
     Ok((present.len(), trimmed))
 }
 
+async fn sweep_large(
+    catalog: &Catalog,
+    epoch: &Epoch,
+    port: u16,
+    directory: &str,
+    items: &[(Key, u64)],
+) -> Result<(usize, u64)> {
+    use forge_service::store::LargeRetirement;
+    let next = epoch.routes.large_barrier()?;
+    let source = Source::member(catalog, epoch, port)?;
+    source.check_large_items(catalog, items)?;
+    source.large_survivors().await?;
+    check(catalog, epoch, items.iter().copied(), None).await?;
+    // Keep the exclusive lease through the publication barrier. Recheck
+    // availability after the full owner audit, which can be expensive.
+    let plan = LargeRetirement::inspect(
+        std::path::Path::new(directory),
+        source.pin(),
+        crate::limit("FORGE_MAX_BYTES", 1 << 30)?,
+        crate::limit("FORGE_MAX_OBJECTS", 65536)?,
+        crate::limit("FORGE_MAX_PARTS", 262144)?,
+        items,
+    )?;
+    source.large_survivors().await?;
+    let barrier = catalog.advance(epoch, &next, None).await?;
+    check(catalog, &barrier, items.iter().copied(), None).await?;
+    #[cfg(all(feature = "guest-lab", target_os = "linux"))]
+    pause_after_absence(barrier.revision)?;
+    plan.apply().map_err(|e| {
+        format!("large sweep may have committed, recheck status and reopen: {e}").into()
+    })
+}
+
 // The private integration drill passes a connected Unix socket as stdin.
 // A lost controller or malformed reply aborts before any owner deletion.
 #[cfg(all(feature = "guest-lab", target_os = "linux"))]
@@ -225,6 +258,10 @@ pub(crate) async fn run_large(args: &[String]) -> Result<()> {
     run_profile(false, args, Role::LargeTurnover).await
 }
 
+pub(crate) async fn run_large_sweep(args: &[String]) -> Result<()> {
+    run_profile(true, args, Role::LargeTurnover).await
+}
+
 async fn run_profile(sweeping: bool, args: &[String], role: Role) -> Result<()> {
     let large = role == Role::LargeTurnover;
     if !sweeping
@@ -233,7 +270,9 @@ async fn run_profile(sweeping: bool, args: &[String], role: Role) -> Result<()> 
     {
         return inventory::candidates(file, limit, verb == "plan", large).await;
     }
-    let request = if large {
+    let request = if large && sweeping {
+        request::parse_large_sweep(args)?
+    } else if large {
         request::parse_large(args)?
     } else {
         request::parse(sweeping, args)?
@@ -295,7 +334,11 @@ async fn run_profile(sweeping: bool, args: &[String], role: Role) -> Result<()> 
             directory,
             items,
         } => {
-            let (removed, trimmed) = sweep(&catalog, epoch, port, directory, &items).await?;
+            let (removed, trimmed) = if large {
+                sweep_large(&catalog, epoch, port, directory, &items).await?
+            } else {
+                sweep(&catalog, epoch, port, directory, &items).await?
+            };
             format!("removed={removed} trimmed_bytes={trimmed}")
         }
     };

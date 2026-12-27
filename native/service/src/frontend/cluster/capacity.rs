@@ -204,7 +204,7 @@ pub(super) async fn observe(
     Ok(json!({ "complete": complete, "groups": groups }))
 }
 
-async fn request_capacity<T>(channel: T, pin: &HeaderValue, profile: Profile) -> Reading
+pub(super) async fn request_capacity<T>(channel: T, pin: &HeaderValue, profile: Profile) -> Reading
 where
     T: GrpcService<Body>,
     T::ResponseBody: Send + 'static,
@@ -276,7 +276,7 @@ fn check_pin(metadata: &MetadataMap, expected: &MetadataValue<Ascii>) -> Result<
     }
 }
 
-fn refusal(error: Status) -> &'static str {
+pub(super) fn refusal(error: Status) -> &'static str {
     match error.code() {
         Code::Unavailable if error.message() == incoming::WRONG_MEMBER => "identity_mismatch",
         Code::Unavailable if error.message() == crate::migration::STORE_BUSY => "busy",

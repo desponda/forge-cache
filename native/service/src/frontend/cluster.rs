@@ -15,11 +15,12 @@ pub(crate) use catalog::pool::{
 };
 pub(crate) use catalog::{
     CatalogProfile, init as quorum_init, quorum_action_pressure, quorum_capacity, quorum_inventory,
-    quorum_large_turnover, quorum_reclaim, quorum_summary, quorum_turnover,
+    quorum_large_sweep, quorum_large_turnover, quorum_reclaim, quorum_summary, quorum_turnover,
     retire_action as quorum_retire_action, run as quorum_router,
 };
 pub(super) mod dashboard;
 mod debt_wire;
+pub(crate) mod disposable;
 mod edge_repair;
 mod estimate;
 mod growth;

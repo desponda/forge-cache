@@ -5,8 +5,9 @@ is nearing its receipt limit and exact receipts are no longer needed by any
 ActionResult. It frees catalog receipt slots only. It does not delete owner
 data, delete ActionResults, or recover owner volume space. For action-row
 pressure, see [large action pressure](LARGE_ACTION_PRESSURE.md). For a full
-owner volume, use the [owner capacity](QUORUM_CAPACITY.md) and
-[replacement](QUORUM_REPLACE.md) procedures.
+owner volume, check [owner capacity](QUORUM_CAPACITY.md). After a confirmed
+retirement, [sweep one stopped owner](LARGE_VOLUME_REUSE.md) to recover
+eligible space. Use [replacement](QUORUM_REPLACE.md) for a lost volume.
 
 This opt-in applies only to a shared-large catalog with the supported
 two-acknowledgement policy. It covers ordinary small receipts and large

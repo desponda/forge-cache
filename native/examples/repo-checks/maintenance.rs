@@ -8,6 +8,7 @@ use std::{
 };
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const DISPOSABLE_GUIDE: &str = "docs/DISPOSABLE_CACHE.md";
 const ACTION_PRESSURE_GUIDE: &str = "docs/LARGE_ACTION_PRESSURE.md";
 const RECEIPT_PRESSURE_GUIDE: &str = "docs/LARGE_RECEIPT_PRESSURE.md";
 const GUIDES: &[&str] = &[
@@ -35,6 +36,7 @@ const GUIDES: &[&str] = &[
     DOC,
     "docs/LIVE_GROWTH.md",
     "docs/LOCAL_CLUSTER.md",
+    DISPOSABLE_GUIDE,
 ];
 // Standalone operator verbs. Keep recognition independent
 // of the usage and inventory so removing both still exposes stale examples.
@@ -69,6 +71,7 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-turnover",
     "quorum-large-turnover",
     "quorum-sweep",
+    "quorum-large-sweep",
     "quorum-inventory",
     "quorum-retire-action",
     "quorum-action-pressure",
@@ -78,6 +81,9 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-resume",
     "cluster-current",
     "local-cluster",
+    "disposable-init",
+    "disposable-router",
+    "disposable-capacity",
     "grow",
     "finish-growth",
     "enroll",
@@ -261,6 +267,13 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
+        } else if let Some(counts) = form["argCounts"].as_array()
+            && !counts.iter().any(|allowed| allowed.as_u64() == Some(count))
+        {
+            self.issue(
+                file,
+                &format!("unsupported argument count for {id}: got {count}"),
+            );
         } else if let (Some(min), Some(width)) = (min, form["argGroupSize"].as_u64())
             && width > 1
             && !(count - min).is_multiple_of(width)
@@ -355,7 +368,7 @@ impl<'a> Scan<'a> {
         let mut aliases = BTreeMap::new();
         // These procedures take the service path from their setup.
         match file {
-            ACTION_PRESSURE_GUIDE => aliases.insert("FORGE", "forge-service"),
+            ACTION_PRESSURE_GUIDE | DISPOSABLE_GUIDE => aliases.insert("FORGE", "forge-service"),
             RECEIPT_PRESSURE_GUIDE => aliases.insert("service", "forge-service"),
             _ => None,
         };
@@ -495,6 +508,23 @@ impl<'a> Scan<'a> {
                     &format!("invalid argument group size or bounds for {id}"),
                 );
             }
+            if let Some(counts) = form.get("argCounts") {
+                let valid = counts.as_array().is_some_and(|counts| {
+                    let first = counts.first().and_then(Value::as_u64);
+                    let last = counts.last().and_then(Value::as_u64);
+                    first.is_some()
+                        && first == min
+                        && last == max
+                        && counts.iter().all(|count| count.as_u64().is_some())
+                        && counts
+                            .windows(2)
+                            .all(|pair| pair[0].as_u64() < pair[1].as_u64())
+                        && form.get("argGroupSize").is_none()
+                });
+                if !valid {
+                    self.issue(DOC, &format!("invalid discrete argument counts for {id}"));
+                }
+            }
             for evidence in list(form, "evidence")? {
                 let name = field(evidence, "file")?;
                 let expected = field(evidence, "text")?;
@@ -568,6 +598,97 @@ pub(super) fn check(root: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disposable_cli_checks_exact_usage_and_roster_arity() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms: list(&data, "forms").unwrap(),
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        for expected in [
+            "disposable-init ACTION_DIR OWNER_PORT...",
+            "disposable-router ACTION_DIR PORT",
+            "disposable-capacity ACTION_DIR",
+        ] {
+            assert!(usage.split(" | ").any(|command| command == expected));
+        }
+        scan.guide(doc, DOC);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for id in [
+            "disposable-init",
+            "disposable-router",
+            "disposable-capacity",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+        }
+        assert!(GUIDES.contains(&DISPOSABLE_GUIDE));
+        let guide = include_str!("../../../docs/DISPOSABLE_CACHE.md");
+        scan.documented.clear();
+        scan.guide(guide, DISPOSABLE_GUIDE);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for id in [
+            "prepare-member",
+            "owner",
+            "disposable-init",
+            "disposable-router",
+            "disposable-capacity",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+        }
+
+        // The executable assignment is in the setup fence. The malformed
+        // router invocation must still be checked in the later fence.
+        let router = r#""$FORGE" disposable-router "$ROOT/authority" 19000"#;
+        assert!(guide.contains(router));
+        let malformed = guide.replacen(router, &format!("{router} EXTRA"), 1);
+        scan.guide(&malformed, DISPOSABLE_GUIDE);
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [format!(
+                "{DISPOSABLE_GUIDE}: extra arguments for disposable-router: got 4, max 3"
+            )],
+        );
+
+        for owner_count in 0..=9 {
+            scan.shell(
+                &format!(
+                    "disposable-init ACTION_DIR{}",
+                    (1..=owner_count)
+                        .map(|port| format!(" {port}"))
+                        .collect::<String>()
+                ),
+                DISPOSABLE_GUIDE,
+            );
+            assert_eq!(
+                std::mem::take(&mut scan.errors).len(),
+                usize::from(![1, 2, 4, 8].contains(&owner_count)),
+                "owner count {owner_count}",
+            );
+        }
+        scan.shell(
+            "forge-service disposable-router ACTION_DIR\n\
+             disposable-router ACTION_DIR 0 EXTRA\n\
+             disposable-capacity\n\
+             disposable-capacity ACTION_DIR EXTRA",
+            DISPOSABLE_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "missing arguments for disposable-router: got 2, need 3",
+                "extra arguments for disposable-router: got 4, max 3",
+                "missing arguments for disposable-capacity: got 1, need 2",
+                "extra arguments for disposable-capacity: got 3, max 2",
+            ]
+            .map(|error| format!("{DISPOSABLE_GUIDE}: {error}")),
+        );
+    }
 
     #[test]
     fn selects_full_usage_after_launcher_specific_error() {
@@ -902,6 +1023,9 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
         let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
         let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        assert!(usage.split(" | ").any(|form| {
+            form == "quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ..."
+        }));
         let guide = "docs/QUORUM_TURNOVER.md";
         assert!(GUIDES.contains(&guide));
         let forms = list(&data, "forms").unwrap();
@@ -928,6 +1052,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             "quorum-turnover-cancel",
             "quorum-turnover-retire",
             "quorum-sweep",
+            "quorum-large-sweep",
         ] {
             assert!(scan.documented.contains(id), "{id}");
             assert!(
@@ -945,6 +1070,10 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         for (head, group) in [
             ("quorum-turnover mark CONFIG 1 15", " HASH SIZE CREATED"),
             ("quorum-sweep CONFIG 1 15 PORT DIRECTORY", " HASH SIZE"),
+            (
+                "quorum-large-sweep CONFIG 1 15 PORT DIRECTORY",
+                " HASH SIZE",
+            ),
         ] {
             for count in 1..=16 {
                 scan.shell(&format!("{head}{}", group.repeat(count)), guide);
@@ -971,13 +1100,16 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
              quorum-turnover mark CONFIG 1 15\n\
              quorum-turnover mark CONFIG 1 15 H1 N1 C1 H2 N2\n\
              quorum-sweep CONFIG 1 15 PORT DIRECTORY\n\
-             quorum-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2",
+             quorum-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2\n\
+             quorum-large-sweep CONFIG 1 15 PORT DIRECTORY\n\
+             forge-service quorum-large-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2",
             guide,
         );
         scan.shell(
             &format!(
-                "quorum-turnover mark CONFIG 1 15{}\nquorum-sweep CONFIG 1 15 PORT DIRECTORY{}",
+                "quorum-turnover mark CONFIG 1 15{}\nquorum-sweep CONFIG 1 15 PORT DIRECTORY{}\nquorum-large-sweep CONFIG 1 15 PORT DIRECTORY{}",
                 " HASH SIZE CREATED".repeat(17),
+                " HASH SIZE".repeat(17),
                 " HASH SIZE".repeat(17),
             ),
             guide,
@@ -998,8 +1130,11 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "incomplete group of 3 arguments for quorum-turnover-mark",
                 "missing arguments for quorum-sweep: got 6, need 8",
                 "incomplete group of 2 arguments for quorum-sweep",
+                "missing arguments for quorum-large-sweep: got 6, need 8",
+                "incomplete group of 2 arguments for quorum-large-sweep",
                 "extra arguments for quorum-turnover-mark: got 56, max 53",
                 "extra arguments for quorum-sweep: got 40, max 38",
+                "extra arguments for quorum-large-sweep: got 40, max 38",
             ]
             .map(|error| format!("{guide}: {error}"))
         );
@@ -1015,7 +1150,9 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             errors: Vec::new(),
         };
         scan.shell(
-            "quorum-turnover enable CONFIG 1 15\nquorum-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE",
+            "quorum-turnover enable CONFIG 1 15\n\
+             quorum-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE\n\
+             quorum-large-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE",
             DOC,
         );
         assert_eq!(
@@ -1023,6 +1160,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             [
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-turnover",
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-sweep",
+                "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-large-sweep",
             ],
         );
     }

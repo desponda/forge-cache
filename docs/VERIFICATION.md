@@ -1,5 +1,29 @@
 # Verification and benchmark protocol
 
+## One-copy outage
+
+Use an isolated Linux account with writable temporary storage and free
+loopback ports. From the repository root with locked dependencies cached,
+run the Rust checks and the [Bazel trial](../test/disposable-cache/README.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_actions --test disposable_integrity --test disposable_router \
+  --test disposable_capacity --test disposable_enrollment
+bash test/disposable-cache/test.sh
+```
+
+The failure cases include incomplete enrollment, a valid foreign roster,
+a new identity at an old port, lost dependencies and truncated replies.
+The Bazel 7.6.1 trial uses separate output bases for cold and warm builds,
+two read-only outage builds, one combined build with uploads and a warm
+build after strict reopen. The combined build must succeed with one
+local action and one remote hit. Accept upload warnings only for the
+stopped slot and require the failed output digest. Check all four
+materialized outputs by length and hash.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with
@@ -22,6 +46,34 @@ the exact revision fence, at least 60 seconds of grace, unchanged owner
 data, one fewer receipt, a routed miss and successful republication.
 See [the operator procedure](LARGE_RECEIPT_PRESSURE.md). These runs
 exercise catalog headroom only.
+
+## Retire and refill a dedicated large owner
+
+Follow the [large volume procedure](LARGE_VOLUME_REUSE.md) with three
+disposable owners. Use the test environment from the [protected large
+withdrawal checks](#protected-large-receipt-retirement). From the root:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib -- sparse_ buffered_gap gap_reuse
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib large_retirement
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test quorum_pool -- large_sweep_ --ignored --test-threads=1
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --test quorum_pool -- large_sweep_repairs_receipt_republished --ignored --test-threads=1
+```
+
+Require the same pinned member after reopen, readable live data, absence
+of the retired manifest and no file growth on the interior refill.
+A wrong group, mixed selection or live receipt found before the barrier
+must reject the sweep without changing owner files or the catalog.
+A receipt republished during the audit can cause refusal **after** the
+barrier. Require the local files to stay intact and read the new CONFIG
+revision and repair state before retrying.
+The guest-lab case republishes the selected digest after both absence
+checks, while the stopped volume is locked. Require the new receipt and
+repair ticket to appear together, then verify local removal before rejoin,
+exact copies on all three original pins and zero debt with no file growth.
+Exercise both the staged and buffered cases. After a short append in a
+batch that already synced the gap, require strict reopen to expose
+neither new object, retain prior data and admit the exact retry.
 
 ## Offline cache costs
 
@@ -3147,6 +3199,14 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 `repo-checks` validates local Markdown targets and anchors, active maintenance
 commands and fixture paths, and the native configuration inventory.
 Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
+
+The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the three
+usage forms and accepts only rosters of 1, 2, 4 or 8 owners. Run it with:
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example repo-checks disposable_cli_checks_exact_usage_and_roster_arity
+```
 
 On Linux, build the default service executable and run the real fixtures. They
 generate fixture data in the local temporary directory. Use IPv4 loopback, a

@@ -243,6 +243,20 @@ impl Routes {
         self.advance_turnover(Vec::new(), self.protected_turnover())
     }
 
+    pub(in crate::frontend::cluster::catalog) fn large_barrier(&self) -> io::Result<Self> {
+        if !self.current.large || !self.protected_turnover() || self.serial() == 0 {
+            return Err(invalid(
+                "large catalog sweep barrier requires protected large turnover",
+            ));
+        }
+        if !self.marked().is_empty() {
+            return Err(invalid(
+                "large catalog sweep barrier requires unmarked state",
+            ));
+        }
+        self.advance_turnover(Vec::new(), true)
+    }
+
     fn advance_turnover(&self, marked: Vec<Candidate>, protected: bool) -> io::Result<Self> {
         if !self.two_copy || !self.is_active() {
             return Err(invalid(
@@ -774,6 +788,94 @@ mod tests {
             .unwrap();
         assert!(!later_unprotected.follows(&active));
         assert!(!active.follows(&later_unprotected));
+    }
+
+    #[test]
+    fn large_sweep_barrier_preserves_v5_and_exact_topology() {
+        let mut config = base(true);
+        config.members.large = true;
+        let protected = Routes::initial(&config).protect_turnover().unwrap();
+        let active = protected
+            .begin(&config, FIRST, PINS, 17)
+            .unwrap()
+            .finish()
+            .unwrap()
+            .begin_replacement(&config, 4, PINS[1], [44; 32])
+            .unwrap()
+            .finish_replacement()
+            .unwrap();
+        let nested = active.encode_legacy(&config).unwrap();
+        let barrier = active.large_barrier().unwrap();
+        assert_eq!(barrier.serial(), active.serial() + 1);
+        assert_eq!(barrier.version().unwrap(), active.version().unwrap() + 1);
+        assert_eq!(barrier.current, active.current);
+        assert!(barrier.protected_turnover());
+        assert!(barrier.marked().is_empty());
+        assert!(barrier.follows(&active));
+        assert!(!active.follows(&barrier));
+        assert_eq!(
+            barrier.encode(&config).unwrap(),
+            wire_version(V5, &nested, 2, &[])
+        );
+        assert!(reopen(&config, &barrier).follows(&active));
+        assert!(barrier.barrier().is_err());
+    }
+
+    #[test]
+    fn large_sweep_barrier_refuses_wrong_profile_mark_and_busy_placement() {
+        let standard = Routes::initial(&base(true)).protect_turnover().unwrap();
+        let mut config = base(true);
+        config.members.large = true;
+        let initial = Routes::initial(&config);
+        let protected = initial.protect_turnover().unwrap();
+        let mut strict = protected.clone();
+        strict.two_copy = false;
+        let marked = protected.mark_turnover(vec![A]).unwrap();
+        let copying = protected.begin(&config, FIRST, PINS, 17).unwrap();
+        let rebuilding = protected
+            .begin_replacement(&config, 0, [1; 32], [44; 32])
+            .unwrap();
+        let exhausted = Routes::decode(
+            &config,
+            &wire_version(V5, &config.encode().unwrap(), i64::MAX as u64 - 1, &[]),
+            0,
+        )
+        .unwrap();
+
+        for (route, expected) in [
+            (
+                &standard,
+                "large catalog sweep barrier requires protected large turnover",
+            ),
+            (
+                &initial,
+                "large catalog sweep barrier requires protected large turnover",
+            ),
+            (
+                &strict,
+                "catalog turnover requires an active two-copy placement",
+            ),
+            (
+                &marked,
+                "large catalog sweep barrier requires unmarked state",
+            ),
+            (
+                &copying,
+                "catalog turnover requires an active two-copy placement",
+            ),
+            (
+                &rebuilding,
+                "catalog turnover requires an active two-copy placement",
+            ),
+            (&exhausted, "catalog transition counter exhausted"),
+        ] {
+            let error = route
+                .large_barrier()
+                .err()
+                .expect("unsafe sweep barrier accepted");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]

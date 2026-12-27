@@ -20,6 +20,9 @@ service=native/service/target/release/forge-service
 "$service" repair-status "$ACTION_DIR"
 "$service" cluster-current "$ACTION_DIR" "$PORT"
 "$service" local-cluster "$DIR" "$PORT" "$OWNER_PORT1" "$OWNER_PORT2" "$OWNER_PORT3"
+"$service" disposable-init "$ACTION_DIR" "$OWNER_PORT1" "$OWNER_PORT2"
+"$service" disposable-capacity "$ACTION_DIR"
+"$service" disposable-router "$ACTION_DIR" "$PORT"
 "$service" team-copy capture "$ROOT" "$COPY"
 "$service" team-copy verify "$COPY" "$EXPECTED"
 "$service" team-copy restore "$COPY" "$EXPECTED" "$NEW_ROOT"
@@ -251,9 +254,38 @@ FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover retire "$CONFIG" "$GENERATI
 FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover cancel "$CONFIG" "$GENERATION" "$REVISION"
 ```
 
+## Sweep one stopped large owner
+
+Follow [large owner volume reuse](LARGE_VOLUME_REUSE.md) after protected
+retirement on an active, unmarked v5 shared-large two-ACK catalog. Stop just
+the selected owner and confirm its listener is closed. Keep the voters and
+both pinned survivors healthy. Use the owner's enrolled port and original
+directory, and get the current generation and CONFIG revision after the
+stop. Supply one to 16 distinct retired digest and size pairs. Use lowercase
+SHA-256 and canonical sizes from 1 through 134,217,728 bytes.
+
+```bash
+service=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=2 "$service" quorum-large-sweep "$CONFIG" "$GENERATION" "$REVISION" "$PORT" "$DIRECTORY" "$HASH" "$SIZE"
+```
+
+Sweep holds the owner segment and index exclusively and checks its pin
+before recovery. It audits the retained data and requires absent receipts
+and repair tickets on both sides of the CONFIG barrier. Success reports
+`removed=N trimmed_bytes=B`. A failure may
+follow a committed barrier or local removal. Keep the owner stopped until
+the command exits, then check current status, pins, receipts and debt
+before retrying with a fresh revision.
+
+The first removal commits the sparse large-owner format under the same
+member pin. Strictly reopen the same volume with a compatible binary and the
+existing large-owner settings. Check retained bytes and wait for complete
+capacity and drained repairs before stopping another owner. Interior space
+can become reusable while still occupying filesystem blocks.
+
 ## Machine-checkable CLI inventory
 
-The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the listed bare maintenance and quorum verbs, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`. A `null` maximum means the command accepts a variable-length tail. For bounded repeated arguments, `minArgs` includes the first group and `argGroupSize` is the number of tokens per group.
+The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the listed bare maintenance and quorum verbs, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`. A `null` maximum means the command accepts a variable-length tail. For bounded repeated arguments, `minArgs` includes the first group and `argGroupSize` is the number of tokens per group. For discrete arities, `argCounts` lists the allowed totals in ascending order.
 
 ```json maintenance-cli-inventory
 {
@@ -270,6 +302,9 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "team-copy-restore", "usage": "team-copy restore SOURCE EXPECTED NEW_ROOT", "prefix": ["team-copy", "restore"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"restore\", &snapshot" }] },
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/ram_admission.rs", "text": "command.args([\"frontend\", &port.to_string(), \"0\"])" }] },
     { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
+    { "id": "disposable-init", "usage": "disposable-init ACTION_DIR OWNER_PORT...", "prefix": ["disposable-init"], "minArgs": 3, "maxArgs": 10, "argCounts": [3, 4, 6, 10], "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-router", "usage": "disposable-router ACTION_DIR PORT", "prefix": ["disposable-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-capacity", "usage": "disposable-capacity ACTION_DIR", "prefix": ["disposable-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "cluster-capacity", "usage": "cluster-capacity ACTION_DIR", "prefix": ["cluster-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/support/capacity_report.rs", "text": ".arg(\"cluster-capacity\")" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/repair_contracts/cli.rs", "text": ".arg(\"repair-status\")" }] },
@@ -303,6 +338,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-large-turnover-cancel", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "cancel"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "run(&mut mutation(&config, \"cancel\", marked_live), START)?" }] },
     { "id": "quorum-large-turnover-retire", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "retire"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "run(&mut mutation(&config, \"retire\", marked), RETIRE_LIMIT)?" }] },
     { "id": "quorum-sweep", "usage": "quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/retired_disk.rs", "text": "success(&mut sweep(config, before_sweep, port, &dir, &[&retired]));" }] },
+    { "id": "quorum-large-sweep", "usage": "quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-large-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover/sweep.rs", "text": "operator(\"quorum-large-sweep\")" }] },
     { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },
