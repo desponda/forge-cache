@@ -23,6 +23,7 @@ type Key = [u8; 32];
 
 #[derive(Clone)]
 pub(crate) struct Budget {
+    pub(super) views: Arc<super::view::Published>,
     root: Arc<File>,
     slots: Arc<Semaphore>,
     min_free: u64,
@@ -43,6 +44,7 @@ impl Budget {
         read_only(&probe)?;
         Ok(Self {
             root: Arc::new(root),
+            views: Arc::default(),
             slots: Arc::new(Semaphore::new(SLOTS)),
             min_free,
             outstanding: Arc::default(),

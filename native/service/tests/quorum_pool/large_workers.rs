@@ -3,6 +3,12 @@
 mod large_action_pressure;
 #[path = "large_action_proof.rs"]
 mod large_action_proof;
+#[path = "large_turnover_fences.rs"]
+mod large_turnover_fences;
+#[path = "large_turnover_race.rs"]
+mod large_turnover_race;
+#[path = "large_turnover_rebuild.rs"]
+mod large_turnover_rebuild;
 #[path = "large_refusals.rs"]
 mod refusals;
 use super::{

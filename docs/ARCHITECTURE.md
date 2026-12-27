@@ -1,5 +1,11 @@
 # Architecture
 
+During final staged admission a dedicated large owner makes a temporary
+[committed read view](OWNER_READ_CONCURRENCY.md) available to concurrent
+CAS readers and pinned verifiers. The exclusive writer still serializes
+publication. A reader takes its revision once and cannot borrow a withdrawn
+view through the whole-object flight table.
+
 The offline [build comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference)
 weights both cache runs with one local execution log. Only unique matching
 actions in all three logs contribute to the paired delta. It retains one
@@ -184,6 +190,14 @@ direct service, a [local large cluster](LARGE_CLUSTER.md), or a fresh
 [shared catalog](LARGE_TEAM.md). Single-owner proxies and
 standard clusters use the 16 MiB limit.
 
+[Exact repeats](LARGE_OBJECTS.md#exact-repeats) use the same two upload
+slots. A present digest and size let the owner build the canonical chunk
+manifest directly from the upload. Incoming bytes and the resident
+manifest, chunks and tail must all pass validation before acknowledgement.
+A stale hint fails the write. This avoids both a scratch replay and the
+risk of writing temporary payload pages under [I/O pressure](REPEAT_UPLOAD_COST.md).
+A new upload still stages because it may need to publish missing chunks.
+
 The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback, either directly or through a stateless frontend connected to one local storage owner. Both roles use the same binary. The frontend opens no store. [Separate upload limits](decisions/0006-frontend-storage.md#loopback-prototype) keep rejected HTTP/2 request bodies from retaining buffered blobs and read capacity. It sends presence checks to the owner and can [share overlapping singleton reads](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) before dispatch. The optional HTTP dashboard exposes metadata and aggregate counters, including [upload queue and storage timing](decisions/0004-rust-reapi.md#upload-queue-timing). With owner retention enabled, [replacement counters](decisions/0005-offline-eviction.md#measuring-replacement-under-load) report item outcomes and queue work without acquiring the storage lock. The retaining owner [limits upload grouping](decisions/0005-offline-eviction.md#concurrent-upload-pressure) from the first flush using segment length and committed action bytes. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates. The [role decision](decisions/0006-frontend-storage.md) describes how combined and split deployments will share one product.
 
 ```mermaid
@@ -236,6 +250,16 @@ mark, waits 60 seconds and checks it again before scanning actions.
 Streaming action lookups recheck CONFIG after the last owner proof,
 including before activation. This costs a read on the standard two-copy
 path. No hit updates persistent metadata.
+
+[Protected large receipts](LARGE_RECEIPT_PRESSURE.md) use a separate
+v5 CONFIG on shared-large two-acknowledgement catalogs. It preserves
+placement bytes and carries the serial, withdrawal mode and exact marks.
+The catalog fences publication and lookups after owner work, including
+already present buffered writes admitted before protection. Verification
+of the physical data cannot authorize a stale receipt. A new publication
+must satisfy the current placement and mark. Ordinary CAS downloads stay
+eligible during grace. See the [upgrade decision](decisions/0033-large-withdrawal.md).
+Large owners still have no sweep.
 
 During [receipt turnover](decisions/0027-receipt-retirement.md), a sealed
 action payload total of at most 4 MiB allows up to 64 rows per historical

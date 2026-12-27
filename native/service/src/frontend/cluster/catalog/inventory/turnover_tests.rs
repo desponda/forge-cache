@@ -1,6 +1,6 @@
 //! Test the retirement check against sealed action rows.
 use super::*;
-use crate::api::{ActionResult, Digest, ExecutedActionMetadata, OutputDirectory};
+use crate::api::{ActionResult, Digest, ExecutedActionMetadata, OutputDirectory, OutputFile};
 use prost::Message;
 use std::collections::BTreeSet;
 use tonic::Code;
@@ -92,6 +92,104 @@ fn sealed_action(key: Vec<u8>, payload: &[u8]) -> Entry {
         revision: 5,
         version: 1,
         lease: 0,
+    }
+}
+
+fn file_row(size: u64) -> (Entry, record::Usage) {
+    let payload = ActionResult {
+        output_files: vec![
+            OutputFile {
+                path: "small".into(),
+                digest: Some(Digest {
+                    hash: "11".repeat(32),
+                    size_bytes: 7,
+                }),
+                ..Default::default()
+            },
+            OutputFile {
+                path: "large".into(),
+                digest: Some(Digest {
+                    hash: "33".repeat(32),
+                    size_bytes: size as i64,
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    (
+        sealed_action(record::action_key([0xab; 32], 0), &payload),
+        record::Usage {
+            actions: 1,
+            action_bytes: payload.len() as u64,
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn large_retirement_scan_protects_exact_small_and_large_references() {
+    let size = LARGE_OBJECT_LIMIT as u64;
+    let (row, usage) = file_row(size);
+    let cases = [
+        ([0x11; 32], 7, true),
+        ([0x33; 32], size, true),
+        ([0x33; 32], size - 1, false),
+    ];
+    for (key, size, protected) in cases {
+        let cohort = [(key, size, 4)];
+        validate_retirement_cohort(&cohort, OutputProfile::Large).unwrap();
+        let result = scan_actions(
+            usage,
+            1,
+            OutputProfile::Large,
+            async |_, cursor: Option<&[u8]>| {
+                assert!(cursor.is_none());
+                Ok((vec![row.clone()], 1))
+            },
+            |edges| reject_referenced(edges, &cohort),
+        )
+        .await;
+        if protected {
+            assert_scan_error(
+                result.unwrap_err(),
+                Code::FailedPrecondition,
+                "receipt is referenced by a stored action",
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+    assert!(validate_retirement_cohort(&[([0x33; 32], size, 4)], OutputProfile::Standard).is_err());
+    assert!(
+        validate_retirement_cohort(&[([0x33; 32], size + 1, 4)], OutputProfile::Large).is_err()
+    );
+}
+
+#[tokio::test]
+async fn incompatible_or_corrupt_action_cannot_supply_retirement_evidence() {
+    let (standard_overflow, standard_usage) = file_row(OBJECT_LIMIT as u64 + 1);
+    let (large_overflow, large_usage) = file_row(LARGE_OBJECT_LIMIT as u64 + 1);
+    let (mut corrupt, corrupt_usage) = file_row(LARGE_OBJECT_LIMIT as u64);
+    corrupt.value[1] ^= 1;
+    for (profile, row, usage) in [
+        (OutputProfile::Standard, standard_overflow, standard_usage),
+        (OutputProfile::Large, large_overflow, large_usage),
+        (OutputProfile::Large, corrupt, corrupt_usage),
+    ] {
+        let result = scan_actions(
+            usage,
+            1,
+            profile,
+            async |_, cursor: Option<&[u8]>| {
+                assert!(cursor.is_none());
+                Ok((vec![row.clone()], 1))
+            },
+            |_| panic!("invalid action supplied retirement evidence"),
+        )
+        .await;
+        assert!(result.is_err());
     }
 }
 
