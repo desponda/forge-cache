@@ -162,6 +162,12 @@ and a missing historical owner under load. Require bounded probe counts,
 one deadline per lookup, exact earlier files and explicit recovery of
 a stalled adoption. Measure tail latency and CAS traffic per build.
 
+The [rolling trial](TRY_ROLLING.md#measure-outage-and-refill) samples a
+healthy action while a client rebuilds. Repeat with simultaneous clients,
+uneven shard load and near-full disks. Count failed builds, upload
+warnings and retries alongside device activity. Repeat on independent
+machines with a lost action store before drawing availability conclusions.
+
 With [rolling roots](OWNER_ROTATION.md), the operator can retire a
 permanently fenced CAS slot while other slots serve. The operator must
 keep every control root and all action stores. Rehearse loss of a

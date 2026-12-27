@@ -8,6 +8,13 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+Make [local and cluster](../README.md#choose-a-deployment) the two ways
+to start. Keep the same client address as a cluster grows. The
+[rolling trial](TRY_ROLLING.md) checks a rebuild on disk loss and reuse
+after a replacement. Next prove successive online additions, mixed file
+sizes and bounded storage turnover together. A single append or a larger
+catalog limit alone cannot establish scalability.
+
 The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
