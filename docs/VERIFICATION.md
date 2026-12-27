@@ -1,5 +1,11 @@
 # Verification and benchmark protocol
 
+## Mixed upload replay
+
+Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
+volumes. Save the full attempts, per-method tails, guest block counters,
+owner counters and cold reopen audit for both executable hashes.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free

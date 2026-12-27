@@ -101,17 +101,21 @@ pub(crate) struct UploadCounts {
     pub direct: u64,
     pub queued: u64,
     pub flushes: u64,
+    pub mixed_flushes: u64,
+    pub mixed_streams: u64,
     pub failures: u64,
     pub wait_ns: u64,
     pub service_ns: u64,
 }
 
 impl Uploads {
-    pub fn observe(&self, queued: u64, wait_ns: u64, service_ns: u64, failed: bool) {
+    pub fn observe(&self, queued: u64, streams: u64, wait_ns: u64, service_ns: u64, failed: bool) {
         let mut c = self.0.lock().unwrap();
         c.direct = c.direct.wrapping_add(u64::from(queued == 0));
         c.queued = c.queued.wrapping_add(queued);
         c.flushes = c.flushes.wrapping_add(1);
+        c.mixed_flushes = c.mixed_flushes.wrapping_add(u64::from(streams != 0));
+        c.mixed_streams = c.mixed_streams.wrapping_add(streams);
         c.failures = c.failures.wrapping_add(u64::from(failed));
         c.wait_ns = c.wait_ns.wrapping_add(wait_ns);
         c.service_ns = c.service_ns.wrapping_add(service_ns);
@@ -134,6 +138,15 @@ impl Uploads {
         ] {
             writeln!(text, "# TYPE forge_cache_upload_{name}_total counter").unwrap();
             writeln!(text, "forge_cache_upload_{name}_total {value}").unwrap();
+        }
+        // The batch replay evidence format has six fixed upload fields.
+        // Keep cross-protocol activity in a separate metric family.
+        for (name, value) in [
+            ("flushes", c.mixed_flushes),
+            ("stream_calls", c.mixed_streams),
+        ] {
+            writeln!(text, "# TYPE forge_cache_mixed_upload_{name}_total counter").unwrap();
+            writeln!(text, "forge_cache_mixed_upload_{name}_total {value}").unwrap();
         }
     }
 }
