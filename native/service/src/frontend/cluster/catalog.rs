@@ -7,8 +7,10 @@ mod inventory;
 pub(crate) use inventory::inventory as quorum_inventory;
 mod client;
 mod config;
+mod credits;
 pub(super) mod growth;
 mod large;
+mod ledger;
 mod nearby;
 mod operations;
 mod pressure;
@@ -125,7 +127,7 @@ impl Catalog {
         let fingerprint = Sha256::digest(&config).into();
         Ok(Self {
             client,
-            publications: Default::default(),
+            publications: operations::gather::Gather::new(base.striped),
             batch_writers: Arc::new(tokio::sync::Semaphore::new(3)),
             singletons: Default::default(),
             config,
@@ -153,6 +155,15 @@ impl Catalog {
                 Op::put(USAGE_KEY.to_vec(), Usage::default().encode()),
             ],
         };
+        if self.base.striped {
+            init.ops[1] = Op::put(USAGE_KEY.to_vec(), ledger::encode_actions(Usage::default()));
+            for id in 0..ledger::LANES {
+                let key = ledger::key(id);
+                init.conditions.push(Compare::missing(&key));
+                init.ops
+                    .push(Op::put(key, ledger::Slots::initial().encode(id)));
+            }
+        }
         if self.base.two_copy {
             init.conditions.push(Compare::missing(record::DEBT_COUNT));
             init.ops
@@ -174,6 +185,7 @@ pub(super) fn batch_wait_catalog(groups: Vec<super::Ports>, two_copy: bool) -> A
             endpoints: [19901, 19902, 19903],
             groups,
             two_copy,
+            striped: false,
             members: Members {
                 large: false,
                 generation: 1,
@@ -350,12 +362,19 @@ fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     Ok(config)
 }
 
+pub(crate) enum CatalogProfile {
+    Standard,
+    Large,
+    Striped,
+}
+
 pub(crate) async fn init(
     file: &str,
     endpoints: &str,
     groups: &[String],
-    large: bool,
+    profile: CatalogProfile,
 ) -> Result<(), Box<dyn Error>> {
+    let large = matches!(profile, CatalogProfile::Large);
     let two_copy = policy(Role::Operator)?.two_copy;
     if large && (!two_copy || !matches!(groups.len(), 1 | 2)) {
         return Err(
@@ -379,6 +398,7 @@ pub(crate) async fn init(
     let (cluster_id, member_ids) = Client::discover(endpoints).await?;
     let members = Members::discover_profile(&groups, large).await?;
     let config = Config {
+        striped: matches!(profile, CatalogProfile::Striped),
         two_copy,
         cluster_id,
         member_ids,

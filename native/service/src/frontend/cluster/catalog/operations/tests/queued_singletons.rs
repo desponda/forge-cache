@@ -35,18 +35,19 @@ const CANCELLED: u8 = 11;
 const REFUSED: u8 = 12;
 
 #[derive(Debug)]
-struct Visit {
-    member: usize,
-    tags: Vec<u8>,
-    resume: oneshot::Sender<()>,
+pub(super) struct Visit {
+    pub(super) member: usize,
+    pub(super) tags: Vec<u8>,
+    pub(super) resume: oneshot::Sender<()>,
 }
 
 struct Owner {
+    limit: usize,
     member: usize,
     visits: mpsc::Sender<Visit>,
 }
 
-fn body(tag: u8) -> Vec<u8> {
+pub(super) fn body(tag: u8) -> Vec<u8> {
     vec![tag; if tag < GOOD { 16 } else { 4096 }]
 }
 
@@ -73,7 +74,7 @@ impl ContentAddressableStorage for Owner {
         assert!(pins.next().is_none());
         let request = request.into_inner();
         assert_eq!(request.digest_function, 1);
-        assert!((1..=2).contains(&request.requests.len()));
+        assert!((1..=self.limit).contains(&request.requests.len()));
         let tags = request
             .requests
             .iter()
@@ -114,7 +115,7 @@ impl ContentAddressableStorage for Owner {
     }
 }
 
-async fn put(router: Cluster, tag: u8) -> Result<Code, Status> {
+pub(super) async fn put(router: Cluster, tag: u8) -> Result<Code, Status> {
     let data = body(tag);
     let expected = digest(&data);
     let reply = router
@@ -155,6 +156,13 @@ async fn queued_singletons_cannot_publish_after_their_config_revision_changes() 
 async fn start_owners(
     absent: Option<&TcpSocket>,
 ) -> ([u16; 3], mpsc::Receiver<Visit>, JoinSet<()>) {
+    owners_with_limit(absent, 2).await
+}
+
+pub(super) async fn owners_with_limit(
+    absent: Option<&TcpSocket>,
+    limit: usize,
+) -> ([u16; 3], mpsc::Receiver<Visit>, JoinSet<()>) {
     let (send, visits) = mpsc::channel(16);
     let mut owners = JoinSet::new();
     let mut ports = [0; 3];
@@ -168,6 +176,7 @@ async fn start_owners(
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         *port = listener.local_addr().unwrap().port();
         let owner = Owner {
+            limit,
             member,
             visits: send.clone(),
         };
@@ -303,7 +312,7 @@ async fn queued_singletons_survive_claimed_follower_cancellation() {
         .unwrap();
 }
 
-async fn enqueue(
+pub(super) async fn enqueue(
     catalog: &Catalog,
     mut request: Pin<&mut impl Future<Output = Result<Code, Status>>>,
     count: usize,

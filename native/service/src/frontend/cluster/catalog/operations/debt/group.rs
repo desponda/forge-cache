@@ -132,7 +132,7 @@ impl Catalog {
         if next_count != count {
             writes.push((0, keys[0].clone(), record::count_bytes(next_count)));
         }
-        let mut txn = Self::mutation(snapshot, writes, usage);
+        let mut txn = Self::mutation(snapshot, writes, usage)?;
         txn.conditions.extend(receipts);
         if next_count == count {
             txn.conditions
@@ -148,7 +148,10 @@ impl Catalog {
         count: u64,
     ) -> Result<(), Status> {
         if (counter_row.revision == snapshot.epoch.origin && count != 0)
-            || (snapshot.revision == snapshot.epoch.origin && snapshot.usage != Usage::default())
+            // Striped ledgers check each row at its own revision in Credits::decode.
+            || (snapshot.credits.is_none()
+                && snapshot.revision == snapshot.epoch.origin
+                && snapshot.usage != Usage::default())
         {
             return Err(invalid());
         }
@@ -219,6 +222,7 @@ mod tests {
             ))
         };
         let mut snapshot = Snapshot {
+            credits: None,
             usage: Usage {
                 blobs: record::MAX_BLOBS,
                 actions: 1,
