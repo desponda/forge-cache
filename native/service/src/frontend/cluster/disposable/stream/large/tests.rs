@@ -290,3 +290,43 @@ async fn large_append_stops_after_the_alternate_or_the_deadline() {
         assert!(lease.reserve(SIZE).is_ok());
     }
 }
+
+#[tokio::test]
+async fn second_large_append_stops_on_terminal_middle_owner_error() {
+    let dir = Dir::new();
+    let lease = SpoolLease::open(&dir.0, 1, SIZE).unwrap();
+    let key = key();
+    let pool = Arc::new(Semaphore::new(1));
+
+    for (failure, expected) in [
+        (Reply::LateMiss, Code::DataLoss),
+        (Reply::Opening(Code::Unavailable), Code::Unavailable),
+    ] {
+        let newest = owner(9, Reply::Opening(Code::NotFound), key).await;
+        let middle = owner(8, failure, key).await;
+        let oldest = owner(7, Reply::Exact, key).await;
+        let result = read(
+            &newest.frontend,
+            [&middle.frontend, &oldest.frontend],
+            ReadRange {
+                key,
+                size: SIZE,
+                start: 0,
+                end: 1,
+            },
+            pool.clone().try_acquire_owned().unwrap(),
+            &lease,
+            Instant::now() + WAIT,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("terminal middle-owner error was masked by a historical read");
+        };
+        assert_eq!(error.code(), expected, "{error}");
+        assert_eq!(newest.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(middle.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(oldest.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.available_permits(), 1);
+        assert!(lease.reserve(SIZE).is_ok());
+    }
+}
