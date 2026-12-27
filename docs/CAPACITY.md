@@ -21,6 +21,20 @@ The byte charge reconciles in two steps.
 
 The tail reservation can exceed the apparent file length after a partial write. When a later append publishes an end beyond an abandoned suffix, those abandoned bytes become part of the gap charge. The gap charge is an aggregate. Placement depends on bounded search, alignment, usable contiguous space and retention decisions.
 
+## When owner capacity is low
+
+Separate remaining `admission.bytes`, `objects` and `parts` from sampled
+filesystem availability: increasing an admission limit does not add disk
+space. Reduce or pause writes when either is exhausted. Do not remove store
+files by hand. For shared catalogs, use the [catalog report and next steps](QUORUM_CAPACITY.md#choose-a-supported-next-step).
+
+For a local owner, [retention](decisions/0005-offline-eviction.md#opt-in-owner-retention)
+is off by default and can turn writes into misses; opt in only when that
+behavior is acceptable. After a segment I/O error, preserve both store
+files, repair the device or free space outside the store, then follow
+[owner recovery](OPERATIONS.md#rollout-and-failure-recovery) and audit any
+charged tail before retrying.
+
 ## Readings and collection
 
 Use `GET /api/capacity` for a single machine-readable sample. For example, substitute the actual inventory address in this command.
