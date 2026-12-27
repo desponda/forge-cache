@@ -53,6 +53,8 @@ mod hot_growth;
 mod hot_large;
 #[path = "disposable_edges/hot_owner_loss.rs"]
 mod hot_owner_loss;
+#[path = "disposable_edges/hot_phase.rs"]
+mod hot_phase;
 #[path = "disposable_edges/hot_reads.rs"]
 mod hot_reads;
 #[path = "disposable_edges/large_actions.rs"]

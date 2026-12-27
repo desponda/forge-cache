@@ -142,10 +142,16 @@ async fn read_resident(
     }
 
     let bytes = if cache.coalesces() {
+        let pins = [
+            routes.primary(&range.key).replica.clone(),
+            routes
+                .secondary(&range.key)
+                .and_then(|peer| peer.replica.clone()),
+        ];
         let routes = routes.clone();
         let shared = cache.clone();
         cache
-            .coalesce(range, deadline, move |range| async move {
+            .coalesce_from(range, deadline, pins, move |range| async move {
                 fill_resident(&shared, &routes, &range, deadline).await
             })
             .await?

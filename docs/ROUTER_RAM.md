@@ -47,7 +47,10 @@ FORGE_FRONTEND_RAM_COALESCE=0 \
 
 Use the same settings on `disposable-live-edge`. A live edge can fill
 from the previous placement after a clean miss on the new owner.
-Activation preserves the RAM contents. A large edge uses the same
+Activation preserves verified resident bytes. Overlapping reads share
+an unfinished fill only if both chose the same owner pins in the same
+order. A miss from an old route cannot mask a hit on the added owner.
+A large edge uses the same
 4 MiB admission limit as a standard edge. Keep its `--spool` directory
 for large transfers.
 

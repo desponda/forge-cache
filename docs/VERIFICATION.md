@@ -64,13 +64,16 @@ size misses, duplicate batch positions count once for second-hit admission,
 and incomplete replies never become resident. Cancel the first reader of
 a shared fetch and retain a response slice after dropping the stream.
 After expansion, fill from the previous owner and repeat after losing it.
-On a large edge, verify the same behavior for a small object and require
+Hold a miss from the original owner across activation. A new read after
+an acknowledged upload must get the added owner's bytes, even while the
+old miss remains pending. Only coalesce requests for the same owner pair
+in the same order. On a large edge, verify a small object and require
 a miss on a file larger than 16 MiB even with a 32 MiB RAM budget.
 
 ```sh
 cd native/service
 cargo test --locked --offline --bin forge-service -- disposable::
-cargo test --locked --offline --test disposable_router --test disposable_edges -- hot_reads hot_owner_loss hot_growth hot_large
+cargo test --locked --offline --test disposable_router --test disposable_edges -- hot_reads hot_owner_loss hot_growth hot_large hot_phase
 ```
 
 
