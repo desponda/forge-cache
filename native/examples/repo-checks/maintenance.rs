@@ -83,6 +83,7 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-init",
     "disposable-router",
     "disposable-capacity",
+    "disposable-replace",
     "grow",
     "finish-growth",
     "enroll",
@@ -266,6 +267,8 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
+        } else if id == "disposable-capacity" && count == 3 && args[2] != "--require-writable" {
+            self.issue(file, "unsupported disposable-capacity option");
         } else if let Some(counts) = form["argCounts"].as_array()
             && !counts.iter().any(|allowed| allowed.as_u64() == Some(count))
         {
@@ -613,7 +616,8 @@ mod tests {
         for expected in [
             "disposable-init ACTION_DIR OWNER_PORT...",
             "disposable-router ACTION_DIR PORT",
-            "disposable-capacity ACTION_DIR",
+            "disposable-capacity ACTION_DIR [--require-writable]",
+            "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
         }
@@ -623,6 +627,7 @@ mod tests {
             "disposable-init",
             "disposable-router",
             "disposable-capacity",
+            "disposable-replace",
         ] {
             assert!(scan.documented.contains(id), "{id}");
         }
@@ -637,6 +642,7 @@ mod tests {
             "disposable-init",
             "disposable-router",
             "disposable-capacity",
+            "disposable-replace",
         ] {
             assert!(scan.documented.contains(id), "{id}");
         }
@@ -674,7 +680,10 @@ mod tests {
             "forge-service disposable-router ACTION_DIR\n\
              disposable-router ACTION_DIR 0 EXTRA\n\
              disposable-capacity\n\
-             disposable-capacity ACTION_DIR EXTRA",
+             disposable-capacity ACTION_DIR EXTRA\n\
+             disposable-capacity ACTION_DIR --require-writable EXTRA\n\
+             disposable-replace ACTION_DIR 1 HASH 0 OLD\n\
+             disposable-replace ACTION_DIR 1 HASH 0 OLD NEW EXTRA",
             DISPOSABLE_GUIDE,
         );
         assert_eq!(
@@ -683,7 +692,10 @@ mod tests {
                 "missing arguments for disposable-router: got 2, need 3",
                 "extra arguments for disposable-router: got 4, max 3",
                 "missing arguments for disposable-capacity: got 1, need 2",
-                "extra arguments for disposable-capacity: got 3, max 2",
+                "unsupported disposable-capacity option",
+                "extra arguments for disposable-capacity: got 4, max 3",
+                "missing arguments for disposable-replace: got 6, need 7",
+                "extra arguments for disposable-replace: got 8, max 7",
             ]
             .map(|error| format!("{DISPOSABLE_GUIDE}: {error}")),
         );

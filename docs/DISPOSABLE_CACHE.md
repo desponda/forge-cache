@@ -14,6 +14,29 @@ on reboot. A local disk is still only one copy and is not a recovery source.
 Losing the authority directory also loses its placement and action records.
 Keep the authority and owner directories private and separate from any
 existing cache. Do not point initialization at a standard or quorum catalog.
+Never take hard-linked copies or modify files while an authority is in use.
+The router and replacement tool refuse a shared index, payload file or
+placement manifest before recovering a pending replacement. Stop all
+writers before separating a copy. Preserve the matching receipt and roster.
+
+## Start four shards on one Linux host
+
+Use the [foreground launcher](../test/disposable-cache/start.sh) with a
+private, unused absolute path. It starts four owners and the router. Stop
+with Ctrl-C or SIGTERM. Keep the same base port when restarting.
+
+```sh
+export FORGE_SERVICE=/absolute/path/to/forge-service
+bash test/disposable-cache/start.sh --new "$HOME/forge-local" 19000
+# After a clean stop, use this in place of --new.
+bash test/disposable-cache/start.sh --resume "$HOME/forge-local" 19000
+```
+
+Point Bazel at `--remote_cache=grpc://127.0.0.1:19000`. Resume checks
+the existing stores and the current pinned roster. It refuses an absent
+store. Directory count alone tells you nothing about independent disks.
+For separate mounts, verify the devices and pre-provision them explicitly.
+Use Bash 4.4 or newer, procfs, GNU coreutils, flock and ss.
 
 ## Start a fresh instance
 
@@ -37,8 +60,8 @@ variables. Leave both running. Use strict reopen even on the first start
 after preparation.
 
 ```sh
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-1" 19101
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-2" 19102
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-1" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-2" 19102
 ```
 
 After the selected owners are healthy, initialize the fresh authority with
@@ -58,14 +81,21 @@ A free byte on one owner cannot serve a write assigned to another.
 
 ```sh
 "$FORGE" disposable-capacity "$ROOT/authority"
-"$FORGE" disposable-router "$ROOT/authority" 19000
+"$FORGE" disposable-capacity "$ROOT/authority" --require-writable &&
+  "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
 
 Configure Bazel with `--remote_cache=grpc://127.0.0.1:19000`. Use the
 [read and write outage trial](../test/disposable-cache/README.md) to
 rehearse the tradeoff on a fresh cache. Blobs are limited to 16 MiB.
-Roster changes, online expansion, replacement, retaining volumes and
-router RAM caching are unavailable here.
+Use the plain capacity report for diagnosis. The strict variant prints
+the same fields and exits unsuccessfully if any pinned owner fails to
+answer or reports a write fence. It cannot reserve quota or guarantee a
+subsequent write. Owners must expose the capacity method through
+`FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
+
+The number of slots, their ordering and ports are fixed. Online expansion,
+retaining volumes and router RAM caching are unavailable here.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -96,6 +126,61 @@ later ByteStream request. If the sole copy disappears after the hit, the
 download can fail. Re-run the build against a working cache or allow local
 execution. Do not use this profile where that loss window is unacceptable.
 
+## Replace a lost owner
+
+A replacement starts cold. Keep the action authority on stable storage.
+A lookup rechecks every output. An action with all its data on healthy
+owners can still hit. An action with a missing output can hit again once
+the same bytes have been rebuilt and uploaded.
+
+1. Drain the router and prevent any version of it from starting until
+   replacement and recovery are complete. Fence the old writer, its
+   backing device and any automatic restart. Preserve the old volume
+   separately if possible. Leave the other owners running.
+2. Verify the intended new mount in the same environment that will run
+   the owner. Prepare a fresh private directory on that device. Keep
+   clients and other writers off the candidate. Save the returned pin.
+3. Start the replacement at the original address. The following commands
+   replace slot 0 at port 19101 in the two-owner example. Set `NEW_DIR`
+   to the verified empty directory. For a launcher-managed cache, provision
+   the replacement at the original `$ROOT/owner-$slot` path. The launcher
+   always reopens that path. Stop the launcher first, start all surviving
+   owners manually on their recorded ports in strict mode, and use the
+   recorded port for the candidate. Run the owner in a second terminal.
+
+```sh
+"$FORGE" prepare-member "$NEW_DIR" &&
+  FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$NEW_DIR" 19101
+```
+
+4. Inspect `$ROOT/authority/placement.v1`. The original v1 header denotes
+   generation 1. A v2 header gives the current generation. Select the
+   old pin from the current port row, skipping history. Use the SHA-256
+   of the entire file including the checksum line and final newline.
+   Save all operands before invoking the command. Supply `NEW_PIN` from
+   preparation and compare `OLD_PIN` and the generation to your records.
+
+```sh
+sha256sum "$ROOT/authority/placement.v1"
+"$FORGE" disposable-replace "$ROOT/authority" "$GENERATION" "$ROSTER_SHA256" 0 "$OLD_PIN" "$NEW_PIN"
+"$FORGE" disposable-capacity "$ROOT/authority" --require-writable
+```
+
+5. Confirm the new generation and whole-file digest. Restart the router
+   only after the strict check passes. After a launcher-managed change,
+   stop the manually started owners and use `--resume` with the same
+   base and the expected directory layout.
+
+If interrupted, keep traffic stopped. Retry with the **same saved
+operands**. The exact last change returns its receipt even after refill.
+A receipt establishes the committed identity. The separate capacity
+check establishes current readiness. A mismatched generation or identity,
+invalid receipt, reused pin, or nonempty fresh candidate requires
+investigation. Never repair a mismatch by editing the roster. Even a
+failed command may first resolve a prepared change on strict open.
+The [replacement decision](decisions/0037-disposable-replacement.md)
+describes the 256-change limit and recovery boundaries.
+
 ## Restart and cost
 
 Stop the router and each owner cleanly. Restart owners against the same
@@ -103,8 +188,8 @@ directories with `FORGE_REQUIRE_EXISTING_STORE=1`, then restart the router
 with the same authority directory and port:
 
 ```sh
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-1" 19101
-FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/owner-2" 19102
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-1" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 "$FORGE" "$ROOT/owner-2" 19102
 "$FORGE" disposable-router "$ROOT/authority" 19000
 ```
 

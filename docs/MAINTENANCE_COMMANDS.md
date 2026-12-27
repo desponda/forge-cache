@@ -5,7 +5,7 @@ source offline during capture. Record the returned digest separately.
 Verification and restoration need that exact trusted digest. Restore
 writes a new directory. It never replaces a previous installation.
 
-These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. For local offline maintenance, growth, replacement or reclaim, stop the router and every owner. For shared `quorum-reclaim`, stop only the source and keep the routers, voters and all other owners online. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen an independently managed authority. On Linux, see the [foreground launcher guide](LOCAL_CLUSTER.md) for strict startup, restarting the same cluster and live growth with external owners. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
+These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. For local mirrored maintenance, growth, replacement or reclaim, stop the router and every owner. A [disposable owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner) requires a stopped router, live survivors and an isolated fresh candidate. For shared `quorum-reclaim`, stop only the source and keep the routers, voters and all other owners online. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen an independently managed authority. On Linux, see the [foreground launcher guide](LOCAL_CLUSTER.md) for strict startup, restarting the same cluster and live growth with external owners. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
 
 ## Command examples
 
@@ -22,6 +22,8 @@ service=native/service/target/release/forge-service
 "$service" local-cluster "$DIR" "$PORT" "$OWNER_PORT1" "$OWNER_PORT2" "$OWNER_PORT3"
 "$service" disposable-init "$ACTION_DIR" "$OWNER_PORT1" "$OWNER_PORT2"
 "$service" disposable-capacity "$ACTION_DIR"
+"$service" disposable-capacity "$ACTION_DIR" --require-writable
+"$service" disposable-replace "$ACTION_DIR" "$GENERATION" "$ROSTER_SHA256" "$SLOT" "$OLD_PIN" "$NEW_PIN"
 "$service" disposable-router "$ACTION_DIR" "$PORT"
 "$service" team-copy capture "$ROOT" "$COPY"
 "$service" team-copy verify "$COPY" "$EXPECTED"
@@ -303,7 +305,8 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
     { "id": "disposable-init", "usage": "disposable-init ACTION_DIR OWNER_PORT...", "prefix": ["disposable-init"], "minArgs": 3, "maxArgs": 10, "argCounts": [3, 4, 6, 10], "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-router", "usage": "disposable-router ACTION_DIR PORT", "prefix": ["disposable-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
-    { "id": "disposable-capacity", "usage": "disposable-capacity ACTION_DIR", "prefix": ["disposable-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-capacity", "usage": "disposable-capacity ACTION_DIR [--require-writable]", "prefix": ["disposable-capacity"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-replace", "usage": "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN", "prefix": ["disposable-replace"], "minArgs": 7, "maxArgs": 7, "evidence": [{ "file": "native/service/tests/disposable_replace_cli.rs", "text": "fn disposable_replace_rejects_noncanonical_arguments_before_open()" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "cluster-capacity", "usage": "cluster-capacity ACTION_DIR", "prefix": ["cluster-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/support/capacity_report.rs", "text": ".arg(\"cluster-capacity\")" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/repair_contracts/cli.rs", "text": ".arg(\"repair-status\")" }] },
