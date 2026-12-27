@@ -165,7 +165,12 @@ async fn miss(client: &Client, key: &api::Digest) {
     );
 }
 
+#[path = "disposable_edges/disk_loss.rs"]
+mod disk_loss;
+
 struct Shards {
+    cas_pins: [String; 2],
+    action_pins: [String; 2],
     root: TestRoot,
     layout: PathBuf,
     cas_dirs: [PathBuf; 2],
@@ -216,6 +221,8 @@ fn start_shards() -> Shards {
     assert_eq!(restart_ports::release(ac_right), action_ports[1]);
     let ac_right = authority(&root, &layout, action_ports[1], &action_dirs[1]);
     Shards {
+        cas_pins,
+        action_pins,
         root,
         layout,
         cas_dirs,
@@ -237,6 +244,7 @@ async fn exercise() {
         action_ports,
         cas: [cas_left, cas_right],
         actions: [ac_left, ac_right],
+        ..
     } = start_shards();
     let left = edge(&root, &layout);
     let right = edge(&root, &layout);
@@ -368,6 +376,7 @@ async fn exercise_missing_tree_with_corrupt_leaf() {
         action_ports,
         cas: [descriptor_owner, leaf_owner],
         actions: [records, other_records],
+        ..
     } = start_shards();
 
     let leaf = Blob::new(&on_slot(1, |n| format!("surviving leaf {n}").into_bytes()));
