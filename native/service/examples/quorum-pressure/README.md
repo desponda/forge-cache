@@ -27,7 +27,7 @@ absent output directory under an existing private parent. The launcher
 creates that directory with mode 0700 and retains it after exit.
 
 ```text
-quorum-pressure ETCD ETCDCTL FORGE LOAD NEW_ROOT healthy|owner-down receipts|singletons 1|4|16 [FIRST COUNT]
+quorum-pressure [--striped] ETCD ETCDCTL FORGE LOAD NEW_ROOT healthy|owner-down receipts|singletons 1|4|16 [FIRST COUNT]
 ```
 
 The defaults are IDs starting at 100000 and 1024 distinct 4 KiB objects.
@@ -39,6 +39,14 @@ reads from the opposite router. Repeat at 1, 4 and 16 clients with both
 modes, holding the corpus and guest allocation fixed for each comparison.
 See the [load receipt format](../quorum-load/README.md#interpret-pressure-readback-and-reconciliation)
 for the RPC and item-level status fields.
+
+Pass `--striped` first to initialize a fresh striped standard catalog.
+Use the same workload for both arms. The report identifies the requested
+accounting policy. A pass also requires an observed eight-lane distribution
+matching the generated digest corpus, with unchanged limits and valid
+modification revisions. The shared arm must have no lane field. A failed
+run may have stopped before it reached a profile check. Inspect the
+original payload and counts before comparing the arms.
 
 Always build the loader and pressure verifier together, even for
 a historical service comparison. The verifier requires

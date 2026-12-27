@@ -136,6 +136,7 @@ async fn real_catalog() -> (Voters, Catalog) {
         endpoints,
         groups,
         two_copy: true,
+        striped: false,
         members: Members {
             large: true,
             generation: GENERATION,

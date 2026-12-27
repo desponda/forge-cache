@@ -62,6 +62,7 @@ const BARE_COMMANDS: &[&str] = &[
     "prefill",
     "grow-live",
     "quorum-init",
+    "quorum-init-striped",
     "quorum-router",
     "quorum-pool",
     "quorum-status",

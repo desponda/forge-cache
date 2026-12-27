@@ -221,6 +221,15 @@ A wrong storage member response fails the mirrored operation even in two-ack mod
 4. No refresh writes on a hit. Bound volatile popularity state. Schedule scrub, repair, garbage collection and relocation separately with per-device bandwidth limits. Report traffic for each cause. Repair must verify a healthy source and preserve the last known good copy.
 5. Enforce limits on memory, concurrent streams, queue depth, temporary bytes, metadata growth and physical space. Reject excess work early. Expose backpressure. Prove that small or empty objects cannot exhaust metadata under a payload-only quota.
 
+## Striped receipt limits
+
+Keep [striped receipt accounting](decisions/0036-striped-receipts.md)
+opt-in. Qualify the added metadata reads, hot-lane contention, wide
+batches, lost acknowledgements, skewed borrowing, repair backlog,
+rebuild, withdrawal and cold recovery on independent hosts. Require
+confirmed work and complete readback at the target load. A fast refusal
+does not improve successful throughput.
+
 ## Horizontal architecture to validate
 
 For multi-group reads, require verified bytes in original request order. Measure latency, refusals and retained response memory with unique and repeated digests alongside concurrent writers. Include a slow group and cancellation during replica fallback.

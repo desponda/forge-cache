@@ -3,9 +3,20 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
 pub(super) const MAGIC: &[u8] = b"forge-catalog-config-v1\0";
+pub(super) const STRIPED: &[u8; MAGIC.len()] = b"forge-catalog-config-1S\0";
+pub(super) const STRIPED_TWO_ACK: &[u8; MAGIC.len()] = b"forge-catalog-config-2S\0";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    Legacy,
+    Striped,
+    StripedTwoAck,
+}
+
 pub(super) type DigestKey = ([u8; 32], u64);
 
 pub(super) struct Identity {
+    pub profile: Profile,
     pub cluster: u64,
     pub members: [u64; 3],
     pub fingerprint: [u8; 32],
@@ -30,9 +41,15 @@ pub(super) fn configuration(bytes: &[u8]) -> Result<Identity> {
     if Sha256::digest(body)[..] != *checksum {
         return Err("configuration checksum mismatch".into());
     }
-    let mut rest = body
-        .strip_prefix(MAGIC)
-        .ok_or("invalid configuration magic")?;
+    let (profile, mut rest) = if let Some(rest) = body.strip_prefix(MAGIC) {
+        (Profile::Legacy, rest)
+    } else if let Some(rest) = body.strip_prefix(STRIPED) {
+        (Profile::Striped, rest)
+    } else if let Some(rest) = body.strip_prefix(STRIPED_TWO_ACK) {
+        (Profile::StripedTwoAck, rest)
+    } else {
+        return Err("invalid configuration magic".into());
+    };
     let cluster = u64::from_le_bytes(field(&mut rest)?);
     let generation = u64::from_le_bytes(field(&mut rest)?);
     let mut members = [0; 3];
@@ -63,6 +80,7 @@ pub(super) fn configuration(bytes: &[u8]) -> Result<Identity> {
         }
     }
     Ok(Identity {
+        profile,
         cluster,
         members,
         fingerprint: Sha256::digest(bytes).into(),

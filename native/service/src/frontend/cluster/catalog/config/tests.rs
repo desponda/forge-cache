@@ -12,6 +12,7 @@ fn fixture(groups: usize) -> Config {
             .map(|group| [41003, 41001, 41002].map(|port| port + group * 3))
             .collect(),
         two_copy: false,
+        striped: false,
         members: Members {
             large: false,
             ids: (1..=(groups * 3) as u8).map(|id| [id; 32]).collect(),
@@ -25,10 +26,11 @@ fn fixture(groups: usize) -> Config {
 fn canonical_round_trip_preserves_endpoint_pairs_and_owner_pin_order() {
     let dir = Dir::new();
     for groups in [1, 2, 4, 8] {
-        for two_copy in [false, true] {
-            let path = dir.0.join(format!("catalog-{groups}-{two_copy}"));
+        for (two_copy, striped) in [(false, false), (true, false), (false, true), (true, true)] {
+            let path = dir.0.join(format!("catalog-{groups}-{two_copy}-{striped}"));
             let mut config = fixture(groups);
             config.two_copy = two_copy;
+            config.striped = striped;
             let bytes = config.encode().unwrap();
             assert!(bytes.len() <= 4096);
             config.save(&path).unwrap();
@@ -39,6 +41,8 @@ fn canonical_round_trip_preserves_endpoint_pairs_and_owner_pin_order() {
             assert_eq!(loaded.endpoints, config.endpoints);
             assert_eq!(loaded.groups, config.groups);
             assert_eq!(loaded.two_copy, two_copy);
+            assert_eq!(loaded.striped, striped);
+            assert!(!loaded.members.large);
             assert_eq!(loaded.members.ids, config.members.ids);
             assert_eq!(loaded.members.generation, 1);
             assert!(loaded.members.added.is_empty());
@@ -74,6 +78,68 @@ fn two_copy_mode_changes_only_the_magic_and_checksum_and_pins_a_distinct_fingerp
     let mut flipped = strict;
     flipped[..tag.len()].copy_from_slice(tag);
     assert!(Config::decode(&flipped).is_err());
+}
+
+#[test]
+fn striped_bootstraps_have_distinct_wire_bytes_and_reject_cross_profile_routes() {
+    use super::super::routes::Routes;
+
+    let [strict, two_copy, striped, striped_two_copy] =
+        [(false, false), (true, false), (false, true), (true, true)].map(|(two_copy, striped)| {
+            let mut config = fixture(1);
+            config.two_copy = two_copy;
+            config.striped = striped;
+            config
+        });
+    let profiles = [strict, two_copy, striped, striped_two_copy];
+    let bytes = profiles.each_ref().map(|config| config.encode().unwrap());
+    let stripe_goldens = [
+        (
+            b"forge-catalog-config-1S\0",
+            "63921b1702391de468fce23eae5b4b5a78ad77a39961d1af20997f6ae7140343",
+        ),
+        (
+            b"forge-catalog-config-2S\0",
+            "45403a23bb6d4876678aa141d92221f9fd644560971075c4efb15e7189a231ce",
+        ),
+    ];
+    for (i, (tag, checksum)) in stripe_goldens.into_iter().enumerate() {
+        let (legacy, stripe) = (&bytes[i], &bytes[i + 2]);
+        let end = legacy.len() - 32;
+        assert_eq!(stripe.len(), legacy.len());
+        assert_eq!(&stripe[..tag.len()], tag);
+        assert_eq!(&stripe[tag.len()..end], &legacy[tag.len()..end]);
+        assert_eq!(format!("{:x}", Sha256::digest(stripe)), checksum);
+
+        let mut relabelled = legacy.clone();
+        relabelled[..tag.len()].copy_from_slice(tag);
+        assert!(Config::decode(&relabelled).is_err());
+    }
+    for (expected, config) in profiles.iter().enumerate() {
+        for (observed, bootstrap) in bytes.iter().enumerate() {
+            assert_eq!(
+                Routes::decode(config, bootstrap, 0).is_ok(),
+                expected == observed,
+                "expected profile {expected}, observed profile {observed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn striped_encoding_rejects_large_profiles_before_creating_a_file() {
+    let dir = Dir::new();
+    let path = dir.0.join("catalog");
+    for two_copy in [false, true] {
+        let mut bad = fixture(1);
+        bad.striped = true;
+        bad.two_copy = two_copy;
+        bad.members.large = true;
+        assert!(bad.validate(0).is_err());
+        let error = bad.save(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!path.exists());
+    }
 }
 
 #[test]
@@ -165,9 +231,10 @@ fn seal(mut body: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn rejects_torn_frames_bad_digests_and_checksum_valid_invalid_records() {
-    for two_copy in [false, true] {
+    for (two_copy, striped) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut config = fixture(2);
         config.two_copy = two_copy;
+        config.striped = striped;
         check_malformed_frames(&config.encode().unwrap());
     }
 }
@@ -220,6 +287,12 @@ fn never_clobbers_a_valid_file_or_repairs_a_torn_creation() {
     other_mode.two_copy = true;
     assert_eq!(
         other_mode.save(&path).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    let mut striped = config.clone();
+    striped.striped = true;
+    assert_eq!(
+        striped.save(&path).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(

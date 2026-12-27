@@ -1,7 +1,6 @@
 //! Build the narrow receipt-control transaction accepted by the write client.
-use super::{
-    CONFIG, Compare, MAX_WIRE, Op, Status, Txn, USAGE_KEY, Usage, record, valid_receipt_size,
-};
+use super::super::turnover::Retirement;
+use super::{CONFIG, Compare, MAX_WIRE, Op, Status, Txn, USAGE_KEY, record, valid_receipt_size};
 
 const MAX_CANDIDATES: usize = 16;
 
@@ -9,7 +8,7 @@ pub(super) fn request(
     (config, config_revision): (&[u8], i64),
     next: Vec<u8>,
     candidates: &[([u8; 32], u64, i64)],
-    retire: Option<(Usage, i64)>,
+    retire: Option<Retirement<'_>>,
     large: bool,
 ) -> Result<Txn, Status> {
     if !(1..=MAX_CANDIDATES).contains(&candidates.len())
@@ -25,7 +24,7 @@ pub(super) fn request(
     if config.is_empty()
         || next.is_empty()
         || config_revision <= 0
-        || retire.is_some_and(|(_, revision)| revision <= 0)
+        || retire.is_some_and(|debit| debit.revision <= 0)
     {
         return Err(Status::invalid_argument("invalid receipt turnover fence"));
     }
@@ -39,8 +38,8 @@ pub(super) fn request(
     conditions.push(Compare::value(CONFIG, config));
     conditions.push(Compare::revision(CONFIG, config_revision));
     ops.push(Op::put(CONFIG.to_vec(), next));
-    if let Some((_, revision)) = retire {
-        conditions.push(Compare::revision(USAGE_KEY, revision));
+    if let Some(debit) = retire {
+        conditions.push(Compare::revision(USAGE_KEY, debit.revision));
     }
     for &(digest, size, created) in candidates {
         let receipt = record::object_key(digest, size);
@@ -52,18 +51,33 @@ pub(super) fn request(
             ops.push(Op::delete(receipt));
         }
     }
-    if let Some((usage, _)) = retire {
-        ops.push(Op::put(USAGE_KEY.to_vec(), usage.encode()));
-    }
-    Ok(Txn {
+    let mut txn = Txn {
         failure: Vec::new(),
         conditions,
         ops,
-    })
+    };
+    if let Some(debit) = retire {
+        if let Some(credits) = debit.credits {
+            credits.withdraw(&mut txn, candidates, debit.usage.blobs)?;
+        } else {
+            txn.ops
+                .push(Op::put(USAGE_KEY.to_vec(), debit.usage.encode()));
+        }
+    }
+    Ok(txn)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Usage;
+
+    fn legacy(usage: Usage, revision: i64) -> Retirement<'static> {
+        Retirement {
+            usage,
+            revision,
+            credits: None,
+        }
+    }
     use super::*;
     use crate::frontend::cluster::catalog::wire::RequestOp;
     use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
@@ -125,7 +139,7 @@ mod tests {
             (OLD, CONFIG_REV),
             NEXT.to_vec(),
             &[A, B],
-            Some((usage, USAGE_REV)),
+            Some(legacy(usage, USAGE_REV)),
             false,
         )
         .unwrap();
@@ -170,7 +184,7 @@ mod tests {
             request((OLD, CONFIG_REV), NEXT.to_vec(), &cohort, retire, large)
         };
         for retiring in [false, true] {
-            let debit = || retiring.then_some((Usage::default(), USAGE_REV));
+            let debit = || retiring.then_some(legacy(Usage::default(), USAGE_REV));
             assert!(build(max, true, debit()).is_ok());
             for (size, large) in [(max, false), (max + 1, true), (0, true)] {
                 assert_eq!(
@@ -223,7 +237,7 @@ mod tests {
             (OLD, CONFIG_REV),
             NEXT.to_vec(),
             &[A],
-            Some((usage, -1)),
+            Some(legacy(usage, -1)),
             false,
         )
         .unwrap_err();
