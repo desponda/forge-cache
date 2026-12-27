@@ -13,7 +13,10 @@ use crate::{
 use forge_service::store::LARGE_OBJECT_LIMIT;
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    time::Duration,
+};
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 use tower::ServiceExt as _;
@@ -74,6 +77,139 @@ impl Budget {
 
     fn until(self, now: Instant) -> Instant {
         self.0.unwrap_or_else(|| now + BATCH_TIMEOUT)
+    }
+}
+impl Disposable {
+    async fn read_batch(
+        &self,
+        request: Request<api::BatchReadBlobsRequest>,
+        mut lookup: impl FnMut(Blob) -> Option<Bytes> + Send,
+    ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
+        let request = request.into_inner();
+        scope(
+            &request.instance_name,
+            request.digest_function,
+            request.digests.len(),
+        )?;
+        batch(request.digests.iter())?;
+        let large = self.spool.is_some();
+        let large_budget = Budget::new(large);
+        let blobs = request
+            .digests
+            .iter()
+            .map(|d| parse(d).ok())
+            .collect::<Vec<_>>();
+        let routes = self.routes();
+        let budget = if large {
+            large_budget
+        } else {
+            Budget::new(routes.dual())
+        };
+        // Admission above charges every response position. Share only exact
+        // pairs in this request, and send only unique RAM misses to owners.
+        let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
+        let mut duplicates = Vec::new();
+        let mut groups = {
+            let mut first = HashMap::new();
+            let entries = blobs.iter().copied().enumerate().filter_map(|(i, blob)| {
+                let blob = blob?;
+                if blobs.len() > 1 {
+                    match first.entry(blob) {
+                        Entry::Occupied(entry) => {
+                            duplicates.push((i, *entry.get()));
+                            return None;
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(i);
+                        }
+                    }
+                }
+                if let Some(data) = lookup(blob) {
+                    outcomes[i] = if data.len() as u64 == blob.1 {
+                        Ok(data)
+                    } else {
+                        Err(Code::DataLoss)
+                    };
+                    return None;
+                }
+                Some((i, blob.0))
+            });
+            assign(routes.owners.len(), |key| routes.index(key), entries)
+        };
+        for secondary in [false, true] {
+            if groups.is_empty() {
+                break;
+            }
+            for (peer, positions) in routes.owners.iter().zip(std::mem::take(&mut groups)) {
+                if positions.is_empty() {
+                    continue;
+                }
+                let query = api::BatchReadBlobsRequest {
+                    digest_function: 1,
+                    digests: positions
+                        .iter()
+                        .map(|&i| request.digests[i].clone())
+                        .collect(),
+                    ..Default::default()
+                };
+                let until = budget.until(Instant::now());
+                let result = owner_reply(
+                    peer,
+                    query,
+                    "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+                    until,
+                    large,
+                )
+                .await
+                .map_err(read_rpc_failure)
+                .and_then(|reply: api::BatchReadBlobsResponse| {
+                    let expected = positions.iter().map(|&i| {
+                        (
+                            &request.digests[i],
+                            blobs[i].expect("validated read digest"),
+                        )
+                    });
+                    checked_reads(expected, reply.responses).map_err(|error| error.code())
+                });
+                // A failed validation applies to the entire owner reply.
+                // Only a checked item miss or typed opening disconnect
+                // can leave a position eligible for another owner.
+                let reads = result.unwrap_or_else(|code| vec![Err(code); positions.len()]);
+                for (i, read) in positions.into_iter().zip(reads) {
+                    if !secondary {
+                        queue_fallback(
+                            &mut groups,
+                            i,
+                            matches!(read, Err(Code::NotFound)),
+                            routes.owners.len(),
+                            || routes.other(&blobs[i].expect("validated read digest").0),
+                        );
+                    }
+                    outcomes[i] = read;
+                }
+            }
+        }
+        for (position, source) in duplicates {
+            outcomes[position] = outcomes[source].clone();
+        }
+        let responses = request
+            .digests
+            .into_iter()
+            .zip(outcomes)
+            .map(|(digest, read)| {
+                let (data, code) = match read {
+                    Ok(data) => (data, Code::Ok),
+                    Err(code) => (Bytes::new(), code),
+                };
+                ReadItem {
+                    digest: Some(digest),
+                    data,
+                    compressor: 0,
+                    status: item_status(code),
+                }
+            })
+            .collect();
+        Ok(Response::new(api::BatchReadBlobsResponse { responses }))
     }
 }
 
@@ -330,106 +466,8 @@ impl ContentAddressableStorage for Disposable {
         &self,
         request: Request<api::BatchReadBlobsRequest>,
     ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
-        let request = request.into_inner();
-        scope(
-            &request.instance_name,
-            request.digest_function,
-            request.digests.len(),
-        )?;
-        batch(request.digests.iter())?;
-        let large = self.spool.is_some();
-        let large_budget = Budget::new(large);
-        let blobs = request
-            .digests
-            .iter()
-            .map(|d| parse(d).ok())
-            .collect::<Vec<_>>();
-        let routes = self.routes();
-        let budget = if large {
-            large_budget
-        } else {
-            Budget::new(routes.dual())
-        };
-        let mut groups = assign(
-            routes.owners.len(),
-            |key| routes.index(key),
-            blobs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, blob)| blob.map(|(key, _)| (i, key))),
-        );
-        let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
-        for secondary in [false, true] {
-            if groups.is_empty() {
-                break;
-            }
-            for (peer, positions) in routes.owners.iter().zip(std::mem::take(&mut groups)) {
-                if positions.is_empty() {
-                    continue;
-                }
-                let query = api::BatchReadBlobsRequest {
-                    digest_function: 1,
-                    digests: positions
-                        .iter()
-                        .map(|&i| request.digests[i].clone())
-                        .collect(),
-                    ..Default::default()
-                };
-                let until = budget.until(Instant::now());
-                let result = owner_reply(
-                    peer,
-                    query,
-                    "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
-                    until,
-                    large,
-                )
-                .await
-                .map_err(read_rpc_failure)
-                .and_then(|reply: api::BatchReadBlobsResponse| {
-                    let expected = positions.iter().map(|&i| {
-                        (
-                            &request.digests[i],
-                            blobs[i].expect("validated read digest"),
-                        )
-                    });
-                    checked_reads(expected, reply.responses).map_err(|error| error.code())
-                });
-                // A failed validation applies to the entire owner reply.
-                // Only a checked item miss or typed opening disconnect
-                // can leave a position eligible for another owner.
-                let reads = result.unwrap_or_else(|code| vec![Err(code); positions.len()]);
-                for (i, read) in positions.into_iter().zip(reads) {
-                    if !secondary {
-                        queue_fallback(
-                            &mut groups,
-                            i,
-                            matches!(read, Err(Code::NotFound)),
-                            routes.owners.len(),
-                            || routes.other(&blobs[i].expect("validated read digest").0),
-                        );
-                    }
-                    outcomes[i] = read;
-                }
-            }
-        }
-        let responses = request
-            .digests
-            .into_iter()
-            .zip(outcomes)
-            .map(|(digest, read)| {
-                let (data, code) = match read {
-                    Ok(data) => (data, Code::Ok),
-                    Err(code) => (Bytes::new(), code),
-                };
-                ReadItem {
-                    digest: Some(digest),
-                    data,
-                    compressor: 0,
-                    status: item_status(code),
-                }
-            })
-            .collect();
-        Ok(Response::new(api::BatchReadBlobsResponse { responses }))
+        self.read_batch(request, |blob| self.handoff.as_ref()?.lookup(blob))
+            .await
     }
 
     async fn batch_update_blobs(
