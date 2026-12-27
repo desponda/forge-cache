@@ -9,15 +9,12 @@ pub(super) const HEAD: &str = "head";
 const TEMP: &str = ".head.pending";
 const MARK: &[u8] = b"forge-disposable-rolling-root-v1\n";
 
-fn domain(map: &Layout) -> Result<[u8; 32]> {
-    if map.large {
-        return Err("rolling CAS requires a standard layout".into());
-    }
-    Ok(Sha256::new()
+fn domain(map: &Layout) -> [u8; 32] {
+    Sha256::new()
         .chain_update(MARK)
         .chain_update(map.digest)
         .finalize()
-        .into())
+        .into()
 }
 
 impl State {
@@ -27,14 +24,14 @@ impl State {
         identity: &Identity,
     ) -> Result<()> {
         let mut body = MARK.to_vec();
-        body.extend(identity.encode(domain(map)?));
+        body.extend(identity.encode(domain(map)));
         Self::create_record(map, root, &body)
     }
 
     pub(super) fn recognize_mode(&mut self, map: &Layout) -> Result<()> {
         let (bytes, _) = self.read(IDENTITY)?.ok_or("missing growth identity")?;
         if bytes.starts_with(MARK) {
-            self.base = domain(map)?;
+            self.base = domain(map);
             self.rolling = true;
         }
         Ok(())
@@ -73,8 +70,7 @@ impl State {
     pub(in super::super) fn current(&self, map: &Layout) -> Result<(Epoch, File)> {
         self.check()?;
         let fleet = self.fleet().ok_or("expected a bound fleet")?;
-        if !self.rolling || self.base != domain(map)? || self.membership()?.as_ref() != Some(fleet)
-        {
+        if !self.rolling || self.base != domain(map) || self.membership()?.as_ref() != Some(fleet) {
             return Err("rolling root identity changed".into());
         }
         let (bytes, file) = self.read(HEAD)?.ok_or("rolling roster missing")?;

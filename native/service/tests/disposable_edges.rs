@@ -65,6 +65,8 @@ mod large_presence;
 mod large_profiles;
 #[path = "disposable_edges/large_roles.rs"]
 mod large_roles;
+#[path = "disposable_edges/large_rolling.rs"]
+mod large_rolling;
 #[path = "disposable_edges/large_transfer.rs"]
 mod large_transfer;
 

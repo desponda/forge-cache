@@ -4,6 +4,8 @@ Use this opt-in Linux profile for a trusted loopback cache with one durable
 CAS destination per write. Start fixed edges for an unchanging layout
 or [live edges](#add-capacity-while-serving) for one future expansion.
 Both use a fixed set of action shards. Use fresh stores and a fresh map.
+Use [rolling enrollment](OWNER_ROTATION.md#set-up-the-fleet-once) if the
+live fleet must also replace lost CAS slots.
 A standard CAS owner cannot join a large layout.
 
 ## Provision two CAS owners and two action stores
@@ -97,7 +99,8 @@ env -i PATH="$PATH" "$FORGE" disposable-live-edge "$MAP" "$STATE" 19001 --spool 
 ```
 
 For multiple host groups use [fleet enrollment](DISPOSABLE_FLEET.md)
-from the beginning. On each edge place `--fleet FLEET_SHA256` before
+from the beginning. Choose [rolling roots](OWNER_ROTATION.md) at enrollment
+if you plan to replace a fenced slot. On each edge place `--fleet FLEET_SHA256` before
 `--spool DIR`. Collect reports from all enrolled roots at each barrier.
 
 Prepare a third large store and leave it running in a separate shell.

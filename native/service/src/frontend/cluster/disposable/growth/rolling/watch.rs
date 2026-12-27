@@ -63,6 +63,7 @@ impl Root {
 
 struct Listener {
     base: Routes,
+    large: bool,
     port: u16,
     switch: Arc<Switch>,
 }
@@ -81,7 +82,7 @@ impl Listener {
                 peers.extend(connect_members(
                     std::slice::from_ref(member),
                     self.base.owners.first(),
-                    false,
+                    self.large,
                 )?);
             }
         }
@@ -106,12 +107,18 @@ pub(in super::super) fn attach(
     port: u16,
     switch: Arc<Switch>,
 ) -> Result<impl Future<Output = ()> + Send + 'static> {
+    let large = map.large;
     let root = Arc::new(Root {
         map,
         path: path.to_owned(),
         state,
     });
-    let listener = Listener { base, port, switch };
+    let listener = Listener {
+        base,
+        large,
+        port,
+        switch,
+    };
     let mut current = root.load()?;
     listener.install(&current.epoch, None)?;
     Ok(async move {

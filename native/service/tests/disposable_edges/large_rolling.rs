@@ -1,6 +1,8 @@
 //! Public rolling CLI with mixed-size CAS data, independent roots and fixed edge sessions.
 use super::{
-    large_fixture::{assert_empty, edge_command, inventory_owner, prepare_large, refused},
+    large_fixture::{
+        assert_empty, edge_command, inventory_owner, large_owner, prepare_large, refused,
+    },
     rolling_support::Fleet,
     *,
 };
@@ -103,6 +105,23 @@ impl Stream {
             .expect("exact upload acknowledgement")
             .into_inner();
         assert_eq!(response.committed_size, key.size_bytes);
+    }
+
+    async fn refuse_first_frame(&mut self, key: &api::Digest) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(WriteRequest {
+            resource_name: format!("uploads/prepared/blobs/{}/{}", key.hash, key.size_bytes),
+            data: vec![0; FRAME],
+            ..Default::default()
+        })
+        .unwrap();
+        let request = self.request(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let error = timeout(RPC, self.rpc.write(request))
+            .await
+            .expect("prepared slot must refuse while the body is still open")
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        drop(tx);
     }
 
     async fn read(&mut self, key: &api::Digest, code: Code) {
@@ -327,7 +346,7 @@ async fn exercise() {
     }
 
     let spare_port = restart_ports::release(spare_sock);
-    let spare = inventory_owner(&root, &spare_dir, spare_port);
+    let spare = large_owner(&root, &spare_dir, spare_port);
     let wrong_pin = prepare(&wrong_dir);
     let wrong = start_owner(&root, &wrong_dir, restart_ports::release(wrong_sock), true);
     let entry = format!("{spare_port}={spare_pin}");
@@ -344,10 +363,13 @@ async fn exercise() {
     // The running large owner has the spare pin. The added pin is fresh
     // and cannot be refused merely as an already enrolled identity.
     refused(&mut replace(0, &format!("{spare_port}={added_pin}")));
+    refused(&mut replace(0, &entry)); // Right typed pin, but inventory is disabled.
     for i in 0..2 {
         verify(&fleet, i, &genesis);
     }
     stop(wrong);
+    stop(spare);
+    let spare = inventory_owner(&root, &spare_dir, spare_port);
     let replaced_cas = [initial_cas[0].clone(), entry.clone()];
     let replacement = receipts(&fleet, 1, "prepared", &replaced_cas, |i, paths| {
         let mut cmd = replace(i, &entry);
@@ -361,6 +383,24 @@ async fn exercise() {
         clients[1].upload(&sidecar).await.unwrap_err().code(),
         Code::Unavailable
     );
+    sessions[0].refuse_first_frame(&large).await;
+    let activate = || {
+        let mut cmd = fleet.command(0, "activate");
+        cmd.arg(&replacement.head).args(&replacement.paths);
+        cmd
+    };
+    refused(activate().args(["--finish-fenced", replacement.head.as_str()]));
+    stop(spare);
+    let spare = large_owner(&root, &spare_dir, spare_port);
+    refused(&mut activate()); // Activation must recheck inventory.
+    for i in 0..2 {
+        assert_eq!(
+            setup(&mut fleet.command(i, "status")),
+            fs::read_to_string(&replacement.paths[i]).unwrap()
+        );
+    }
+    stop(spare);
+    let spare = inventory_owner(&root, &spare_dir, spare_port);
     let replaced = promote(&fleet, 1, &replaced_cas, &replacement);
     let mut spare_read = Stream::single(&spare, Some(&spare_pin)).await;
     spare_read.read(&large, Code::NotFound).await;
@@ -433,6 +473,11 @@ async fn exercise() {
     let reopened_edges = [0, 1].map(start_edge);
     for (i, edge) in reopened_edges.iter().enumerate() {
         verify(&fleet, i, &active);
+        let capacity =
+            large_fixture::live_report(fleet.command(i, "capacity").arg("--require-writable"));
+        assert_eq!(capacity["placement"]["head_sha256"], active.head);
+        assert_eq!(capacity["read_owners"]["complete"], true);
+        assert_eq!(capacity["read_owners"]["observed_owners"], 3);
         assert_eq!(Client::new(edge).action(&key).await.unwrap(), action);
         let mut stream = Stream::single(edge, None).await;
         stream.read(&sidecar_key, Code::Ok).await;

@@ -60,6 +60,8 @@ activation and cold reopen, then placed a new file above 16 MiB on the
 added store. They used one Linux host and a fixed set of action shards.
 Measure scratch I/O and the cost of full-file proofs under mixed builds.
 Qualify owner loss between a hit and its download before wider use.
+Run the [mixed-size rolling fixture](VERIFICATION.md#replace-and-expand-a-large-rolling-fleet)
+through replacement, append and cold reopen with the original edge spools.
 
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier

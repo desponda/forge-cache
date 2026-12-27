@@ -286,6 +286,25 @@ a held 64 KiB prefix whose upload finishes after activation, and a
 restart with the original owner offline. The prefix check needs access
 to the fixture child's `/proc` file descriptors.
 
+## Replace and expand a large rolling fleet
+
+Run the mixed-size case on Linux with local scratch supporting the
+[large edge spool requirements](DISPOSABLE_LARGE.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::large_rolling_replaces_then_appends_with_live_mixed_outputs
+```
+
+Require two independent roots and both edge sessions to serve verified
+bytes through a permanent owner stop, typed replacement and append. Check
+the unaffected data, reject the wrong profile, pin and missing inventory,
+and refuse a prepared-slot write with its body still open. Refill the
+same 16 MiB + 1-byte output and sidecar without republishing the action.
+Check the active placement on the original client connections, then
+reopen the owners and edges with their original state and spools.
+This fixture exercises loopback processes on one host.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with

@@ -350,16 +350,20 @@ absence or opening disconnect can yield a miss. Wrong pins, integrity
 failures and errors after positive response evidence remain errors.
 An action hit leaves the following download exposed to owner loss.
 
-A [rolling fleet](decisions/0048-rolling-cas.md) uses a standard layout
-and can replace one fenced CAS slot at a time before or after its append. Each group keeps one
-bounded roster with its parent digest and phase. The lowest enrolled
+A [rolling fleet](decisions/0048-rolling-cas.md) can replace one fenced
+CAS slot at a time before or after its append on a standard or large
+layout. Each group keeps one bounded roster with its parent digest and
+phase. The lowest enrolled
 root selects the next roster. No data is copied. Prepared frontends
 read the replacement in both placement maps and refuse writes to the
 changing slot. After all groups have adopted this view, activation can
 enable writes one group at a time. Once the first upload frame identifies
 a blocked slot the edge refuses the write before allocating the body.
-It checks the slot again at dispatch. When a dependency check completes,
-the edge checks that its possible sources still have the same pins.
+It checks the slot again at dispatch, after verifying the buffered or
+spooled upload. Large rosters keep the typed owner pin on both read routes
+and require writable large inventory on each candidate. When a dependency
+check completes, the edge checks that its possible sources still have the
+same pins.
 This does not protect the time between a hit and the client's downloads.
 
 ## Static cluster mode

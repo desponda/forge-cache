@@ -156,11 +156,13 @@ alternate reads, duplicate uploads and client latency during mixed
 placement. Prove safe replacement of a permanently lost root before
 relying on this path for unattended operation.
 The layout cannot use the local router's replacement procedure.
-With [standard rolling roots](OWNER_ROTATION.md), the operator can retire
+With [rolling roots](OWNER_ROTATION.md), the operator can retire
 a permanently fenced CAS slot while other slots serve. The operator must
 keep every control root and all action stores. Rehearse loss of a
 candidate between preparation and activation and require a clean refusal
 on every fenced route. Verify no stale hit during dependency checks.
+Repeat with typed large owners, small sidecars and outputs above 16 MiB.
+Measure transfer and spool pressure while a replacement is prepared.
 Test stalled uploads before and after admission and also after a hit.
 Independent host and storage failures, root replacement and continuous
 operation through an interrupted download remain open. Verify both action and payload loss, including

@@ -59,21 +59,22 @@ fn disposable_large_cannot_adopt_a_standard_control_or_candidate() {
     let large_sha = format!("{:x}", Sha256::digest(&large_bytes));
     assert_ne!(standard_sha, large_sha);
 
-    // Reject the unsupported combination before creating a control root.
-    let rolling = scratch.path().join("rolling-state");
-    let output = process::output(
-        fleet_command("init", &large, &rolling).args(["--rolling", "2"]),
-        START,
-        8192,
-    )
-    .expect("bounded large rolling refusal");
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("rolling CAS requires a standard layout"),
-        "{output:?}"
+    // An enrolled large rolling root binds the large layout digest even
+    // when a standard map names the same ports and raw pin strings.
+    let rolling = rolling_support::Fleet::enroll(
+        &large,
+        ["rolling-a", "rolling-b"].map(|name| scratch.path().join(name)),
     );
-    assert!(!rolling.exists(), "unsupported mode created state");
+    for (i, root) in rolling.roots.iter().enumerate() {
+        let before = setup(&mut rolling.command(i, "status"));
+        let row = rolling_support::report(&before);
+        rolling.check(i, &row, "active", 0);
+        assert_eq!(row["base_sha256"], large_sha);
+        refuses(&mut fleet_command("status", &standard, root));
+        refuses(&mut fleet_command("id", &standard, root));
+        refuses(&mut rolling.edge_command(i, 0));
+        assert_eq!(setup(&mut rolling.command(i, "status")), before);
+    }
 
     let local = scratch.path().join("local-state");
     let fleet = scratch.path().join("fleet-state");

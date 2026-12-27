@@ -101,12 +101,14 @@ report the local active state. Verification leaves it unchanged.
 
 ### Rolling CAS slots
 
-Use `disposable-live-init FILE ROOT --rolling COUNT` with a standard
-layout and fresh roots for [one-slot replacements](OWNER_ROTATION.md).
-Bind and start as for the fixed fleet. Large layouts require an ordinary
-local or fleet root for live expansion. Status includes a generation, current and parent
-head digests, proposal root, CAS roster, change and phase. The head is the
-same for the prepared and active forms of one generation.
+Use `disposable-live-init FILE ROOT --rolling COUNT` with a standard or
+large layout and fresh roots for [one-slot replacements](OWNER_ROTATION.md).
+Bind and start as for the fixed fleet. For a large layout, append
+`--spool DIR` after `--fleet FLEET_SHA256` on each edge and use dedicated
+large owners with inventory enabled for new slots. Status includes a
+generation, current and parent head digests, proposal root, CAS roster,
+change and phase. The head is the same for the prepared and active forms
+of one generation.
 
 To replace a permanently fenced slot, start a new empty pinned store. Run
 `disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...`
