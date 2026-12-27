@@ -10,6 +10,11 @@ the span. Each object's missing chunks stay together. A batch using both
 regions syncs both before publishing references in the index.
 Pinned readers never see a formerly referenced extent overwritten.
 
+The offline [build comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference)
+weights both cache runs with one local execution log. Only unique matching
+actions in all three logs contribute to the paired delta. It retains one
+bounded action index per log and releases each log text after indexing.
+No price, duration or access history is written to serving metadata.
 
 A [team deployment](TEAM_CACHE.md) gives the client one loopback address.
 [Decision 0023](decisions/0023-team-endpoint.md) covers the listener and
@@ -96,6 +101,24 @@ placement with no pending append or replacement, and files up to 16 KiB.
 A batch contains at most 16 dependencies from one owner group. The router
 releases the checked bytes after each batch. See the
 [small dependency verification trial](VERIFICATION.md#small-action-dependency-verification).
+
+A shared catalog remembers up to sixteen distinct nonempty file
+dependencies per successful file-only lookup in a local, direct-mapped
+table with 512 slots. Each entry holds the action key, the observed
+action revision and a slice of receipt keys. At most 8,192 output keys
+occupy the table. A lookup already in flight can keep its own reference
+to one slice after replacement. A busy slot is a miss. No counter or
+recency write reaches a voter.
+
+On a repeat, the router requests those receipts with the current action
+at one linearizable cut. It compares revisions and the exact decoded
+dependency set before using the receipt rows. Missing or corrupt matching
+rows fail the hit. A changed action drops the stale hint and runs the
+usual receipt checks on its new closure. A cold query, a directory
+closure and an oversized set also take the ordinary path. An action
+update never uses the hint to publish. Even a warm lookup rechecks
+receipt seals, usage, retirement marks and owner bytes, with the same
+placement fences as the cold path. See [verification](VERIFICATION.md#receipt-queries-for-repeated-actions).
 
 A [lost team volume](decisions/0024-shared-owner-replacement.md) can be
 replaced in its original slot in an active two-copy catalog. The CONFIG

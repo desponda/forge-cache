@@ -517,6 +517,35 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin fo
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_cli
 ```
 
+## Receipt queries for repeated actions
+
+Run from `native/service` on Linux.
+
+```sh
+cargo test --offline --locked --features guest-lab --bin forge-service -- \
+  catalog::operations::tests::hint catalog::hints action_read_cost \
+  protected_lookup action_lookup_batch
+```
+
+The pinned client talks to fixture voters. Count fresh reads, owner
+proofs and all attempted mutations. A cold miss for an unpublished action
+uses one voter transaction and contacts no owners. For one and sixteen
+outputs, require three transactions on the cold lookup, two on the repeat, no voter
+mutations and a fresh owner proof in each case. The paired action and
+download fixture checks three consecutive hits in each configuration.
+It counts seven voter transactions for the actions alone. Downloads
+have their own work. These counts measure requests. Disk activity and
+latency need separate measurements.
+
+Exercise a maximum-size action with sixteen receipts through cold, warm
+and marked CONFIG reads. Replace an action while the old receipts still
+exist. Test a changed dependency set at the same hinted revision, missing
+and damaged receipts, an unpublished large replacement and a change to
+seventeen outputs. After a protected mark, new hits must stop before
+owner I/O and prior clients must still be able to download. Also change
+placement after the final owner read and require the fence to reject
+the hit.
+
 ## Small action dependency verification
 
 Run the pinned owner and fake-voter fixtures with one offline job.
@@ -575,11 +604,23 @@ Run the [paired Bazel log comparison](CACHE_DIAGNOSIS.md#weight-remote-hits-by-r
 on two completed builds with fresh output bases. Check exact reference
 nanoseconds, coverage when a spawn changes, and full exclusion of
 ambiguous or contradictory records.
+For the [three-log comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference),
+require the same action in both arms before it contributes to the paired
+delta. The fixtures cover changed keys and equal-weight disjoint matches.
 
 For a reproducible Bazel 7.6.1 gate, run the
 [Rust workspace trial and its offline weighted acceptance check](../test/team-workspace/README.md#check-execution-time-weighted-cache-hits).
 It checks the original logs, the edit and repeat, a cold control, and a
 private copy with one hit marker removed.
+
+Run the [paired acceptance check](../test/team-workspace/PAIRED.md)
+against the same four logs. In an ARM64 Linux release replay, 13 eligible
+local actions accounted for 782 ms. Eleven actions matched after the edit,
+covering 779 ms. The independent checks covered nine comparisons. Turning
+one hit into a known miss lowered paired credit by 118 ms. Omitting that
+row instead lowered matched coverage by 118 ms and left a zero delta on
+the smaller cohort. Recompute weights from each capture. Durations vary
+across captures.
 
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service explain
@@ -2769,6 +2810,17 @@ trial exercises process loss on one host. Independent host loss and power-loss
 recovery remain open.
 
 ### Cache migration and rollback
+
+Run `bash test/team-workspace/migration-checks-test.sh` before the
+[partial workspace rehearsal](../test/team-workspace/MIGRATION.md).
+The negative controls reject a missing, duplicate or wrong action identity
+count. On ARM64 Linux with ext4, Bazel 7.6.1 and Rust 1.101.0, the baseline
+hit on all 13 actions. The new cache served the four seeded actions and
+the other nine ran locally. With that listener closed, the build completed
+locally. Routing back to the original store gave 13 hits. All successful
+phases matched the cold action digests, including size and algorithm,
+and the materialized files matched the reference hashes. This exercises
+isolated stores, without concurrent writers or remote execution.
 
 On Linux run the [two-store rehearsal](CACHE_MIGRATION.md#run-the-plain-linux-guest-acceptance)
 and keep all three journals. With Bazel 7.6.1 on ARM64, two actions hit
