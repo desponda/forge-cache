@@ -7,6 +7,11 @@ targets three copies. Use the [capacity calculator](PRODUCTION.md#capacity-plann
 to model one, two or three copies of a fixed number of unique bytes.
 Two copies here are a sizing scenario. The calculator cannot change policy.
 
+The [Bazel build trial](BAZEL_BUILD_COST.md) includes the action store
+and reports cold, warm, edited and restarted builds against one disk.
+Use it to attribute writes and busy time to a completed build. The trial
+below isolates the owner side of a fixed upload.
+
 ## Observed storage work
 
 Four fresh Linux ARM64 guests ran the same 64-object, 20 MiB corpus in
