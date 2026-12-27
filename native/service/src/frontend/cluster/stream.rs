@@ -349,7 +349,10 @@ pub(super) async fn write_channel(
     Ok(())
 }
 
-async fn open_replica(peer: &Frontend, plan: &Plan) -> Result<Streaming<ReadResponse>, Status> {
+pub(super) async fn open_replica(
+    peer: &Frontend,
+    plan: &Plan,
+) -> Result<Streaming<ReadResponse>, Status> {
     let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
     let input = client
@@ -430,7 +433,7 @@ async fn collect(
     .map(|_| ())
 }
 
-async fn verify_frames(
+pub(super) async fn verify_frames(
     mut input: impl Stream<Item = Result<ReadResponse, Status>> + Unpin,
     plan: &Plan,
     bytes: &mut Vec<u8>,
