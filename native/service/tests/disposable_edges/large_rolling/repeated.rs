@@ -1,6 +1,10 @@
 //! Distinguish old and intermediate large homes from the final primary.
 use super::*;
 
+#[path = "repeated/proofs.rs"]
+mod proofs;
+use proofs::Trace;
+
 fn moved_files() -> [(api::Digest, u8); 3] {
     let genesis = Placement::initial(2).unwrap();
     let first = genesis.append(1).unwrap();
@@ -45,16 +49,43 @@ async fn exercise() {
     let pins = dirs.each_ref().map(|dir| prepare_large(dir));
     let action_dirs = ["action-a", "action-b"].map(|name| root.store(name).unwrap());
     let action_pins = action_dirs.each_ref().map(|dir| prepare(dir));
-    let [cas0, cas1, cas2, cas3, ac0, ac1] = restart_ports::reserve().unwrap();
+    let [cas0, cas1, cas2, cas3, r0, r1, r2, r3, ac0, ac1] = restart_ports::reserve().unwrap();
     let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
     let cas_ports = [&cas0, &cas1, &cas2, &cas3].map(port);
+    let relay_ports = [&r0, &r1, &r2, &r3].map(port);
     let action_ports = [&ac0, &ac1].map(port);
-    let roster: [String; 4] = std::array::from_fn(|i| format!("{}={}", cas_ports[i], pins[i]));
-    let start_owner = |i: usize, port| inventory_owner(&root, dirs[i].as_path(), port);
-    let owners = [cas0, cas1, cas2, cas3]
+    let roster: [String; 4] = std::array::from_fn(|i| format!("{}={}", relay_ports[i], pins[i]));
+    let start_owner = |i: usize, port| {
+        let mut cmd = command();
+        cmd.arg(&dirs[i])
+            .arg(port.to_string())
+            .env("FORGE_REQUIRE_EXISTING_STORE", "1")
+            .env("FORGE_LARGE_BLOBS", "1")
+            .env("FORGE_LARGE_INVENTORY", "1")
+            .env("FORGE_MAX_BYTES", (129 << 20).to_string())
+            .env("FORGE_LOCAL_VERIFY", "1");
+        root.start(cmd, START)
+            .expect("strict large CAS owner with Verify")
+    };
+    let mut owners = [cas0, cas1, cas2, cas3]
+        .map(restart_ports::release)
         .into_iter()
         .enumerate()
-        .map(|(i, socket)| start_owner(i, restart_ports::release(socket)))
+        .map(|(i, port)| Some(start_owner(i, port)))
+        .collect::<Vec<_>>();
+    let trace = Trace::default();
+    let mut relays = [r0, r1, r2, r3]
+        .into_iter()
+        .enumerate()
+        .map(|(i, socket)| {
+            proofs::relay(
+                socket,
+                owners[i].as_ref().unwrap().ready.address,
+                &pins[i],
+                i,
+                &trace,
+            )
+        })
         .collect::<Vec<_>>();
     setup(
         command()
@@ -87,6 +118,9 @@ async fn exercise() {
     let launch = |i| {
         let mut cmd = fleet.edge_command(i, 0);
         cmd.arg("--spool").arg(&spools[i]);
+        if i == 1 {
+            cmd.env("FORGE_LOCAL_VERIFY", "1");
+        }
         root.start(cmd, START).unwrap()
     };
     let edges = [0, 1].map(launch);
@@ -94,7 +128,17 @@ async fn exercise() {
     let mut writer = Stream::single(&edges[0], None).await;
     let mut reader = Stream::single(&edges[1], None).await;
     let files = moved_files();
-    let sidecar = Blob::new(b"one buffered sidecar shared by all three action cohorts");
+    let base = Placement::initial(2).unwrap();
+    let three = base.append(1).unwrap();
+    let four = three.append(1).unwrap();
+    let sidecar = (0..128)
+        .map(|n| format!("stable sidecar {n}"))
+        .find(|text| {
+            let hash = Sha256::digest(text.as_bytes()).into();
+            [base.route(&hash), three.route(&hash), four.route(&hash)] == [0; 3]
+        })
+        .expect("sidecar always on slot zero");
+    let sidecar = Blob::new(sidecar.as_bytes());
     clients[0].put(&[&sidecar]).await;
     let action_keys = [0, 1, 2].map(|i| digest(format!("repeated large action {i}").as_bytes()));
     let actions = files.each_ref().map(|(file, _)| api::ActionResult {
@@ -117,6 +161,12 @@ async fn exercise() {
             .unwrap(),
         actions[0]
     );
+    trace.begin(None);
+    assert_eq!(
+        clients[1].action(&action_keys[0]).await.unwrap(),
+        actions[0]
+    );
+    trace.expect(&[1], Some(1));
     let first = append(&fleet, &genesis, &roster[..3], 1);
     let first = promote(&fleet, 1, &roster[..3], &first, false);
     reader.read(&files[0].0, Code::Ok).await;
@@ -128,6 +178,19 @@ async fn exercise() {
             .unwrap(),
         actions[1]
     );
+
+    trace.begin(None);
+    assert_eq!(
+        clients[1].action(&action_keys[0]).await.unwrap(),
+        actions[0]
+    );
+    trace.expect(&[2, 1], Some(1));
+    trace.begin(None);
+    assert_eq!(
+        clients[1].action(&action_keys[1]).await.unwrap(),
+        actions[1]
+    );
+    trace.expect(&[2], Some(1));
 
     let second = append(&fleet, &first, &roster, 2);
     reader.read(&files[0].0, Code::Ok).await;
@@ -149,10 +212,12 @@ async fn exercise() {
         actions[2]
     );
     reader.read(&files[2].0, Code::Ok).await; // Root 1 is still prepared.
+    trace.begin(None);
     assert_eq!(
         clients[1].action(&action_keys[2]).await.unwrap(),
         actions[2]
     );
+    trace.expect(&[2, 3], Some(1));
     let active = receipts(&fleet, 2, "active", &roster, |i, _| {
         let mut cmd = fleet.command(i, if i == 0 { "status" } else { "activate" });
         if i == 1 {
@@ -162,15 +227,18 @@ async fn exercise() {
         }
         cmd
     });
+    let expected = [&[3, 2, 1][..], &[3, 2], &[3]];
     for (i, (file, _)) in files.iter().enumerate() {
+        trace.begin(None);
         assert_eq!(
             clients[1].action(&action_keys[i]).await.unwrap(),
             actions[i]
         );
+        trace.expect(expected[i], Some(1));
         reader.read(file, Code::Ok).await;
     }
     for (slot, owner) in owners.iter().enumerate() {
-        let mut direct = Stream::single(owner, Some(&pins[slot])).await;
+        let mut direct = Stream::single(owner.as_ref().unwrap(), Some(&pins[slot])).await;
         for (i, (file, _)) in files.iter().enumerate() {
             direct
                 .read(
@@ -185,18 +253,62 @@ async fn exercise() {
         }
     }
 
+    // The real slot-2 owner returns a valid receipt, then the relay
+    // changes only its terminal status. Slot 1 must not be consulted.
+    trace.begin(Some(2));
+    assert_eq!(
+        clients[1].action(&action_keys[1]).await.unwrap_err().code(),
+        Code::DataLoss
+    );
+    trace.expect(&[3, 2], None);
+
     drop((clients, writer, reader));
-    edges
+    edges.into_iter().for_each(stop);
+    lose(owners[2].take().unwrap()).await;
+    relays[2].shutdown().await;
+    let address = (std::net::Ipv4Addr::LOCALHOST, relay_ports[2]);
+    let error = timeout(RPC, TcpStream::connect(address))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    // The dead intermediate slot cannot provide proof. Only the action
+    // whose payload is wholly lost may miss.
+    let edge = launch(1);
+    let client = Client::new(&edge);
+    trace.begin(None);
+    assert_eq!(client.action(&action_keys[0]).await.unwrap(), actions[0]);
+    trace.expect(&[3, 1], Some(1));
+    trace.begin(None);
+    miss(&client, &action_keys[1]).await;
+    trace.expect(&[3, 1], Some(1));
+    trace.begin(None);
+    assert_eq!(client.action(&action_keys[2]).await.unwrap(), actions[2]);
+    trace.expect(&[3], Some(1));
+    drop(client);
+    stop(edge);
+
+    for relay in &mut relays {
+        relay.shutdown().await;
+    }
+    authorities
         .into_iter()
-        .chain(authorities)
-        .chain(owners)
+        .chain(owners.into_iter().flatten())
         .for_each(stop);
     spools.iter().for_each(|spool| assert_empty(spool));
     let owners = cas_ports
         .into_iter()
         .enumerate()
-        .map(|(i, port)| start_owner(i, port));
-    let owners: Vec<_> = owners.collect();
+        .map(|(i, port)| start_owner(i, port))
+        .collect::<Vec<_>>();
+    let _relays = relay_ports
+        .into_iter()
+        .enumerate()
+        .map(|(i, port)| {
+            let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+            proofs::relay(socket, owners[i].ready.address, &pins[i], i, &trace)
+        })
+        .collect::<Vec<_>>();
     let authorities = [0, 1].map(|i| authority(&root, &map, action_ports[i], &action_dirs[i]));
     let edges = [0, 1].map(launch);
     for (i, edge) in edges.iter().enumerate() {
@@ -204,7 +316,13 @@ async fn exercise() {
         let client = Client::new(edge);
         let mut stream = Stream::single(edge, None).await;
         for (k, (file, _)) in files.iter().enumerate() {
+            if i == 1 {
+                trace.begin(None);
+            }
             assert_eq!(client.action(&action_keys[k]).await.unwrap(), actions[k]);
+            if i == 1 {
+                trace.expect(expected[k], Some(1));
+            }
             stream.read(file, Code::Ok).await;
         }
     }

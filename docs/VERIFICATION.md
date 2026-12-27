@@ -461,6 +461,21 @@ failure on the middle owner stops the lookup. The oldest copy must
 receive no request, and the spool reservation must be available again.
 These cases use loopback processes on one host.
 
+## Verify owner-local proofs across repeated append
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::repeated::large_rolling_second_append_retains_distinct_historical_homes
+```
+
+Run on Linux with the large spool prerequisites. The fixture records
+ordered Verify attempts for an output above 16 MiB and a small sidecar
+through 2, 3 and 4 owners. On the proof-enabled edge each lookup must
+complete with zero payload Read calls. Compare the distinct copies,
+a terminal error after a valid receipt, actual intermediate-owner loss
+and fresh proofs after strict reopen. The test measures RPC counts and
+integrity on loopback.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with

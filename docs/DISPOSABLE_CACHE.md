@@ -239,7 +239,10 @@ pinned CAS owner with `FORGE_LOCAL_VERIFY=1`. This includes dedicated
 large owners for [large layouts](DISPOSABLE_LARGE.md). Use the same flag
 on `disposable-router`, `disposable-edge` or `disposable-live-edge`.
 For live growth, also enable it on every new owner before preparation.
-On a miss the other eligible placement shares the original deadline.
+On a confirmed opening miss the edge checks only the key’s enrolled
+historical homes, once each, under one deadline. A retired pin cannot
+contribute to a fresh proof. Unsupported verification, identity errors
+and failed terminal status stop the lookup.
 Keep the action stores unchanged. For a local authority, run the following in
 separate terminals after preparing the stores and initializing the authority.
 
