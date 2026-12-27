@@ -3853,8 +3853,35 @@ The tonic fixture recognizes the HTTP/2 `NO_ERROR` reset through the transport c
 
 The historical Node fixture at `96596a1` recognized only the exact grpc-js diagnostic when the client received an HTTP/2 `NO_ERROR` reset without status trailers.
 
-The Linux job has a 35-minute outer deadline. On `cd0dc476` the 25-minute
-limit interrupted live growth replay before the final rebuild check. The
-Rust service step passed in 20 minutes 48 seconds. A cancelled run leaves
-the release gate open. Per-command deadlines, coverage and the ten-minute
-Windows job limit remain unchanged.
+## Hosted verification
+
+Two serial Linux runs on PR #248 exhausted 35 minutes during Bazel
+replay. The second took 4m52s to compile the default service tests and
+17m35s to run them. Compare hosted wall time from workflow start through
+both required checks, including cold compilation and queueing.
+
+Windows always runs capacity and Bazel HTTP checks. Linux always checks
+native storage, documentation, configuration, launchers, images, charts
+and the CI drivers. For pull requests the [planner](../scripts/verify-plan.sh)
+compares the tested merge to its exact first parent, counting both sides
+of renames. Markdown under docs and the root README need no service
+suites. Scoped fixture changes combine the relevant suites. Shared Rust
+helpers, production code, unknown paths, missing or empty diffs, pushes
+(including tags) and manual dispatch select the complete plan.
+
+The full plan has 18 isolated Linux jobs, including ten
+[default Cargo shards](../test/ci/README.md), plus Windows. Each suite
+has ten minutes with unchanged command deadlines. Linux requires every
+planned completion at the tested SHA and successful planner and matrix
+results. Publishing a tag requires both platform checks.
+
+From the repo root run the offline driver checks and print the full plan.
+
+```sh
+bash test/ci/verify-test.sh
+bash test/ci/service-test.sh
+GITHUB_EVENT_NAME=workflow_dispatch bash scripts/verify-plan.sh
+```
+
+Replay a listed suite with `bash scripts/verify-linux.sh SUITE` in a
+clean Linux checkout with the runner tools and a private `RUNNER_TEMP`.
