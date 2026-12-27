@@ -140,6 +140,7 @@ async fn shared_large_range_rejects_bad_terminal_status_after_receipt_gate() {
             endpoints: fixture.catalog.base.endpoints,
             groups: vec![ports],
             two_copy: true,
+            striped: false,
             members: Members {
                 large: true,
                 ids: pins.into(),

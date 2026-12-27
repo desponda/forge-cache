@@ -101,6 +101,7 @@ impl Candidate {
                 (&snapshot.epoch.bytes, snapshot.epoch.revision),
                 (self.digest, self.size, self.revision),
                 (usage, snapshot.revision),
+                catalog.base.striped,
             )
             .await
     }

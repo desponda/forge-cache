@@ -195,6 +195,7 @@ async fn interrupted_read(
             endpoints: fixture.catalog.base.endpoints,
             groups: vec![ports],
             two_copy: true,
+            striped: false,
             members: Members {
                 large: true,
                 ids: pins.into(),
