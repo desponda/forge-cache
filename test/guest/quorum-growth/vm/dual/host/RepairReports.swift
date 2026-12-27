@@ -153,31 +153,157 @@ private enum RepairStage {
     }
 }
 
-private func repairStatus(_ rows: [String], name: String, cut: RecoveryCut, objects: Int, repairs: Int) throws {
+private let repairBaseMarkers = [
+    "DUAL_BOOT", "DUAL_LARGE_PROFILE", "DUAL_BOOTSTRAP", "DUAL_COLD", "DUAL_LARGE_CONFIG"
+]
+private let repairTerminalMarkers = ["DUAL_LARGE_SPOOL", "DUAL_CONTROL_COMPLETE"]
+
+private func repairReportMarkers(_ name: String) -> [String] {
+    ["DUAL_REPORT \(name)", "DUAL_REPORT_END \(name)"]
+}
+
+private let bazelCatalogMarker = "DUAL_BAZEL_CATALOG"
+private let bazelRepairMarkers = repairBaseMarkers + repairReportMarkers("large-cold-status") + [
+    "DUAL_BAZEL stage=prepare", "DUAL_BAZEL stage=preflight", "DUAL_BAZEL stage=seed",
+    bazelCatalogMarker, "DUAL_BAZEL stage=warm"
+] + repairReportMarkers("large-repair-warm") + repairReportMarkers("large-repair-degraded") +
+    ["DUAL_BAZEL stage=outage"] + repairReportMarkers("large-debt-status") +
+    repairReportMarkers("large-repaired-status") + repairReportMarkers("large-repair-final") +
+    ["DUAL_BAZEL stage=repaired"] + repairTerminalMarkers
+
+private func bazelRepairRow(_ row: String) -> Bool {
+    row.hasPrefix("DUAL_BAZEL")
+}
+
+private func repairMarker(_ row: String) -> String? {
+    guard row.hasPrefix("DUAL_"), !row.hasPrefix("DUAL_EXEC ") else { return nil }
+    return row.hasPrefix("DUAL_REPORT") ? row : String(row.prefix { $0 != " " })
+}
+
+// Only project out pilot rows after validating the complete observed prefix.
+func repairControlMarkers(_ control: [String], bazel: Bool = false) -> [String] {
+    control.compactMap { row in
+        bazel && bazelRepairRow(row) ? nil : repairMarker(row)
+    }
+}
+
+private func bazelDecimal(_ field: Substring, _ prefix: String) -> Int? {
+    guard field.hasPrefix(prefix) else { return nil }
+    let value = String(field.dropFirst(prefix.count))
+    return value == "0" ? 0 : number(value)
+}
+
+private func bazelHitReceipt(_ row: String, marker: String, boot: String, revision: Int,
+                             seedReceipt: Int?) throws -> Int? {
+    let preflight = marker == "DUAL_BAZEL stage=preflight"
+    let seed = marker == "DUAL_BAZEL stage=seed"
+    let hits = preflight || seed ? 0 : 1
+    let endpoint: String
+    switch marker {
+    case "DUAL_BAZEL stage=preflight": endpoint = "none"
+    case "DUAL_BAZEL stage=seed", "DUAL_BAZEL stage=outage": endpoint = "203.0.113.11:19000"
+    default: endpoint = "203.0.113.12:19000"
+    }
+    let route = preflight ? "generation=none placement_revision=none" :
+        "generation=2 placement_revision=\(revision)"
+    let artifact = "34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3"
+    let prefix = "\(marker) boot=\(boot) endpoint=\(endpoint) hits=\(hits) local=\(1 - hits) " +
+        "sha256=\(artifact) size=16777253 \(route) "
+    guard row.hasPrefix(prefix) else { throw Failure("invalid \(marker) routing or hit evidence") }
+    let fields = row.dropFirst(prefix.count).split(separator: " ", omittingEmptySubsequences: false)
+    guard fields.count == 4, bazelDecimal(fields[1], "free_with_base_kib=") != nil,
+          let free = bazelDecimal(fields[2], "free_kib="), free >= 98304,
+          let elapsed = bazelDecimal(fields[3], "elapsed_seconds="), elapsed <= (preflight ? 150 : 125) else {
+        throw Failure("invalid \(marker) resource evidence")
+    }
+    if preflight {
+        try require(fields[0] == "receipt_revision=none", "Bazel preflight used a remote receipt")
+        return nil
+    }
+    guard let receipt = bazelDecimal(fields[0], "receipt_revision="), receipt > 0 else {
+        throw Failure("missing \(marker) artifact receipt")
+    }
+    try require(seed || seedReceipt == receipt, "Bazel artifact receipt changed")
+    return receipt
+}
+
+func validateBazelRepair(_ control: [String], cut: RecoveryCut, complete: Bool) throws -> Int? {
+    var cursor = 0
+    var boot: String?
+    var seedReceipt: Int?
+    var objects: Int?
+    for row in control {
+        guard let stockMarker = repairMarker(row) else { continue }
+        let marker = stockMarker == "DUAL_BAZEL" ?
+            row.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
+                .prefix(2).joined(separator: " ") : stockMarker
+        guard cursor < bazelRepairMarkers.count, marker == bazelRepairMarkers[cursor] else {
+            throw Failure("unexpected or reordered Bazel live-repair evidence")
+        }
+        cursor += 1
+        if marker == "DUAL_BOOT" {
+            let fields = try words(row)
+            guard let id = fields["boot"], bootID(id),
+                  fields == ["slot": "1", "phase": "live-repair", "boot": id] else {
+                throw Failure("invalid Bazel live-repair controller boot")
+            }
+            boot = id
+        }
+        guard bazelRepairRow(marker), let boot else { continue }
+        switch marker {
+        case "DUAL_BAZEL stage=prepare":
+            let fields = try words(row)
+            guard let bazel = fields["bazel_sha"], let rootfs = fields["rootfs_sha"],
+                  hex(bazel, count: 64), hex(rootfs, count: 64),
+                  row == "\(marker) boot=\(boot) bazel_sha=\(bazel) rootfs_sha=\(rootfs)" else {
+                throw Failure("invalid Bazel prepare receipt")
+            }
+        case bazelCatalogMarker:
+            let prefix = "\(marker) boot=\(boot) generation=2 placement_revision=\(cut.revision) actions=2 "
+            guard cut.revision > 0, row.hasPrefix(prefix), seedReceipt != nil,
+                  let count = bazelDecimal(row.dropFirst(prefix.count), "objects_after_seed="),
+                  (4...6).contains(count) else {
+                throw Failure("invalid Bazel seed catalog evidence")
+            }
+            objects = count
+        default:
+            let receipt = try bazelHitReceipt(row, marker: marker, boot: boot, revision: cut.revision,
+                                              seedReceipt: seedReceipt)
+            if marker == "DUAL_BAZEL stage=seed" { seedReceipt = receipt }
+        }
+    }
+    try require(!complete || cursor == bazelRepairMarkers.count, "incomplete Bazel live-repair evidence")
+    return objects
+}
+
+private func repairStatus(_ rows: [String], name: String, cut: RecoveryCut, objects: Int, actions: Int = 1, repairs: Int) throws {
     let data = try report(rows, name)
     guard data.count == 1, let line = data.first else { throw Failure("expected one \(name) row") }
     try require(try repairFields(line, limit: 4096) == [
         "revision": String(cut.revision), "state": repairQuote("active"), "generation": "2",
         "groups": "[[19101,19102,19103],[19104,19105,19106]]", "destination": "null",
         "weight": "null", "worker_revision": "null", "acks": "2", "objects": String(objects),
-        "actions": "1", "aborts": "0", "repairs": String(repairs)
+        "actions": String(actions), "aborts": "0", "repairs": String(repairs)
     ], "wrong CONFIG, placement or accounting in \(name)")
 }
 
-private func checkRepairReports(_ control: [String], cut: RecoveryCut, stage: RepairStage) throws {
+private func checkRepairReports(_ control: [String], cut: RecoveryCut, stage: RepairStage, bazel: Bool) throws {
     try require(cut.revision > 0 && cut.pins.count == 6 && Set(cut.pins).count == 6 &&
                 cut.pins.allSatisfy { hex($0, count: 64) && $0.contains(where: { $0 != "0" }) },
                 "invalid retained live-repair roster")
-    var expected = ["DUAL_BOOT", "DUAL_LARGE_PROFILE", "DUAL_BOOTSTRAP", "DUAL_COLD", "DUAL_LARGE_CONFIG"]
-    for name in stage.reports {
-        expected += ["DUAL_REPORT \(name)", "DUAL_REPORT_END \(name)"]
+    let seededObjects: Int
+    if bazel {
+        guard let count = try validateBazelRepair(control, cut: cut, complete: stage == .final) else {
+            throw Failure("missing Bazel seed catalog evidence")
+        }
+        seededObjects = count
+    } else {
+        seededObjects = 4
     }
-    if stage == .final { expected += ["DUAL_LARGE_SPOOL", "DUAL_CONTROL_COMPLETE"] }
-    let observed = control.compactMap { row -> String? in
-        guard row.hasPrefix("DUAL_"), !row.hasPrefix("DUAL_EXEC ") else { return nil }
-        return row.hasPrefix("DUAL_REPORT") ? row : String(row.prefix { $0 != " " })
-    }
-    try require(observed == expected, "unexpected or reordered live-repair controller reports")
+    var expected = repairBaseMarkers + stage.reports.flatMap(repairReportMarkers)
+    if stage == .final { expected += repairTerminalMarkers }
+    try require(repairControlMarkers(control, bazel: bazel) == expected,
+                "unexpected or reordered live-repair controller reports")
     let bootstrap = "DUAL_BOOTSTRAP sha=\(sha(cut.bootstrap)) data=\(cut.bootstrap.base64EncodedString())"
     try require(try required(control, "DUAL_BOOTSTRAP ") == bootstrap, "live repair changed retained bootstrap")
     let config = try verifyLargeConfig(control, stage: "cold", bootstrap: cut.bootstrap)
@@ -201,10 +327,10 @@ private func checkRepairReports(_ control: [String], cut: RecoveryCut, stage: Re
     try debt.wave("degraded", [RepairCall(.a, .repair, .write)])
     try debt.wave("after-write", [RepairCall(.owner5, .repair), RepairCall(.owner6, .repair), RepairCall(.b, .repair)])
     try debt.finish("degraded-ack")
-    try repairStatus(control, name: "large-debt-status", cut: cut, objects: 5, repairs: 1)
+    try repairStatus(control, name: "large-debt-status", cut: cut, objects: seededObjects + 1, actions: bazel ? 2 : 1, repairs: 1)
     if stage == .debt { return }
 
-    try repairStatus(control, name: "large-repaired-status", cut: cut, objects: 5, repairs: 0)
+    try repairStatus(control, name: "large-repaired-status", cut: cut, objects: seededObjects + 1, actions: bazel ? 2 : 1, repairs: 0)
     if stage == .complete { return }
 
     var final = RepairProbe(try report(control, "large-repair-final"), pins: cut.pins, ports: debt.ports)
@@ -226,18 +352,18 @@ private func checkRepairReports(_ control: [String], cut: RecoveryCut, stage: Re
                 "wrong live-repair controller terminal evidence")
 }
 
-func validateRepairWarm(_ control: [String], cut: RecoveryCut) throws {
-    try checkRepairReports(control, cut: cut, stage: .warm)
+func validateRepairWarm(_ control: [String], cut: RecoveryCut, bazel: Bool = false) throws {
+    try checkRepairReports(control, cut: cut, stage: .warm, bazel: bazel)
 }
 
-func validateRepairDebt(_ control: [String], cut: RecoveryCut) throws {
-    try checkRepairReports(control, cut: cut, stage: .debt)
+func validateRepairDebt(_ control: [String], cut: RecoveryCut, bazel: Bool = false) throws {
+    try checkRepairReports(control, cut: cut, stage: .debt, bazel: bazel)
 }
 
-func validateRepairComplete(_ control: [String], cut: RecoveryCut) throws {
-    try checkRepairReports(control, cut: cut, stage: .complete)
+func validateRepairComplete(_ control: [String], cut: RecoveryCut, bazel: Bool = false) throws {
+    try checkRepairReports(control, cut: cut, stage: .complete, bazel: bazel)
 }
 
-func validateRepairReports(_ control: [String], cut: RecoveryCut) throws {
-    try checkRepairReports(control, cut: cut, stage: .final)
+func validateRepairReports(_ control: [String], cut: RecoveryCut, bazel: Bool = false) throws {
+    try checkRepairReports(control, cut: cut, stage: .final, bazel: bazel)
 }

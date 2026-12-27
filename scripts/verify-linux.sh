@@ -99,6 +99,17 @@ guest_tools() {
     done
     sh ../../test/guest/quorum-growth/test-outage-evidence.sh
     sh ../../test/guest/quorum-growth/vm/outage-test.sh
+    local dual=../../test/guest/quorum-growth/vm/dual
+    for fixture in "$dual"/{build,stage,verify}.sh "$dual"/{guest,large,tests}/*.sh; do
+      case "$(head -n 1 "$fixture")" in
+        '#!/bin/bash') bash -n "$fixture" ;;
+        '#!/bin/sh') sh -n "$fixture" ;;
+        *) printf 'Unexpected interpreter in %s\n' "$fixture" >&2; return 1 ;;
+      esac
+    done
+    sh "$dual/tests/repair-relay.sh"
+    sh "$dual/tests/bazel-repair-shell.sh"
+    bash "$dual/tests/bazel-stage.sh"
     cargo test --locked --offline --example growth-trials
     sh ../../test/guest/growth-trials/test-run-pairs.sh
     cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
