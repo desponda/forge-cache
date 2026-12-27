@@ -150,6 +150,56 @@ reopened the same seven disks and repeated all ten lookups and the
 direct owner checks. This measured functional behavior with synthetic
 requests. It did not measure throughput or loss of a control disk.
 
+## Successive online additions
+
+The [rolling trial](TRY_ROLLING.md) ran 15 Bazel 7.6.1 builds on one
+ARM64 Linux guest. It replaced the lost slot and added two stores in
+separate activations. Both frontends served the original actions after
+each addition. A new action first cached at three stores hit through the
+opposite frontend. With four stores, all owners and both frontends were
+restarted. Each frontend returned three remote hits in two builds with
+uploads off. The trial checks file bytes and execution counts. It does
+not measure request latency during adoption or prove multi-host recovery.
+
+From the checkout on Linux, run the independent protocol and allocation
+checks using the standard service toolchain.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::disposable::
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_fleet_reaches_eight_and_reopens_every_cohort -- --ignored
+```
+
+Two active frontends in an ARM64 Linux guest expanded the same one-copy
+fleet from one to two, then four, then five storage processes. The
+[fixture](../native/service/tests/disposable_edges/rolling_expand.rs)
+selects digests that move at every step. It verifies old and new bytes
+during staggered adoption, holds a read across activation, replaces the
+first added slot and checks surviving results after reopening both
+frontends. The action that lost its sole historical copy returned a miss
+before and after reopen. Refilling CAS at the current destination made
+the original action record usable again. An independent test reopens a prepared second addition,
+rejects stale proposals and refuses a nonempty candidate and a ninth
+slot. The first implementation rejected the second prepare.
+
+The opt-in eight-owner test passed in 8.70 seconds in one ARM64 Linux
+guest. Two active frontends served eight tiny CAS cohorts, one written at
+each width from one through eight. A ninth addition returned a refusal and
+kept both exact active receipts. After strict reopen of all eight owners and
+both frontends, every cohort had its original bytes on exactly its original
+owner. The busiest witness moved through slots 0, 1, 3 and 7 in the route
+table. The test uses an independent placement oracle and covers CAS only.
+The runtime is the fixture duration, with no latency or throughput target.
+
+The [placement test](../native/service/src/frontend/cluster/disposable/growth/path_cost.rs)
+checks probe order over all 65,536 buckets against published placements.
+The [operating procedure](OWNER_ROTATION.md#add-capacity) describes
+the one-way transition to v2. This covers process failure on one host.
+Measure the extra probes under mixed load before extrapolating.
+
 ## Replace a live one-copy slot
 
 Use [the one-command trial](TRY_ROLLING.md) to exercise the replacement
@@ -269,8 +319,9 @@ sh test/guest/disposable/tests/verify.sh
 ## One-copy large outputs
 
 Run on Linux as an unprivileged user with standalone Bazel 7.6.1. Use
-an empty scratch directory on ext4 with at least 2 GiB free and six free
-loopback ports starting at 19000. Use absolute executable paths. From
+six free loopback ports starting at 19000. Set `EXT4_ROOT` to the absolute
+path of a writable ext4 directory with at least 2 GiB free for each run.
+Set `BAZEL` to the absolute path of the standalone binary. From
 the checkout root with the default Cargo target directory, run
 
 ```sh
@@ -281,8 +332,9 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges -- --ignored --exact large_transfer::disposable_large_transfer_at_128_mib
 cargo build --locked --offline --release --manifest-path native/service/Cargo.toml --bin forge-service
+scratch=$(mktemp -d "${EXT4_ROOT:?}/forge-large-outputs.XXXXXXXX") &&
 bash test/disposable-cache/large-outputs.sh \
-  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$scratch"
 ```
 
 The ignored test runs the full 128 MiB transfer and recovery case.
@@ -307,6 +359,81 @@ after and drained sample plus separate build and drain reports.
 Count both windows. Device totals include Bazel, logs, scratch, indexes
 and payloads on the same filesystem. They cannot isolate a cache
 process or estimate a physical write ratio from output file sizes.
+
+### Expand while serving large outputs
+
+Run the large transfer tests above, then use a second empty ext4
+directory for the [Bazel append drill](../test/disposable-cache/large-growth.sh).
+
+```sh
+scratch=$(mktemp -d "${EXT4_ROOT:?}/forge-large-growth.XXXXXXXX") &&
+bash test/disposable-cache/large-growth.sh \
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$scratch"
+```
+
+The seed build uploads two outputs. Five fresh output bases must return
+two remote hits apiece with uploads disabled across prepare, activation
+and cold reopen. The added store must stay empty through those reads.
+Then upload one fresh 16,777,232-byte file, check its bytes on that
+store and read it through the other edge with uploads disabled. The
+original payload segment may grow slightly because Bazel also uploads
+the new action and command. Check the unchanged prefix and both segment
+hashes across the final hit. Require `FORGE_DISPOSABLE_LARGE_GROWTH_PASS`.
+This trial measures placement and delivery. It cannot count transferred
+bytes or device operations.
+
+Two ARM64 Linux runs with Bazel 7.6.1 each passed all eight builds.
+In both runs the original segment grew by 470 bytes on the fresh
+upload. Its previous contents stayed intact. An earlier check that
+required an unchanged segment length failed because other objects
+also reached the original owner. The final hit changed neither segment.
+
+Separate Rust cases exercise two enrolled roots at different phases,
+a held 64 KiB prefix whose upload finishes after activation, and a
+restart with the original owner offline. The prefix check needs access
+to the fixture child's `/proc` file descriptors.
+
+## Replace and expand a large rolling fleet
+
+Run the mixed-size case on Linux with local scratch supporting the
+[large edge spool requirements](DISPOSABLE_LARGE.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::large_rolling_replaces_then_appends_with_live_mixed_outputs
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --ignored --exact large_rolling::large_rolling_at_128_mib
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::repeated::large_rolling_second_append_retains_distinct_historical_homes
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service second_large_append_stops_on_terminal_middle_owner_error
+```
+
+Require two independent roots and both edge sessions to serve verified
+bytes through a permanent owner stop, typed replacement and append. Check
+the unaffected data, reject the wrong profile, pin and missing inventory,
+and refuse both a staged write released after prepare and a new write
+with its body still open. Refill the original output and sidecar without
+republishing the action. The normal test uses 16 MiB + 1 byte. The ignored
+variant uses exactly 134,217,728 bytes. Verify both direct destinations
+and the active placement on the original client connections, then reopen
+with the original state and spools. The normal case also stops one edge
+and a selected replacement, completes the exact fenced roster and checks
+that the remaining edge serves the unaffected action on its existing
+connection. These cases passed in an ARM64 Linux guest. The 128 MiB
+case exercises one addition. It does not cover the eight-owner limit.
+
+The [two-addition test](../native/service/tests/disposable_edges/large_rolling/repeated.rs)
+selects three large files whose buckets move from slot 1 to 2 to 3.
+It writes one at each width, checks staggered activation and verifies
+the actions and downloads after cold reopen. Initially the action
+lookup succeeded while ByteStream returned `NOT_FOUND` for the oldest
+file. The corrected download path passed the same test. It tries
+eligible homes within one deadline, holding one transfer permit.
+The last command checks that a late miss or an unclassified server
+failure on the middle owner stops the lookup. The oldest copy must
+receive no request, and the spool reservation must be available again.
+These cases use loopback processes on one host.
 
 ## Protected large receipt retirement
 
@@ -3881,8 +4008,35 @@ The tonic fixture recognizes the HTTP/2 `NO_ERROR` reset through the transport c
 
 The historical Node fixture at `96596a1` recognized only the exact grpc-js diagnostic when the client received an HTTP/2 `NO_ERROR` reset without status trailers.
 
-The Linux job has a 35-minute outer deadline. On `cd0dc476` the 25-minute
-limit interrupted live growth replay before the final rebuild check. The
-Rust service step passed in 20 minutes 48 seconds. A cancelled run leaves
-the release gate open. Per-command deadlines, coverage and the ten-minute
-Windows job limit remain unchanged.
+## Hosted verification
+
+Two serial Linux runs on PR #248 exhausted 35 minutes during Bazel
+replay. The second took 4m52s to compile the default service tests and
+17m35s to run them. Compare hosted wall time from workflow start through
+both required checks, including cold compilation and queueing.
+
+Windows always runs capacity and Bazel HTTP checks. Linux always checks
+native storage, documentation, configuration, launchers, images, charts
+and the CI drivers. For pull requests the [planner](../scripts/verify-plan.sh)
+compares the tested merge to its exact first parent, counting both sides
+of renames. Markdown under docs and the root README need no service
+suites. Scoped fixture changes combine the relevant suites. Shared Rust
+helpers, production code, unknown paths, missing or empty diffs, pushes
+(including tags) and manual dispatch select the complete plan.
+
+The full plan has 18 isolated Linux jobs, including ten
+[default Cargo shards](../test/ci/README.md), plus Windows. Each suite
+has ten minutes with unchanged command deadlines. Linux requires every
+planned completion at the tested SHA and successful planner and matrix
+results. Publishing a tag requires both platform checks.
+
+From the repo root run the offline driver checks and print the full plan.
+
+```sh
+bash test/ci/verify-test.sh
+bash test/ci/service-test.sh
+GITHUB_EVENT_NAME=workflow_dispatch bash scripts/verify-plan.sh
+```
+
+Replay a listed suite with `bash scripts/verify-linux.sh SUITE` in a
+clean Linux checkout with the runner tools and a private `RUNNER_TEMP`.

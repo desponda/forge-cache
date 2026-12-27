@@ -71,6 +71,22 @@ bash test/disposable-cache/test.sh
 bash test/disposable-cache/test-start.sh
 ```
 
+## Replace a disk and grow twice
+
+From the checkout, run the [launcher](../../docs/TRY_ROLLING.md) or supply
+a prebuilt service, Bazel 7.6.1, nine free ports and private empty scratch.
+
+```sh
+bash test/disposable-cache/rolling.sh --with-growth \
+  /absolute/forge-service /absolute/bazel /absolute/scratch/empty
+```
+
+The growth fixture starts with two CAS stores. It replaces a failed
+store, adds a third and publishes two files there. After adding the
+fourth it reopens both frontends and all active stores. Both frontends
+must serve all three actions. Use `--with-growth` alone. The traffic,
+outage upload and device accounting trials use a different layout.
+
 ## Rolling replacement with foreground traffic
 
 Use a prebuilt `quorum-probe` from the service checkout and a private empty

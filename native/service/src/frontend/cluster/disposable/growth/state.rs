@@ -76,7 +76,7 @@ impl State {
             rolling: false,
         };
         state.check()?;
-        state.recognize_mode()?;
+        state.recognize_mode(map)?;
         state.check_entries()?;
         parent.sync_all()?;
         state.check()?;

@@ -6,6 +6,11 @@ All groups use **the same** CAS and action stores. The storage process
 owns its disk. Never mount that disk or another host's control directory
 as a substitute for forwarding traffic.
 
+For [large outputs](DISPOSABLE_LARGE.md#add-capacity-while-serving),
+use the same large layout on every root. Each live edge needs a private
+`--spool DIR` after the fleet pin. All added stores must expose the
+large inventory service on their regular owner ports.
+
 This is a trusted operator workflow. Arrange private forwarding so every
 frontend reaches each pinned store at the same loopback port. The service
 listens on loopback. You transfer the reports between hosts. They check
@@ -17,7 +22,7 @@ on every frontend host. Keep the action roster and map unchanged for the fleet.
 Choose a private, durable local control path on each root. Keep transferred
 receipts outside these paths.
 
-This profile adds capacity once. To also replace individual CAS disks,
+This profile adds capacity once. To grow repeatedly or replace CAS disks,
 choose [rolling roots](OWNER_ROTATION.md) before enrollment. The
 profiles use distinct root formats and reports.
 
