@@ -263,10 +263,12 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --test q
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --example quorum-pressure
 ```
 
-Require five voter scenarios. Check concurrent independent publishers,
+Require six voter scenarios. Check concurrent independent publishers,
 action usage, renewed tickets with single charges, cold rejection of a
 recreated counter, refund and stale-birth refusal, and an online append
-of receipts newer than the last action update. The original growth
+of receipts newer than the last action update. The queued singleton
+case must preserve action charges, exact receipts and repair through
+rejoin. The original growth
 cutoff failed that append with invalid migration coverage. Both profiles
 must still reject mismatched bootstrap identities.
 
@@ -289,8 +291,12 @@ Inspect the embedded load record even when the launcher exits nonzero.
 as exhausted owner unary queues. The device was shared within a single
 guest and no unaffected throughput baseline was established. This
 run identifies an admission bottleneck. It cannot establish a catalog
-throughput improvement. Repeat with controlled owner queueing and
-separate storage for data and metadata.
+throughput improvement.
+
+The [follow-up comparison](STRIPED_PRESSURE.md) used queued owner
+writes in both modes. All 24 runs confirmed every item. Healthy
+write waves were 2.6% shorter with striped counters. Read waves were
+1.09 ms longer. Repeat with separate data and metadata disks.
 
 ## Concurrent batch publication
 

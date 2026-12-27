@@ -85,6 +85,12 @@ of owner transfer slots before the catalog is saturated. Use the
 [pressure trial](../VERIFICATION.md#striped-catalog-accounting) to
 compare confirmed work at matched load.
 
+In [24 queued-write trials](../STRIPED_PRESSURE.md), the mean write
+wave fell 2.6% with all owners present and 9.3% with one down. The
+cross-router read wave regressed in both conditions. All roles used
+one guest device. Keep the default unchanged pending sustained tests
+with independent storage and a near-full catalog.
+
 ## Operating boundary
 
 Use fresh voters, fresh standard owners and a new bootstrap path in

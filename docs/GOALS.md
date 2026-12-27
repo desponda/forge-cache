@@ -450,9 +450,11 @@ and rebuild cost in the next comparison. The four guests measured a
 small CAS-only workload.
 
 The [striped catalog](decisions/0036-striped-receipts.md) separates
-receipt and action accounting for a new standard deployment. Test actual
-write rejection and latency on persistent storage before recommending
-it. Three-to-six owner growth, refund, restart and debt renewal are
+receipt and action accounting for a new standard deployment. In
+[12 matched pairs](STRIPED_PRESSURE.md), write waves were shorter
+with eight counters, while average read waves took longer. Test
+sustained contention and skew near capacity before recommending it.
+Three-to-six owner growth, refund, restart and debt renewal are
 covered by [local voter scenarios](VERIFICATION.md#striped-catalog-accounting).
 Independent machines and larger catalogs remain open.
 
