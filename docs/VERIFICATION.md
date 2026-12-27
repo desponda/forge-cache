@@ -6,6 +6,47 @@ Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
 volumes. Save the full attempts, per-method tails, guest block counters,
 owner counters and cold reopen audit for both executable hashes.
 
+## One-copy action lookup traffic
+
+Run on a quiet, unprivileged Linux guest with loopback only. Use Bash
+4.4 or newer and GNU coreutils. Supply a private scratch directory with
+at least 128 MiB free and a readable loopback TX counter.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_local_receipt --test disposable_local_proof --example quorum-probe
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example quorum-probe
+bin=$PWD/native/service/target/release
+bash test/disposable-cache/proof-cost.sh "$bin/forge-service" \
+  "$bin/examples/quorum-probe" "$SCRATCH"
+```
+
+The [runner](../test/disposable-cache/proof-cost.sh) seeds 32 records
+once. It keeps the same pinned owner, reopens the authority with each
+router, checks a warmup request and measures `quorum-probe action-hit`
+with a fresh client connection. Each sample requires all 32 exact action
+results and zero client blob downloads. A separate direct read checks
+all 96 original payloads and the same owner pin afterward. The fixture
+also tests a missing dependency, an unavailable verifier, malformed
+receipts and a reset after success headers.
+
+Two fresh Linux ARM64 guests on one machine ran `639be7be`. The four
+windows in each row ran left to right. Values are aggregate loopback
+transmit bytes from `/sys/class/net/lo/statistics/tx_bytes`.
+
+| Guest | Default | Owner proof | Owner proof | Default |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 5,570,817 | 58,772 | 58,772 | 5,570,609 |
+| 2 | 5,570,713 | 58,772 | 58,772 | 5,570,557 |
+
+This corpus transferred about 99% fewer bytes during lookup. The counter
+includes connections, framing, acknowledgements and other loopback traffic.
+The result excludes subsequent artifact downloads. It says nothing about
+the bytes read on disk, CPU cost, network latency or build speed. See the
+[owner-first rollout](DISPOSABLE_CACHE.md#avoid-fetching-outputs-twice-on-a-hit)
+for setup and rollback.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free

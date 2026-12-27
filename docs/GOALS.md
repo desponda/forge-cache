@@ -14,7 +14,10 @@ unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
 after the original store returned. Measure device I/O and cost per
 completed build under repeated loss. An outage between a hit and its
-download remains a client-visible risk.
+download remains a client-visible risk. [Fresh owner verification](VERIFICATION.md#one-copy-action-lookup-traffic)
+reduced loopback traffic on 32 action lookups from about 5.57 MB to
+58.8 kB in two Linux guests. Check end-to-end builds with output
+downloads, real network latency and competing verification work.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures

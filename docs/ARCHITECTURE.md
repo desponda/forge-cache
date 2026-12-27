@@ -292,8 +292,12 @@ opening connection refusal or reset into an affected miss. After response
 evidence, faults stay errors.
 
 Proof of an action hit checks its output graph anew. It shares the four
-transfer slots with ordinary ByteStream calls and streams verified leaf
-data without retaining it. A range request verifies the full object and
+transfer slots with ordinary ByteStream calls. The default streams leaf
+data without retaining it. With `FORGE_LOCAL_VERIFY=1` the pinned standard
+owner checks the file and returns its exact digest and size for this
+lookup only. The router requires a single receipt, matching pin and
+successful completion within the same bounded walk. Tree expansion and
+publication still require bytes. A range request verifies the full object and
 retains the requested slice. The permit follows the returned bytes.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and why the roster stays fixed.

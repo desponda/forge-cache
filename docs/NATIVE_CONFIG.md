@@ -21,8 +21,11 @@ owners before enrollment.
   samples leave aggregate capacity unknown.
 
 Run these three commands with `FORGE_` environment variables unset.
-Only `disposable-router` accepts `FORGE_DIRECTORY_OUTPUTS=0` or `1`.
-Owner processes retain their own standard configuration.
+Among these commands, only `disposable-router` accepts
+`FORGE_DIRECTORY_OUTPUTS` and `FORGE_LOCAL_VERIFY`. Each accepts `0`
+(default) or `1`. Enable [verification on the owners first](DISPOSABLE_CACHE.md#avoid-fetching-outputs-twice-on-a-hit).
+On this router, `FORGE_LOCAL_VERIFY=1` changes only file proofs during
+action lookup. Owner processes retain their own standard configuration.
 
 ## Quorum lab
 
