@@ -74,11 +74,11 @@ async fn short_batch_wait_is_scoped_to_quorum_and_not_presence_lookups() {
         // Both acknowledgement policies reserve a longer budget only on
         // writes. Reads and presence discovery keep their own deadlines.
         check_budget(|| route.batch_kind(), 25);
-        check_budget(|| route.batch_write_kind(), 250);
+        check_budget(|| route.batch_write_kind(), 500);
         assert!(matches!(route.unary_kind(), WaveKind::Lookup));
         route.waves = Some(Arc::new(Waves::default()));
         check_budget(|| route.batch_kind(), 25);
-        check_budget(|| route.batch_write_kind(), 250);
+        check_budget(|| route.batch_write_kind(), 500);
         check_budget(|| route.unary_kind(), 100);
     }
 }

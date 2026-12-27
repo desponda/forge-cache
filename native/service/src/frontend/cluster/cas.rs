@@ -298,7 +298,7 @@ impl Cluster {
     // disk must not grant a fresh wait on each member.
     fn batch_write_kind(&self) -> WaveKind {
         if self.catalog().is_some() {
-            WaveKind::AdmittedUnary(Instant::now() + Duration::from_millis(250))
+            WaveKind::AdmittedUnary(Instant::now() + Duration::from_millis(500))
         } else {
             self.unary_kind()
         }
