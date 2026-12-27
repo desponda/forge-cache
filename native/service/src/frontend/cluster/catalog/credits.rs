@@ -43,6 +43,11 @@ impl Credits {
         two_copy: bool,
     ) -> Result<(Usage, Box<Self>), Status> {
         let mut account = ledger::decode_actions(&usage.value)?;
+        // This row tracks actions only. Other lanes can have advanced even
+        // while the action row is still the original, empty bootstrap row.
+        if usage.created == usage.revision && account != Usage::default() {
+            return Err(invalid());
+        }
         let mut state = Box::new(Self {
             slots: [Slots::default(); LANES],
             revisions: [0; LANES],
@@ -52,7 +57,11 @@ impl Credits {
             if row.created != usage.created || row.key != ledger::key(id) {
                 return Err(invalid());
             }
-            state.slots[id] = Slots::decode(id, &row.value)?;
+            let slots = Slots::decode(id, &row.value)?;
+            if row.created == row.revision && slots != Slots::initial() {
+                return Err(invalid());
+            }
+            state.slots[id] = slots;
             state.revisions[id] = row.revision;
         }
         account.blobs = ledger::total(&state.slots)?;

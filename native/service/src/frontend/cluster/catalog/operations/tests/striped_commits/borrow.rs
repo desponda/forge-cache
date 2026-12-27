@@ -230,10 +230,12 @@ async fn final_donor_lost_after_group_planning_only_refuses_unfunded_batches() {
             put(USAGE_KEY, usage.clone()),
         ]
         .into_iter()
-        .chain(
-            (0..SLOT_LANES)
-                .map(|lane| put(&slot_key(lane), balance(lane, seeded_used(lane), SLOTS))),
-        ),
+        .chain((0..SLOT_LANES).map(|lane| put(&slot_key(lane), balance(lane, 0, SLOTS)))),
+    );
+    // Unrelated receipts were charged after bootstrap, leaving the
+    // action row and CONFIG untouched at the origin.
+    ledger.write(
+        (0..SLOT_LANES).map(|lane| put(&slot_key(lane), balance(lane, seeded_used(lane), SLOTS))),
     );
     let ledger = Arc::new(Mutex::new(ledger));
     let gate = Arc::new(Gate::default());
@@ -313,10 +315,10 @@ async fn final_donor_lost_after_group_planning_only_refuses_unfunded_batches() {
     for lane in 0..SLOT_LANES {
         let row = &ledger.rows[&slot_key(lane)];
         let (used, limit, revision) = match lane {
-            2 => (SLOTS - 1, SLOTS, 3),
-            3 => (SLOTS + 50, SLOTS + 50, 2),
-            7 => (SLOTS - 50, SLOTS - 50, 2),
-            _ => (seeded_used(lane), SLOTS, 1),
+            2 => (SLOTS - 1, SLOTS, 4),
+            3 => (SLOTS + 50, SLOTS + 50, 3),
+            7 => (SLOTS - 50, SLOTS - 50, 3),
+            _ => (seeded_used(lane), SLOTS, 2),
         };
         assert_eq!(
             (row.revision, &row.value),

@@ -1,6 +1,7 @@
 //! Lose the last destination after the large copy has crossed its first two owners.
 
 use super::*;
+use crate::restart_ports::{release, reserve};
 use std::{io::Read as _, process::Command};
 use tokio::task::JoinHandle;
 
@@ -82,27 +83,43 @@ fn grow(root: &TestRoot, dir: &Path, [a, b, c]: [u16; 3]) -> JoinHandle<(support
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual Linux scratch drill with six persistent large owners"]
 async fn lost_large_growth_target_preserves_bridge_acknowledgement_and_retries() {
+    let [router_listener, lost_listener, source_0, source_1, source_2] = reserve::<5>().unwrap();
     let root = TestRoot::new().unwrap();
     let dir = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
-    let sources: [_; 3] = std::array::from_fn(|i| {
-        start_owner(
-            &root,
-            &root.store(&format!("source-{i}")).unwrap(),
-            0,
-            false,
-        )
-    });
+    let source_0 = start_owner(
+        &root,
+        &root.store("source-0").unwrap(),
+        release(source_0),
+        false,
+    );
+    let source_1 = start_owner(
+        &root,
+        &root.store("source-1").unwrap(),
+        release(source_1),
+        false,
+    );
+    let source_2 = start_owner(
+        &root,
+        &root.store("source-2").unwrap(),
+        release(source_2),
+        false,
+    );
+    let sources = [source_0, source_1, source_2];
     let targets: [_; 3] = std::array::from_fn(|i| root.store(&format!("target-{i}")).unwrap());
-    let [a, b, mut lost] = targets
-        .each_ref()
-        .map(|path| start_owner(&root, path, 0, false));
+    let [a, b] = [
+        start_owner(&root, &targets[0], 0, false),
+        start_owner(&root, &targets[1], 0, false),
+    ];
+    let lost_port = release(lost_listener);
+    let mut lost = start_owner(&root, &targets[2], lost_port, false);
     let lost_address = lost.ready.address;
     let lost_pin = owner_pin(connect(lost_address).await, None).await;
     let gate = gate::Gate::start(lost_address).await;
     let original = sources.each_ref().map(|source| source.ready.address.port());
     let added = [a.ready.address.port(), b.ready.address.port(), gate.port];
-    let live = router(&root, &dir, &spool, 0, original, false);
+    let router_port = release(router_listener);
+    let live = router(&root, &dir, &spool, router_port, original, false);
     let address = live.ready.address;
     let channel = connect(address).await;
     let mut client = Streams::new(channel.clone());
@@ -178,7 +195,7 @@ async fn lost_large_growth_target_preserves_bridge_acknowledgement_and_retries()
         }
     }
 
-    let restored = start_owner(&root, &targets[2], lost_address.port(), true);
+    let restored = start_owner(&root, &targets[2], lost_port, true);
     assert_eq!(restored.ready.address, lost_address);
     let direct = connect(lost_address).await;
     owner_pin(direct.clone(), Some(&lost_pin)).await;
@@ -201,7 +218,7 @@ async fn lost_large_growth_target_preserves_bridge_acknowledgement_and_retries()
     drop(client);
     drop(channel);
     stop(live);
-    let mut command = root.router(&dir, address.port(), &[original, added]);
+    let mut command = root.router(&dir, router_port, &[original, added]);
     command
         .env("FORGE_MIRROR_ACKS", "3")
         .env("FORGE_CLUSTER_SPOOL_DIR", &spool)

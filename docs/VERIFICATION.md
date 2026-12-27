@@ -1,5 +1,11 @@
 # Verification and benchmark protocol
 
+## Mixed upload replay
+
+Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
+volumes. Save the full attempts, per-method tails, guest block counters,
+owner counters and cold reopen audit for both executable hashes.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free
@@ -11,8 +17,11 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service disposable::
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_actions --test disposable_integrity --test disposable_router \
-  --test disposable_capacity --test disposable_enrollment
+  --test disposable_capacity --test disposable_enrollment \
+  --test disposable_ready --test disposable_replace --test disposable_replace_cli \
+  --test disposable_replace_path
 bash test/disposable-cache/test.sh
+bash test/disposable-cache/test-start.sh
 ```
 
 The failure cases include incomplete enrollment, a valid foreign roster,
@@ -23,6 +32,80 @@ build after strict reopen. The combined build must succeed with one
 local action and one remote hit. Accept upload warnings only for the
 stopped slot and require the failed output digest. Check all four
 materialized outputs by length and hash.
+
+The [replacement procedure](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+has separate tests for two consecutive owner changes, interrupted prepares
+and renames, generation and pin rollback, incomplete observations and a
+write-fenced segment. A held candidate reply lets the path test move the
+authority and substitute a second directory. Require refusal with no
+change to the substitute and strict reopen of the original. The process
+test keeps the action index, restores only the missing CAS data, and
+requires the old action to hit after a cold restart. Synthetic on-disk
+states do not simulate drive power loss.
+
+In a local Linux guest the five-build `--replace` trial passed with
+Bazel 7.6.1 and four owners. Cold and warm builds returned zero and two
+remote hits. Slot 0 was replaced with an empty directory on the same
+guest filesystem. With uploads off the affected action ran locally.
+With uploads on the combined build executed one action locally and
+reused one. Both hit after restarting the launcher with `--resume`.
+This checks process recovery on one host. Loss of a physical device
+and replacement across hosts remain unqualified.
+
+## One-copy action shards
+
+Use a fresh scratch directory owned by an unprivileged Linux user.
+Reserve six free loopback ports starting at 19000. Use a standard Cargo
+target layout, or substitute the absolute paths of both built binaries.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges --test disposable_bind --test disposable_roles \
+  --test disposable_edge_capacity \
+  --test disposable_record_completion --test disposable_proof_isolation \
+  --test disposable_shared_outputs
+cargo build --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example quorum-probe
+bin="$PWD/native/service/target/debug"
+bash test/disposable-cache/action-shards.sh \
+  "$bin/forge-service" "$bin/examples/quorum-probe" "$(mktemp -d)"
+```
+
+Query `disposable-edge-capacity` with both edges serving. Require a pinned
+sample from each CAS owner and no connections to action stores. A wrong
+identity or offline CAS owner leaves the report incomplete and aggregate
+totals unknown. The strict option must still print a partial report before
+returning failure. With a cold edge and a missing Tree, require a miss
+for healthy surviving leaves and `DATA_LOSS` for a damaged saved leaf.
+Restore the exact bytes and confirm the action returns without a new update.
+
+The single-router shared-output test checks twelve action results, one
+8 KiB blob and a cold reopening. Both pinned owners together must still
+report one object and one committed part after retries.
+
+Require exact results across both edges for every combination of two
+action and two payload slots. Drop an action store, then a payload store.
+Check only the affected actions miss. Require identical bytes after strict
+reopen. The process trial reconnects edges to isolate opening failures.
+Separate fixtures withhold a dependency during a concurrent update,
+exercise directory proofs and reject malformed or incomplete record
+replies, including an applied write with a lost acknowledgement. Keep
+[layout limits](DISPOSABLE_CACHE.md#independent-action-shards) in view.
+
+For an expected miss both trials use `quorum-probe action-miss`. It
+checks only `GetActionResult`. A later `NOT_FOUND` during dependency
+verification cannot substitute for an action miss.
+
+The [six-guest trial](../test/guest/disposable/README.md) keeps both
+edges running across a hard stop of action shard zero. On one physical
+host, two runs with the direct action probe passed full cold readback
+and returned four affected misses across both edges. The trial closes
+both relays before the degraded checks. It does not qualify a slow or partitioned host. Replay the
+transcript controls without a hypervisor from the repository root.
+
+```sh
+sh test/guest/disposable/tests/verify.sh
+```
 
 ## Protected large receipt retirement
 
@@ -210,6 +293,25 @@ throughput improvement. Repeat with controlled owner queueing and
 separate storage for data and metadata.
 
 ## Concurrent batch publication
+
+For current disk-backed admission, use the
+[shared-device commands and results](BATCH_ADMISSION.md). From
+`native/service` run the following focused checks.
+
+```sh
+cargo test --offline --locked --bin forge-service logical_admission
+cargo test --offline --locked --bin forge-service write_wait_oracle
+cargo test --offline --locked --bin forge-service batch_wait_tests
+cargo test --offline --locked --bin forge-service -- queued_ grouped_ singletons::
+cargo test --offline --locked --example quorum-load --example quorum-pressure
+```
+
+Require queue rejection before a fourth writer contacts an owner,
+cancellation without a leaked permit, and a full three-member write
+after cancellation. A late permit cannot extend the shared wait.
+Check receipt timing for all calls and successful calls independently.
+
+### Historical memory filesystem trial
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
 and [admission decision](decisions/0029-batch-publication.md). Run each
@@ -1014,6 +1116,20 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   config::fresh_claim_survives_port_conflict_and_never_accepts_an_existing_root
 ```
 
+## Linux restart fixtures
+
+Use an isolated test host with procfs and free loopback ports. Selected
+restart tests in `large_cluster` and `live_growth` reserve ports outside
+the ephemeral range before first launch. Inside each test binary a port
+is issued only once, including intervals when the real service is down.
+Unrelated programs that bind an explicit port can still interfere. The
+tests retain their original time bounds and fail on startup errors.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster --test live_growth
+```
+
 ## Rust workspace with an owner offline
 
 Run [`./try-forge --rust-workspace`](FIRST_BUILD.md#build-three-rust-tools)
@@ -1027,6 +1143,15 @@ directly from the repository root with the standalone Bazel path in
 "$BIN/examples/bazel-evidence" workspace "$BIN/forge-service" "$BAZEL" \
   "$(rustc --print sysroot)/bin/rustc" test/team-workspace/run.sh
 ```
+
+Run `bash test/team-workspace/test-diagnostics.sh` to check the failure
+report with offline doubles. In managed runs the runner reports the
+failed phase, exit status and remaining scratch KiB. It prints at most
+eight recognized fragments from the last 8 KiB of the Bazel log. This
+preserves diagnostic evidence before the managed scratch tree disappears.
+The standalone runner keeps full logs locally. CI also reports free space
+before replay and disables incremental Rust compilation on clean runners.
+Reused targets and all test and replay commands stay enabled.
 
 One ARM64 Linux guest on ext4 ran the example with Bazel 7.6.1 and a
 native Rust compiler. With one owner offline throughout, the four
@@ -1366,6 +1491,21 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test catalog_presence --test quorum_contract \
   --example quorum-drill --example quorum-probe
 ```
+
+For a focused Linux check run the prepared-destination fixtures together.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence rollback_fixture:: -- --test-threads=5
+```
+
+A scripted destination keeps its original listening socket while the
+real owner stops. Enroll through that socket, check the enrolled pin and
+hold the health reply across an abort. The command must fail with an
+empty report when the revision changes. Also require the raw reset and
+mixed refusal cases to reach the pinned request on the same socket. A
+failed attempt to bind an enrolled port is a fixture failure and gives
+no evidence about rollback.
 
 Use the [catalog checks and recovery commands](QUORUM.md#reproduce) for
 the fixed three-voter profile. CI runs the in-process transaction fixtures,
@@ -3243,7 +3383,7 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 commands and fixture paths, and the native configuration inventory.
 Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
 
-The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the three
+The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the four
 usage forms and accepts only rosters of 1, 2, 4 or 8 owners. Run it with:
 
 ```sh

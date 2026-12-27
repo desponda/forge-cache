@@ -51,6 +51,8 @@ mod debt;
 mod growth;
 #[path = "quorum_striped/profile_guard.rs"]
 mod profile_guard;
+#[path = "quorum_striped/queued.rs"]
+mod queued;
 #[path = "quorum_striped/receipts.rs"]
 mod receipts;
 #[path = "quorum_striped/turnover.rs"]

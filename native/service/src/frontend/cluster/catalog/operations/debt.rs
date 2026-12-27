@@ -11,6 +11,8 @@ use crate::{
 };
 use hyper::header::HeaderValue;
 
+mod group;
+
 const PAIRS: usize = (LIMIT - 4) / 2;
 
 #[derive(Clone, Copy)]

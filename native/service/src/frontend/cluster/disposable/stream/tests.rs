@@ -129,7 +129,9 @@ fn router(peer: Frontend, dir: &Dir) -> Disposable {
     Disposable {
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),
-        actions: Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap()),
+        actions: super::super::records::Records::Local(Cache::new(
+            Store::open(&dir.0, 4096, 8, 16).unwrap(),
+        )),
     }
 }
 

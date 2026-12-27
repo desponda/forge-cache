@@ -37,6 +37,7 @@ fn fixture() -> (Scratch, BTreeSet<&'static str>, BTreeSet<&'static str>) {
         "native/service/src/lib.rs",
         "native/service/src/main.rs",
         "native/service/src/nested/file with spaces.rs",
+        "native/service/protocol/action_records.proto",
         "native/service/protocol/migration.proto",
         "native/service/ui/index.html",
         "native/service/ui/app.js",
@@ -108,6 +109,7 @@ fn missing_paths_fail_even_when_present_in_checkout() {
         "native/service/ui/app.js",
         "native/service/src/economics/report.css",
         "native/service/src/frontend/cluster/dashboard/dashboard.css",
+        "native/service/protocol/action_records.proto",
         "native/service/protocol/migration.proto",
         "proto/google/bytestream/bytestream.proto",
     ] {

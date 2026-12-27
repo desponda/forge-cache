@@ -84,6 +84,12 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-init",
     "disposable-router",
     "disposable-capacity",
+    "disposable-replace",
+    "disposable-layout",
+    "disposable-bind",
+    "disposable-actions",
+    "disposable-edge",
+    "disposable-edge-capacity",
     "grow",
     "finish-growth",
     "enroll",
@@ -267,6 +273,11 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
+        } else if matches!(id, "disposable-capacity" | "disposable-edge-capacity")
+            && count == 3
+            && args[2] != "--require-writable"
+        {
+            self.issue(file, &format!("unsupported {id} option"));
         } else if let Some(counts) = form["argCounts"].as_array()
             && !counts.iter().any(|allowed| allowed.as_u64() == Some(count))
         {
@@ -614,9 +625,30 @@ mod tests {
         for expected in [
             "disposable-init ACTION_DIR OWNER_PORT...",
             "disposable-router ACTION_DIR PORT",
-            "disposable-capacity ACTION_DIR",
+            "disposable-capacity ACTION_DIR [--require-writable]",
+            "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN",
+            "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-bind FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-edge FILE PORT",
+            "disposable-edge-capacity FILE [--require-writable]",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
+        }
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing native configuration inventory",
+        )
+        .unwrap();
+        for expected in [
+            "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-bind FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-edge FILE PORT",
+            "disposable-edge-capacity FILE [--require-writable]",
+        ] {
+            assert!(matches(&config["usageCommands"], expected), "{expected}");
         }
         scan.guide(doc, DOC);
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
@@ -624,6 +656,8 @@ mod tests {
             "disposable-init",
             "disposable-router",
             "disposable-capacity",
+            "disposable-replace",
+            "disposable-edge-capacity",
         ] {
             assert!(scan.documented.contains(id), "{id}");
         }
@@ -638,6 +672,7 @@ mod tests {
             "disposable-init",
             "disposable-router",
             "disposable-capacity",
+            "disposable-replace",
         ] {
             assert!(scan.documented.contains(id), "{id}");
         }
@@ -675,7 +710,21 @@ mod tests {
             "forge-service disposable-router ACTION_DIR\n\
              disposable-router ACTION_DIR 0 EXTRA\n\
              disposable-capacity\n\
-             disposable-capacity ACTION_DIR EXTRA",
+             disposable-capacity ACTION_DIR EXTRA\n\
+             disposable-capacity ACTION_DIR --require-writable EXTRA\n\
+             disposable-replace ACTION_DIR 1 HASH 0 OLD\n\
+             disposable-replace ACTION_DIR 1 HASH 0 OLD NEW EXTRA\n\
+             disposable-layout FILE CAS_MEMBERS\n\
+             disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS EXTRA\n\
+             disposable-bind FILE PORT\n\
+             disposable-bind FILE PORT ACTION_DIR EXTRA\n\
+             disposable-actions FILE PORT\n\
+             disposable-actions FILE PORT ACTION_DIR EXTRA\n\
+             disposable-edge FILE\n\
+             disposable-edge FILE PORT EXTRA\n\
+             disposable-edge-capacity\n\
+             disposable-edge-capacity FILE --writable\n\
+             disposable-edge-capacity FILE --require-writable EXTRA",
             DISPOSABLE_GUIDE,
         );
         assert_eq!(
@@ -684,7 +733,21 @@ mod tests {
                 "missing arguments for disposable-router: got 2, need 3",
                 "extra arguments for disposable-router: got 4, max 3",
                 "missing arguments for disposable-capacity: got 1, need 2",
-                "extra arguments for disposable-capacity: got 3, max 2",
+                "unsupported disposable-capacity option",
+                "extra arguments for disposable-capacity: got 4, max 3",
+                "missing arguments for disposable-replace: got 6, need 7",
+                "extra arguments for disposable-replace: got 8, max 7",
+                "missing arguments for disposable-layout: got 3, need 4",
+                "extra arguments for disposable-layout: got 5, max 4",
+                "missing arguments for disposable-bind: got 3, need 4",
+                "extra arguments for disposable-bind: got 5, max 4",
+                "missing arguments for disposable-actions: got 3, need 4",
+                "extra arguments for disposable-actions: got 5, max 4",
+                "missing arguments for disposable-edge: got 2, need 3",
+                "extra arguments for disposable-edge: got 4, max 3",
+                "missing arguments for disposable-edge-capacity: got 1, need 2",
+                "unsupported disposable-edge-capacity option",
+                "extra arguments for disposable-edge-capacity: got 4, max 3",
             ]
             .map(|error| format!("{DISPOSABLE_GUIDE}: {error}")),
         );

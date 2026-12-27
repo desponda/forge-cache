@@ -48,6 +48,14 @@ modification revisions. The shared arm must have no lane field. A failed
 run may have stopped before it reached a profile check. Inspect the
 original payload and counts before comparing the arms.
 
+Always build the loader and pressure verifier together, even for
+a historical service comparison. The verifier requires
+[ordered timing evidence](../quorum-load/README.md#separate-successful-calls-from-fast-refusals)
+and rejects earlier receipts without it. It reconstructs the lane and
+pooled percentiles from the timed call outcomes before interpreting
+a refusal. A good RPC status with a refused item is excluded from the
+successful-call distribution. The 1 MiB input cap is unchanged.
+
 ## Healthy and historical baseline
 
 ```sh

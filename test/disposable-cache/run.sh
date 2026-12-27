@@ -4,9 +4,11 @@ umask 077
 export LC_ALL=C
 unset CDPATH
 
-usage() { printf '%s\n' 'Usage: run.sh ABS_FORGE_SERVICE ABS_BAZEL ABS_SCRATCH [BASE_PORT]'; }
+usage() { printf '%s\n' 'Usage: run.sh [--replace] ABS_FORGE_SERVICE ABS_BAZEL ABS_SCRATCH [BASE_PORT]'; }
 fail() { printf 'disposable cache trial: %s\n' "$*" >&2; exit 1; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+mode=outage
+if [[ ${1:-} == --replace ]]; then mode=replace; shift; fi
 if [[ $# != 3 && $# != 4 ]]; then usage >&2; exit 2; fi
 ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) ||
     fail 'requires Bash 4.4 or later'
@@ -60,6 +62,7 @@ cleanup() {
         kill -TERM "${jobs[$tag]}" 2>/dev/null || :
     done
     deadline=$((SECONDS + 35))
+    if [[ $mode == replace ]]; then deadline=$((SECONDS + 75)); fi
     for tag in "${!jobs[@]}"; do
         pid=${jobs[$tag]}
         while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
@@ -89,6 +92,7 @@ start() {
     pid=$!
     jobs[$tag]=$pid
     deadline=$((SECONDS + 20))
+    if [[ $tag == launcher-* ]]; then deadline=$((SECONDS + 120)); fi
     while ((SECONDS < deadline)); do
         kill -0 "$pid" 2>/dev/null || fail "$tag exited during startup"
         if [[ -s $run/$tag.stdout ]] && IFS= read -r line <"$run/$tag.stdout"; then
@@ -101,16 +105,21 @@ start() {
 }
 
 stop() {
-    local tag=$1 port=$2 pid deadline
+    local tag=$1 port=$2 pid deadline expected=0 rc=0
     pid=${jobs[$tag]}
     kill -TERM "$pid" || fail "$tag exited before stop"
     deadline=$((SECONDS + 35))
+    if [[ $tag == launcher-* ]]; then
+        deadline=$((SECONDS + 75))
+        expected=143
+    fi
     while kill -0 "$pid" 2>/dev/null; do
         ((SECONDS < deadline)) || fail "$tag did not stop"
         sleep .1
     done
     unset 'jobs[$tag]'
-    wait "$pid" || fail "$tag did not stop cleanly"
+    wait "$pid" || rc=$?
+    [[ $rc == "$expected" ]] || fail "$tag did not stop cleanly (exit $rc)"
     port_closed "$port"
 }
 
@@ -188,6 +197,12 @@ cp -- "$here/BUILD.bazel" "$workspace/BUILD.bazel"
 write_fixture "$workspace"
 check_fixture "$workspace" || fail 'fixture digests or shard assignments differ'
 expected_outputs >"$run/expected.outputs.tsv"
+
+if [[ $mode == replace ]]; then
+    source "$here/replace.sh"
+    replace_trial
+    exit 0
+fi
 
 for slot in 0 1 2 3; do
     mkdir -- "$run/owner-$slot"

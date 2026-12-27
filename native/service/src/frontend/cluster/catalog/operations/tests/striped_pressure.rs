@@ -44,7 +44,7 @@ async fn striped_fixture() -> Fixture {
     ledger.write(
         [
             put(CONFIG, catalog.config.clone()),
-            put(USAGE_KEY, seal_pair(USAGE_KEY, BASE_ACTIONS, BASE_BYTES)),
+            put(USAGE_KEY, seal_pair(USAGE_KEY, 0, 0)),
         ]
         .into_iter()
         .chain((0..8).map(|lane| {
@@ -52,6 +52,12 @@ async fn striped_fixture() -> Fixture {
             put(&key, seal_pair(&key, 0, SLOTS))
         })),
     );
+    // Action pressure builds after bootstrap. Unchanged rows at creation
+    // must still have the initial value, just as with real voters.
+    ledger.write([put(
+        USAGE_KEY,
+        seal_pair(USAGE_KEY, BASE_ACTIONS, BASE_BYTES),
+    )]);
     let ledger = Arc::new(Mutex::new(ledger));
     let mut peers = JoinSet::new();
     for (index, listener) in listeners.into_iter().enumerate() {
