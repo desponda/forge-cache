@@ -52,6 +52,61 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## Grow live disposable edges
+
+On Linux, use local scratch with file locking and loopback. Exercise
+the [operator procedure](DISPOSABLE_GROWTH.md) and the focused checks.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --test-threads=1
+```
+
+Require a two-edge 1-to-3 owner change with no listener restart. Compare
+moved buckets against the independent placement oracle. Verify both old
+and new payloads directly, repeat after cold reopen, and check partial
+reads and upload status. A moved key can consult the other placement
+after absence. A corrupt primary must fail even with a healthy alternate.
+Confirm that a held directory lock blocks activation, that a changed
+candidate identity fails the second probe and that truncated state
+prevents cold reopen. This local test does not measure throughput or
+coordination across hosts.
+
+Run the [Bazel drill](../test/disposable-cache/live-growth.sh) as an
+unprivileged Linux user with Bazel 7.6.1, six free loopback ports starting
+at 19000, and a service binary built from the same checkout.
+
+```sh
+scratch=$(mktemp -d)
+bash test/disposable-cache/live-growth.sh \
+  "$PWD/native/service/target/release/forge-service" "$(command -v bazel)" "$scratch"
+```
+
+A Linux guest with two edges and two action shards started with one CAS
+store. Builds with uploads disabled reused both actions before, during
+and after adding a second store. The new store stayed empty until an edit.
+The edit reused one action and ran one. A fresh output base on the other
+edge then hit twice. After the original CAS process stopped, that edge
+retrieved both edited files from the new store in a one-action build.
+This checks placement of the edit. Old-only data still needs its owner.
+
+For independent control directories use the [seven-guest rehearsal](../test/guest/disposable/README.md#optional-seven-guest-fleet-growth).
+Require identical membership on both edges, refusal of duplicate receipts
+while one edge is still on the base, reads through mixed placements,
+direct owner checks and a cold reopen with the same pins. Preserve both
+console directories on failure. These guests share one physical machine.
+
+In the seven-guest trial the third CAS store received 21,845 of the
+65,536 routing buckets. With one frontend active and one still prepared,
+both returned the newly published action. All three referenced blobs
+(192,641 bytes total) were checked at the new owner. After both
+frontends activated, each returned all five actions. A second boot
+reopened the same seven disks and repeated all ten lookups and the
+direct owner checks. This measured functional behavior with synthetic
+requests. It did not measure throughput or loss of a control disk.
+
 ## One-copy action shards
 
 Use a fresh scratch directory owned by an unprivileged Linux user.
@@ -782,6 +837,25 @@ passed on ARM64 Linux with three local voters. These runs exercise
 routing within one guest. Repeat on independent hosts before attributing
 savings to inter-zone traffic.
 
+## Scratch lease turnover
+
+From `native/service` on Linux, run the immediate reopen tests alongside
+parallel process launches.
+
+```sh
+cargo test --locked --offline --bin forge-service -- --test-threads=8 \
+  worker_slot limits_cover_live_spools frontend::cluster::catalog::pool::process::handoff_tests::
+```
+
+A concurrent process launch can briefly inherit an open file description.
+An Ubuntu run at `96d8fb56` reported a busy worker slot immediately after
+the test dropped its lease. The log did not identify the holder. Reproduce
+the lifetime deterministically by keeping the descriptor open in a child.
+Require a busy result while it lives and immediate reuse after exit. Run
+the last-close assertions in their own bounded process. A timeout, a
+missing completion marker or any failed first lock attempt after release
+fails the check. Production lock behavior is unchanged.
+
 ## Shared fixed-roster large catalog
 
 For opt-in [owner verification](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
@@ -1167,6 +1241,13 @@ fresh output bases recorded 0, 13, 11 and 13 remote hits out of 13.
 The original owner reopened at the pinned identity, 45 repairs drained
 and 39 direct reads verified the final outputs. The repair count depends
 on toolchain and output contents. Require nonzero debt followed by zero.
+During the 20-second drain check, a busy read-only sample can leave
+one interval unobserved. Only exit 1 with empty standard output and
+the exact action-store busy message qualifies. Retain the failed
+sample's logs and wait at least 1.1 seconds before sampling again.
+A busy reply never proves zero debt. Malformed responses, additional
+diagnostics and cleanup failures fail the drill. The repair and build
+commands are never replayed by this check.
 This is a local action store with two required writes to a three-owner
 group. The [team fixture](../test/team-workspace/README.md) can instead
 use a running, disposable shared endpoint. It retains the output bases

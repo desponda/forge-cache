@@ -26,8 +26,15 @@ impl Disposable {
         timeout_at(deadline, async {
             let transport = self.transport();
             let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
+            let routes = self.routes();
             verify_closure(closure, recorded, |edge, tree| {
-                read_dependency(self.peer(&edge.0), edge, tree)
+                read_dependency_with_fallback(
+                    routes.primary(&edge.0),
+                    routes.secondary(&edge.0),
+                    edge,
+                    tree,
+                    deadline,
+                )
             })
             .await
         })
@@ -36,22 +43,28 @@ impl Disposable {
     }
 }
 
+#[cfg(test)]
 async fn read_dependency(
     peer: &Frontend,
-    (key, size): Edge,
+    edge: Edge,
     tree: bool,
 ) -> Result<Option<Vec<u8>>, Status> {
-    if peer.replica.is_none() {
-        return Err(Status::failed_precondition(
-            "disposable action requires a pinned owner",
-        ));
-    }
+    read_dependency_with_fallback(peer, None, edge, tree, Instant::now() + OWNER_TIMEOUT).await
+}
+
+async fn read_dependency_with_fallback(
+    primary: &Frontend,
+    secondary: Option<&Frontend>,
+    (key, size): Edge,
+    tree: bool,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>, Status> {
     let plan = if tree {
         Plan::whole(key, size)
     } else {
         Plan::verify_only(key, size, false)
     };
-    match super::stream::read_verified(peer, &plan).await {
+    match super::stream::read_verified_pair(primary, secondary, &plan, deadline).await {
         Err(error) if error.code() == Code::NotFound => Ok(None),
         result => result.map(Some),
     }

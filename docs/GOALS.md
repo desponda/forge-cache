@@ -27,6 +27,15 @@ returned two hits and two misses. All four payloads survived. Measure
 the extra metadata hop, skew and recomputation on separate hosts before
 recommending this layout for shared use.
 
+[Live growth](DISPOSABLE_GROWTH.md) adds CAS slots to the multi-edge
+layout once. Two local edges expanded from one to three owners without
+rebinding their listeners. A [Bazel trial](VERIFICATION.md#grow-live-disposable-edges)
+added a second owner with zero uploads on warm reads. An edit put two
+files on that new owner. [Independent groups of edges](DISPOSABLE_FLEET.md)
+can coordinate using a fixed roster and one report per group. Measure
+skew, the extra probes on old data, and recovery after losing a control
+disk on separate hardware. Both placements must remain provisioned.
+
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier
 limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)
