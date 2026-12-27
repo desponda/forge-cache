@@ -13,14 +13,15 @@ def _run(ctx, mnemonic, inputs, output, body, paths = [], args = []):
 def _utility(ctx):
     name = ctx.label.name
     src = ctx.file.src
+    sources = [src] + ctx.files.modules
     binary = ctx.actions.declare_file(name + ".bin")
     tests = ctx.actions.declare_file(name + ".tests.bin")
     passed = ctx.actions.declare_file(name + ".tests.ok")
     report = ctx.actions.declare_file(name + ".report")
     compile = 'exec "$RUSTC" --edition=2024 --crate-name "$3" --remap-path-prefix "$PWD=." -Cstrip=symbols -Copt-level=1 "$2" -o "$1"'
     crate_name = "onboard_" + name
-    _run(ctx, "OnboardCompile", [src], binary, compile, [src.path, crate_name])
-    _run(ctx, "OnboardCompileTests", [src], tests, compile + " --test", [src.path, crate_name])
+    _run(ctx, "OnboardCompile", sources, binary, compile, [src.path, crate_name])
+    _run(ctx, "OnboardCompileTests", sources, tests, compile + " --test", [src.path, crate_name])
     _run(ctx, "OnboardTest", [tests], passed, '"$2" --test-threads=1 >&2; printf "pass\n" >"$1"', [tests.path])
 
     if ctx.files.snapshots:
@@ -58,6 +59,7 @@ utility = rule(
     attrs = dict(
         _common(),
         src = attr.label(mandatory = True, allow_single_file = [".rs"]),
+        modules = attr.label_list(allow_files = [".rs"]),
         snapshots = attr.label_list(allow_files = [".stat"]),
         arguments = attr.string_list(),
     ),

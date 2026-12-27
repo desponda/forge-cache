@@ -7,6 +7,7 @@ utility(name = "cutover", src = "cutover_oracle.rs")
 utility(
     name = "disk",
     src = "disk-deltas.rs",
+    modules = ["disk-deltas/builds.rs", "disk-deltas/saved.rs"],
     snapshots = ["fixtures/before.stat", "fixtures/after.stat"],
 )
 
