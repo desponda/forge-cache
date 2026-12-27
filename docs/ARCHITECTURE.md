@@ -98,6 +98,11 @@ a receipt cut. Completing the scan preserves outstanding tickets. The
 route retains up to 32 changes across the catalog. The first change
 requires all route readers to support v2, even after recovery.
 
+For shared-large replacement, verified small survivor data can be grouped
+into bounded candidate writes. Each batch is pinned, acknowledged in order
+and read back from the candidate before coverage advances. An ambiguous
+write is not replayed. See [rebuild write bounds and checks](REBUILD_WRITES.md).
+
 [Historical copies](decisions/0025-team-space-recovery.md) on an older
 group have no publication authority after growth. Reclaim requires an
 exclusive source, active placement, exact catalog evidence and direct

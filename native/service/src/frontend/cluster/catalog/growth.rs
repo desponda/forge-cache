@@ -16,6 +16,8 @@ use std::{error::Error, path::Path, sync::Arc};
 use tokio::time::{Instant, sleep_until};
 use tonic::{Code, Status};
 
+mod batch;
+pub(super) use batch::group_len;
 mod rebuild_large;
 mod recovery;
 pub(crate) use recovery::{rebuild, replace};
@@ -534,6 +536,7 @@ async fn scan(
             .client
             .receipt_page(epoch.revision, worker.guard(), coverage.last.as_deref())
             .await?;
+        let mut eligible = Vec::with_capacity(page.len());
         for row in page {
             let Some((key, size)) = coverage.observe_catalog(&row, catalog)? else {
                 continue;
@@ -544,12 +547,39 @@ async fn scan(
                 CopyGoal::Rebuild(slot) if group != slot / 3 => continue,
                 _ => {}
             }
-            sleep_until(pace.schedule(Instant::now(), size)).await;
-            window
-                .copy_receipt(catalog, epoch, worker, current, &goal, (key, size))
+            eligible.push((key, size));
+        }
+        let mut pending = eligible.as_slice();
+        while let Some(&(key, size)) = pending.first() {
+            // Never combine different page cuts or cross a selected triple.
+            let batch = match goal {
+                CopyGoal::Rebuild(slot) if catalog.large() => Some((slot, group_len(pending))),
+                _ => None,
+            };
+            let count = if let Some((slot, count)) = batch
+                && count > 1
+            {
+                batch::copy(
+                    catalog,
+                    epoch,
+                    worker,
+                    current,
+                    slot,
+                    &mut pace,
+                    &pending[..count],
+                )
                 .await?;
-            objects += 1;
-            bytes += size;
+                count
+            } else {
+                sleep_until(pace.schedule(Instant::now(), size)).await;
+                window
+                    .copy_receipt(catalog, epoch, worker, current, &goal, (key, size))
+                    .await?;
+                1
+            };
+            objects += count as u64;
+            bytes += pending[..count].iter().map(|item| item.1).sum::<u64>();
+            pending = &pending[count..];
         }
         if !more {
             break;

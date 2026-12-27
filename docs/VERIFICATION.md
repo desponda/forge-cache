@@ -2819,6 +2819,11 @@ Run the [Bazel mirror replacement replay](BAZEL_REBUILD.md) for a client
 check during recovery. It includes a warm build with the replacement as
 the only available owner of the affected shard.
 
+For bounded shared-large candidate writes, use the
+[rebuild write checks](REBUILD_WRITES.md). They cover request limits,
+verified survivor data, exact batch acknowledgements and candidate readback.
+They do not measure whole-device cost.
+
 The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
 Run the live [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight)
