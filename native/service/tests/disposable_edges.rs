@@ -6,6 +6,8 @@
 mod fleet_adoption;
 #[path = "disposable_edges/fleet_partitions.rs"]
 mod fleet_partitions;
+#[path = "disposable_edges/fleet_prepared_reopen.rs"]
+mod fleet_prepared_reopen;
 #[path = "disposable_edges/fleet_refusals.rs"]
 mod fleet_refusals;
 #[path = "disposable_edges/fleet_reopen.rs"]
