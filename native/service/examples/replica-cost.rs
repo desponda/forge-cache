@@ -10,7 +10,7 @@
 //! Sample each whole owner device around each separately invoked phase. Keep
 //! tools and logs off measured disks. Use disk-deltas for device bytes and
 //! flushes. Sum the deltas of stat fields 1 and 5 across distinct devices and
-//! divide by external phase seconds for data IOPS. Use the external window
+//! divide by external phase seconds for read and write completions per second. Use the external window
 //! duration, which includes startup and preflight. Report seed through an
 //! explicit writeback drain separately from the request window. Compare the
 //! sums of owner segment and index allocated blocks (stat %b times 512), both
@@ -165,7 +165,9 @@ fn describe(blobs: &[Blob]) -> Result<Corpus> {
 }
 
 fn checked_item(expected: &Blob, digest: Option<&Digest>, code: Option<i32>) -> Result<()> {
-    if digest != Some(&expected.digest) || code != Some(Code::Ok as i32) {
+    // The routers omit the optional status for a successful item.
+    // Digest, position and reply count are mandatory in both encodings.
+    if digest != Some(&expected.digest) || code.is_some_and(|code| code != Code::Ok as i32) {
         return Err(format!(
             "item {}: unexpected digest or status {code:?}",
             expected.digest.hash
@@ -306,7 +308,7 @@ async fn run(port: u16, phase: Phase) -> Result<()> {
             "verified_read_bytes": if writes { 0 } else { payload_bytes },
             "submitted_write_bytes": if writes { payload_bytes } else { 0 },
             "calls": sample.len().div_ceil(WIDTH) * passes,
-        "preflight_calls": usize::from(writes),
+            "preflight_calls": usize::from(writes),
             "passes": passes,
             "elapsed_us": elapsed_us,
         })
@@ -352,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn read_requires_exact_payload_and_explicit_item_ok() {
+    fn read_requires_exact_payload_and_no_item_error() {
         let blobs = corpus();
         let blob = &blobs[0];
         let mut item = api::batch_read_blobs_response::Response {
@@ -374,6 +376,34 @@ mod tests {
         assert!(check(item.clone()).is_err());
         item.data[0] ^= 1;
         item.status = None;
+        assert!(check(item.clone()).is_ok());
+        item.status.get_or_insert_default().code = Code::Unavailable as i32;
+        assert!(check(item.clone()).is_err());
+        item.status = None;
+        item.digest = None;
         assert!(check(item).is_err());
+    }
+    #[test]
+    fn write_checks_every_confirmation() {
+        let blobs = corpus();
+        let mut reply = BatchUpdateBlobsResponse {
+            responses: blobs[..2]
+                .iter()
+                .map(|blob| api::batch_update_blobs_response::Response {
+                    digest: Some(blob.digest.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        reply.responses[0].status = Some(Default::default());
+        let check = |r| check_write(&blobs[..2], r);
+        assert!(check(reply.clone()).is_ok());
+        reply.responses.swap(0, 1);
+        assert!(check(reply.clone()).is_err());
+        reply.responses.swap(0, 1);
+        reply.responses[1].status.get_or_insert_default().code = Code::DataLoss as i32;
+        assert!(check(reply.clone()).is_err());
+        reply.responses.pop();
+        assert!(check(reply).is_err());
     }
 }
