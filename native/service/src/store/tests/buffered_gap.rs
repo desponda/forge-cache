@@ -88,7 +88,7 @@ fn check(store: &Store, data: &[u8]) {
 
 fn unique_chunks(size: usize, fill: u8) -> Vec<u8> {
     let mut data = vec![fill; size];
-    for (i, chunk) in data.chunks_exact_mut(CHUNK).enumerate() {
+    for (i, chunk) in data.as_chunks_mut::<CHUNK>().0.iter_mut().enumerate() {
         chunk[0] = i as u8;
     }
     assert!(
@@ -237,9 +237,9 @@ fn buffered_gap_index_sync_error_fences_batch_without_advancing_gap() {
     let raw = fs::read(disk.dir.0.join(STORE_SEGMENT_FILE)).unwrap();
     assert_eq!(raw.len() as u64, disk.capacity);
     assert_eq!(&raw[..BLOCK], &LEFT);
-    let mut written: Vec<_> = raw[BLOCK..3 * BLOCK].chunks_exact(BLOCK).collect();
+    let mut written = raw[BLOCK..3 * BLOCK].as_chunks::<BLOCK>().0.to_vec();
     written.sort_unstable();
-    assert_eq!(written, [&first[..], &second[..]]);
+    assert_eq!(written, [first, second]);
     assert_eq!(&raw[raw.len() - BLOCK..], &RIGHT);
     assert!(
         store.put(digest(&[99]), &[99]).is_err(),
