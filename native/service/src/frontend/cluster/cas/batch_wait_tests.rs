@@ -61,20 +61,24 @@ async fn short_batch_wait_is_scoped_to_quorum_and_not_presence_lookups() {
     for authority in [remote, Authority::Local(Cache::new(store))] {
         let mut route = router(shards.clone(), authority, false);
         assert!(matches!(route.batch_kind(), WaveKind::Lookup));
+        assert!(matches!(route.batch_write_kind(), WaveKind::Lookup));
         assert!(matches!(route.unary_kind(), WaveKind::Lookup));
 
         route.waves = Some(Arc::new(Waves::default()));
         check_budget(|| route.batch_kind(), 100);
+        check_budget(|| route.batch_write_kind(), 100);
         check_budget(|| route.unary_kind(), 100);
     }
     for two_copy in [false, true] {
         let mut route = quorum(two_copy);
-        // Enrolling the quorum authority selects the short wait in both ACK
-        // profiles. Presence discovery keeps its existing unary policy.
+        // Both acknowledgement policies reserve a longer budget only on
+        // writes. Reads and presence discovery keep their own deadlines.
         check_budget(|| route.batch_kind(), 25);
+        check_budget(|| route.batch_write_kind(), 1000);
         assert!(matches!(route.unary_kind(), WaveKind::Lookup));
         route.waves = Some(Arc::new(Waves::default()));
         check_budget(|| route.batch_kind(), 25);
+        check_budget(|| route.batch_write_kind(), 1000);
         check_budget(|| route.unary_kind(), 100);
     }
 }
@@ -226,4 +230,34 @@ async fn cancelling_queued_read_leaves_capacity_for_the_next_writer() {
     drop(slot);
     drop(held);
     assert_eq!(pool.available_permits(), 4);
+}
+
+#[tokio::test]
+async fn queued_batch_writer_rejects_permit_granted_after_wait_deadline() {
+    let route = quorum(true);
+    let peer = &route.shards[0][0];
+    let held = fill(&peer.unary);
+    let request = write_request();
+    let cutoff = Instant::now() + Duration::from_secs(1);
+    let mut writer = pin!(tokio::task::unconstrained(batch_writer(
+        peer,
+        &request,
+        &[0],
+        WaveKind::AdmittedUnary(cutoff),
+        None,
+    )));
+    assert!(poll(writer.as_mut()).is_pending());
+
+    // Leave this future parked while the timer expires, then satisfy its
+    // semaphore wait. The next poll observes both events together.
+    tokio::time::sleep_until(cutoff + Duration::from_millis(1)).await;
+    drop(held);
+    let Poll::Ready(result) = poll(writer.as_mut()) else {
+        panic!("expired writer still queued after permit release");
+    };
+    match result {
+        Ok(_) => panic!("an expired waiter prepared an owner request"),
+        Err(error) => assert_busy(error),
+    }
+    assert_eq!(peer.unary.available_permits(), 4);
 }

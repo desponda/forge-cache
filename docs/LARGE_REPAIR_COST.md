@@ -13,7 +13,8 @@ healthy control be a 256 KiB singleton ByteStream write and the outage
 object be 16 MiB + 37 bytes. Save both exact lengths and digests before
 sending either request. Acknowledged copies refer to durable owner replies
 for that payload. The following model assumes a clean successful attempt
-in each window and exactly one missing copy at rejoin.
+in each window and exactly one missing copy at rejoin. The repair row is the
+default full-stream path, with `FORGE_LARGE_REPAIR_VERIFY` unset.
 
 | Window | Client → authority payload | Authority → owner payload | Owner → authority payload | Authority scratch payload |
 | --- | ---: | ---: | ---: | --- |
@@ -42,6 +43,62 @@ index before replying. CDC and deduplication determine new segment bytes.
 Full large reads authenticate the complete object at the owner before
 streaming verified rereads. Consequently even a clean RPC payload total
 does not count file reads or writes. See [large owner I/O](LARGE_OBJECTS.md#capacity-and-transfer-cost).
+
+## Owner-local verification of large repairs
+
+An ordinary shared-large repair can verify the other owners in place after
+sealing one complete, verified source. [Enable it on the repair router](LARGE_TEAM.md)
+with `FORGE_LOCAL_VERIFY=1` and `FORGE_LARGE_REPAIR_VERIFY=1` only after
+enabling owner verification on all pins. This setting is off by default.
+
+For a missing object of size `S` above 16 MiB, the clean default path
+downloads three complete copies and uploads one. The opt-in path downloads
+one and uploads one. The receiving owner still verifies the entire new
+object before ticket retirement. Deduplication can affect physical writes.
+
+### Measured transfer
+
+The [matched guest procedure](../native/service/examples/verify-load/SHARED_REPAIR.md)
+ran in four fresh ARM64 Linux guests on a single host, alternating the order
+of two pairs. Each restored one missing 16,777,253-byte object. The same
+release binaries ran in all four guests. The totals below include both
+directions of all three router–owner TCP connections, including framing,
+startup and the initial miss. Time includes router startup and polling.
+
+| Run | Proof mode | Forwarded bytes | Elapsed |
+| --- | --- | ---: | ---: |
+| 1 | Streamed | 67,177,331 | 2.101 s |
+| 2 | Owner-local | 33,594,729 | 2.098 s |
+| 3 | Owner-local | 33,594,537 | 2.099 s |
+| 4 | Streamed | 67,177,444 | 2.115 s |
+
+Each run retired exactly one ticket. All three direct reads and all three
+strict reopens returned the exact bytes. The router saw no foreground
+payload requests in the window. The roughly 50% traffic reduction applies
+to this repair shape. These observations cannot establish a recovery-time
+improvement, physical device savings, CPU cost or behavior under contention.
+The remote checks still read and verify every byte locally. Repeat with
+persistent volumes, concurrent foreground traffic and device counters.
+
+### Check takeover and a full returning volume
+
+With trusted local Linux etcd and etcdctl binaries in `FORGE_TEST_ETCD`
+and `FORGE_TEST_ETCDCTL`, run these controls serially from the repository
+root on disposable scratch with at least 768 MiB free.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- compact_pool compact_repair_capacity \
+  --ignored --test-threads=1
+```
+
+The pool test stops the publisher and hands one pending repair to two
+workers with separate scratch directories. The capacity test brings
+back the original owner at its byte limit. All three members can answer
+even while the ticket remains open. Check free space and the repair
+count together. Another group accepts a healthy write while the first
+group waits. Raising the quota on the original volume lets repair finish.
+Both tests verify the contents after the owners reopen.
 
 ## Run and record separate windows
 

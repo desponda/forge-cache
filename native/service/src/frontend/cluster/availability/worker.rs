@@ -11,11 +11,11 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tonic::Status;
+use tonic::{Code, Status};
 
 const STALL: Duration = Duration::from_millis(100);
 const BACKOFF: Duration = Duration::from_millis(100);
-const PIN_BACKOFF: Duration = Duration::from_secs(5);
+const RECHECK_BACKOFF: Duration = Duration::from_secs(5);
 const CAPACITY_RETRY: Duration = Duration::from_millis(100);
 type CopyResult = Result<usize, repair::CopyFailure>;
 
@@ -30,7 +30,7 @@ struct Worker<'a> {
     retry_at: [Instant; MAX_GROUPS],
     retry_first: [usize; MAX_GROUPS],
     deferred: [bool; MAX_GROUPS],
-    pin_cooldown: PinCooldown,
+    catalog_cooldown: CatalogCooldown,
     completed: Vec<Item>,
     finished: u64,
     warned: bool,
@@ -45,7 +45,7 @@ impl<'a> Worker<'a> {
             retry_at: [Instant::now(); MAX_GROUPS],
             retry_first: [0; MAX_GROUPS],
             deferred: [false; MAX_GROUPS],
-            pin_cooldown: PinCooldown::default(),
+            catalog_cooldown: CatalogCooldown::default(),
             completed: Vec::new(),
             finished: 0,
             warned: false,
@@ -54,34 +54,59 @@ impl<'a> Worker<'a> {
     }
 }
 
-// An authenticated-profile reply from the wrong store blocks this group's
-// repairs until a paced recheck. The delay is local and tied to one CONFIG.
+// Only shared large repair workers install this state. A confirmed pin
+// mismatch still blocks the entire group. Capacity and missing verification
+// support defer only streamed tickets. None of these hints can retire debt.
 #[derive(Clone, Copy, Default)]
-struct PinCooldown {
+struct CatalogCooldown {
     revision: i64,
-    until: [Option<Instant>; MAX_GROUPS],
+    pin_until: [Option<Instant>; MAX_GROUPS],
+    large_until: [Option<Instant>; MAX_GROUPS],
+    deferred_large: [bool; MAX_GROUPS],
 }
 
-impl PinCooldown {
-    fn install(&mut self, revision: i64) {
+impl CatalogCooldown {
+    fn begin_page(&mut self, revision: i64) {
         if revision != self.revision {
             *self = Self {
                 revision,
                 ..Self::default()
             };
         }
+        self.deferred_large.fill(false);
     }
 
-    fn blocked(&self, group: usize, now: Instant) -> bool {
-        self.until[group].is_some_and(|until| now < until)
+    fn blocked(&self, group: usize, size: u64, now: Instant) -> bool {
+        self.pin_until[group].is_some_and(|until| now < until)
+            || size > OBJECT_LIMIT as u64
+                && (self.deferred_large[group]
+                    || self.large_until[group].is_some_and(|until| now < until))
     }
 
-    fn on_failure(&mut self, group: usize, error: &Status, now: Instant) -> bool {
+    fn on_pin_failure(&mut self, group: usize, error: &Status, now: Instant) -> bool {
         if self.revision == 0 || !confirmed_large_pin_mismatch(error) {
             return false;
         }
-        self.until[group] = Some(now + PIN_BACKOFF);
+        self.pin_until[group] = Some(now + RECHECK_BACKOFF);
         true
+    }
+
+    fn on_large_failure(&mut self, group: usize, size: u64, error: &Status, now: Instant) {
+        if self.revision == 0
+            || size <= OBJECT_LIMIT as u64
+            || replay_fetch::is_local_failure(error)
+        {
+            return;
+        }
+        let delay = match error.code() {
+            Code::ResourceExhausted => BACKOFF,
+            Code::Unimplemented => RECHECK_BACKOFF,
+            _ => return,
+        };
+        // Even if other groups take longer than this delay, avoid another
+        // full source transfer for this group on the same page.
+        self.deferred_large[group] = true;
+        self.large_until[group] = Some(now + delay);
     }
 }
 
@@ -120,7 +145,7 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
     let mut retry_at = [Instant::now(); MAX_GROUPS];
     let mut retry_first = [0; MAX_GROUPS];
     let mut warned = false;
-    let mut pin_cooldown = PinCooldown::default();
+    let mut catalog_cooldown = CatalogCooldown::default();
     loop {
         if scan.after.is_none() || scan.retry {
             sleep(Duration::from_secs(1)).await;
@@ -155,9 +180,9 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
         let mut page: Vec<_> = batch.tickets.keys().copied().collect();
         let mut worker = Worker::new(&route, Retirement::Catalog(&batch));
         if catalog.large() {
-            pin_cooldown.install(revision);
+            catalog_cooldown.begin_page(revision);
         }
-        worker.pin_cooldown = pin_cooldown;
+        worker.catalog_cooldown = catalog_cooldown;
         worker.last_warning = last_warning;
         worker.retry_at = retry_at;
         worker.retry_first = retry_first;
@@ -166,7 +191,7 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
             retry_at[route.shard(key)]
         });
         worker.process(page).await;
-        pin_cooldown = worker.pin_cooldown;
+        catalog_cooldown = worker.catalog_cooldown;
         retry_at = worker.retry_at;
         retry_first = worker.retry_first;
         warned = worker.warned;
@@ -237,12 +262,21 @@ async fn copy(
     first: usize,
 ) -> CopyResult {
     let peers = &cluster.shards[group];
-    match lease {
-        Some(lease) if cluster.catalog().is_some_and(|catalog| catalog.large()) => {
-            repair::copy_large_catalog(peers, key, size, permit, lease, first).await
+    match (lease, cluster.catalog()) {
+        (Some(lease), Some(catalog)) if catalog.large() => {
+            repair::copy_large_catalog(
+                peers,
+                key,
+                size,
+                permit,
+                lease,
+                first,
+                catalog.compact_large_repairs(),
+            )
+            .await
         }
-        Some(lease) if size > OBJECT_LIMIT as u64 => {
-            repair::copy_large_verified(peers, key, size, permit, lease, first).await
+        (Some(lease), _) if size > OBJECT_LIMIT as u64 => {
+            repair::copy_large_verified(peers, key, size, permit, lease, first, false).await
         }
         _ => {
             repair::copy_verified(
@@ -284,13 +318,17 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn eligible(&self, group: usize, size: u64, now: Instant) -> bool {
+        !self.deferred[group] && !self.catalog_cooldown.blocked(group, size, now)
+    }
+
     async fn process(&mut self, mut page: Vec<Item>) {
         let cluster = self.cluster;
         self.deferred.fill(false);
         while !page.is_empty() {
             let item @ (key, size) = page.remove(0);
             let group = cluster.shard(&key);
-            if self.deferred[group] || self.pin_cooldown.blocked(group, Instant::now()) {
+            if !self.eligible(group, size, Instant::now()) {
                 continue;
             }
             if self.retry_at[group] > Instant::now() {
@@ -340,22 +378,23 @@ impl<'a> Worker<'a> {
         let Some(other) = page
             .iter()
             .filter(|(_, size)| *size <= helper_size)
-            .map(|(key, _)| cluster.shard(key))
-            .find(|&g| {
+            .find_map(|(key, size)| {
+                let group = cluster.shard(key);
                 let now = Instant::now();
-                g != primary_group
-                    && !self.deferred[g]
-                    && !self.pin_cooldown.blocked(g, now)
-                    && self.retry_at[g] <= now
+                (group != primary_group
+                    && self.eligible(group, *size, now)
+                    && self.retry_at[group] <= now)
+                    .then_some(group)
             })
         else {
             self.observe(primary_group, primary_item, primary.await);
             return;
         };
-        while let Some(pos) = page
-            .iter()
-            .position(|(key, size)| *size <= helper_size && cluster.shard(key) == other)
-        {
+        while let Some(pos) = page.iter().position(|(key, size)| {
+            *size <= helper_size
+                && cluster.shard(key) == other
+                && self.eligible(other, *size, Instant::now())
+        }) {
             let item = page[pos];
             let slots = &cluster.transport().transfers;
             tokio::select! {
@@ -465,7 +504,7 @@ impl<'a> Worker<'a> {
             );
             self.last_warning = Some(now);
         }
-        if self.pin_cooldown.on_failure(group, &error, now) {
+        if self.catalog_cooldown.on_pin_failure(group, &error, now) {
             self.deferred[group] = true;
         } else if transient(&error) && !replay_fetch::is_local_failure(&error) {
             // Probe the failed slot first on the next attempt. This avoids
@@ -474,6 +513,9 @@ impl<'a> Worker<'a> {
             self.retry_first[group] = member;
             self.deferred[group] = true;
             self.retry_at[group] = now + BACKOFF;
+        } else {
+            self.catalog_cooldown
+                .on_large_failure(group, item.1, &error, now);
         }
     }
 

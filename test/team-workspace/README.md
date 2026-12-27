@@ -3,7 +3,9 @@
 Build and test three existing Forge utilities using Bazel. Each tool has a
 binary, a test binary, a test result, and a report. A combined report brings
 the workspace to 13 cacheable actions. The inputs to the disk report are
-synthetic snapshots. The trial reads no devices or production files.
+synthetic snapshots. Both disk compilation actions declare the meter
+and its two Rust modules. The trial reads no devices or production files.
+Use Linux x86-64 or ARM64 for these standalone builds.
 
 Use a disposable, trusted loopback cache that is already running. The
 trial writes synthetic entries, leaves them in the cache, and does not

@@ -186,7 +186,7 @@ async fn full_wave_receipt_compare_loses_to_replacement() {
     assert!(!c.publish_at(&[FIRST], Some(active.revision)).await.unwrap());
     assert_eq!(attempts(&f), (before.0 + 1, before.1));
     assert_winner(&f, &replacement, successor_revision);
-    assert!(c.missing(&[FIRST]).await.unwrap().contains(&FIRST));
+    assert!(c.missing(&[FIRST]).await.unwrap().missing.contains(&FIRST));
     // Even the existing-receipt case must refuse an explicitly stale epoch.
     assert!(
         !c.publish_at(&[SECOND], Some(active.revision))

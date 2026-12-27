@@ -14,7 +14,7 @@ mod concurrent;
 #[path = "retire_action/held_download.rs"]
 mod held_download;
 #[path = "retire_action/ledger.rs"]
-mod ledger;
+pub(super) mod ledger;
 #[path = "retire_action/pressure.rs"]
 mod pressure;
 #[path = "retire_action/protected.rs"]

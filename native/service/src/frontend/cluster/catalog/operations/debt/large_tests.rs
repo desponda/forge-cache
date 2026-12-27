@@ -30,6 +30,7 @@ async fn ticket_cannot_rely_on_missing_newer_or_foreign_large_receipt() {
         endpoints: [10001, 10002, 10003],
         groups: vec![[10004, 10005, 10006]],
         two_copy: true,
+        striped: false,
         members: Members {
             large: true,
             ids: vec![[1; 32], [2; 32], [3; 32]],

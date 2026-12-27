@@ -402,8 +402,14 @@ impl Client {
         (config, config_revision): (&[u8], i64),
         (digest, size, action_revision): (record::Key, u64, i64),
         (usage, usage_revision): (Usage, i64),
+        striped: bool,
     ) -> Result<bool, Status> {
         let key = record::action_key(digest, size);
+        let debit = if striped {
+            super::ledger::encode_actions(usage)
+        } else {
+            usage.encode()
+        };
         let request = Txn {
             failure: Vec::new(),
             conditions: vec![
@@ -412,7 +418,7 @@ impl Client {
                 Compare::revision(USAGE_KEY, usage_revision),
                 Compare::revision(&key, action_revision),
             ],
-            ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), usage.encode())],
+            ops: vec![Op::delete(key), Op::put(USAGE_KEY.to_vec(), debit)],
         };
         Ok(self
             .send(&request, TransactionMode::Write, |voter, reply| {
@@ -427,12 +433,18 @@ impl Client {
     /// and updates usage in the same transaction.
     pub(super) async fn turnover(
         &self,
-        config: (&[u8], i64),
+        epoch: &super::routing::Epoch,
         next: Vec<u8>,
         candidates: &[([u8; 32], u64, i64)],
-        retire: Option<(Usage, i64)>,
+        retire: Option<super::turnover::Retirement<'_>>,
     ) -> Result<bool, Status> {
-        let request = turnover::request(config, next, candidates, retire)?;
+        let request = turnover::request(
+            (&epoch.bytes, epoch.revision),
+            next,
+            candidates,
+            retire,
+            epoch.routes.current.large,
+        )?;
         Ok(self
             .send(&request, TransactionMode::Write, |voter, reply| {
                 validate(self.cluster, voter, &request, reply)
@@ -562,7 +574,7 @@ impl Client {
     }
 }
 
-pub(super) fn valid_debt_size(size: u64, large: bool) -> bool {
+pub(super) fn valid_receipt_size(size: u64, large: bool) -> bool {
     let limit = if large {
         LARGE_OBJECT_LIMIT
     } else {
@@ -575,7 +587,7 @@ fn valid_debt_key(key: &[u8], large: bool) -> bool {
     key.strip_prefix(DEBT_PREFIX)
         .and_then(|suffix| suffix.get(32..))
         .and_then(|size| <[u8; 8]>::try_from(size).ok())
-        .is_some_and(|size| valid_debt_size(u64::from_be_bytes(size), large))
+        .is_some_and(|size| valid_receipt_size(u64::from_be_bytes(size), large))
 }
 
 fn checked_header(cluster: u64, member: u64, header: Option<Header>) -> Result<Header, Status> {

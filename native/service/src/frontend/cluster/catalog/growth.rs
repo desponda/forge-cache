@@ -16,6 +16,8 @@ use std::{error::Error, path::Path, sync::Arc};
 use tokio::time::{Instant, sleep_until};
 use tonic::{Code, Status};
 
+mod batch;
+pub(super) use batch::group_len;
 mod rebuild_large;
 mod recovery;
 pub(crate) use recovery::{rebuild, replace};
@@ -32,7 +34,7 @@ fn damaged() -> Status {
     Status::data_loss("invalid catalog migration coverage")
 }
 
-/// Count immutable rows as of one usage revision. The range reads can
+/// Count immutable rows at one accounting snapshot. The range reads can
 /// follow the live head without holding back etcd compaction. Later writes
 /// may sort on either side of the cursor and cannot replace a missing row.
 pub(super) struct Coverage {
@@ -257,10 +259,21 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
 pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
     let policy = super::policy(role)?;
     let base = bootstrap(Path::new(file), &policy)?;
+    if role == Role::ActionPressure && (!base.members.large || !base.two_copy) {
+        return Err("action pressure requires a shared large catalog".into());
+    }
+    if role == Role::LargeTurnover && (!base.members.large || !base.two_copy) {
+        return Err("large receipt turnover requires a shared large catalog".into());
+    }
     if base.members.large
         && !matches!(
             role,
-            Role::Inspect | Role::Append | Role::AppendWorker | Role::RecoveryWorker
+            Role::Inspect
+                | Role::Append
+                | Role::AppendWorker
+                | Role::RecoveryWorker
+                | Role::ActionPressure
+                | Role::LargeTurnover
         )
     {
         return Err("large catalogs support append, owner recovery and inspection only".into());
@@ -299,6 +312,9 @@ fn status_report(
         "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
         "worker_revision":worker,"repairs":pending_repairs,"acks":if base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
     });
+    if let Some(credits) = &snapshot.credits {
+        report["receipt_lanes"] = credits.report();
+    }
     if routes.serial() != 0 {
         report["receipt_serial"] = serde_json::json!(routes.serial());
         report["marked_receipts"] = serde_json::Value::Array(routes.marked().iter().map(|&(digest,size,created)| {
@@ -509,9 +525,16 @@ async fn scan(
 ) -> Result<(Coverage, u64, u64)> {
     let epoch = &barrier.epoch;
     worker::validate_scan_profile(catalog, epoch, current, &goal)?;
+    // On a striped catalog the action counter can predate every
+    // receipt. The linearizable cut covers all eight lane counters.
+    let mut seen = [0; super::ledger::LANES];
     let mut coverage = Coverage::new(
         epoch.origin,
-        barrier.revision,
+        if barrier.credits.is_some() {
+            barrier.cut
+        } else {
+            barrier.revision
+        },
         barrier.usage.blobs,
         catalog.fingerprint,
     );
@@ -523,22 +546,53 @@ async fn scan(
             .client
             .receipt_page(epoch.revision, worker.guard(), coverage.last.as_deref())
             .await?;
+        let mut eligible = Vec::with_capacity(page.len());
         for row in page {
             let Some((key, size)) = coverage.observe_catalog(&row, catalog)? else {
                 continue;
             };
+            if let Some(credits) = &barrier.credits {
+                credits.observe_receipt(&mut seen, &key, row.revision)?;
+            }
             let group = current.shard(&key);
             match goal {
                 CopyGoal::Append(target) if group == target.shard(&key) => continue,
                 CopyGoal::Rebuild(slot) if group != slot / 3 => continue,
                 _ => {}
             }
-            sleep_until(pace.schedule(Instant::now(), size)).await;
-            window
-                .copy_receipt(catalog, epoch, worker, current, &goal, (key, size))
+            eligible.push((key, size));
+        }
+        let mut pending = eligible.as_slice();
+        while let Some(&(key, size)) = pending.first() {
+            // Never combine different page cuts or cross a selected triple.
+            let batch = match goal {
+                CopyGoal::Rebuild(slot) if catalog.large() => Some((slot, group_len(pending))),
+                _ => None,
+            };
+            let count = if let Some((slot, count)) = batch
+                && count > 1
+            {
+                batch::copy(
+                    catalog,
+                    epoch,
+                    worker,
+                    current,
+                    slot,
+                    &mut pace,
+                    &pending[..count],
+                )
                 .await?;
-            objects += 1;
-            bytes += size;
+                count
+            } else {
+                sleep_until(pace.schedule(Instant::now(), size)).await;
+                window
+                    .copy_receipt(catalog, epoch, worker, current, &goal, (key, size))
+                    .await?;
+                1
+            };
+            objects += count as u64;
+            bytes += pending[..count].iter().map(|item| item.1).sum::<u64>();
+            pending = &pending[count..];
         }
         if !more {
             break;
@@ -554,6 +608,7 @@ mod tests {
 
     fn catalog(two_copy: bool) -> Catalog {
         Catalog::new(&Config {
+            striped: false,
             cluster_id: 10,
             member_ids: [1, 2, 3],
             endpoints: [19201, 19202, 19203],
@@ -607,6 +662,7 @@ mod tests {
             let revision = if serial == 0 { 1 } else { 12 };
             let fresh = Catalog::new(&catalog.base).unwrap();
             let snapshot = Snapshot {
+                credits: None,
                 usage: record::Usage {
                     blobs: 4,
                     actions: 1,

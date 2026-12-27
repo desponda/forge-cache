@@ -75,6 +75,11 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 - **Try a migration on one target.** [Rehearse a rollback](docs/CACHE_MIGRATION.md)
   between two local cache endpoints. Verify the same Bazel actions and
   output bytes with fresh clients before switching a team.
+- **Replace a disk without restarting the cache.** With
+  [rolling one-copy storage](docs/OWNER_ROTATION.md), keep both frontends
+  serving while replacing a lost disk. In a
+  [Bazel trial](docs/VERIFICATION.md#replace-a-live-one-copy-slot) only
+  the action missing an output ran again.
 - **Compare cost per successful build.** Turn two measurement windows
   into a [standalone report](docs/CACHE_COST.md) with measured writes,
   failed attempts and separate estimates for avoided compute.
@@ -84,10 +89,16 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 | Start here | What runs | When to use it |
 | --- | --- | --- |
 | [Single disk](docs/README.md#rust-service) · [Helm](deploy/helm/forge-cache/README.md) | One server and one volume | Keep the setup small when a cache outage is acceptable. |
+| [Standard disposable shards](docs/DISPOSABLE_CACHE.md) | One write destination per blob across up to eight stores. [Add capacity once](docs/DISPOSABLE_GROWTH.md) while one group of edges or an enrolled [fleet](docs/DISPOSABLE_FLEET.md) keeps serving. | Save space on rebuildable files through 16 MiB. A missing disk can force a local rebuild. |
+| [One-copy large outputs](docs/DISPOSABLE_LARGE.md) | Multiple edges with private spools, independent action shards and one dedicated large owner per digest | Cache rebuildable files through 128 MiB on a fixed roster. A lost owner can force a rebuild. |
 | [Persistent local cache](docs/FIRST_BUILD.md#use-a-persistent-cache) | One router, a local action store and three managed owners | Reuse builds and rehearse an owner restart on one Linux host. |
 | [Standard team cache](docs/TEAM_CACHE.md#start-from-source) | One endpoint, two router workers, three etcd voters and an initial storage triple | Share files through 16 MiB. Rehearse repair, [backup and restore](docs/TEAM_RESTORE.md), and [upgrades](docs/TEAM_UPGRADE.md) with the systemd user kit. |
 | [Local cache for large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated large owners and separate scratch | Cache files through 128 MiB. The [Bazel trial](docs/VERIFICATION.md#persistent-large-files) checked a 128 MiB output and its 31-byte companion after a clean restart. |
 | [Large team cache](docs/TEAM_CACHE.md#install-the-large-profile) | The same shared endpoint with a fresh large catalog, dedicated owners and private worker scratch | Share files through 128 MiB. [Verify a hit after restart](docs/FIRST_BUILD.md#verify-an-installed-large-team-cache). The large profile has no supported backup or restore workflow. |
+
+A storage triple keeps three copies of each distinct blob in its group.
+[Compare capacity and failure behavior](docs/CHOOSE_A_CACHE.md#how-many-copies-will-i-pay-for)
+before deciding which outputs justify replication.
 
 To move from one disk or a local cache to the team setup, provision a
 fresh team catalog and owner volumes. Seed the new endpoint from a build

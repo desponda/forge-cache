@@ -4,6 +4,7 @@ use super::{
     WEIGHT, WriteKind, WriteRequest, channel, cli, copy_dispatched, corpus, grow, inspect, owner,
     read, refusal, router, stop, write,
 };
+use crate::restart_ports::{release, reserve};
 use std::{fs, os::unix::process::ExitStatusExt, path::Path, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 use tonic::Status;
@@ -150,6 +151,8 @@ async fn live_edge_cancelled_upload_preserves_dispatched_copies_through_growth_r
     {
         assert!(retry.digest.hash < prior.digest.hash);
     }
+    let [authority_port, edge_listener] =
+        reserve::<2>().expect("reserve authority and edge restart ports");
     let sources = std::array::from_fn::<_, 3, _>(|slot| {
         owner(&root, &root.store(&format!("source-{slot}")).unwrap(), 0)
     });
@@ -164,10 +167,10 @@ async fn live_edge_cancelled_upload_preserves_dispatched_copies_through_growth_r
     new_ports[2] = new_gate.port;
     let layout = [old_ports, new_ports];
 
-    let mut live = router(&root, &path, 0, &layout[..1]);
+    let mut live = router(&root, &path, release(authority_port), &layout[..1]);
     let port = live.ready.address.port();
     let authority = channel(live.ready.address);
-    let mut edge = live_edge(&root, &path, 0, port);
+    let mut edge = live_edge(&root, &path, release(edge_listener), port);
     let edge_port = edge.ready.address.port();
     let client = channel(edge.ready.address);
     write(&client, &seed).await;
