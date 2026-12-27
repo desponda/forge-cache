@@ -126,7 +126,7 @@ examples() {
       --example forge-verify --example image-contract --example dependency-check
     cargo test --locked --offline --example admission-trial --example rpc-replay \
       --example allocation-replay --example restart-replay --example growth-replay \
-      --example rolling-replay --example reconcile-replay --example scrub-replay
+      --example rolling-replay --example reconcile-replay --example scrub-replay --example router-hot
     cargo run --locked --offline --example dependency-check -- Cargo.toml
 }
 
