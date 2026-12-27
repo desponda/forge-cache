@@ -45,6 +45,7 @@ jobs:
         run: |
           sh test/try-forge/smoke.sh
           bash deploy/team/test-kit.sh
+          bash deploy/team/test-installed-volume-identity.sh
           sh test/team-entry/smoke.sh
       - name: Verify the service image fixtures and render the chart offline
         if: runner.os == 'Linux'

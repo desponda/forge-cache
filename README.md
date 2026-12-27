@@ -29,6 +29,9 @@ under an existing parent. The first launch compiles the service with Cargo.
 ./try-forge --new-cache "$HOME/forge-cache-data"
 ```
 
+Keep this directory on persistent local storage if it must survive a host
+reboot; tmpfs and ephemeral mounts do not preserve the cache.
+
 Wait for `127.0.0.1:19092 inventory=127.0.0.1:<port>`. Keep the launcher
 running, then [build one target from your Bazel workspace](docs/FIRST_BUILD.md#cache-a-build-from-your-project).
 The check uses Bazel 7.6.1, a fresh output base for each build and uploads
@@ -96,6 +99,8 @@ supports one live append from three to six owners at the same client
 address. Check headroom and finish repairs before growing a
 [standard team](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
 or a [large team](docs/TEAM_CACHE.md#append-a-large-owner-triple).
+For independently managed shared owners on replaceable disks, see the
+[ephemeral owner-storage guide](docs/EPHEMERAL_STORAGE.md).
 
 ### What survives a failure?
 
