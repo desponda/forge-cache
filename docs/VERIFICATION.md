@@ -54,7 +54,7 @@ against one or three owners and reads every owner after restart. Run the
 calculator and wire checks with locked dependencies cached.
 
 ```sh
-cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example capacity
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example capacity --example copy-budget
 cargo test --offline --locked --manifest-path native/service/Cargo.toml --example replica-cost --example quorum-load
 ```
 

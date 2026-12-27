@@ -1,5 +1,5 @@
 //! Compare payload targets and optionally summarize saved pinned owner observations.
-use super::invalid;
+#![forbid(unsafe_code)]
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -8,14 +8,27 @@ use std::{
 };
 
 const MAX_REPORT: u64 = 128 << 10;
-const USAGE: &str = "usage: capacity --compare UNIQUE_BYTES [QUORUM_CAPACITY_JSON] [--json]";
+const USAGE: &str = "usage: copy-budget UNIQUE_BYTES [QUORUM_CAPACITY_JSON] [--json]";
 const METRICS: [&str; 3] = [
     "indexed_chunk_bytes",
     "payload_allocated_bytes",
     "index_allocated_bytes",
 ];
 
-pub(super) fn run(args: &[&str], mut output: impl Write) -> io::Result<()> {
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+fn main() -> io::Result<()> {
+    let input: Vec<_> = std::env::args_os().skip(1).take(4).collect();
+    let args = input
+        .iter()
+        .map(|arg| arg.to_str().ok_or_else(|| invalid(USAGE)))
+        .collect::<io::Result<Vec<_>>>()?;
+    run(&args, io::stdout().lock())
+}
+
+fn run(args: &[&str], mut output: impl Write) -> io::Result<()> {
     let (args, json_output) = match args {
         [args @ .., "--json"] => (args, true),
         args => (args, false),

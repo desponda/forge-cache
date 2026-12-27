@@ -224,13 +224,14 @@ cargo run --locked --manifest-path native/Cargo.toml --no-default-features \
 
 At a 128 KiB mean chunk size this yields 7,629,394,532 chunks. Assuming a 64-byte index entry, the index alone consumes about 488 GB per copy. The resulting 126 hosts are a lower bound for this example. Actual chunk distribution, manifest references, journal space, replication skew, failure reserves, network and IOPS constraints require separate sizing. The calculator models capacity using these assumptions.
 
-For a payload-only comparison at fixed unique bytes, use the same calculator.
+For a payload-only comparison at fixed unique bytes, use the copy budget
+calculator.
 [Reproduce the one- and three-copy trial](REPLICA_COST.md) to measure
 owner-device writes, flushes and busy time separately.
 
 ```sh
 cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features \
-  --example capacity -- --compare 1000000000000000
+  --example copy-budget -- 1000000000000000
 ```
 
 Append a saved [quorum capacity report](QUORUM_CAPACITY.md) from an active
