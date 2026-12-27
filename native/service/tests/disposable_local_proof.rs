@@ -456,7 +456,7 @@ async fn disposable_local_verification_rejects_an_owner_without_verifier() {
     ];
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let authority = root.store("authority").unwrap();
-    run(&mut cli("disposable-init", &authority).args(ports.map(|port| port.to_string())));
+    run(cli("disposable-init", &authority).args(ports.map(|port| port.to_string())));
 
     // The router dials lazily so an offline owner cannot take other shards down.
     // An owner without the verifier must fail the specific lookup. A full
