@@ -66,6 +66,15 @@ async fn check(
     Ok(snapshot)
 }
 
+// The action revision fences the dependency scan. The modified
+// receipt lanes independently fence the refunded capacity.
+#[derive(Clone, Copy)]
+pub(super) struct Retirement<'a> {
+    pub(super) usage: record::Usage,
+    pub(super) revision: i64,
+    pub(super) credits: Option<&'a super::credits::Credits>,
+}
+
 async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bool) -> Result<()> {
     let after = if retire {
         epoch.routes.clear_turnover()?
@@ -87,7 +96,11 @@ async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bo
                 .blobs
                 .checked_sub(keys.len() as u64)
                 .ok_or("missing receipt usage")?;
-            Some((usage, state.revision))
+            Some(Retirement {
+                usage,
+                revision: state.revision,
+                credits: state.credits.as_deref(),
+            })
         } else {
             None
         };

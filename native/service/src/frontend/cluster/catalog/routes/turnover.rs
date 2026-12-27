@@ -286,6 +286,7 @@ mod tests {
             endpoints: [21001, 21002, 21003],
             groups: vec![[22001, 22002, 22003]],
             two_copy,
+            striped: false,
             members: Members {
                 large: false,
                 ids: vec![[1; 32], [2; 32], [3; 32]],

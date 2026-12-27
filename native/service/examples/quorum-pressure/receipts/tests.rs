@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 fn run(outage: bool) -> Run {
     Run {
+        striped: false,
         root: PathBuf::new(),
         tools: Default::default(),
         outage,

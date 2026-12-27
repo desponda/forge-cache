@@ -14,7 +14,7 @@ pub(crate) use catalog::pool::{
     fail as quorum_pool_fail, run as quorum_pool, worker as quorum_pool_worker,
 };
 pub(crate) use catalog::{
-    init as quorum_init, quorum_action_pressure, quorum_capacity, quorum_inventory,
+    CatalogProfile, init as quorum_init, quorum_action_pressure, quorum_capacity, quorum_inventory,
     quorum_large_turnover, quorum_reclaim, quorum_summary, quorum_turnover,
     retire_action as quorum_retire_action, run as quorum_router,
 };

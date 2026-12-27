@@ -825,6 +825,7 @@ impl Fixture {
             endpoints,
             groups,
             two_copy,
+            striped: false,
             members: Members {
                 large,
                 ids,
@@ -1474,6 +1475,7 @@ mod repair_pages;
 mod repair_pin_fairness;
 mod scan;
 mod status;
+mod striped_commits;
 mod worker;
 
 #[tokio::test]

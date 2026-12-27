@@ -22,6 +22,7 @@ type Outcome = Result<bool, Status>;
 
 #[derive(Default)]
 pub(in crate::frontend::cluster::catalog) struct Gather {
+    striped: bool,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -66,6 +67,12 @@ fn leader_lost() -> Status {
 }
 
 impl Gather {
+    pub(in crate::frontend::cluster::catalog) fn new(striped: bool) -> Self {
+        Self {
+            striped,
+            ..Self::default()
+        }
+    }
     pub(super) async fn enter(
         &self,
         revision: i64,
@@ -158,15 +165,18 @@ impl Gather {
 
     fn start(&self, state: &mut State, revision: Option<i64>, items: Vec<Blob>) -> Flight<'_> {
         state.active = true;
+        let limit = if self.striped {
+            super::super::credits::PAGE
+        } else {
+            MAX_ITEMS
+        };
         let mut count = items.len();
         let mut batches = vec![items];
         let mut followers = Vec::new();
         loop {
             self.expire_waiters(state);
             if !state.waiting.front().is_some_and(|head| {
-                revision.is_some()
-                    && head.revision == revision
-                    && count + head.items.len() <= MAX_ITEMS
+                revision.is_some() && head.revision == revision && count + head.items.len() <= limit
             }) {
                 break;
             }
