@@ -122,16 +122,13 @@ async fn quorum_health_reports_active_and_prepared_pins_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quorum_health_discards_report_when_prepared_revision_changes_during_probe() {
     let mut fixture = Fixture::start().await;
-    let prepared = fixture.prepare();
+    let (prepared, [listener]) = fixture.prepare_gated([0]).await;
     let original = pin(fixture.owners[3].as_ref().unwrap()).await;
     fixture.stop_target(0);
     let path = fixture.root.path().join("rollback-owner-3");
 
-    // Keep the old endpoint reserved while reopening the same owner on
-    // another loopback port. Relay its genuine pinned capabilities.
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, fixture.groups[1][0]))
-        .await
-        .expect("bind enrolled destination address for the probe gate");
+    // The gate holds the enrolled address across the strict owner reopen.
+    // Relay the same owner's pinned capabilities through that address.
     let mut command = fixture.root.owner(&path, 0);
     command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
     let owner = fixture
@@ -222,5 +219,89 @@ async fn quorum_health_discards_report_when_prepared_revision_changes_during_pro
     assert_eq!(active["destination"], Value::Null);
     assert!(active["revision"].as_i64().unwrap() > prepared["revision"].as_i64().unwrap());
     expect_health(&fixture, &active, None, 0).await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quorum_health_gated_prepare_keeps_enrolled_ports_reserved_across_owner_stop() {
+    let mut fixture = Fixture::start().await;
+    let slots = [0, 2];
+    let original_groups = fixture.groups;
+    let original = slots.map(|slot| fixture.owners[3 + slot].as_ref().unwrap().ready.address);
+    let genuine = [
+        pin(fixture.owners[3].as_ref().unwrap()).await,
+        pin(fixture.owners[5].as_ref().unwrap()).await,
+    ];
+    assert_ne!(genuine[0], genuine[1]);
+    let active = fixture.status();
+    assert_eq!(active["state"], "active");
+
+    let (prepared, [first, last]) = fixture.prepare_gated([0, 2]).await;
+    let listeners = [first, last];
+    let fronts: [_; 2] = std::array::from_fn(|i| listeners[i].local_addr().unwrap());
+    assert_ne!(fronts[0], fronts[1]);
+    let mut destination = original_groups[1];
+    for (slot, front) in slots.into_iter().zip(fronts) {
+        assert_eq!(front.ip(), Ipv4Addr::LOCALHOST);
+        assert!(!original_groups.iter().flatten().any(|&p| p == front.port()));
+        destination[slot] = front.port();
+        assert_eq!(
+            TcpListener::bind(front).await.unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+    }
+    assert_eq!(prepared["state"], "copying");
+    assert_eq!(prepared["generation"], active["generation"]);
+    assert_eq!(prepared["groups"], json!([original_groups[0]]));
+    assert_eq!(prepared["destination"], json!(destination));
+    assert!(prepared["revision"].as_i64().unwrap() > active["revision"].as_i64().unwrap());
+    assert_eq!(fixture.status(), prepared);
+
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let owner = fixture.owners[3 + slots[index]].as_ref().unwrap();
+        assert_eq!(owner.ready.address, original[index]);
+        assert_eq!(pin(owner).await, genuine[index]);
+        let endpoint = TransportEndpoint::from_shared(format!("http://{}", original[index]))
+            .unwrap()
+            .connect_timeout(CALL);
+        let expected = format!("{:x}", sha2::digest::Output::<Sha256>::from(genuine[index]));
+        let relay = service_fn(move |request: http::Request<Body>| {
+            let endpoint = endpoint.clone();
+            let expected = expected.clone();
+            async move {
+                assert_eq!(request.uri().path(), CAPS);
+                assert_eq!(
+                    request.headers()[REPLICA].to_str().unwrap(),
+                    expected.as_str()
+                );
+                let response = endpoint.connect_lazy().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.headers()[REPLICA].to_str().unwrap(),
+                    expected.as_str()
+                );
+                Ok::<_, Infallible>(response)
+            }
+        });
+        // Transfer the already-enrolled socket into the relay without
+        // closing it. Health checks CONFIG's actual stored pin at this port.
+        fixture.tasks.spawn(async move {
+            Server::builder()
+                .serve_with_incoming(relay, TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+    }
+    expect_health(&fixture, &prepared, Some(["ok"; 3]), 0).await;
+
+    for slot in slots {
+        fixture.stop_target(slot);
+        for front in fronts {
+            assert_eq!(
+                TcpListener::bind(front).await.unwrap_err().kind(),
+                io::ErrorKind::AddrInUse
+            );
+        }
+        assert_eq!(fixture.status(), prepared);
+    }
     fixture.shutdown().await;
 }

@@ -115,18 +115,14 @@ async fn established_pending_owner_reset_aborts_and_publishes_on_the_active_trip
     let reader = fixture.routers[1].ready.address;
     let slot = 1;
     let owner = fixture.owners[3 + slot].as_ref().unwrap();
-    let address = owner.ready.address;
     let enrolled = pin(owner).await;
     assert_blob(reader, MOVING, Code::NotFound).await;
 
-    let prepared = fixture.prepare();
+    let (prepared, [listener]) = fixture.prepare_gated([slot]).await;
     assert_eq!(prepared["acks"], 2);
     assert_eq!(prepared["objects"], 1);
     assert_eq!(prepared["aborts"], 0);
     fixture.stop_target(slot);
-    let listener = TcpListener::bind(address)
-        .await
-        .expect("bind enrolled pending endpoint");
     let (received, written) = tokio::join!(
         timeout(CALL, accept_pinned_write_and_reset(&listener, enrolled)),
         write_blob(writer, MOVING),
@@ -192,18 +188,14 @@ async fn concurrent_resets_on_one_router_share_the_exact_abort() {
     for payload in [MOVING, SECOND] {
         assert_blob(reader, payload, Code::NotFound).await;
     }
-    let prepared = fixture.prepare();
+    let first_pin = pin(fixture.owners[3].as_ref().unwrap()).await;
+    let second_pin = pin(fixture.owners[4].as_ref().unwrap()).await;
+    let (prepared, [first, second]) = fixture.prepare_gated([0, 1]).await;
     assert_eq!(prepared["objects"], 1);
     assert_eq!(prepared["aborts"], 0);
 
-    let mut targets = Vec::new();
-    for slot in 0..2 {
-        let owner = fixture.owners[3 + slot].as_ref().unwrap();
-        let (address, enrolled) = (owner.ready.address, pin(owner).await);
-        fixture.stop_target(slot);
-        targets.push((TcpListener::bind(address).await.unwrap(), enrolled));
-    }
-    let [(first, first_pin), (second, second_pin)] = targets.try_into().unwrap();
+    fixture.stop_target(0);
+    fixture.stop_target(1);
     let (waiting, received) = oneshot::channel();
     let (release, reset) = oneshot::channel();
 

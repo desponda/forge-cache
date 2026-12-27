@@ -132,11 +132,18 @@ For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity an
 ## Disposable data
 
 The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
-experiments. It uses fixed placement and has no repair. The local router
-owns its index. The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
-has one authority per action shard. Verify both action and payload loss,
-including hot-key skew, saturation and restart with no new writes.
-Keep the shared service gates separate. Before using replaceable disks
+experiments. Both configurations use fixed placement and have no repair.
+The local router owns one action index. [Replacing a lost volume](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+requires stopping that router, fencing the former owner and verifying a
+fresh mount. Keep the index on stable storage. Rehearse interruption at
+each commit boundary, rollback of either file, candidate reuse and lost
+client reads. Keep other writers out until the new pin is committed.
+
+The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
+has one authority per action shard. It cannot use the local router's
+replacement procedure. Verify both action and payload loss, including
+hot-key skew, saturation and restart with no new writes. Keep the shared
+service gates separate. Before using replaceable disks
 at scale, measure how many local recomputations, upload warnings, failed
 downloads and retries each removal causes. Include disk-full responses,
 cold restart, loss immediately after a hit and complete erasure of one

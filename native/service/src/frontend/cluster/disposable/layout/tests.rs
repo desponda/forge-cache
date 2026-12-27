@@ -19,6 +19,36 @@ fn list(first_port: u16, first_pin: u8, count: usize) -> String {
 }
 
 #[test]
+fn layout_creation_does_not_publish_into_reserved_store_names() -> Result<()> {
+    let dir = Dir::new();
+    let blobs = list(19101, 1, 1);
+    let actions = list(19081, 2, 2);
+    for name in [
+        "placement.v1",
+        "members.v1",
+        "members.pending",
+        "disposable.pending",
+        "index.v1.redb",
+        "payload.v1.seg",
+        "PLACEMENT.V1",
+        "index.db",
+        "members.serving",
+        "prefill.cursor.pending",
+        ".forge-disposable-layout-00.pending",
+    ] {
+        let path = dir.0.join(name);
+        assert!(Layout::create(&path, &blobs, &actions).is_err(), "{name}");
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 0, "{name}");
+    }
+    let path = dir.0.join("shared.layout");
+    Layout::create(&path, &blobs, &actions)?;
+    let renamed = dir.0.join("renamed");
+    fs::rename(path, &renamed)?;
+    assert_eq!(Layout::load(&renamed)?.blobs, [(19101, [1; 32])]);
+    Ok(())
+}
+
+#[test]
 fn canonical_file_binds_both_ordered_rosters_and_whole_file_digest() -> Result<()> {
     let dir = Dir::new();
     let path = dir.0.join("layout");

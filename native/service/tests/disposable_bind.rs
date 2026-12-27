@@ -136,8 +136,8 @@ fn disposable_action_binding_is_explicit_strict_and_immutable() {
         format!("{action_port_b}={action_pin_b}"),
     ];
 
-    let layout = root.path().join("placement");
-    let reordered = root.path().join("reordered");
+    let layout = root.path().join("placement.layout");
+    let reordered = root.path().join("reordered.layout");
     success(&mut configure(&layout, &cas, &actions));
     let swapped = [cas[1].clone(), cas[0].clone()];
     success(&mut configure(&reordered, &swapped, &actions));

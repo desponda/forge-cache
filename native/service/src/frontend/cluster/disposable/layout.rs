@@ -26,6 +26,14 @@ impl Layout {
         members(blobs, actions)?;
         let bytes = encode(blobs, actions);
         let (directory, name) = directory(file)?;
+        // Never mint a store marker or a maintenance scratch file. A new
+        // layout has its own namespace, even when the target is absent.
+        // Existing maps can still be loaded regardless of their filename.
+        if name != "layout" && file.extension() != Some(OsStr::new("layout")) {
+            return Err(
+                "choose layout or a filename ending in .layout for a disposable layout".into(),
+            );
+        }
         match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => {}
             Err(error) => return Err(error.into()),

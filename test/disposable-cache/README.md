@@ -39,8 +39,34 @@ not expose the exact ActionCache lookup status. The read-only outage builds reje
 RPC warnings. The mixed read/write build requires the expected failed uploads. Use the protocol
 tests for exact lookup and write statuses.
 
+## Replace an owner and cold-start the launcher
+
+Use the same unprivileged Linux prerequisites with `flock`, `ss` and procfs.
+The base port defaults to 19000. The test uses five consecutive ports and
+a new private directory on every invocation. Leave the fixture directory
+intact until you have reviewed the receipts.
+
+```sh
+bash test/disposable-cache/run.sh --replace "$FORGE" "$BAZEL" "$SCRATCH"
+```
+
+The launcher starts four stores and a router. Two actions first run locally,
+then both must hit. After shutdown, the trial moves the original slot 0
+aside and checks that resume refuses its blank substitute. It separately
+prepares a fresh identity, activates it on the original port, and checks
+the complete v2 manifest and strict capacity report. The affected action
+must execute on a read-only miss. Enabling uploads then requires one
+local execution and one hit. After an exact retry and a full restart
+both actions must hit with identical bytes. The trial requires five
+fresh output bases and the final `FORGE_DISPOSABLE_REPLACE_PASS` marker.
+
+This models a lost volume with a preserved directory. It cannot establish
+device failure behavior, an uninterrupted router, or independent-host
+availability.
+
 Check the fixture and its refusal cases without starting Bazel or Forge.
 
 ```sh
 bash test/disposable-cache/test.sh
+bash test/disposable-cache/test-start.sh
 ```

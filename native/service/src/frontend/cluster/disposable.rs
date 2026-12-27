@@ -1,16 +1,22 @@
-//! Fixed one-copy placement for rebuildable data. A single action authority
-//! verifies dependencies across owners. There is no replicated-catalog state,
+//! Fixed one-copy placement for rebuildable data. Routers verify dependencies
+//! across owners before serving hits. There is no replicated-catalog state,
 //! secondary placement, background repair, or fallback write destination.
 mod actions;
+mod authority;
 mod capacity;
 mod cas;
 mod layout;
 mod records;
+#[cfg(test)]
+mod recovery_tests;
+mod replacement;
+mod replacement_probe;
 mod roster;
 mod stream;
 
 use super::{Capabilities, Frontend, Placement, api, connect_owner};
 use crate::{Cache, incoming, scope};
+use authority::Authority;
 use roster::Roster;
 use std::{error::Error, net::Ipv4Addr, path::Path, sync::Arc};
 use tokio::net::TcpListener;
@@ -71,15 +77,23 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
         ("disposable-bind", [file, port, dir]) => records::bind(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir),
         ("disposable-actions", [file, port, dir]) => records::run(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir).await,
         ("disposable-edge", [file, port]) => edge(layout::Layout::load(Path::new(file))?, parse_port(port)?).await,
-        ("disposable-capacity", [dir]) => {
-            let roster = Roster::load(Path::new(dir))?;
-            let _authority = open_authority(dir, &roster)?;
+        ("disposable-replace", [dir, generation, fingerprint, slot, old, new]) => {
+            replacement::Intent::parse(generation, fingerprint, slot, old, new)?
+                .apply(dir)
+                .await
+        }
+        ("disposable-capacity", [dir, options @ ..])
+            if options.is_empty() || matches!(options, [flag] if flag == "--require-writable") =>
+        {
+            let (roster, _store, authority) = Authority::open(dir)?;
             let peers = roster.connect()?;
             let report = capacity::report(&peers).await?;
-            println!("{report}");
+            authority.check_name()?;
+            println!("{}", report.json);
+            report.check(!options.is_empty())?;
             Ok(())
         }
-        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT".into()),
+        _ => Err("usage: forge-service disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR | disposable-edge FILE PORT".into()),
     }
 }
 
@@ -115,25 +129,10 @@ async fn edge(map: layout::Layout, port: u16) -> Result<()> {
     crate::serve(shutdown, listener, service, Default::default(), None).await
 }
 
-fn open_authority(dir: &str, roster: &Roster) -> Result<crate::Store> {
-    let store = crate::open_local_store_mode(dir, true)?;
-    // Both the router and offline capacity preflight require the same
-    // durable binding. Another authority's valid manifest is insufficient.
-    if store.placement_receipt()? != Some((1, roster.fingerprint()?))
-        || store.member_id()?.is_some()
-        || !store.pending_repairs(None)?.is_empty()
-    {
-        return Err("disposable action authority does not match the pinned roster".into());
-    }
-    Ok(store)
-}
-
 async fn run(dir: &str, port: u16) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
-    let root = Path::new(dir);
-    let roster = Roster::load(root)?;
+    let (roster, mut store, authority) = Authority::open(dir)?;
     let placement = Placement::initial(roster.len())?;
-    let mut store = open_authority(dir, &roster)?;
     let (notify, failed) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = notify.send(());
@@ -153,6 +152,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     if shutdown.requested().await {
         return Ok(());
     }
+    authority.check_name()?;
     println!("{address}");
     tokio::select! {
         result = crate::serve(shutdown, listener, service, Default::default(), None) => result,
