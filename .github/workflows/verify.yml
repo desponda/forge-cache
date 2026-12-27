@@ -95,7 +95,7 @@ jobs:
           timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
           cargo run --locked --offline --example guest-k3s-audit
           cargo build --locked
-          bash ../../test/guest/disposable-owner/build-boundary-test.sh
+          bash ../../test/guest/disposable-owner/build-boundary-test.sh "$PWD/target/debug/forge-service"
           bash ../../test/guest/disposable-owner/build-io-test.sh
           cargo test --locked --offline --example bazel-evidence --example build-io --example ram-load \
             --example replica-reads --example retention-replay --example retention-model \

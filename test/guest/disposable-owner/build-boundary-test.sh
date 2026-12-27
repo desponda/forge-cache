@@ -1,5 +1,5 @@
 #!/bin/bash
-# Exercise workspace_build without running Bazel, Forge, or the owner drill.
+# Exercise workspace_build with mock Bazel and optional real Forge explain.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -12,7 +12,11 @@ die() {
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 if [[ ${1-} == --case ]]; then
     run=$2
-    export run fault=$4
+    export run fault=$4 real_forge=${6-}
+    if [[ -n $real_forge ]]; then
+        real_timeout=$(command -v timeout) || die 'CLI fixture requires GNU timeout'
+        export real_timeout
+    fi
     export PATH="$3:$PATH"
     if [[ $5 == on ]]; then
         export FORGE_BUILD_IO=1
@@ -20,7 +24,7 @@ if [[ ${1-} == --case ]]; then
         unset FORGE_BUILD_IO
     fi
     bazel=$3/mock
-    forge=$3/mock
+    forge=${real_forge:-$3/mock}
 
     # workspace.sh uses the GNU forms of these commands. Use the shell's
     # physical-directory resolution and a byte count for the local fixture.
@@ -54,7 +58,26 @@ if [[ ${1-} == --case ]]; then
     # Reaching this point is the fixture's stand-in for eligibility to proceed
     # to the remaining build and recovery checks in run.sh.
     printf 'workspace returned\n' >>"$run/events"
+
+    if [[ -n $real_forge ]]; then
+        workspace_build warm-hit 19001 warmup 1
+        if workspace_build wrong-action 19001 warmup 1 2>"$run/wrong-action.err"; then
+            die 'accepted a remote hit with a different action digest'
+        fi
+        grep -Fxq 'wrong-action lacks exactly one matched action identity from warmup' \
+            "$run/wrong-action.err" || die "wrong-action failed elsewhere: $(cat "$run/wrong-action.err")"
+        cmp "$run/warm-hit.hashes" "$run/wrong-action.hashes"
+        cmp <(grep '^After outcomes |' "$run/warm-hit.explain") \
+            <(grep '^After outcomes |' "$run/wrong-action.explain")
+        [[ $(grep '^Action identities matched:' "$run/wrong-action.explain") == 'Action identities matched: 0' ]] ||
+            die 'expected zero exact action identities for the changed digest'
+    fi
     exit 0
+fi
+
+(( $# <= 1 )) || die 'usage: build-boundary-test.sh [/absolute/path/to/forge-service]'
+if (( $# == 1 )); then
+    [[ $1 == /* && -f $1 && -x $1 ]] || die 'expected an absolute, executable Forge binary path'
 fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/forge-build-boundary.XXXXXXXX")
@@ -62,12 +85,15 @@ trap 'rm -r -- "$tmp"' EXIT
 tmp=$(cd -- "$tmp" && pwd -P)
 mkdir -- "$tmp/bin"
 
-# Keep the exact workspace pipeline but substitute the executable behind its
-# timeout and env wrapper. No worker process or real cache is started.
+# Keep the mock's fixture environment. Use the real timeout and clean
+# environment for explain when testing the supplied binary.
 cat >"$tmp/bin/timeout" <<'SH'
 #!/bin/bash
 set -euo pipefail
 [[ $1 == -k && $4 == env && $5 == -i && $7 == LC_ALL=C ]]
+if [[ -n $real_forge && $8 == "$real_forge" ]]; then
+    exec "$real_timeout" "$@"
+fi
 shift 7
 while [[ $1 == HOME=* || $1 == TMPDIR=* ]]; do shift; done
 exec "$@"
@@ -89,16 +115,42 @@ case $1 in
                 --execution_log_json_file=*) log=${arg#*=} ;;
             esac
         done
-        [[ $base == "$run/warmup.bazel-base" && $log == "$run/warmup.json" ]]
+        phase=${base##*/}
+        phase=${phase%.bazel-base}
+        [[ $base == "$run/$phase.bazel-base" && $log == "$run/$phase.json" ]]
+        [[ $phase == warmup || ( -n $real_forge && ( $phase == warm-hit || $phase == wrong-action ) ) ]]
         bin=$base/execroot/fixture/bazel-out/k8-fastbuild/bin
         mkdir -p -- "$bin"
-        ln -s -- "$bin" bazel-bin
+        ln -sfn -- "$bin" bazel-bin
         if [[ $fault == artifact ]]; then
             printf 'wrong!\n' >"$bin/artifact.bin"
         else
             printf 'warmup\n' >"$bin/artifact.bin"
         fi
-        printf '{}\n' >"$log"
+        if [[ -n $real_forge ]]; then
+            # Only the changed-action case differs from warm-hit in the JSON.
+            id=17 hit=false runner=processwrapper-sandbox
+            if [[ $phase != warmup ]]; then
+                hit=true runner='remote cache hit'
+            fi
+            if [[ $phase == wrong-action ]]; then id=18; fi
+            output=bazel-out/k8-fastbuild/bin/artifact.bin
+            file_hash=$(sha256sum <"$bin/artifact.bin")
+            cat >"$log" <<JSON
+{
+  "targetLabel": "//:fixture",
+  "mnemonic": "Genrule",
+  "listedOutputs": ["$output"],
+  "actualOutputs": [{"path":"$output","digest":{"hash":"${file_hash%% *}","sizeBytes":"7","hashFunctionName":"SHA-256"}}],
+  "digest": {"hash":"$(printf '%064x' "$id")","sizeBytes":"148","hashFunctionName":"SHA256"},
+  "cacheable": true,
+  "cacheHit": $hit,
+  "runner": "$runner"
+}
+JSON
+        else
+            printf '{}\n' >"$log"
+        fi
         printf 'mock build returned\n'
         ;;
     explain)
@@ -145,4 +197,9 @@ check_case bazel-error on bazel failure 'Bazel build or transcript capture faile
 check_case before-error on before failure 'injected before sample failure' 'sample warmup before'
 check_case after-error on after failure 'injected after sample failure' 'sample warmup before' bazel 'sample warmup after'
 check_case artifact-error on artifact failure 'wrong warmup bytes' 'sample warmup before' bazel 'sample warmup after'
+if (( $# == 1 )); then
+    mkdir -- "$tmp/cli"
+    bash "$here/build-boundary-test.sh" --case "$tmp/cli" "$tmp/bin" none off "$1"
+    printf 'disposable owner explain action identity fixture passed\n'
+fi
 printf 'disposable owner workspace build boundaries passed\n'
