@@ -71,7 +71,7 @@ impl LargeRepeat {
         let layout = layout.finish()?;
         Ok(move |store: &mut Store| {
             store.require_large_append_only()?;
-            store.index_mutation(|store| {
+            store.run_index_mutation(|store| {
                 store.admit_large(key, size, Source::<io::Empty>::Repeat(layout))
             })
         })
@@ -90,7 +90,9 @@ impl Store {
     ) -> io::Result<()> {
         self.require_large_append_only()?;
         validate_size(size)?;
-        self.index_mutation(|store| store.admit_large(key, size, Source::Unverified(&mut reader)))
+        self.run_index_mutation(|store| {
+            store.admit_large(key, size, Source::Unverified(&mut reader))
+        })
     }
 
     /// Authenticate the entire upload and record its chunk layout before
@@ -106,7 +108,7 @@ impl Store {
         let layout = scan(key, size, &mut reader)?;
         Ok(move |store: &mut Self| {
             store.require_large_append_only()?;
-            store.index_mutation(|store| {
+            store.run_index_mutation(|store| {
                 store.admit_large(key, size, Source::Staged(&mut reader, layout))
             })
         })
@@ -120,6 +122,8 @@ impl Store {
     ) -> io::Result<()> {
         self.payload.ensure_writable()?;
         let start = self.payload.len();
+        let inserted;
+        let reused;
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         {
@@ -160,21 +164,31 @@ impl Store {
                 .checked_add(plan.manifest.len() as u64)
                 .filter(|&n| n <= self.max_parts.saturating_sub(actions))
                 .ok_or_else(full)?;
+            inserted = plan.missing_bytes;
+            // An exclusively audited gap was already free before this owner
+            // started serving. A current read can reach only live blocks.
+            let offset = self.large_gap.as_ref().and_then(|gap| {
+                (inserted != 0 && inserted.next_multiple_of(4096) <= gap.end - gap.start)
+                    .then_some(gap.start)
+            });
+            reused = offset.map(|start| start + inserted.next_multiple_of(4096));
             let end = start
-                .checked_add(plan.missing_bytes)
+                .checked_add(if offset.is_some() { 0 } else { inserted })
                 .filter(|&n| {
                     n <= self.max_bytes.saturating_sub(action_bytes) && n <= i64::MAX as u64
                 })
                 .ok_or_else(full)?;
-            append_missing(&mut self.payload, reader, &plan, &mut chunks)?;
+            store_missing(&mut self.payload, reader, &plan, &mut chunks, offset)?;
             objects
                 .insert(&key, (size as u32, plan.manifest.as_flattened()))
                 .map_err(Error::other)?;
             usage.insert(0, (next_parts, end)).map_err(Error::other)?;
         }
-        let inserted = self.payload.len() - start;
         let indexed = self.indexed_bytes.take();
         self.commit(tx)?;
+        if let (Some(gap), Some(next)) = (&mut self.large_gap, reused) {
+            gap.start = next;
+        }
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(inserted));
         Ok(())
     }
@@ -267,18 +281,24 @@ fn seek(reader: &mut impl Seek, offset: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn append_missing(
+fn store_missing(
     segment: &mut forge_storage::segment::Segment,
     reader: &mut (impl Read + Seek),
     plan: &Plan,
     chunks: &mut redb::Table<'_, &'static Key, (u64, u32)>,
+    gap: Option<u64>,
 ) -> io::Result<()> {
     if plan.missing.is_empty() {
         return Ok(());
     }
-    let mut offset = segment.append_transaction(plan.missing_bytes, |window| {
-        replay_missing(reader, plan, window)
-    })?;
+    let mut offset = match gap {
+        Some(start) => segment.reuse_transaction(start, plan.missing_bytes, |window| {
+            replay_missing(reader, plan, window)
+        })?,
+        None => segment.append_transaction(plan.missing_bytes, |window| {
+            replay_missing(reader, plan, window)
+        })?,
+    };
     // Index only a completely synchronized extent, including the final
     // partial group. No scratch bytes are read again for this step.
     for chunk in &plan.missing {
@@ -296,49 +316,59 @@ fn replay_missing(
     window: &mut forge_storage::segment::AppendWindow<'_>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; (plan.missing_bytes as usize).min(GROUP_BYTES)];
+    let mut lengths = [0; GROUP_CHUNKS];
     let mut pending = plan.missing.as_slice();
     while !pending.is_empty() {
         let mut size = 0;
-        let count = pending
-            .iter()
-            .take(GROUP_CHUNKS)
-            .take_while(|chunk| {
-                if size + chunk.len > GROUP_BYTES {
-                    return false;
-                }
-                size += chunk.len;
-                true
-            })
-            .count();
+        let mut count = 0;
+        for chunk in pending.iter().take(GROUP_CHUNKS) {
+            if chunk.len == 0 {
+                return Err(corrupt());
+            }
+            if chunk.len > GROUP_BYTES - size {
+                break;
+            }
+            lengths[count] = chunk.len;
+            count += 1;
+            size += chunk.len;
+        }
+        if count == 0 {
+            return Err(corrupt());
+        }
         let (group, rest) = pending.split_at(count);
-        let mut staging = &mut buffer[..size];
-        for chunk in group {
-            let (bytes, tail) = staging.split_at_mut(chunk.len);
-            seek(reader, chunk.offset)?;
-            reader.read_exact(bytes)?;
-            if digest(bytes) != chunk.hash {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "large object scratch changed",
-                ));
+        let packed = buffer.get_mut(..size).ok_or_else(corrupt)?;
+        let mut staging = &mut *packed;
+        // Reused and repeated chunks may leave holes in the scratch offsets.
+        // Keep packed output in manifest order and read only contiguous runs.
+        for run in group
+            .chunk_by(|left, right| left.offset.checked_add(left.len as u64) == Some(right.offset))
+        {
+            let run_len = run.iter().map(|chunk| chunk.len).sum();
+            let (run_bytes, tail) = staging.split_at_mut(run_len);
+            seek(reader, run[0].offset)?;
+            reader.read_exact(run_bytes)?;
+
+            let mut verified: &[u8] = run_bytes;
+            for chunk in run {
+                let (part, rest) = verified.split_at(chunk.len);
+                if digest(part) != chunk.hash {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "large object scratch changed",
+                    ));
+                }
+                verified = rest;
             }
             staging = tail;
         }
-        let mut staging = &buffer[..size];
-        let slices: Vec<_> = group
-            .iter()
-            .map(|chunk| {
-                let (bytes, tail) = staging.split_at(chunk.len);
-                staging = tail;
-                bytes
-            })
-            .collect();
-        window.write_group(&slices)?;
+        window.write_packed(packed, &lengths[..count])?;
         pending = rest;
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod packed_replay;
 #[cfg(test)]
 mod prepared_recovery;
 

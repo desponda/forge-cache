@@ -1,4 +1,9 @@
 //! Disposable shared-large receipt withdrawal with real voters and routers.
+#[path = "large_turnover/sweep.rs"]
+mod sweep;
+#[path = "large_turnover/sweep_fences.rs"]
+mod sweep_fences;
+
 use crate::large_voters as voters;
 
 use super::{

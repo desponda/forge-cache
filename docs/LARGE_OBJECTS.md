@@ -9,6 +9,13 @@ profiles enforce a 3 MiB aggregate limit for batch reads and updates.
 Transfer larger blobs using ByteStream with identity encoding, a
 SHA-256 digest and the default instance.
 
+[Reads during a staged upload](OWNER_READ_CONCURRENCY.md) can use the
+previous committed revision. They still authenticate the requested bytes.
+[Packed uploads](PACKED_UPLOADS.md) combine verified scratch runs into
+bounded segment writes. The paired results distinguish owner calls
+from device requests.
+The [contention trial](READ_CONTENTION.md) measures delay and missed arrivals.
+
 The direct owner applies an ActionCache limit of **64 MiB total** across distinct file, stdout, stderr and supported
 directory dependencies in a result. Repeated references count once.
 For example, a 128 MiB CAS artifact can use direct ByteStream transfer,
