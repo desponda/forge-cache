@@ -1898,6 +1898,38 @@ with a fixed placement. These are bounded process drills on one physical
 host. Collect p99, refusals, scratch occupancy and device traffic in
 separate trials. [Large repair measurement protocol](LARGE_REPAIR_COST.md)
 
+### Owner-local checks for large repair
+
+Run the [two wire-cost arms](../native/service/examples/verify-load/SHARED_REPAIR.md)
+in separate isolated guests. For the process checks below, export
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` as absolute paths to the pinned
+Linux binaries. Allow at least 768 MiB of disposable test scratch and
+separate build space.
+
+```sh
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service repair::large:: -- --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service verify_completion_tests:: -- --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool compact_repair -- --include-ignored --test-threads=1
+```
+
+Three real voters and one returning owner exercised both settings.
+The streamed worker made four ByteStream read attempts including the
+miss. The opt-in worker made one, the verified source. Foreground reads
+and direct checks ran outside those counters. The router confirmed complete
+upload status after the ticket drained. During repair a reachable, empty
+owner can still report a miss to an upload status query.
+
+A separate trial kept the exact ticket after wrong-digest and wrong-pin
+proofs across retries. Wire fixtures reject partial and contradictory
+replies, including a late miss. An old owner without verification support
+blocks the compact attempt before mutation. A streamed retry restores the
+copy. See [observed traffic and limits](LARGE_REPAIR_COST.md#measured-transfer).
+Mixed-version pools, loaded repair, physical media and independent hosts
+remain rollout gates.
+
 ## Rust REAPI service
 
 For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)
