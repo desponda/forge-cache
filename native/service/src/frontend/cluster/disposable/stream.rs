@@ -103,7 +103,7 @@ async fn read_verified_until(
 // Protobuf slices can outlive their source stream. Keep the reservation
 // with the retained bytes until the final slice is dropped.
 struct ReadBuffer {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
@@ -114,7 +114,7 @@ impl AsRef<[u8]> for ReadBuffer {
 }
 
 fn response_frames(
-    bytes: Vec<u8>,
+    bytes: Bytes,
     permit: OwnedSemaphorePermit,
     deadline: Instant,
 ) -> BoxStream<ReadResponse> {
@@ -177,6 +177,14 @@ impl ByteStream for Disposable {
             start,
             end,
         } = range;
+        if let Some(bytes) = self
+            .handoff
+            .as_ref()
+            .and_then(|hold| hold.lookup((key, size)))
+        {
+            let bytes = bytes.slice(start as usize..end as usize);
+            return Ok(Response::new(response_frames(bytes, permit, deadline)));
+        }
         let mut plan = Plan::whole(key, size);
         plan.retain = start as usize..end as usize;
         let bytes = read_verified_sources(
@@ -185,7 +193,8 @@ impl ByteStream for Disposable {
             &plan,
             deadline,
         )
-        .await?;
+        .await?
+        .into();
         Ok(Response::new(response_frames(bytes, permit, deadline)))
     }
 
