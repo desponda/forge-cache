@@ -8,18 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
-[Five-device measurements](BAZEL_DEVICE_IO.md#three-trials-with-a-lost-owner)
-found 35.75–36.00 owner operations per successful build including
-between-build work. Three 12-build runs each had nine remote hits.
-Separate the client and voter disks, measure peak queueing and test
-whether grouping small rebuild copies reduces owner syncs.
-
-The [five-disk Bazel trial](../test/guest/disposable-owner/README.md)
-published an edit while one filesystem was absent and a second edit during
-a live rebuild. The blank replacement served all three results alone.
-Two of those hits also passed after a full restart with both survivors
-stopped again. Repeat on separate hosts under sustained traffic and
-measure bytes moved, failures and time to restore redundancy.
+A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
+published a new 16 MiB output and action with the large file opt-in.
+The installed strict pool served the hit, the recovered owner served it
+alone and a cold restart preserved it. Keep the default strict. Measure
+failed publications and repair pressure across independent hosts before
+recommending this option for shared builds.
 
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
@@ -93,6 +87,19 @@ loopback tests interrupted a rebuild, resumed it under a new claim and
 rejected the original disk after replacing its identity. One process died
 after an action hit. Both delayed downloads completed with that volume
 offline and the catalog stayed unchanged through those reads.
+[Five-device measurements](BAZEL_DEVICE_IO.md#three-trials-with-a-lost-owner)
+found 35.75–36.00 owner operations per successful build including
+between-build work. Three 12-build runs each had nine remote hits.
+Separate the client and voter disks, measure peak queueing and test
+whether grouping small rebuild copies reduces owner syncs.
+
+The [five-disk Bazel trial](../test/guest/disposable-owner/README.md)
+published an edit while one filesystem was absent and a second edit during
+a live rebuild. The blank replacement served all three results alone.
+Two of those hits also passed after a full restart with both survivors
+stopped again. Repeat on separate hosts under sustained traffic and
+measure bytes moved, failures and time to restore redundancy.
+
 [Concurrent repair trials](VERIFICATION.md#recover-a-large-owner-volume)
 also cover a rebuild arriving while both large upload slots are busy.
 A separate

@@ -349,32 +349,39 @@ pub(super) async fn write_channel(
     Ok(())
 }
 
+async fn open_replica(peer: &Frontend, plan: &Plan) -> Result<Streaming<ReadResponse>, Status> {
+    let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
+    let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
+    let input = client
+        .read(ReadRequest {
+            resource_name: blob_name(plan.key, plan.size as u64),
+            read_offset: plan.offset as i64,
+            read_limit: if plan.whole_read() {
+                0
+            } else {
+                plan.length as i64
+            },
+        })
+        .await?;
+    completion::body(input)
+}
+
 async fn fetch(
     peer: &Frontend,
     plan: &Plan,
     bytes: &mut Vec<u8>,
     first_deadline: Option<Instant>,
 ) -> Result<Response<ReadAttempt>, Status> {
-    let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
-    let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
-    let opening = async {
-        let input = client
-            .read(ReadRequest {
-                resource_name: blob_name(plan.key, plan.size as u64),
-                read_offset: plan.offset as i64,
-                read_limit: if plan.whole_read() {
-                    0
-                } else {
-                    plan.length as i64
-                },
-            })
-            .await?;
-        completion::body(input)
-    };
-    receive_replica(opening, plan, bytes, first_deadline, async |body| {
-        completion::finish(body).await.map_err(after_evidence)?;
-        Ok(())
-    })
+    receive_replica(
+        open_replica(peer, plan),
+        plan,
+        bytes,
+        first_deadline,
+        async |body| {
+            completion::finish(body).await.map_err(after_evidence)?;
+            Ok(())
+        },
+    )
     .await
     .map(Response::new)
 }
@@ -999,6 +1006,66 @@ impl Cluster {
         } else {
             OBJECT_LIMIT
         }
+    }
+
+    /// Large catalog file publications may omit one pinned identity for
+    /// the whole closure. Only a fresh refusal or reset at stream open
+    /// qualifies. A status, missing blob, partial body or failed trailer
+    /// always fails the proof, even if two other replicas were verified.
+    pub(super) async fn verify_publication_file(
+        &self,
+        key: [u8; 32],
+        size: u64,
+        omitted: &mut Option<hyper::header::HeaderValue>,
+    ) -> Result<bool, Status> {
+        self.check_stream_replacement_profile()?;
+        let _permit = self.stream_permit().await?;
+        if size > self.verification_limit() as u64 {
+            return Err(Status::not_found("blob exceeds owner limit"));
+        }
+        let plan = Plan::verify_only(key, size, false);
+        let group = self.shard(&key);
+        let mut degraded = false;
+        for (member, peer) in self.shards[group].iter().enumerate() {
+            let pin = peer.replica.as_ref().ok_or_else(|| {
+                Status::failed_precondition("degraded publication requires pinned owners")
+            })?;
+            if let Some(metrics) = self.mirror_metrics(group) {
+                metrics.peers[member].read_attempts.add(1);
+            }
+            let until = Instant::now() + payload_peer_timeout(size);
+            let opening = async { open_replica(peer, &plan).await.map(Response::new) };
+            let input = match forward_until(opening, until).await {
+                Err(error)
+                    if crate::frontend::disconnected(&error)
+                        && !degraded
+                        && omitted.as_ref().is_none_or(|owner| owner == pin) =>
+                {
+                    *omitted = Some(pin.clone());
+                    degraded = true;
+                    continue;
+                }
+                result => result?.into_inner(),
+            };
+            // Opening and body share one deadline. Do not classify a body
+            // error as an omission, even before the first DATA message.
+            let body = async {
+                receive_replica(
+                    std::future::ready(Ok(input)),
+                    &plan,
+                    &mut Vec::new(),
+                    None,
+                    async |stream| {
+                        completion::finish(stream).await.map_err(after_evidence)?;
+                        Ok(())
+                    },
+                )
+                .await
+                .map(Response::new)
+            };
+            forward_until(body, until).await?;
+        }
+        Ok(degraded)
     }
 
     pub(super) async fn verify_dependency(
