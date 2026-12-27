@@ -25,6 +25,9 @@ case $step in
     reopen|down) phase=reopen ;;
     fleet-seed|fleet-mixed|fleet-active) phase=fresh; fleet=1 ;;
     fleet-reopen) phase=reopen; fleet=1 ;;
+    roll-seed) phase=fresh; fleet=2 ;;
+    roll-reopen|roll-down|roll-refill) phase=reopen; fleet=2 ;;
+    roll-steady) phase=steady; fleet=2 ;;
     *) fail 'unknown disposable probe step' ;;
 esac
 
@@ -45,7 +48,7 @@ for word in $cmdline; do
         forgefleet=*)
             [ -z "$guest_fleet" ] || fail 'duplicate fleet mode'
             guest_fleet=${word#forgefleet=}
-            [ "$guest_fleet" = 1 ] || fail 'invalid fleet mode'
+            { [ "$guest_fleet" = 1 ] || [ "$guest_fleet" = 2 ]; } || fail 'invalid fleet mode'
             ;;
     esac
 done
@@ -74,7 +77,7 @@ for pin in "$cas0" "$cas1" "$ac0" "$ac1"; do
     seen="$seen $pin"
 done
 
-if [ "$fleet" = 1 ]; then
+if [ -n "$fleet" ]; then
     [ -f /host/candidate ] && [ ! -L /host/candidate ] &&
         [ "$(wc -c </host/candidate)" -eq 71 ] || fail 'invalid candidate file'
     {
@@ -105,12 +108,14 @@ check_report() {
             want["first"] = id
             want["count"] = 1
             miss = (mode == "action-miss")
-            want["verified_records"] = miss ? 0 : 1
-            want["verified_bytes"] = miss ? 0 : bytes
-            if (mode == "owner-audit") {
+            absent = (mode == "owner-absent")
+            want["verified_records"] = (miss || absent) ? 0 : 1
+            want["verified_bytes"] = (miss || absent) ? 0 : bytes
+            if (mode == "owner-audit" || absent) {
                 want["owner_identity"] = "\"" pin "\""
-                want["verified_blobs"] = 3
+                want["verified_blobs"] = absent ? 0 : 3
                 want["missing_actions"] = 1
+                if (absent) want["missing_blobs"] = 3
             } else {
                 want["missing_records"] = miss ? 1 : 0
                 want["refused_first"] = "null"
@@ -144,7 +149,7 @@ point() {
     [ "$rc" -eq 0 ] && [ ! -s "$work/err" ] &&
         check_report || fail "$verb failed on port $port for record $id (exit $rc)"
     observed_bytes=$bytes
-    if [ "$kind" = miss ]; then observed_bytes=0; fi
+    case "$kind" in miss|owner-absent) observed_bytes=0 ;; esac
     printf 'DLAB_PROBE slot=1 boot=%s phase=%s step=%s mode=%s port=%s id=%s ac_slot=%s cas_slot=%s bytes=%s pin=%s\n' \
         "$boot" "$phase" "$step" "$kind" "$port" "$id" "$action_slot" "$cas_slot" "$observed_bytes" "$owner_pin"
 }
@@ -159,16 +164,29 @@ if [ "$step" != fleet-mixed ]; then
             8)  action_slot=1 cas_slot=0 bytes=172554 seed_edge=19000 ;;
             12) action_slot=0 cas_slot=1 bytes=184722 seed_edge=19001 ;;
         esac
-        if [ "$step" = fresh ] || [ "$step" = fleet-seed ]; then point seed "$seed_edge" -; fi
+        case "$step" in
+            fresh|fleet-seed|roll-seed) point seed "$seed_edge" - ;;
+            roll-refill) if [ "$cas_slot" = 0 ]; then point seed 19000 -; fi ;;
+        esac
         expected=verify
-        if [ "$step" = down ] && [ "$action_slot" = 0 ]; then expected=miss; fi
+        if { [ "$step" = down ] && [ "$action_slot" = 0 ]; } ||
+            { [ "$step" = roll-down ] && [ "$cas_slot" = 0 ]; }; then expected=miss; fi
         point "$expected" 19000 -
         point "$expected" 19001 -
-        if [ "$cas_slot" = 0 ]; then
-            point owner-audit 19101 "$cas0"
-        else
-            point owner-audit 19102 "$cas1"
-        fi
+        case "$step:$cas_slot" in
+            roll-down:0) ;;
+            roll-refill:0) point owner-audit 19103 "$cas2" ;;
+            roll-steady:0)
+                point owner-audit 19103 "$cas2"
+                point owner-absent 19102 "$cas1"
+                ;;
+            roll-steady:1)
+                point owner-audit 19102 "$cas1"
+                point owner-absent 19103 "$cas2"
+                ;;
+            *:0) point owner-audit 19101 "$cas0" ;;
+            *) point owner-audit 19102 "$cas1" ;;
+        esac
     done
 fi
 

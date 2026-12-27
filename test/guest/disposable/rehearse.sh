@@ -1,13 +1,21 @@
 #!/bin/bash
-# One fresh boot and one cold replay of a disposable cache.
+# Cold replay with a separate post-replacement boot for rolling edges.
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 fail() { echo "disposable rehearsal: $*" >&2; exit 1; }
-[[ $# == 5 || ( $# == 6 && $6 == --fleet ) ]] ||
-    fail 'usage: rehearse.sh NEW_LAB TOOLS STOCK BOOT EMPTY_EXT4_IMAGE [--fleet]'
+[[ $# == 5 || ( $# == 6 && $6 == --fleet ) ||
+    ( $# == 7 && $6 == --rolling && $7 =~ ^[0-9a-f]{40}$ ) ]] ||
+    fail 'usage: rehearse.sh NEW_LAB TOOLS STOCK BOOT EMPTY_EXT4_IMAGE [--fleet|--rolling EXPECTED_REVISION]'
 lab=$1 tools=$2 stock=$3 boot=$4 empty=$5
 shift 5
+phases=(fresh reopen)
+reviewed=
+if [[ ${1:-} == --rolling ]]; then
+    reviewed=$2
+    phases+=(steady)
+    set -- --rolling
+fi
 [[ $lab = /* && ! -e $lab && ! -L $lab ]] || fail 'expected a new absolute trial path'
 [[ $(uname -sm) = 'Darwin arm64' ]] || fail 'requires Apple silicon virtualization'
 file_ok() {
@@ -15,8 +23,12 @@ file_ok() {
 }
 digest() { shasum -a 256 -- "$1" | cut -d ' ' -f 1; }
 check() {
-    file_ok "$1/$2" 134217728
-    grep -Fqx "$(digest "$1/$2")  $2" "$1/$3" || fail "input mismatch for $2"
+    local name=$2 manifest=$1/$3 source=$1/$2
+    file_ok "$source" 134217728
+    grep -Fqx "$(digest "$source")  $name" "$manifest" || fail "input mismatch for $name"
+    if [[ $# == 4 ]]; then
+        cmp "$source" "$4/$name" || fail "staged file differs for $name"
+    fi
 }
 slots=(1 2 3 4 5 6)
 guest_inputs=(run.sh probe.sh relay)
@@ -27,7 +39,12 @@ if [[ $# == 1 ]]; then
     guest_inputs+=(fleet.sh)
     stable_markers+=(candidate roots)
     verify=$here/fleet-verify.sh
-    [[ -f $verify ]] || fail "missing fleet verifier $verify"
+    if [[ $1 == --rolling ]]; then
+        guest_inputs+=(rolling.sh)
+        stable_markers+=(original-1 original-2)
+        verify=$here/rolling-verify.sh
+    fi
+    [[ -f $verify ]] || fail "missing verifier $verify"
     sh -n "$verify"
 fi
 file_ok "$tools/inputs.sha256" 1024
@@ -36,6 +53,9 @@ codesign --verify --strict "$tools/host"
 file_ok "$stock/SHA256SUMS" 256
 file_ok "$stock/source-commit" 41
 [[ $(cat "$stock/source-commit") =~ ^[0-9a-f]{40}$ ]] || fail 'missing service revision'
+if [[ -n $reviewed ]]; then
+    printf '%s\n' "$reviewed" | cmp -s - "$stock/source-commit" || fail 'unexpected service revision'
+fi
 for name in forge-service quorum-probe; do check "$stock" "$name" SHA256SUMS; done
 file_ok "$boot/Image" 50331648
 file_ok "$boot/initrd" 16777216
@@ -48,21 +68,36 @@ file_ok "$empty" 805306368
 # Only the fresh clones are ever writable by the guests.
 mkdir -- "$lab"
 cp -c "$boot/Image" "$boot/initrd" "$tools/host" "$stock/source-commit" "$lab/"
+cmp "$stock/source-commit" "$lab/source-commit" || fail 'staged revision differs'
+check "$tools" host inputs.sha256 "$lab"
 for i in "${slots[@]}"; do
     mkdir -p "$lab/images/node$i"
     cp -c "$empty" "$lab/images/node$i/disk.img"
     chmod 0600 "$lab/images/node$i/disk.img"
 done
-for phase in fresh reopen; do
+for phase in "${phases[@]}"; do
     bin=$lab/$phase/bin
     mkdir -p "$bin"
     cp -c "$stock/forge-service" "$stock/quorum-probe" "$bin/"
-    for name in "${guest_inputs[@]}"; do cp -c "$tools/$name" "$bin/"; done
+    for name in forge-service quorum-probe; do check "$stock" "$name" SHA256SUMS "$bin"; done
+    for name in "${guest_inputs[@]}"; do
+        cp -c "$tools/$name" "$bin/"
+        check "$tools" "$name" inputs.sha256 "$bin"
+    done
 done
 cd -- "$lab"
 codesign --verify --strict host
-shasum -a 256 Image initrd host source-commit fresh/bin/* reopen/bin/* >inputs.sha256
-for phase in fresh reopen; do
+staged=(Image initrd host source-commit)
+for phase in "${phases[@]}"; do staged+=("$phase"/bin/*); done
+shasum -a 256 "${staged[@]}" >inputs.sha256
+for phase in "${phases[@]}"; do
+    if [[ $phase == steady ]]; then
+        shasum -a 256 -c reopen/evidence.sha256 --quiet
+        cmp fresh/bin/members reopen/bin/members || fail 'membership changed before replacement'
+        cp -c reopen/bin/members steady/bin/retired-map
+        cmp reopen/bin/members steady/bin/retired-map || fail 'retired slot identity was lost'
+        shasum -a 256 steady/bin/retired-map >>inputs.sha256
+    fi
     shasum -a 256 -c inputs.sha256 --quiet
     if ! ./host "$PWD" "$phase" "$@" >"$phase/host.log" 2>&1; then
         tail -n 12 "$phase/host.log" >&2
@@ -74,6 +109,10 @@ done
 for marker in "${stable_markers[@]}"; do
     cmp "fresh/bin/$marker" "reopen/bin/$marker" || fail "$marker changed across boots"
 done
-shasum -a 256 -c fresh/evidence.sha256 --quiet
-shasum -a 256 -c reopen/evidence.sha256 --quiet
+if [[ -n $reviewed ]]; then
+    for marker in members candidate roots active-1 active-2; do
+        cmp "reopen/bin/$marker" "steady/bin/$marker" || fail "$marker changed after replacement"
+    done
+fi
+for phase in "${phases[@]}"; do shasum -a 256 -c "$phase/evidence.sha256" --quiet; done
 sh "$verify" "$PWD"
