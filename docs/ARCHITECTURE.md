@@ -362,6 +362,11 @@ It checks the slot again at dispatch. When a dependency check completes,
 the edge checks that its possible sources still have the same pins.
 This does not protect the time between a hit and the client's downloads.
 
+The [cluster trial](TRY_ROLLING.md) observes the change from outside
+the control plane. Its optional readers check a separate action and
+three payloads through each frontend. Device accounting runs separately
+so probe traffic does not inflate the measured build windows.
+
 ## Static cluster mode
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks
