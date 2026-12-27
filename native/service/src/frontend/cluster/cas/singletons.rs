@@ -14,7 +14,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, oneshot},
     time::Instant,
 };
-use tonic::{Code, Response, Status};
+use tonic::{Response, Status};
 
 #[cfg(test)]
 mod tests;

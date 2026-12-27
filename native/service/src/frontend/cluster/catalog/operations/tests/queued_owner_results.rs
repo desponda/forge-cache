@@ -48,6 +48,9 @@ enum Reply {
     Valid,
     Refuse(u8),
     MissingTrailers,
+    HttpFailure,
+    WrongType,
+    RepeatedType,
 }
 
 struct Visit {
@@ -145,8 +148,19 @@ async fn owner_reply(
         trailers.insert("grpc-status", "0".parse().unwrap());
         frames.push(Ok(Frame::trailers(trailers)));
     }
-    Ok(Response::builder()
-        .header("content-type", "application/grpc")
+    let response = Response::builder().header(
+        "content-type",
+        match mode {
+            Reply::WrongType => "text/plain",
+            _ => "application/grpc",
+        },
+    );
+    let response = match mode {
+        Reply::HttpFailure => response.status(503),
+        Reply::RepeatedType => response.header("content-type", "application/grpc"),
+        _ => response,
+    };
+    Ok(response
         .body(Body::new(StreamBody::new(tokio_stream::iter(frames))))
         .unwrap())
 }
@@ -203,7 +217,8 @@ async fn visit(
     visit.reply
 }
 
-async fn run(malformed: bool) {
+async fn run(fault: Option<Reply>) {
+    let malformed = fault.is_some();
     let (send, mut events) = mpsc::channel(4);
     let mut owners = JoinSet::new();
     let mut ports = [0; 3];
@@ -254,14 +269,9 @@ async fn run(malformed: bool) {
         result = &mut leader => panic!("leader finished before any owner evidence: {result:?}"),
         first = visit(&mut events, 0, &TAGS) => first,
     };
-    if malformed {
+    if let Some(fault) = fault {
         assert!(first.send(Reply::Valid).is_ok());
-        assert!(
-            visit(&mut events, 1, &TAGS)
-                .await
-                .send(Reply::MissingTrailers)
-                .is_ok()
-        );
+        assert!(visit(&mut events, 1, &TAGS).await.send(fault).is_ok());
         let (x, y, z) = tokio::join!(leader, refused, survivor);
         for reply in [x, y, z] {
             assert_eq!(reply.unwrap_err().code(), Code::DataLoss);
@@ -311,10 +321,21 @@ async fn run(malformed: bool) {
 
 #[tokio::test]
 async fn grouped_owner_refusal_preserves_survivor_delivery_and_exact_debt() {
-    timeout(Duration::from_secs(10), run(false)).await.unwrap();
+    timeout(Duration::from_secs(10), run(None)).await.unwrap();
 }
 
 #[tokio::test]
 async fn grouped_owner_reply_without_trailers_cannot_publish_any_item() {
-    timeout(Duration::from_secs(10), run(true)).await.unwrap();
+    timeout(Duration::from_secs(10), run(Some(Reply::MissingTrailers)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn grouped_owner_must_send_one_successful_grpc_envelope() {
+    for fault in [Reply::HttpFailure, Reply::WrongType, Reply::RepeatedType] {
+        timeout(Duration::from_secs(10), run(Some(fault)))
+            .await
+            .unwrap();
+    }
 }

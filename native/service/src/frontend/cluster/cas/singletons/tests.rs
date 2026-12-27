@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+use tonic::Code;
 
 fn join<'a>(
     queue: &'a Queue,

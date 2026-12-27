@@ -4,6 +4,8 @@ use super::*;
 const GROUP_ITEMS: usize = 8;
 const ITEM_BYTES: u64 = 4096;
 
+type GroupPlan = (Vec<Result<(), Status>>, Option<Txn>);
+
 impl Catalog {
     /// The caller keeps its repair turn and has verified two exact owner
     /// acknowledgements per item. The ordered pins name the entire triple
@@ -72,7 +74,7 @@ impl Catalog {
         &self,
         snapshot: &Snapshot,
         keys: &[Vec<u8>],
-    ) -> Result<(Vec<Result<(), Status>>, Option<Txn>), Status> {
+    ) -> Result<GroupPlan, Status> {
         let (counter_row, count) = counter(snapshot)?;
         self.validate_degraded_group_rows(snapshot, counter_row, count)?;
         let mut next_count = count;
@@ -152,7 +154,11 @@ impl Catalog {
         }
         let mut queued = 0;
         let mut without_ticket = 0;
-        for pair in snapshot.rows[1..].chunks_exact(2) {
+        let (pairs, trailing) = snapshot.rows[1..].as_chunks::<2>();
+        if !trailing.is_empty() {
+            return Err(invalid());
+        }
+        for pair in pairs {
             match (&pair[0], &pair[1]) {
                 (Some(receipt), Some(ticket)) => {
                     self.authenticate_ticket(&snapshot.epoch, ticket)?;

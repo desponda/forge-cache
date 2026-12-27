@@ -38,7 +38,10 @@ Transport copies, metadata and the existing request budgets are separate.
 Recheck the exact revision before sending. Drop expired items before
 and after that check, without cancelling live neighbors. From claim to
 publication a router task owns the permit even when its caller leaves.
-Validate each full owner reply before accepting individual results.
+Validate the HTTP status, a single supported gRPC content type, one
+response and terminal success before accepting individual results. A
+503 with an encoded success and an OK trailer is contradictory and
+cannot count toward replication.
 Decide quotas in group order. Commit any degraded items with their
 own tickets, receipts and counters in the same transaction. Require
 ordered pins and a current CONFIG at publication. Retry only a definite
