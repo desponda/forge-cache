@@ -15,6 +15,12 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 type Key = [u8; 32];
 
+// The unit test binary launches children while other tests immediately
+// reopen stores. A fork can retain an unrelated lock until exec closes
+// the inherited descriptor. Hold this only through Command::spawn.
+#[cfg(test)]
+static SPAWN_FENCE: Mutex<()> = Mutex::new(());
+
 /// Outcome of a bounded admission attempt. Tail and Gap identify the removed object.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -592,6 +598,11 @@ impl Store {
                 if segment_metadata.is_some_and(|metadata| metadata.len() > max_bytes) {
                     return Err(full());
                 }
+                // A fork started before the last close must finish exec first.
+                // Later forks cannot inherit the closed file. Release before
+                // opening so competing stores still exercise the actual lock.
+                #[cfg(test)]
+                drop(SPAWN_FENCE.lock().unwrap());
                 let (mut payload, db) = match &mode {
                     #[cfg(target_os = "linux")]
                     OpenMode::Pinned {

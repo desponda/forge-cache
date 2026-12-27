@@ -785,10 +785,7 @@ mod retained_refill;
 #[path = "tests/tracked_gap_fault.rs"]
 mod tracked_gap_fault;
 
-// A concurrently starting child inherits open segment locks until exec.
-// Keep that brief window disjoint from a fault fixture's close and
-// immediate reopen. Never retry a failed open or wait for a child here.
-static SPAWN_FENCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use crate::store::SPAWN_FENCE;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -880,7 +877,6 @@ fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
         if !matches!(op, Mutation::Replace) {
             assert!(db.indexed_bytes.is_none());
         }
-        let fence = SPAWN_FENCE.lock().unwrap();
         drop(db);
         assert_eq!(signals.load(Ordering::SeqCst), 1);
 
@@ -895,7 +891,6 @@ fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
             physical
         );
         let mut db = open().expect("immediate reopen after commit fault");
-        drop(fence);
         db.enable_ownership_with_actions(decode).unwrap();
         let audit = db.audit(None).unwrap();
         assert_eq!(db.get(a, 1).unwrap().as_deref(), Some(b"a".as_slice()));

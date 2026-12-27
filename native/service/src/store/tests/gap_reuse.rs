@@ -86,6 +86,7 @@ impl Image {
         self.dir.0.join("payload.v1.seg")
     }
 
+    #[track_caller]
     fn open(&self) -> Store {
         let db =
             Store::open_existing(&self.dir.0, self.capacity, OBJECTS_LIMIT, PARTS_LIMIT).unwrap();
@@ -93,6 +94,7 @@ impl Image {
         db
     }
 
+    #[track_caller]
     fn enable(&self) -> Store {
         let mut db = self.open();
         db.enable_gap_reuse().unwrap();
