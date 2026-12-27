@@ -386,7 +386,10 @@ pub(super) async fn write_channel(
     Ok(())
 }
 
-async fn open_replica(peer: &Frontend, plan: &Plan) -> Result<Streaming<ReadResponse>, Status> {
+pub(super) async fn open_replica(
+    peer: &Frontend,
+    plan: &Plan,
+) -> Result<Streaming<ReadResponse>, Status> {
     let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
     let input = client
@@ -467,7 +470,7 @@ async fn collect(
     .map(|_| ())
 }
 
-async fn verify_frames(
+pub(super) async fn verify_frames(
     mut input: impl Stream<Item = Result<ReadResponse, Status>> + Unpin,
     plan: &Plan,
     bytes: &mut Vec<u8>,
@@ -592,13 +595,13 @@ impl Cluster {
     fn check_shared_sealed_view(&self, revision: i64) -> Result<(), Status> {
         self.check_stream_replacement_profile()?;
         // The prepared view is strict. Only the committed view can charge
-        // a degraded write to the repair ledger.
+        // a degraded write to the repair ledger. A protected large epoch
+        // carries its lifecycle serial through both publication paths.
         let pending = self.staging.is_some();
         if revision <= 0
             || self.spool.is_none()
             || self.debt.is_some()
             || self.tolerate_one == pending
-            || self.receipt_serial() != 0
         {
             return Err(Status::failed_precondition(
                 "sealed quorum uploads require an active or prepared large roster",
@@ -641,8 +644,9 @@ impl Cluster {
             })?;
         let expired = || Status::deadline_exceeded("sealed quorum upload deadline exhausted");
         tokio::time::timeout_at(until, async {
-            catalog.preflight(&[receipt]).await?;
-            let (view, revision, rebuilding) = self.routed_state()?;
+            let admitted = catalog.preflight(&[receipt]).await?;
+            let (view, revision, rebuilding) = self.admitted_route(Some(&admitted))?;
+            drop(admitted);
             let route = view.as_ref();
             route.check_shared_sealed_view(revision)?;
             let pins = route.shared_sealed_pins()?;
@@ -866,14 +870,15 @@ impl Cluster {
         }
         let size = payload.len();
         let receipt = [(key, size)];
-        let pending = if let Some(catalog) = self.catalog() {
-            !catalog.preflight(&receipt).await?.is_empty()
+        let admission = if let Some(catalog) = self.catalog() {
+            Some(catalog.preflight(&receipt).await?)
         } else {
-            false
+            None
         };
         // Select placement after verification. The live authority's outer
         // handler holds its route and writer guard through both waves.
-        let (view, revision) = self.routed()?;
+        let (view, revision, _) = self.admitted_route(admission.as_ref())?;
+        let pending = admission.is_some_and(|check| !check.missing.is_empty());
         let route = view.as_ref();
         route.check_stream_replacement_profile()?;
         let group = route.shard(&key);
@@ -943,9 +948,11 @@ impl Cluster {
         };
         // The degraded path already published the receipt atomically
         // with the ticket. Do not repeat that metadata operation.
+        // A large catalog can activate protection while a duplicate is
+        // with the owners, including a write admitted at serial zero.
         if !recorded
-            && (pending || writer.receipt_serial() != 0)
             && let Some(catalog) = self.catalog()
+            && (pending || writer.receipt_serial() != 0 || catalog.large())
         {
             self.publish_routed(
                 catalog,
@@ -1266,7 +1273,7 @@ impl ByteStream for Cluster {
         request: Request<ReadRequest>,
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
         let range = validate_read(request.get_ref())?;
-        if let Some(catalog) = self.catalog() {
+        let admission = if let Some(catalog) = self.catalog() {
             // The canonical empty object has neither a catalog row nor any
             // storage bytes. Serve it independently of the current layout.
             // Still bound the response lifetime like every other read.
@@ -1278,9 +1285,16 @@ impl ByteStream for Cluster {
                     Instant::now() + OWNER_TIMEOUT,
                 )));
             }
-            catalog.require(&[(range.key, range.size)]).await?;
-        }
-        let (view, _) = self.routed()?;
+            let check = catalog.missing(&[(range.key, range.size)]).await?;
+            if !check.missing.is_empty() {
+                return Err(Status::not_found("object is not published"));
+            }
+            Some(check)
+        } else {
+            None
+        };
+        let (view, _, _) = self.admitted_route(admission.as_ref())?;
+        drop(admission);
         let route = view.as_ref();
         route.check_stream_replacement_profile()?;
         let permit = route.stream_permit().await?;

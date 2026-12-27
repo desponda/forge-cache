@@ -5,14 +5,17 @@
 //! ```sh
 //! FORGE_TEST_TURNOVER_WINDOWS=1 cargo test --locked --offline -j 1 \
 //!   --manifest-path native/service/Cargo.toml --test quorum_pool -- \
-//!   --ignored --exact turnover_windows::sparse_skewed_action_pages_preserve_the_late_dependency
+//!   --ignored --test-threads=1 --nocapture turnover_windows::
 //! ```
 
 use super::*;
 use prost::Message;
 use rpc::{Blob, Client};
 use serde_json::Value;
-use std::{process::Command, time::Duration};
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
 
 const ACTION_LIMIT: usize = 256;
 const HOT_BUCKET_FIXTURE: usize = 1024;
@@ -81,7 +84,7 @@ fn receipt_created(config: &Path, blob: &Blob) -> Result<i64> {
     Ok(row["mod_revision"].as_str().unwrap().parse()?)
 }
 
-fn action_fixture() -> (Vec<api::Digest>, api::Digest) {
+fn hot_bucket_fixture() -> (Vec<api::Digest>, api::Digest) {
     let mut bucket = Vec::with_capacity(HOT_BUCKET_FIXTURE);
     let mut late = None;
     for seed in 0..2_000_000_u64 {
@@ -103,9 +106,14 @@ fn action_fixture() -> (Vec<api::Digest>, api::Digest) {
     let late = late.expect("bounded fixture search for final digest bucket");
 
     bucket.sort_by(|left, right| left.hash.cmp(&right.hash));
-    // Put a repeated two-byte hash prefix exactly across an eight-row page
-    // boundary. Seven lower keys, this pair, and 247 higher keys fill one
-    // 256-row hot bucket and exercise an exclusive raw cursor at the edge.
+    (bucket, late)
+}
+
+fn action_fixture() -> (Vec<api::Digest>, api::Digest) {
+    let (bucket, late) = hot_bucket_fixture();
+    // Keep the repeated two-byte prefix at rows eight and nine, the
+    // legacy page boundary. Seven lower keys and 247 higher keys fill
+    // the same 256-row hot prefix used by the sparse fixture.
     let pair = bucket
         .windows(2)
         .enumerate()
@@ -183,12 +191,7 @@ fn candidates(
     Ok(revision(&state(config)?))
 }
 
-async fn exercise() -> Result<()> {
-    let root = TestRoot::new()?;
-    let catalog = catalog::Catalog::start(&root).await;
-    let config = catalog.config.clone();
-    let protected = Blob::new(b"referenced only by the final digest bucket".to_vec());
-    let orphan = Blob::new(b"eligible receipt with no action dependency".to_vec());
+fn nested_dependency(protected: &Blob) -> (Blob, api::ActionResult) {
     let child = api::Directory {
         files: vec![api::FileNode {
             name: "protected.bin".into(),
@@ -212,6 +215,26 @@ async fn exercise() -> Result<()> {
         .encode_to_vec(),
     );
 
+    let late_result = api::ActionResult {
+        output_directories: vec![api::OutputDirectory {
+            path: "nested-output".into(),
+            tree_digest: Some(tree.digest.clone()),
+            is_topologically_sorted: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    (tree, late_result)
+}
+
+async fn exercise() -> Result<()> {
+    let root = TestRoot::new()?;
+    let catalog = catalog::Catalog::start(&root).await;
+    let config = catalog.config.clone();
+    let protected = Blob::new(b"referenced only by the final digest bucket".to_vec());
+    let orphan = Blob::new(b"eligible receipt with no action dependency".to_vec());
+    let (tree, late_result) = nested_dependency(&protected);
+
     let mut router = operator("quorum-router");
     router
         .env("FORGE_DIRECTORY_OUTPUTS", "1")
@@ -224,15 +247,6 @@ async fn exercise() -> Result<()> {
     let orphan_created = receipt_created(&config, &orphan)?;
 
     let (skewed, late) = action_fixture();
-    let late_result = api::ActionResult {
-        output_directories: vec![api::OutputDirectory {
-            path: "nested-output".into(),
-            tree_digest: Some(tree.digest.clone()),
-            is_topologically_sorted: true,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
     assert_eq!(client.update(&late, &late_result).await?, late_result);
 
     let base_revision = revision(&state(&config)?);
@@ -242,10 +256,9 @@ async fn exercise() -> Result<()> {
     );
     let enabled_revision = revision(&state(&config)?);
 
-    // Exercise the one- and sixteen-range plans on the same live catalog.
-    // The full-action trial exercises the 256-range plan. Here we use
-    // one terminal row, a second-page boundary, then a 256-row hot bucket
-    // separated from the protected final bucket by empty ranges.
+    // Grow a sparse distribution on the same live catalog. Start with one
+    // terminal row, then add a 256-row hot prefix far from the only action
+    // that references the protected child.
     let owner_ports = std::array::from_fn(|index| catalog.owners[index].ready.address.port());
     candidates(&config, 1, enabled_revision, &orphan, owner_ports)?;
     add_actions(&client, &skewed, 0, 15).await?;
@@ -293,8 +306,8 @@ async fn exercise() -> Result<()> {
         owner_ports,
     )?;
 
-    // The last bucket contains the only reference to `protected`. Retirement
-    // must read it after all empty ranges and refuse without clearing the mark.
+    // The final action contains the only reference to `protected`.
+    // Retirement must reach it and refuse without clearing the mark.
     let marked = run(turnover(&config, "mark", cancelled_revision).args([
         &protected.digest.hash,
         &protected.digest.size_bytes.to_string(),
@@ -318,6 +331,159 @@ async fn exercise() -> Result<()> {
         run(&mut turnover(&config, "cancel", protected_mark))?,
         b"cancelled\n"
     );
+
+    drop(client);
+    assert!(router.terminate(START)?.status.success());
+    catalog.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "opt-in disposable Linux owners and three local voters"]
+async fn skewed_actions_preserve_nested_protection_at_the_compact_byte_boundary() -> Result<()> {
+    assert_eq!(
+        std::env::var("FORGE_TEST_TURNOVER_WINDOWS").as_deref(),
+        Ok("1")
+    );
+    tokio::time::timeout(WALK_TIMEOUT, exercise_compact_boundary()).await?
+}
+
+fn padded_action(bytes: usize) -> api::ActionResult {
+    // ExecutedActionMetadata.worker and its outer field both have one-byte
+    // tags and three-byte lengths for these fixture sizes.
+    assert!(((32 << 10)..=(1 << 20)).contains(&bytes));
+    let action = api::ActionResult {
+        execution_metadata: Some(api::ExecutedActionMetadata {
+            worker: "w".repeat(bytes - 8),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(action.encoded_len(), bytes);
+    action
+}
+
+async fn exercise_compact_boundary() -> Result<()> {
+    const HOT_ROWS: usize = 513;
+    const COMPACT_BYTES: usize = 4 * 1024 * 1024;
+    const BALLAST_ROWS: usize = 4;
+    const BALLAST_BYTES: usize = 900 * 1024;
+    // The final Tree is charged 20 bytes of framing and two 40-byte
+    // dependency pairs in addition to its protobuf ActionResult.
+    const TREE_OVERHEAD: usize = 20 + 2 * 40;
+
+    let root = TestRoot::new()?;
+    let catalog = catalog::Catalog::start_for_pressure(&root).await;
+    let config = &catalog.config;
+    let ports: [u16; 3] = std::array::from_fn(|i| catalog.owners[i].ready.address.port());
+    let mut command = operator("quorum-router");
+    command
+        .env("FORGE_DIRECTORY_OUTPUTS", "1")
+        .arg(config)
+        .arg("0");
+    let mut router = root.start(command, START)?;
+    let client = Client::connect(&router).await?;
+    let protected = Blob::new(b"leaf of the final action only".to_vec());
+    let orphan = Blob::new(b"orphan beside the compact action scan".to_vec());
+    let (tree, late_result) = nested_dependency(&protected);
+    client.put(&[&protected, &orphan, &tree]).await?;
+    let protected_created = receipt_created(config, &protected)?;
+    let orphan_created = receipt_created(config, &orphan)?;
+
+    let (bucket, late) = hot_bucket_fixture();
+    let hot = &bucket[..HOT_ROWS];
+    assert!(hot.iter().all(|digest| digest.hash.starts_with("42")));
+    assert!(hot.windows(2).all(|pair| pair[0].hash < pair[1].hash));
+    assert!(late.hash > hot[HOT_ROWS - 1].hash);
+    assert_eq!(client.update(&late, &late_result).await?, late_result);
+
+    let last_ballast = BALLAST_ROWS;
+    let small_bytes: usize = (last_ballast + 1..HOT_ROWS)
+        .map(|index| varied_result(index).encoded_len())
+        .sum();
+    let remainder = COMPACT_BYTES
+        - small_bytes
+        - late_result.encoded_len()
+        - TREE_OVERHEAD
+        - BALLAST_ROWS * BALLAST_BYTES;
+    {
+        let action = padded_action(BALLAST_BYTES);
+        for digest in &hot[..BALLAST_ROWS] {
+            assert_eq!(client.update(digest, &action).await?, action);
+        }
+    }
+    add_actions(&client, hot, last_ballast + 1, HOT_ROWS).await?;
+    let base = revision(&state(config)?);
+    assert_eq!(run(&mut turnover(config, "enable", base))?, b"enabled\n");
+
+    // The second cut varies one charged byte and uses the same keys,
+    // receipts, protected closure and total action count.
+    for (variant, extra) in [("compact", 0), ("legacy", 1)] {
+        let action = padded_action(remainder + extra);
+        assert_eq!(client.update(&hot[last_ballast], &action).await?, action);
+        let epoch = revision(&state(config)?);
+        let started = Instant::now();
+        let data = run(operator("quorum-turnover")
+            .arg("plan")
+            .arg(config)
+            .arg("16"))?;
+        let elapsed = started.elapsed();
+        let plan: Value = serde_json::from_slice(&data)?;
+        let cut = revision(&plan);
+        assert!(cut >= epoch);
+        let orphan_size = orphan.digest.size_bytes.to_string();
+        let action_bytes = (COMPACT_BYTES + extra).to_string();
+        assert_eq!(
+            plan,
+            serde_json::json!({
+                "schema": "forge-quorum-turnover-plan-v1",
+                "generation": 1, "placement_revision": epoch, "revision": cut,
+                "entries": [{
+                    "sha256": orphan.digest.hash, "size": orphan_size,
+                    "created_revision": orphan_created.to_string(), "group": 0, "ports": ports
+                }],
+                "pressure": {
+                    "referenced": 2, "repair_excluded": 0, "referenced_and_repair_excluded": 0,
+                    "eligible_rows": 1, "eligible_distinct_digests": 1, "eligible_logical_bytes": orphan_size,
+                    "action_rows": HOT_ROWS + 1, "action_bytes": action_bytes,
+                    "by_group": [{
+                        "group": 0, "ports": ports, "receipts": 3, "referenced": 2,
+                        "repair_excluded": 0, "referenced_and_repair_excluded": 0,
+                        "eligible_rows": 1, "eligible_logical_bytes": orphan_size
+                    }]
+                }
+            })
+        );
+        eprintln!(
+            "{variant} plan at {} actions and {action_bytes} charged bytes took {elapsed:?}",
+            HOT_ROWS + 1
+        );
+
+        // The leaf has no direct reference in the result. A scan that
+        // truncates at 512 rows or ignores the stored closure would retire it.
+        assert_eq!(
+            run(turnover(config, "mark", epoch).args([
+                &protected.digest.hash,
+                &protected.digest.size_bytes.to_string(),
+                &protected_created.to_string(),
+            ]))?,
+            b"marked=1\n"
+        );
+        let marked = state(config)?;
+        let mark_revision = revision(&marked);
+        let refused = refusal(&mut turnover(config, "retire", mark_revision));
+        assert!(
+            refused.contains("receipt is referenced by a stored action"),
+            "{refused}"
+        );
+        assert_eq!(state(config)?, marked, "rejected retirement changed state");
+        assert_eq!(client.action(&late).await?, late_result);
+        client.verify(&[&protected, &tree, &orphan], &[]).await?;
+        assert_eq!(
+            run(&mut turnover(config, "cancel", mark_revision))?,
+            b"cancelled\n"
+        );
+    }
 
     drop(client);
     assert!(router.terminate(START)?.status.success());

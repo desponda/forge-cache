@@ -1,6 +1,14 @@
 //! Real shared-large pool with independent worker scratch and one stable listener.
+#[path = "large_action_pressure.rs"]
+mod large_action_pressure;
 #[path = "large_action_proof.rs"]
 mod large_action_proof;
+#[path = "large_turnover_fences.rs"]
+mod large_turnover_fences;
+#[path = "large_turnover_race.rs"]
+mod large_turnover_race;
+#[path = "large_turnover_rebuild.rs"]
+mod large_turnover_rebuild;
 #[path = "large_refusals.rs"]
 mod refusals;
 use super::{
@@ -45,7 +53,11 @@ fn local_binary(setting: &str) -> PathBuf {
 
 // The existing Catalog fixture enrolls a standard catalog as part of startup.
 // Provision just the same real voting topology here, leaving enrollment to this test.
-async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
+pub(super) async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
+    voters_with_quota(root, 16 << 20).await
+}
+
+async fn voters_with_quota(root: &TestRoot, quota: usize) -> ([u16; 3], Vec<Managed>) {
     let etcd = local_binary("FORGE_TEST_ETCD");
     let etcdctl = local_binary("FORGE_TEST_ETCDCTL");
     let held: [[TcpListener; 2]; 3] = std::array::from_fn(|_| [reserve(), reserve()]);
@@ -93,7 +105,7 @@ async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
             .args(["--initial-cluster-state", "new", "--log-level", "warn"])
             .args([
                 "--quota-backend-bytes",
-                "16777216",
+                &quota.to_string(),
                 "--max-wals",
                 "2",
                 "--max-snapshots",

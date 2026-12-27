@@ -63,10 +63,12 @@ and measurable.
 The [capacity drills](../VERIFICATION.md#retirement-at-both-catalog-limits)
 released slots at both count limits. Scanning 16,384 small actions
 took about five seconds in the first local guest and 644 ms with
-eight-row action pages. Selection can separately
-scan all receipts, tickets and actions. A bounded result count does
-not bound the scan to that many rows. This is manual recovery for
-the [team trial](../QUORUM_TURNOVER.md). Routine eviction, independent
+eight-row action pages. These are historical observations of the
+eight-row policy at those revisions, not measurements of the adaptive
+policy below. Selection can separately scan all receipts, tickets and
+actions. A bounded result count does not bound the scan to that many
+rows. This is manual recovery for the [team trial](../QUORUM_TURNOVER.md).
+Routine eviction, independent
 host recovery and sustained high-rate write admission remain open.
 
 ## Follow-up on receipt pressure
@@ -83,3 +85,23 @@ per-group totals from the authenticated records already needed for
 selection. A separate mutable reference index would change every action
 update and introduce a second recovery obligation. Revisit that tradeoff
 if large action walks dominate sustained pressure.
+
+For turnover scans, use the sealed charged action-byte total at the
+pinned catalog cut to select bounded internal pages. When the total is
+at most 4 MiB, request up to 64 action rows per page and visit one
+contiguous range through 4,096 actions, or 16 ranges from 4,097 through
+the 16,384-action limit. A 64-row page bounds each reply and decoded page
+more tightly than the 512-row experiment. That experiment needed just
+32 page requests for the balanced full catalog. If the charged total
+is inconsistent, the voter could assemble 512 maximum-size rows before
+the router rejects an oversized response. Reducing the bound to 64
+limits that work while retaining an eightfold reduction in page requests
+on the [balanced fixture](../VERIFICATION.md#bounded-action-scan).
+One compact range takes at most 64 pages. Across 16
+ranges, skew can raise the worst case to 271 page requests at 16,384
+actions. Above 4 MiB, retain the eight-row page and the previous
+count-based range estimator. In both cases visit every range and
+reconcile all action rows and charged bytes with sealed usage. This
+only changes scan request sizing. The operator needs no new index.
+Catalog format, public inventory paging, the 512-row candidate-receipt
+cap and the 8 MiB plus 32 KiB wire bound remain unchanged.

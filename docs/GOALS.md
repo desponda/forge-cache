@@ -8,6 +8,25 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
+cache spend one payload copy per digest. In an isolated Linux guest an
+unavailable owner forced one of two actions to run locally. The second
+remained a remote hit, including with uploads enabled. Both hit again
+after the original store returned. Measure device I/O and cost per
+completed build under repeated loss. An outage between a hit and its
+download remains a client-visible risk.
+
+[Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
+one catalog slot after a real 60-second wait. Four voter-backed fixtures
+also exercised action and publication fences, rebuild exclusion and
+cancellation. At most 16 receipts can retire per minute before scan time.
+The [stopped-owner sweep](LARGE_VOLUME_REUSE.md) also refilled an
+interior gap on a dedicated v5 large owner without extending its segment.
+A public 8 KiB buffered refill also reused the full owner's interior
+after withdrawal. An interrupted mixed write preserved the live data.
+The next gates are faster withdrawal, persistent
+storage interruption tests and sustained service during maintenance.
+
 A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
 published a new 16 MiB output and action with the large file opt-in.
 The installed strict pool served the hit, the recovered owner served it
@@ -102,6 +121,10 @@ refused a missing mount and a mismatched volume marker. The installed
 kit keeps voters and owners together. Keep it on persistent storage
 while qualifying replaceable data disks with separate voters.
 
+The [bounded large-owner rebuild copy path](REBUILD_WRITES.md) groups
+verified small survivor copies within fixed item and byte limits. Its
+device-cost effect remains unmeasured.
+
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.
 The separate [deferred download test](VERIFICATION.md#deferred-bazel-downloads)
@@ -150,7 +173,7 @@ disks. Sustained metadata growth remains a separate qualification gate.
 
 [Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for
 receipt and action audits. At the 64 MiB action limit,
-[retiring one revision](QUORUM_ACTION_RETIRE.md) let a second router
+[standard action retirement](QUORUM_ACTION_RETIRE.md) let a second router
 publish the refused result. The original receipt and three copies stayed
 intact. [After an append](QUORUM_RECLAIM.md), verified historical
 copies can be removed one owner at a time. A capped standard owner
@@ -170,8 +193,10 @@ at 16,384 actions. These caps remain. [Plan a batch](QUORUM_TURNOVER.md#plan-a-b
 to distinguish protected rows from repair obligations before retiring
 anything. The [repeat and refill checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
 cover three small cycles and an owner at a fixed segment length.
-Next measure sustained foreground latency and repair backlog as the
-working set changes. Full scans and manually stopping each owner for a
+The [small-action trial](VERIFICATION.md#bounded-action-scan) reduced
+historical page requests from 2,048 to 256 for a balanced 16,384-action
+catalog. Next measure sustained foreground latency and repair backlog as
+the working set changes, including catalogs above 4 MiB. Full scans and manually stopping each owner for a
 physical sweep still limit routine reclamation.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a

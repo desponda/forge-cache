@@ -32,8 +32,14 @@ The opt-in [action publication exception for one unavailable owner](LARGE_TEAM.m
 applies only to a narrow active-placement case. Use
 [the large-file expansion procedure](QUORUM_GROWTH.md#large-quorum-append)
 to add storage. Use [large owner recovery](QUORUM_REPLACE.md#replace-a-large-owner)
-for a lost volume. Reclaim, turnover and sweep remain unavailable in
-that profile. Its optional `FORGE_LOCAL_VERIFY=1` rollout checks file
+for a lost volume. The standard reclaim and sweep paths remain unavailable.
+Protected receipt retirement is available only as the explicit v5
+shared-large opt-in described in [large receipt pressure](LARGE_RECEIPT_PRESSURE.md).
+It releases eligible catalog receipt slots only. The separate
+[large owner sweep](LARGE_VOLUME_REUSE.md) can then remove unreferenced
+manifests on one stopped owner and enable bounded interior reuse.
+Both procedures are opt-in. Standard `quorum-turnover` commands do not
+apply to shared-large catalogs. Its optional `FORGE_LOCAL_VERIFY=1` rollout checks file
 dependencies on `GetActionResult` at pinned large owners. Start with the
 [rollout and scope](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
 before changing any owner or router. It does not alter streamed CAS

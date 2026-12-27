@@ -1,5 +1,80 @@
 # Verification and benchmark protocol
 
+## One-copy outage
+
+Use an isolated Linux account with writable temporary storage and free
+loopback ports. From the repository root with locked dependencies cached,
+run the Rust checks and the [Bazel trial](../test/disposable-cache/README.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_actions --test disposable_integrity --test disposable_router \
+  --test disposable_capacity --test disposable_enrollment
+bash test/disposable-cache/test.sh
+```
+
+The failure cases include incomplete enrollment, a valid foreign roster,
+a new identity at an old port, lost dependencies and truncated replies.
+The Bazel 7.6.1 trial uses separate output bases for cold and warm builds,
+two read-only outage builds, one combined build with uploads and a warm
+build after strict reopen. The combined build must succeed with one
+local action and one remote hit. Accept upload warnings only for the
+stopped slot and require the failed output digest. Check all four
+materialized outputs by length and hash.
+
+## Protected large receipt retirement
+
+On a trusted Linux host use fresh disposable directories, with
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` set to the absolute paths of
+etcd and etcdctl 3.7.5. Run from `native/service`.
+
+```sh
+cargo test --offline --locked --bin forge-service -- \
+  frontend::cluster::catalog:: frontend::cluster::stream:: frontend::cluster::cas::
+cargo test --offline --locked --test quorum_pool -- --ignored --test-threads=1 --nocapture \
+  large_turnover_fences large_turnover_race large_turnover_rebuild large_protected_turnover_withdraws
+```
+
+Require four real-voter checks. A buffered duplicate paused across
+activation must lose its old acknowledgement. Exercise a protected mark
+with a live action on two routers. The action misses, direct CAS reads
+still work, and cancellation restores the hit. A mark also blocks owner
+replacement until cancellation. For an unreferenced large object, check
+the exact revision fence, at least 60 seconds of grace, unchanged owner
+data, one fewer receipt, a routed miss and successful republication.
+See [the operator procedure](LARGE_RECEIPT_PRESSURE.md). These runs
+exercise catalog headroom only.
+
+## Retire and refill a dedicated large owner
+
+Follow the [large volume procedure](LARGE_VOLUME_REUSE.md) with three
+disposable owners. Use the test environment from the [protected large
+withdrawal checks](#protected-large-receipt-retirement). From the root:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib -- sparse_ buffered_gap gap_reuse
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib large_retirement
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test quorum_pool -- large_sweep_ --ignored --test-threads=1
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --test quorum_pool -- large_sweep_repairs_receipt_republished --ignored --test-threads=1
+```
+
+Require the same pinned member after reopen, readable live data, absence
+of the retired manifest and no file growth on the interior refill.
+A wrong group, mixed selection or live receipt found before the barrier
+must reject the sweep without changing owner files or the catalog.
+A receipt republished during the audit can cause refusal **after** the
+barrier. Require the local files to stay intact and read the new CONFIG
+revision and repair state before retrying.
+The guest-lab case republishes the selected digest after both absence
+checks, while the stopped volume is locked. Require the new receipt and
+repair ticket to appear together, then verify local removal before rejoin,
+exact copies on all three original pins and zero debt with no file growth.
+Exercise both the staged and buffered cases. After a short append in a
+batch that already synced the gap, require strict reopen to expose
+neither new object, retain prior data and admit the exact retry.
+
 ## Offline cache costs
 
 Run the [synthetic comparison](CACHE_COST.md) and check the signed change
@@ -301,6 +376,57 @@ scratch on one host.
 | 65,536 receipts | A full scan selected 16 candidates in 1.05 s. Retiring two let the second router admit precisely two more. The next distinct write was refused. After reopening one router and all owners, the protected action and new blobs remained readable and the withdrawn keys missed. Direct owner reads still found the old bytes. |
 | 16,384 actions | At 1,146,880 charged bytes, selection found one orphan in 5.12 s. The action count blocked a further admission. The operator could not retire a referenced blob. The successful retirement scanned for 5.08 s. All 21 reads and 21 writes succeeded, 20 of each during retirement. The final cut accounted for all 21 new receipts and the original protected output was present on every owner. |
 
+### Bounded action scan
+
+Check the complete historical walk with three local etcd 3.7.5 voters
+on Linux. Set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to absolute
+paths. Allow 1 GiB of private scratch space in `TMPDIR`. Run this test
+alone with no other requests to these voters.
+
+```sh
+FORGE_TEST_TURNOVER_TRACE=adaptive cargo test --locked --offline -j 1 \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_actions::turnover_trace::full_cheap_action_scan --nocapture
+FORGE_TEST_TURNOVER_WINDOWS=1 FORGE_TEST_TURNOVER_ACTIONS=1 \
+  cargo test --locked --offline -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --nocapture --test-threads=1 \
+  turnover_windows:: turnover_actions::full_action_catalog
+```
+
+The [trial source](../native/service/tests/quorum_pool/turnover_trace.rs)
+explains how to run the identical fixture against `c5a905e1`. The v3
+catalog holds 16,384 actions with 32,836 charged bytes, distributed
+evenly by first digest byte. The last action contains the protected
+dependency. The operator selects an orphan and retires it under a mark.
+Each operation checks the voter transaction count independently. The
+table excludes the five other transactions per operation from page
+counts. Times include process startup and catalog calls.
+
+| Internal row limit | Page calls per scan | Median selection | Median retirement |
+| --- | ---: | ---: | ---: |
+| 8 | 2,048 | 599.5 ms | 625.0 ms |
+| 64 | 256 | 126.7 ms | 116.3 ms |
+
+These are four runs per limit on fresh local ARM64 Linux guests, debug
+builds, without foreground requests. The 64-row series followed the
+eight-row series. Treat times as illustrative. Repeating the final
+fixture confirmed 256 pages for each operation. The v4 withdrawal wait
+is separate. Neither catalog limits nor full scan complexity change.
+
+The skew tests protected a nested child at 4,194,304 charged bytes
+and at 4,194,305, across the switch to eight-row pages. In a separate
+full-catalog traffic run with 1,146,880 charged bytes, 19 reads and 16
+writes succeeded, including 16 reads and 13 writes during retirement.
+This fixture uses a short initial burst to overlap the faster scan. Its
+counts cannot be compared directly to the slower cadence below.
+
+A repeat completed all 15 reads and 13 of 14 writes. One write returned
+`ABORTED` because the receipt lifecycle changed while its owners were
+writing. During retirement 13 reads and 11 writes succeeded alongside
+that abort. Both routers verified the 13 acknowledged payloads and
+reported the aborted item absent. Unpublished bytes can remain on an
+owner. A passing integrity check does not imply uninterrupted admission.
+
 ### Eight-row operator pages
 
 With the same guest profile, the eight-row walker at `92cf9e8e` found the
@@ -327,6 +453,29 @@ The scan timings are individual observations at low foreground load.
 They do not establish a sustained eviction rate, durability under power
 loss or latency on independent hosts. Test the separate
 [64 MiB action byte limit](#shared-catalog-at-the-action-limit) as well.
+
+### Shared large action pressure
+
+On Linux, point the tests at the pinned etcd binaries and an empty disposable
+temporary directory with at least 1 GiB free. Run them serially. Each starts
+its own three voters. See the [operator guide](LARGE_ACTION_PRESSURE.md)
+for the scope of retirement and the protected download check.
+
+```sh
+export FORGE_TEST_ETCD=/absolute/path/to/etcd
+export FORGE_TEST_ETCDCTL=/absolute/path/to/etcdctl
+export FORGE_TEST_ACTION_PRESSURE_COUNT=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service pressure_watch_drains_count_quota_to_low_water -- --ignored --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool large_action_byte_pressure -- --ignored --test-threads=1
+```
+
+The count test runs the worker steps without pacing, with a 300-second
+deadline. It fills 16,384 rows and checks the survivors and exact charge at
+13,107. The byte test fills the independent 64 MiB budget, interrupts a
+running watcher, reconciles the removed rows, and checks that an outstanding
+download still returns the original bytes. Neither test measures disk reclamation.
 
 ### Receipt pressure and owner reuse
 
@@ -2726,6 +2875,11 @@ Run the [Bazel mirror replacement replay](BAZEL_REBUILD.md) for a client
 check during recovery. It includes a warm build with the replacement as
 the only available owner of the affected shard.
 
+For bounded shared-large candidate writes, use the
+[rebuild write checks](REBUILD_WRITES.md). They cover request limits,
+verified survivor data, exact batch acknowledgements and candidate readback.
+They do not measure whole-device cost.
+
 The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
 Run the live [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight)
@@ -3035,6 +3189,14 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 `repo-checks` validates local Markdown targets and anchors, active maintenance
 commands and fixture paths, and the native configuration inventory.
 Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
+
+The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the three
+usage forms and accepts only rosters of 1, 2, 4 or 8 owners. Run it with:
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example repo-checks disposable_cli_checks_exact_usage_and_roster_arity
+```
 
 On Linux, build the default service executable and run the real fixtures. They
 generate fixture data in the local temporary directory. Use IPv4 loopback, a
