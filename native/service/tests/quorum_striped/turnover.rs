@@ -11,8 +11,8 @@ mod voters;
 use prost::Message as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, fs, path::Path, process::Command, time::Duration};
-use support::{Service, TestRoot};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use support::TestRoot;
 use tonic::Code;
 use wire_client::{Blob, Client, action_result, digest};
 

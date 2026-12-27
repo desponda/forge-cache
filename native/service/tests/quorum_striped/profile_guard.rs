@@ -105,11 +105,7 @@ async fn fault(voters: &Voters, compare: Compare, op: Op) -> Result<(i64, Respon
     .await??;
     let reply = response.into_inner();
     assert!(reply.applied);
-    let [result]: [_; 1] = reply
-        .responses
-        .try_into()
-        .ok()
-        .expect("one fault operation");
+    let [result]: [_; 1] = reply.responses.try_into().expect("one fault operation");
     Ok((reply.header.unwrap().revision, result.op.unwrap()))
 }
 
