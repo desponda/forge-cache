@@ -1,5 +1,23 @@
 # Verification and benchmark protocol
 
+## Committed reads during admission
+
+From `native/service` on Linux, run the storage, RPC and trial fixtures.
+
+```sh
+cargo test --offline --locked --lib -- store::large_snapshot:: store::snapshot:: store::large_read::
+cargo test --offline --locked --bin forge-service -- bytestream::view bytestream::batch_view_tests local_verify::
+cargo test --offline --locked --example streamed-owner-cost -- contention::
+```
+
+Hold admission after the inner commit, with the exclusive backend lock
+still held. Require a read of the prior object and a miss for the new one.
+Verify whole batches, presence, write status, member identity and the
+first read after release. Cover two queued writers, commit failure,
+unwind, cancellation, wrong identity, extent bounds and corruption outside
+a requested range. Reproduce [the mixed trial](READ_CONTENTION.md) with
+pinned service binaries. Include every skipped slot in the outcomes.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with

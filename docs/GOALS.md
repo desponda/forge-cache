@@ -8,6 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Committed reads during large uploads](READ_CONTENTION.md) served
+3,196 of 3,200 scheduled reads during fresh appends in four Linux trials.
+The previous owner served 3,177. No write was lost. Four late arrivals
+still failed the schedule, and device write counts remained comparable.
+Measure across routers and longer mixed traffic before sizing a cluster.
+
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures
 also exercised action and publication fences, rebuild exclusion and
@@ -19,9 +25,8 @@ large stores until interrupted recovery and shared extents are proven.
 [Exact large repeats](REPEAT_UPLOAD_COST.md) avoided a temporary file
 while rechecking client and resident data. Five paired Linux trials with
 writeback forced during a repeat cut median device writes from 87 to 2.
-Median device counts were unchanged for ordinary short runs. Measure
-unrelated read latency during uploads and device operations per successful
-build before changing capacity assumptions.
+Median device counts were unchanged for ordinary short runs. Count device operations per
+successful build before changing capacity assumptions.
 
 The [five-disk Bazel trial](../test/guest/disposable-owner/README.md)
 published an edit while one filesystem was absent and a second edit during

@@ -1,5 +1,11 @@
 # Architecture
 
+During final staged admission a dedicated large owner makes a temporary
+[committed read view](OWNER_READ_CONCURRENCY.md) available to concurrent
+CAS readers and pinned verifiers. The exclusive writer still serializes
+publication. A reader takes its revision once and cannot borrow a withdrawn
+view through the whole-object flight table.
+
 The offline [build comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference)
 weights both cache runs with one local execution log. Only unique matching
 actions in all three logs contribute to the paired delta. It retains one
