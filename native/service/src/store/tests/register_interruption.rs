@@ -237,6 +237,7 @@ fn physical_short_write_fences_assembly_until_reopen_and_trim() {
     // Set the disposition in the private subprocess, then apply a soft
     // file-size limit there. The test harness and parallel tests are untouched.
     let module = module_path!().split_once("::").unwrap().1;
+    let fence = super::SPAWN_FENCE.lock().unwrap();
     let mut child = Command::new("/bin/sh")
         .env_clear()
         .env(SHORT_WRITE_ROOT, &dir.0)
@@ -255,6 +256,7 @@ fn physical_short_write_fences_assembly_until_reopen_and_trim() {
         .stdin(Stdio::null())
         .spawn()
         .expect("spawn isolated file limit fixture");
+    drop(fence);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match child.try_wait() {
