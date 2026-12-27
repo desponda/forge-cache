@@ -117,6 +117,7 @@ pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> 
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
         growth: Some(switch.clone()),
+        spool: None,
     };
     unchanged(path, &map)?;
     let mut edge = Edge {

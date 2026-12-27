@@ -4,7 +4,13 @@ use super::{
     ActionRecords, ActionRecordsServer, Edge, Layout, MAX_WIRE, Placement, Record, Result,
     authority, query, validate,
 };
-use crate::{Cache, actions::stored_dependencies, incoming, shutdown::Shutdown, storage_error};
+use crate::{
+    Cache,
+    actions::{OutputProfile, stored_dependencies_with_profile},
+    incoming,
+    shutdown::Shutdown,
+    storage_error,
+};
 use std::net::Ipv4Addr;
 use tokio::net::TcpListener;
 use tonic::{Request, Response, Status, metadata::MetadataValue, transport::Server};
@@ -17,6 +23,7 @@ struct Records {
     placement: std::sync::Arc<Placement>,
     pin: MetadataValue<tonic::metadata::Ascii>,
     cache: Cache,
+    profile: OutputProfile,
 }
 
 impl Records {
@@ -68,9 +75,10 @@ impl ActionRecords for Records {
             .data
             .take()
             .ok_or_else(|| Status::invalid_argument("missing action record data"))?;
+        let profile = self.profile;
         self.cache
             .run(move |db| {
-                stored_dependencies(&data)
+                stored_dependencies_with_profile(&data, profile)
                     .map_err(|_| Status::invalid_argument("invalid action record"))?;
                 db.write()
                     .map_err(|_| Status::internal("action index unavailable"))?
@@ -107,6 +115,11 @@ pub(in super::super) async fn run(layout: &Layout, port: u16, dir: &str) -> Resu
         placement: std::sync::Arc::new(placement),
         pin: MetadataValue::try_from(header.as_bytes())?,
         cache: Cache::new(store),
+        profile: if layout.large {
+            OutputProfile::Large
+        } else {
+            OutputProfile::Standard
+        },
     };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
@@ -137,5 +150,86 @@ pub(in super::super) async fn run(layout: &Layout, port: u16, dir: &str) -> Resu
             })
         }) => result,
         Ok(()) = failure => Err("uncertain action record commit, restart required".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Store, api, cas_dir::Dir};
+    use prost::Message;
+
+    fn result(sizes: &[i64]) -> Vec<u8> {
+        api::ActionResult {
+            output_files: sizes
+                .iter()
+                .enumerate()
+                .map(|(index, &size_bytes)| api::OutputFile {
+                    path: format!("file-{index}"),
+                    digest: Some(api::Digest {
+                        hash: format!("{:02x}", index + 1).repeat(32),
+                        size_bytes,
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn record_commit_enforces_the_bound_output_profile() {
+        const MIB: i64 = 1 << 20;
+        let baseline = result(&[12]);
+        let large = result(&[128 * MIB, 64 * MIB]);
+        for profile in [OutputProfile::Standard, OutputProfile::Large] {
+            let dir = Dir::new();
+            let records = Records {
+                layout: [7; 32],
+                member: [9; 32],
+                slot: 0,
+                placement: std::sync::Arc::new(Placement::initial(2).unwrap()),
+                pin: MetadataValue::try_from(incoming::member_header(&[9; 32]).as_bytes()).unwrap(),
+                cache: Cache::new(Store::open(&dir.0, 1 << 20, 16, 16).unwrap()),
+                profile,
+            };
+            let request = |bytes| {
+                let mut request =
+                    Request::new(query(records.layout, records.member, ([0; 32], 5), bytes));
+                request
+                    .metadata_mut()
+                    .insert(incoming::REPLICA, records.pin.clone());
+                request
+            };
+
+            records
+                .commit(request(Some(baseline.clone())))
+                .await
+                .unwrap();
+            let status = records.commit(request(Some(large.clone()))).await;
+            let expected = match profile {
+                OutputProfile::Large => {
+                    assert!(status.unwrap().into_inner().data.is_none());
+                    &large
+                }
+                OutputProfile::Standard => {
+                    assert_eq!(status.unwrap_err().code(), tonic::Code::InvalidArgument);
+                    &baseline
+                }
+            };
+            for invalid in [result(&[128 * MIB + 1]), result(&[128 * MIB, 64 * MIB, 1])] {
+                assert_eq!(
+                    records
+                        .commit(request(Some(invalid)))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
+            let visible = records.fetch(request(None)).await.unwrap().into_inner();
+            assert_eq!(visible.data.as_deref(), Some(expected.as_slice()));
+        }
     }
 }
