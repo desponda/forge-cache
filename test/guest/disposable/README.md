@@ -77,8 +77,9 @@ sh "$lab/verify.sh" "$work/trial"
    public hits again with no new seeds.
 3. Hard-stop slot 5. After the host confirms it stopped, close the
    route to it on both frontends. Wait for both acknowledgements before
-   testing the same edges. Each must return two misses and two complete
-   hits. Require all four direct CAS audits again. Only the interrupted
+   testing the same edges. Require two misses and two complete hits on
+   each. The `action-miss` command issues only `GetActionResult` so a
+   downstream transfer failure cannot pass as a miss. Require all four direct CAS audits again. Only the interrupted
    guest may omit a clean exit.
 
 The fixed file sizes are 143,641, 156,056, 172,554 and 184,722 bytes.

@@ -141,18 +141,21 @@ stop_edges() { stop edge0; stop edge1; }
 point() {
     local mode=$1 port=$2 id=$3 bytes=$4 rc=0
     local command=$mode log=$run/$stage-$mode-$port-$id
-    if [[ $mode == miss ]]; then command=verify; fi
+    if [[ $mode == miss ]]; then command=action-miss; fi
     timeout -k 2s 30s "${clean[@]}" "$probe" "$command" "$port" "$id" 1 \
         >"$log.json" 2>"$log.err" || rc=$?
+    [[ $rc == 0 && ! -s $log.err ]] &&
+        grep -Eq "\"mode\":\"$command\"[,}]" "$log.json" &&
+        grep -Eq "\"first\":$id[,}]" "$log.json" &&
+        grep -Eq "\"port\":$port[,}]" "$log.json" ||
+        fail "$command failed for record $id through $port"
     if [[ $mode == miss ]]; then
-        # Verify checks the action first. Its locked tonic version renders the
-        # gRPC NotFound status using this description.
-        [[ $rc == 1 && ! -s $log.json ]] &&
-            grep -Eq "^quorum-probe: verify record $id: code: 'Some requested entity was not found'(,|$)" "$log.err" ||
+        grep -Eq '"missing_records":1[,}]' "$log.json" &&
+            grep -Eq '"verified_records":0[,}]' "$log.json" &&
+            grep -Eq '"verified_bytes":0[,}]' "$log.json" ||
             fail "expected ActionCache NotFound for record $id through $port"
     else
-        [[ $rc == 0 ]] &&
-            grep -Eq "\"verified_records\":1[,}]" "$log.json" &&
+        grep -Eq '"verified_records":1[,}]' "$log.json" &&
             grep -Eq "\"verified_bytes\":$bytes[,}]" "$log.json" ||
             fail "$mode did not verify record $id through $port"
     fi

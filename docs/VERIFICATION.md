@@ -61,10 +61,13 @@ exercise directory proofs and reject malformed or incomplete record
 replies, including an applied write with a lost acknowledgement. Keep
 [layout limits](DISPOSABLE_CACHE.md#independent-action-shards) in view.
 
+For an expected miss both trials use `quorum-probe action-miss`. It
+checks only `GetActionResult`. A later `NOT_FOUND` during dependency
+verification cannot substitute for an action miss.
+
 The [six-guest trial](../test/guest/disposable/README.md) keeps both
-edges running across a hard stop of action shard zero. Two rehearsals
-on one physical host passed cold readback and the four affected misses
-across both edges. The trial closes both relays before the degraded
+edges running across a hard stop of action shard zero. Require full
+cold readback and four affected misses across both edges. The trial closes both relays before the degraded
 checks. It does not qualify a slow or partitioned host. Replay the
 transcript controls without a hypervisor from the repository root.
 

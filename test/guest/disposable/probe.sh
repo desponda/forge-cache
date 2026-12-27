@@ -72,21 +72,22 @@ trap 'exit 1' HUP INT TERM
 # This report is a flat, compact JSON object. Compare its exact field set and
 # values without depending on the order in which the probe serializes them.
 check_report() {
-    awk -v mode="$kind" -v port="$port" -v id="$id" -v bytes="$bytes" -v pin="$owner_pin" '
+    awk -v mode="$verb" -v port="$port" -v id="$id" -v bytes="$bytes" -v pin="$owner_pin" '
         BEGIN {
             want["schema"] = "\"forge-quorum-probe-v1\""
             want["mode"] = "\"" mode "\""
             want["port"] = port
             want["first"] = id
             want["count"] = 1
-            want["verified_records"] = 1
-            want["verified_bytes"] = bytes
+            miss = (mode == "action-miss")
+            want["verified_records"] = miss ? 0 : 1
+            want["verified_bytes"] = miss ? 0 : bytes
             if (mode == "owner-audit") {
                 want["owner_identity"] = "\"" pin "\""
                 want["verified_blobs"] = 3
                 want["missing_actions"] = 1
             } else {
-                want["missing_records"] = 0
+                want["missing_records"] = miss ? 1 : 0
                 want["refused_first"] = "null"
                 want["refused_blob_writes"] = 0
                 want["refused_action_updates"] = 0
@@ -112,28 +113,13 @@ check_report() {
 point() {
     kind=$1 port=$2 owner_pin=$3
     verb=$kind rc=0
-    if [ "$kind" = miss ]; then verb=verify; fi
+    if [ "$kind" = miss ]; then verb=action-miss; fi
     (ulimit -f 16; exec timeout -k 2 30 env -i LC_ALL=C PATH="$PATH" TMPDIR=/run \
         /host/quorum-probe "$verb" "$port" "$id" 1) >"$work/out" 2>"$work/err" || rc=$?
-    if [ "$kind" = miss ]; then
-        # verify checks GetActionResult before checking any CAS dependency.
-        [ "$rc" -eq 1 ] && [ ! -s "$work/out" ] &&
-            awk -v id="$id" '
-                BEGIN {
-                    prefix = "quorum-probe: verify record " id ": code: \047Some requested entity was not found\047"
-                }
-                NR == 1 && index($0, prefix) == 1 {
-                    suffix = substr($0, length(prefix) + 1)
-                    valid = suffix == "" || substr(suffix, 1, 1) == ","
-                }
-                END { if (NR != 1 || !valid) exit 1 }
-            ' "$work/err" || fail "expected ActionCache NOT_FOUND on port $port for record $id (exit $rc)"
-        observed_bytes=0
-    else
-        [ "$rc" -eq 0 ] && [ ! -s "$work/err" ] &&
-            check_report || fail "$kind failed on port $port for record $id (exit $rc)"
-        observed_bytes=$bytes
-    fi
+    [ "$rc" -eq 0 ] && [ ! -s "$work/err" ] &&
+        check_report || fail "$verb failed on port $port for record $id (exit $rc)"
+    observed_bytes=$bytes
+    if [ "$kind" = miss ]; then observed_bytes=0; fi
     printf 'DLAB_PROBE slot=1 boot=%s phase=%s step=%s mode=%s port=%s id=%s ac_slot=%s cas_slot=%s bytes=%s pin=%s\n' \
         "$boot" "$phase" "$step" "$kind" "$port" "$id" "$action_slot" "$cas_slot" "$observed_bytes" "$owner_pin"
 }
