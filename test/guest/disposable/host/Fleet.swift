@@ -14,7 +14,7 @@ final class Fleet {
     static let bare: Set<String> = ["DLAB_SEEDED", "DLAB_REFUSED", "DLAB_MIXED", "DLAB_VERIFIED"]
 
     private let phase: Phase
-    private var roots = [String?](repeating: nil, count: 2)
+    private(set) var roots = [String?](repeating: nil, count: 2)
     private var bound = [String?](repeating: nil, count: 2)
     private var prepared = [Bool](repeating: false, count: 2)
     private var active = [Bool](repeating: false, count: 2)

@@ -283,10 +283,16 @@ Stop a failed deployment before replacing it. Never silently remove a
 member from the list. The single-router `disposable-capacity` command
 does not cover this layout.
 
-If a CAS or action volume is lost permanently, `disposable-replace`
-cannot enroll a new disk into this layout. Stop the edges and provision
-a fresh layout on new stores. Expect a cold cache. Keep the old volumes
-isolated if you may still recover the exact set.
+To replace lost CAS volumes while serving, start with
+[rolling control roots](OWNER_ROTATION.md). These keep the layout
+file and the action stores fixed. A failed disk costs only its missing
+data. The other slots can serve during replacement.
+
+A static layout or ordinary growth root cannot enroll a replacement.
+The local router's `disposable-replace` does not work on any of these
+multi-edge layouts. Permanent loss of an action volume still requires a
+fresh layout and a cold cache. Keep old volumes isolated if the exact set
+may be recoverable.
 
 Every action goes to one record shard. The edge checks all dependencies
 against their assigned owners even if another edge verified them earlier.

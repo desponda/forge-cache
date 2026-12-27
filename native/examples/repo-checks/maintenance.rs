@@ -11,6 +11,7 @@ const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
 const DISPOSABLE_LARGE_GUIDE: &str = "docs/DISPOSABLE_LARGE.md";
 const DISPOSABLE_GUIDE: &str = "docs/DISPOSABLE_CACHE.md";
 const DISPOSABLE_GROWTH_GUIDE: &str = "docs/DISPOSABLE_GROWTH.md";
+const DISPOSABLE_ROLLING_GUIDE: &str = "docs/OWNER_ROTATION.md";
 const ACTION_PRESSURE_GUIDE: &str = "docs/LARGE_ACTION_PRESSURE.md";
 const RECEIPT_PRESSURE_GUIDE: &str = "docs/LARGE_RECEIPT_PRESSURE.md";
 const GUIDES: &[&str] = &[
@@ -41,6 +42,7 @@ const GUIDES: &[&str] = &[
     DISPOSABLE_GUIDE,
     DISPOSABLE_GROWTH_GUIDE,
     DISPOSABLE_LARGE_GUIDE,
+    DISPOSABLE_ROLLING_GUIDE,
 ];
 // Standalone operator verbs. Keep recognition independent
 // of the usage and inventory so removing both still exposes stale examples.
@@ -100,6 +102,7 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-live-bind",
     "disposable-live-edge",
     "disposable-live-prepare",
+    "disposable-live-replace",
     "disposable-live-activate",
     "disposable-live-verify",
     "disposable-live-status",
@@ -218,16 +221,18 @@ fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
     let second = args.get(1).copied().unwrap_or("(missing)");
     let mut stale = None;
     for form in forms.iter().filter(|form| named(form, first)) {
-        // Fleet variants precede their local forms in the inventory. Preserve
-        // local arity checks when an invocation does not select a variant.
-        let fleet = match form["id"].as_str() {
+        // Fleet and rolling variants precede their local forms in the
+        // inventory. Keep local arity checks when no variant is selected.
+        let selected = match form["id"].as_str() {
+            Some("disposable-live-init-rolling") => args.get(3) == Some(&"--rolling"),
+            Some("disposable-live-prepare-rolling") => args.len() >= 6,
             Some("disposable-live-init-fleet") => {
                 args.len() >= 5 || args.get(3) == Some(&"--fleet")
             }
             Some("disposable-live-activate-fleet") => args.len() >= 6,
             _ => true,
         };
-        if !fleet {
+        if !selected {
             continue;
         }
         let prefix = list(form, "prefix")?;
@@ -286,8 +291,26 @@ impl<'a> Scan<'a> {
             }
         };
         let id = form["id"].as_str().unwrap_or("(missing id)");
-        let count = args.len() as u64;
-        let min = form["minArgs"].as_u64();
+        let fenced = match id {
+            "disposable-live-prepare-rolling"
+            | "disposable-live-replace"
+            | "disposable-live-activate-fleet" => {
+                args.iter().position(|&arg| arg == "--finish-fenced")
+            }
+            _ => None,
+        };
+        let count = if let Some(index) = fenced {
+            if index + 2 != args.len() || args[index + 1].starts_with("--") {
+                self.issue(file, &format!("unsupported {id} option"));
+                return;
+            }
+            index as u64
+        } else {
+            args.len() as u64
+        };
+        let min = form["minArgs"].as_u64().map(|count| {
+            count + u64::from(fenced.is_some() && id != "disposable-live-activate-fleet")
+        });
         let max = form["maxArgs"].as_u64();
         let invalid_option = match (id, count) {
             ("disposable-capacity" | "disposable-edge-capacity", 3)
@@ -416,7 +439,8 @@ impl<'a> Scan<'a> {
             ACTION_PRESSURE_GUIDE
             | DISPOSABLE_GUIDE
             | DISPOSABLE_GROWTH_GUIDE
-            | DISPOSABLE_LARGE_GUIDE => aliases.insert("FORGE", "forge-service"),
+            | DISPOSABLE_LARGE_GUIDE
+            | DISPOSABLE_ROLLING_GUIDE => aliases.insert("FORGE", "forge-service"),
             RECEIPT_PRESSURE_GUIDE => aliases.insert("service", "forge-service"),
             _ => None,
         };
@@ -1014,6 +1038,62 @@ FORGE=/absolute/path/to/forge-service
                 [format!("{DISPOSABLE_GROWTH_GUIDE}: {error}")],
                 "{tail}",
             );
+        }
+    }
+
+    #[test]
+    fn disposable_rolling_checks_cli_and_fenced_receipts() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms: list(&data, "forms").unwrap(),
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            include_str!("../../../docs/OWNER_ROTATION.md"),
+            DISPOSABLE_ROLLING_GUIDE,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for (id, expected) in [
+            (
+                "disposable-live-init-rolling",
+                "disposable-live-init FILE ROOT --rolling COUNT",
+            ),
+            (
+                "disposable-live-prepare-rolling",
+                "disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT...",
+            ),
+            (
+                "disposable-live-replace",
+                "disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT...",
+            ),
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+            assert!(
+                usage.split(" | ").any(|command| command == expected),
+                "{expected}"
+            );
+        }
+
+        scan.shell(
+            "disposable-live-activate MAP ROOT HEAD A B --finish-fenced HEAD",
+            DISPOSABLE_ROLLING_GUIDE,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for invalid in [
+            "disposable-live-init MAP ROOT --rolling",
+            "disposable-live-prepare MAP ROOT HEAD ADDITIONS A",
+            "disposable-live-replace MAP ROOT HEAD SLOT OLD NEW A",
+            "disposable-live-replace MAP ROOT HEAD SLOT OLD NEW A B --finish-fenced HEAD",
+            "disposable-live-activate MAP ROOT HEAD A --finish-fenced HEAD B",
+            "disposable-live-activate MAP ROOT HEAD A B --finish-fenced",
+        ] {
+            scan.shell(invalid, DISPOSABLE_ROLLING_GUIDE);
+            assert_eq!(std::mem::take(&mut scan.errors).len(), 1, "{invalid}");
         }
     }
 

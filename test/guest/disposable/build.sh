@@ -12,10 +12,7 @@ if [[ $# != 1 || $1 != /* || -e $1 || -L $1 ]]; then usage >&2; exit 2; fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 entitlements=$here/../quorum-growth/vm/host/virtualization.plist
 swift_sources=("$here"/host/*.swift)
-scripts=(run.sh probe.sh)
-if [[ -e $here/fleet.sh || -L $here/fleet.sh ]]; then
-    scripts+=(fleet.sh)
-fi
+scripts=(run.sh probe.sh fleet.sh rolling.sh)
 for source in "$here/relay.rs" "$entitlements" "${swift_sources[@]}"; do
     [[ -f $source ]] || fail "missing input $source"
 done

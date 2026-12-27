@@ -321,7 +321,7 @@ closure after the record lookup releases the index. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
 [Live disposable edges](decisions/0044-edge-growth.md) support one
-CAS append on a standard layout. Two local file locks coordinate edges
+CAS append on a standard or large layout. Two local file locks coordinate edges
 using the same directory. In a [fleet](DISPOSABLE_FLEET.md) the operator
 transfers placement reports between two to eight independent directories. Every
 member must have adopted dual reads before any switches its writes.
@@ -345,6 +345,18 @@ Directory proofs keep a bounded Tree to expand the closure. A confirmed
 absence or opening disconnect can yield a miss. Wrong pins, integrity
 failures and errors after positive response evidence remain errors.
 An action hit leaves the following download exposed to owner loss.
+
+A [rolling fleet](decisions/0048-rolling-cas.md) uses a standard layout
+and can replace one fenced CAS slot at a time before or after its append. Each group keeps one
+bounded roster with its parent digest and phase. The lowest enrolled
+root selects the next roster. No data is copied. Prepared frontends
+read the replacement in both placement maps and refuse writes to the
+changing slot. After all groups have adopted this view, activation can
+enable writes one group at a time. Once the first upload frame identifies
+a blocked slot the edge refuses the write before allocating the body.
+It checks the slot again at dispatch. When a dependency check completes,
+the edge checks that its possible sources still have the same pins.
+This does not protect the time between a hit and the client's downloads.
 
 ## Static cluster mode
 

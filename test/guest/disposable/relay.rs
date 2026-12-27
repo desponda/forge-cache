@@ -16,7 +16,7 @@ use std::{
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const PORTS: [u16; 5] = [19101, 19102, 19201, 19202, 19103];
 const AC0: SocketAddrV4 = SocketAddrV4::new(LOCAL, PORTS[2]);
-const CUT: &str = "/host/ac0-cut";
+const CAS0: SocketAddrV4 = SocketAddrV4::new(LOCAL, PORTS[0]);
 const CONNECT: Duration = Duration::from_millis(450);
 const SESSION: Duration = Duration::from_secs(90);
 const PROCESS: Duration = Duration::from_secs(300);
@@ -81,16 +81,57 @@ fn routes(slot: u8, fleet: bool) -> Vec<Route> {
     }
 }
 
-fn parse_slot(mut args: impl Iterator<Item = String>) -> io::Result<(u8, bool)> {
-    let usage = || io::Error::new(io::ErrorKind::InvalidInput, "usage: relay SLOT [--fleet]");
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Trial {
+    ActionLoss,
+    Growth,
+    Replacement,
+    Steady,
+}
+
+impl Trial {
+    fn fleet(self) -> bool {
+        self != Self::ActionLoss
+    }
+
+    fn paths(self, slot: u8) -> Vec<Route> {
+        let mut paths = routes(slot, self.fleet());
+        if self == Self::Steady {
+            // No listener may claim the retired slot after the cold boot.
+            paths.retain(|route| route.listen != CAS0);
+        }
+        paths
+    }
+
+    fn outage(self) -> Option<(&'static Path, SocketAddrV4)> {
+        match self {
+            Self::ActionLoss => Some((Path::new("/host/ac0-cut"), AC0)),
+            Self::Growth | Self::Steady => None,
+            Self::Replacement => Some((Path::new("/host/cas0-cut"), CAS0)),
+        }
+    }
+}
+
+fn parse_slot(mut args: impl Iterator<Item = String>) -> io::Result<(u8, Trial)> {
+    let usage = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: relay SLOT [--fleet|--rolling|--steady]",
+        )
+    };
     let slot = args.next().ok_or_else(usage)?;
-    let fleet = match args.next().as_deref() {
-        None => false,
-        Some("--fleet") if args.next().is_none() => true,
+    let mode = match args.next().as_deref() {
+        None => Trial::ActionLoss,
+        Some("--fleet") if args.next().is_none() => Trial::Growth,
+        Some("--rolling") if args.next().is_none() => Trial::Replacement,
+        Some("--steady") if args.next().is_none() => Trial::Steady,
         _ => return Err(usage()),
     };
     match slot.as_bytes() {
-        [digit @ b'1'..=b'9'] if *digit - b'0' <= last_slot(fleet) => Ok((*digit - b'0', fleet)),
+        b"3" if mode == Trial::Steady => Err(usage()),
+        [digit @ b'1'..=b'9'] if *digit - b'0' <= last_slot(mode.fleet()) => {
+            Ok((*digit - b'0', mode))
+        }
         _ => Err(usage()),
     }
 }
@@ -100,7 +141,7 @@ fn marked(path: &Path) -> io::Result<bool> {
         Ok(info) if info.is_file() && info.len() == 0 => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
-        Ok(_) => Err(io::Error::other("invalid ac0-cut marker")),
+        Ok(_) => Err(io::Error::other("invalid owner cut marker")),
     }
 }
 
@@ -298,7 +339,7 @@ impl Relay {
             .listeners
             .iter()
             .position(|entry| entry.route.listen == address)
-            .ok_or_else(|| io::Error::other("missing AC0 relay listener"))?;
+            .ok_or_else(|| io::Error::other("missing owner relay listener"))?;
         let listener = self.listeners.swap_remove(index);
         listener.fence.store(true, Ordering::Release);
         drop(listener);
@@ -310,7 +351,7 @@ impl Relay {
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "AC0 relay drain deadline",
+                "owner relay drain deadline",
             ));
         }
         if self
@@ -327,13 +368,13 @@ impl Relay {
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "AC0 refusal proof deadline",
+                        "owner refusal proof deadline",
                     ))
                 }
             }
             Err(error) => Err(error),
             Ok(_) => Err(io::Error::other(
-                "closed AC0 relay still accepts connections",
+                "closed owner relay still accepts connections",
             )),
         }
     }
@@ -351,27 +392,28 @@ fn report(kind: &str, slot: u8) -> io::Result<()> {
     stdout.flush()
 }
 
-fn serve((slot, fleet): (u8, bool)) -> io::Result<()> {
-    let edge = slot <= 2;
-    let marker = Path::new(CUT);
-    if edge && marked(marker)? {
-        return Err(io::Error::other("stale ac0-cut marker at relay startup"));
+fn serve((slot, mode): (u8, Trial)) -> io::Result<()> {
+    let outage = mode.outage().filter(|_| slot <= 2);
+    if slot <= 2 && (marked(Path::new("/host/ac0-cut"))? || marked(Path::new("/host/cas0-cut"))?) {
+        return Err(io::Error::other("stale cut marker at relay startup"));
     }
-    let mut relay = Relay::bind(routes(slot, fleet))?;
+    let mut relay = Relay::bind(mode.paths(slot))?;
     report("READY", slot)?;
     let until = Instant::now() + PROCESS;
     let mut cut = Cut::Open;
     while Instant::now() < until {
         relay.reap()?;
-        if edge && !fleet && matches!(cut, Cut::Open) && marked(marker)? {
-            relay.start_close(AC0)?;
-            cut = Cut::Draining(until.min(Instant::now() + DRAIN));
-        }
-        if let Cut::Draining(deadline) = cut
-            && relay.closed(AC0, deadline)?
-        {
-            cut = Cut::Closed;
-            report("CLOSED", slot)?;
+        if let Some((marker, address)) = outage {
+            if matches!(cut, Cut::Open) && marked(marker)? {
+                relay.start_close(address)?;
+                cut = Cut::Draining(until.min(Instant::now() + DRAIN));
+            }
+            if let Cut::Draining(deadline) = cut
+                && relay.closed(address, deadline)?
+            {
+                cut = Cut::Closed;
+                report("CLOSED", slot)?;
+            }
         }
         relay.accept(until)?;
         thread::sleep(POLL);
@@ -458,14 +500,38 @@ mod tests {
     }
 
     #[test]
-    fn slot_seven_requires_one_exact_fleet_selector() {
+    fn slot_seven_requires_an_exact_profile_and_one_cut_target() {
         let parse = |args: &[&str]| parse_slot(args.iter().copied().map(str::to_owned));
         for slot in 1..=6 {
             let text = slot.to_string();
-            assert_eq!(parse(&[&text]).unwrap(), (slot, false));
-            assert_eq!(parse(&[&text, "--fleet"]).unwrap(), (slot, true));
+            assert_eq!(parse(&[&text]).unwrap(), (slot, Trial::ActionLoss));
+            assert_eq!(parse(&[&text, "--fleet"]).unwrap(), (slot, Trial::Growth));
+            assert_eq!(
+                parse(&[&text, "--rolling"]).unwrap(),
+                (slot, Trial::Replacement)
+            );
         }
-        assert_eq!(parse(&["7", "--fleet"]).unwrap(), (7, true));
+        assert_eq!(parse(&["7", "--fleet"]).unwrap(), (7, Trial::Growth));
+        assert_eq!(parse(&["7", "--rolling"]).unwrap(), (7, Trial::Replacement));
+        assert_eq!(Trial::Growth.outage(), None);
+        for (mode, marker, port) in [
+            (Trial::ActionLoss, "/host/ac0-cut", 19201),
+            (Trial::Replacement, "/host/cas0-cut", 19101),
+        ] {
+            assert_eq!(
+                mode.outage(),
+                Some((Path::new(marker), SocketAddrV4::new(LOCAL, port)))
+            );
+            for edge in 1..=2 {
+                assert_eq!(
+                    routes(edge, mode.fleet())
+                        .iter()
+                        .filter(|r| r.listen == SocketAddrV4::new(LOCAL, port))
+                        .count(),
+                    1
+                );
+            }
+        }
         for args in [
             &[][..],
             &["0"],
@@ -478,8 +544,35 @@ mod tests {
             &["--fleet", "7"],
             &["7", "--fleet=1"],
             &["7", "--fleet", "--fleet"],
+            &["1", "--fleet", "--rolling"],
+            &["1", "--rolling", "--fleet"],
+            &["7", "--rolling", "--rolling"],
+            &["8", "--rolling"],
         ] {
             assert_eq!(parse(args).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn cold_reopen_has_no_retired_slot_or_route() {
+        assert_eq!(Trial::Steady.outage(), None);
+        for slot in 1..=7 {
+            let parsed = parse_slot([slot.to_string(), "--steady".to_string()].into_iter());
+            if slot == 3 {
+                assert!(parsed.is_err());
+                continue;
+            }
+            let (index, trial) = parsed.unwrap();
+            assert_eq!((index, trial), (slot, Trial::Steady));
+            let active = trial.paths(slot);
+            assert!(
+                active
+                    .iter()
+                    .all(|path| path.target.port() != 19101 && path.listen.port() != 19101)
+            );
+            let mut expected = Trial::Replacement.paths(slot);
+            expected.retain(|path| path.listen.port() != 19101);
+            assert_eq!(active, expected);
         }
     }
 

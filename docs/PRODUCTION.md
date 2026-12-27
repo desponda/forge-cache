@@ -155,8 +155,15 @@ delayed reports, full disks and recovery on independent hosts. Measure
 alternate reads, duplicate uploads and client latency during mixed
 placement. Prove safe replacement of a permanently lost root before
 relying on this path for unattended operation.
-The layout cannot use the local router's
-replacement procedure. Verify both action and payload loss, including
+The layout cannot use the local router's replacement procedure.
+With [standard rolling roots](OWNER_ROTATION.md), the operator can retire
+a permanently fenced CAS slot while other slots serve. The operator must
+keep every control root and all action stores. Rehearse loss of a
+candidate between preparation and activation and require a clean refusal
+on every fenced route. Verify no stale hit during dependency checks.
+Test stalled uploads before and after admission and also after a hit.
+Independent host and storage failures, root replacement and continuous
+operation through an interrupted download remain open. Verify both action and payload loss, including
 hot-key skew, saturation and restart with no new writes. Keep the shared
 service gates separate. Before using replaceable disks
 at scale, measure how many local recomputations, upload warnings, failed

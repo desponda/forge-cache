@@ -14,6 +14,9 @@ pub(in super::super) struct Routes {
     pub(in super::super) owners: Arc<[Frontend]>,
     primary: Arc<Placement>,
     alternate: Option<Arc<Placement>>,
+    // A candidate can receive reads from lagging prepared peers before
+    // the local operator authorizes publication to the replacement.
+    pub(in super::super) blocked_write: Option<usize>,
 }
 
 impl Routes {
@@ -22,6 +25,7 @@ impl Routes {
             owners,
             primary,
             alternate: None,
+            blocked_write: None,
         }
     }
 
@@ -58,8 +62,16 @@ pub(super) fn placement(base: &Placement, stage: &Stage) -> Result<Placement> {
 // Clone only the existing router's admission pools, never a fresh set per
 // new destination. Command-line probes have their own bounded lifetime.
 pub(super) fn added_owners(stage: &Stage, base: Option<&Frontend>) -> Result<Vec<Frontend>> {
-    let mut peers = Vec::with_capacity(stage.added.len());
-    for &(port, pin) in &stage.added {
+    connect_members(&stage.added, base, stage.large)
+}
+
+pub(super) fn connect_members(
+    members: &[(u16, [u8; 32])],
+    base: Option<&Frontend>,
+    large: bool,
+) -> Result<Vec<Frontend>> {
+    let mut peers = Vec::with_capacity(members.len());
+    for &(port, pin) in members {
         let owner = connect_owner(port)?;
         let mut peer = match base.or_else(|| peers.first()) {
             Some(first) => Frontend {
@@ -69,7 +81,7 @@ pub(super) fn added_owners(stage: &Stage, base: Option<&Frontend>) -> Result<Vec
             None => Frontend::new(owner, false),
         };
         let identity = incoming::member_header(&pin);
-        peer.replica = Some(if stage.large {
+        peer.replica = Some(if large {
             incoming::large_member_pin(&identity)
         } else {
             identity
@@ -88,6 +100,7 @@ struct Expanded {
 #[derive(Default)]
 pub(in super::super) struct Switch {
     expanded: OnceLock<Expanded>,
+    rolling: OnceLock<std::sync::RwLock<Routes>>,
     active: AtomicBool,
 }
 
@@ -111,11 +124,13 @@ impl Switch {
             owners: owners.clone(),
             primary: base.primary.clone(),
             alternate: Some(next.clone()),
+            blocked_write: None,
         };
         let active = Routes {
             owners,
             primary: next,
             alternate: Some(base.primary.clone()),
+            blocked_write: None,
         };
         self.expanded
             .set(Expanded {
@@ -134,7 +149,44 @@ impl Switch {
         Ok(())
     }
 
+    pub(super) fn install_roster(
+        &self,
+        base: &Routes,
+        owners: Vec<Frontend>,
+        preparing_append: bool,
+        blocked_write: Option<usize>,
+    ) -> Result<()> {
+        let mut view = Routes::base(owners.into(), base.primary.clone());
+        if view.owners.len() > base.owners.len() {
+            let mut next = base.primary.append(1)?;
+            for _ in base.owners.len() + 1..view.owners.len() {
+                next = next.append(1)?;
+            }
+            let next = Arc::new(next);
+            if preparing_append {
+                view.alternate = Some(next);
+            } else {
+                view.primary = next;
+                view.alternate = Some(base.primary.clone());
+            }
+        }
+        view.blocked_write = blocked_write;
+        // Exactly one watcher writes. No I/O or connection setup under
+        // the lock. Every call takes a snapshot before the first await.
+        if let Some(current) = self.rolling.get() {
+            *current.write().unwrap() = view;
+        } else {
+            self.rolling
+                .set(std::sync::RwLock::new(view))
+                .map_err(|_| "rolling roster already initialized")?;
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn routes(&self) -> Option<Routes> {
+        if let Some(current) = self.rolling.get() {
+            return Some(current.read().unwrap().clone());
+        }
         let expanded = self.expanded.get()?;
         Some(if self.active.load(Ordering::Acquire) {
             expanded.active.clone()
