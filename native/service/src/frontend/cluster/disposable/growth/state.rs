@@ -1,6 +1,7 @@
 //! Durable, append-only control state for one disposable CAS expansion.
 
 mod enrollment;
+mod rotations;
 
 use super::manifest::parse_seal;
 use super::{Fleet, Layout, Phase, Result, decode, receipts, seal};
@@ -31,6 +32,7 @@ pub(super) struct State {
     directory: File,
     base: [u8; 32],
     fleet: Option<Fleet>,
+    rolling: bool,
 }
 
 impl State {
@@ -47,6 +49,7 @@ impl State {
             directory,
             base: map.digest,
             fleet: None,
+            rolling: false,
         };
         state.check()?;
         state.publish(IDENTITY, ".identity.pending", identity)?;
@@ -65,13 +68,15 @@ impl State {
     // Only enrollment may use a root without a complete membership.
     fn directory(map: &Layout, root: &Path) -> Result<Self> {
         let (parent, name) = parent(root)?;
-        let state = Self {
+        let mut state = Self {
             path: std::path::absolute(root)?,
             directory: File::from(openat(&parent, name, DIR, Mode::empty())?),
             base: map.digest,
             fleet: None,
+            rolling: false,
         };
         state.check()?;
+        state.recognize_mode()?;
         state.check_entries()?;
         parent.sync_all()?;
         state.check()?;
@@ -195,8 +200,10 @@ impl State {
     fn check_entries(&self) -> Result<()> {
         for entry in Dir::read_from(&self.directory)? {
             match entry?.file_name().to_bytes() {
-                b"." | b".." | b"identity" | b"stage" | b"active" | b".identity.pending"
-                | b"members" | b".members.pending" | b".stage.pending" | b".active.pending" => {}
+                b"." | b".." | b"identity" | b".identity.pending" | b"members"
+                | b".members.pending" => {}
+                b"stage" | b"active" | b".stage.pending" | b".active.pending" if !self.rolling => {}
+                b"head" | b".head.pending" if self.rolling => {}
                 _ => return Err("unexpected entry in disposable growth root".into()),
             }
         }
@@ -220,7 +227,11 @@ impl State {
         file.write_all(bytes)?;
         file.sync_all()?;
         self.check()?;
-        commit_name(&self.directory, pending, name)?;
+        if name == rotations::HEAD && self.rolling {
+            rustix::fs::renameat(&self.directory, pending, &self.directory, name)?;
+        } else {
+            commit_name(&self.directory, pending, name)?;
+        }
         self.directory.sync_all()?;
         self.check()
     }

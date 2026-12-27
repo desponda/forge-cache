@@ -55,7 +55,7 @@ fleet_setup_edge() {
         for fleet_file in "$fleet_root" "$fleet_root_file" "$fleet_sha_file"; do
             [ ! -e "$fleet_file" ] && [ ! -L "$fleet_file" ] || fail "fresh fleet disk has $fleet_file"
         done
-        fleet_cli init init --fleet 2 || fail 'fleet init failed'
+        fleet_cli init init "$1" 2 || fail 'fleet init failed'
         fleet_root_id=$(fleet_id "$out/fleet-init.out") || fail 'invalid fleet init receipt'
         printf '%s\n' "$fleet_root_id" >"$fleet_root_file"
     else
