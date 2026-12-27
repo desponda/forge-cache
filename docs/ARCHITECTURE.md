@@ -340,14 +340,26 @@ closure after the record lookup releases the index. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
 [Live disposable edges](decisions/0044-edge-growth.md) support one
-CAS append. Two local file locks coordinate all edges using the same
-directory. In a [fleet](DISPOSABLE_FLEET.md) the operator transfers
-placement reports between two to eight independent directories. Every
+CAS append on a standard layout. Two local file locks coordinate edges
+using the same directory. In a [fleet](DISPOSABLE_FLEET.md) the operator
+transfers placement reports between two to eight independent directories. Every
 member must have adopted dual reads before any switches its writes.
 A prepared edge can read an active edge's writes and vice versa. A moved
-digest has one alternate read destination. Requests capture pinned routes
-in RAM and never open the state directory. Both views share admission
-limits. The action map and its pinned stores stay fixed.
+digest has one alternate read destination. Each RPC captures one pinned
+route snapshot in RAM without opening the state directory. Both views
+share admission limits. The action map and its pinned stores stay fixed.
+
+The fixed-roster [large one-copy layout](decisions/0045-disposable-large.md)
+binds its profile into the map and the action shard bindings. Live growth
+commands refuse this profile. Each edge leases a private spool bounded to
+two files and 256 MiB. Each RPC uses one route snapshot with one typed
+owner pin per digest. The edge verifies a ByteStream upload before
+forwarding it and checks the complete owner reply and terminal status
+before serving a range. File proofs stream and discard payload bytes.
+Directory proofs keep a bounded Tree to expand the closure. A confirmed
+absence or opening disconnect can yield a miss. Wrong pins, integrity
+failures and errors after positive response evidence remain errors.
+An action hit leaves the following download exposed to owner loss.
 
 ## Static cluster mode
 
