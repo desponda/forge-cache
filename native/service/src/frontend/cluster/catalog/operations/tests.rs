@@ -7,6 +7,8 @@ mod action_lookup_batch;
 #[cfg(target_os = "linux")]
 mod action_read_cost;
 mod batch_admission;
+#[cfg(target_os = "linux")]
+mod degraded_actions;
 mod group_fences;
 mod group_handoff;
 mod group_quota;

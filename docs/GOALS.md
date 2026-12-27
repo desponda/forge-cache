@@ -8,10 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
-[Repeated file-only action lookups](VERIFICATION.md#receipt-queries-for-repeated-actions)
-needed two voter transactions after a three-transaction cold hit in the
-tested configurations. Every hit still verified the owner. Measure real
-voter CPU, queueing and bytes under churn and many concurrent routers.
+A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
+published a new 16 MiB output and action with the large file opt-in.
+The installed strict pool served the hit, the recovered owner served it
+alone and a cold restart preserved it. Keep the default strict. Measure
+failed publications and repair pressure across independent hosts before
+recommending this option for shared builds.
 
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
@@ -37,6 +39,11 @@ catalog and real build traffic before sizing a deployment.
 and large shared catalogs with a preferred pin, its loss and fallback.
 Test independent zones under skew and count transferred bytes alongside
 tail latency before recommending an operator policy.
+
+[Repeated file-only action lookups](VERIFICATION.md#receipt-queries-for-repeated-actions)
+needed two voter transactions after a three-transaction cold hit in the
+tested configurations. Every hit still verified the owner. Measure real
+voter CPU, queueing and bytes under churn and many concurrent routers.
 
 The [paired large action replay](../native/service/examples/verify-load/SHARED_LARGE.md#measured-on-one-linux-host)
 on a shared catalog verified the same 16 MiB + 1 B file at an owner on

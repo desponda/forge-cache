@@ -911,6 +911,56 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
 
+### Publish a build result during an owner outage
+
+Run the two Linux checks with the locked Cargo inputs and trusted etcd
+and etcdctl 3.7.5 binaries. For the ignored test, allow 768 MiB of private
+scratch in `TMPDIR` and set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL`
+to absolute paths.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --features guest-lab --bin forge-service --test quorum_pool -- \
+  degraded_action degraded_roles catalog::operations::debt
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --features guest-lab --test quorum_pool -- --ignored --test-threads=1 \
+  large_action_proof::
+```
+
+Check strict refusal, one-owner admission and refusal on a second loss.
+The real voter test verifies the immutable receipt and renewed ticket,
+then reads the repaired owner directly. Other cases cover late stream
+failure, different missing owners across groups, growth and rebuild
+fences, changed quota and a lost transaction reply.
+
+The three-voter pool test requires refusal from a strict pool, then
+reopens the same address with the option enabled. With one owner still
+down it verifies an update through the surviving worker, then another
+through a replacement worker, each isolated from its peer. Check the
+original immutable receipt, the new action revisions and a renewed
+ticket under the unchanged placement.
+
+For a full build, follow the [installed large team prerequisites](#installed-large-team)
+including the pinned state mount, using a fresh account. Also leave port
+19007 unused. The script installs the seed, stops owner 2 and starts a
+separate [opted-in router](LARGE_TEAM.md#opt-in-to-action-publication-with-one-owner-unavailable).
+The installed pool stays strict.
+
+```sh
+test/team-cache/large-degraded-action.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
+```
+
+On ARM64 Linux with separate ext4 system and state volumes, Bazel 7.6.1
+published one new action with a 16,777,222-byte artifact and a 22-byte log.
+The artifact ticket was renewed after the CAS receipt and before the
+action. Three fresh output bases produced upload-disabled remote hits
+with matching bytes and no local execution. The first used the original
+pool during the outage. The second ran after repair with only the
+recovered owner serving. The last followed a full service restart with
+unchanged receipt and action inventories and zero debt. This tests one
+host with an orderly owner stop. It does not measure physical device loss
+or the cost of a prolonged outage.
+
 ### Installed large team
 
 Run these on disposable, unprivileged Linux accounts with a working
@@ -935,10 +985,10 @@ leave at least 3 GiB free for the basic and repair runs or 4 GiB for the
 append run on each filesystem containing the login home or the evidence
 directory. Use matching append-capable sources for the append run.
 
-The replacement drill also requires 4 GiB free on each filesystem holding
+The replacement and degraded-action drills each require 4 GiB free on each filesystem holding
 the home, state and evidence. First [pin a dedicated data mount](TEAM_CACHE.md#require-an-installed-data-mount)
-on the new account. Leave it mounted throughout the trial. The script
-moves a stopped store aside on the same filesystem and keeps the original
+on the new account. Leave it mounted throughout the trial. The replacement
+script moves a stopped store aside on the same filesystem and keeps the original
 for comparison. Do not run it on an existing installation.
 
 ```sh

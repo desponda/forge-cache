@@ -39,7 +39,10 @@ stop reconstruction mid-copy and resume against the published placement.
    preserved both deferred downloads on one connection after a hit.
    A [second run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial)
    kept two streams open and repaired a new upload after same-disk rejoin.
-   Exercise an entire build under pressure on independent hosts. Bound
+   An [installed Bazel trial](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
+   cached an edit with one owner offline, served a hit, repaired that owner
+   and read the result back from it alone. The update used the shared large
+   opt-in. Exercise a complete build under pressure on independent hosts. Bound
    failure time with no spare, then [rebuild online](QUORUM_REPLACE.md#when-a-local-disk-disappears)
    with a repair bandwidth limit.
 2. **Keep results usable through turnover.** The [manual withdrawal
