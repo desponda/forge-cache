@@ -11,14 +11,17 @@ set -f
 for word in $cmdline; do
     case "$word" in
         forgeid=[1-7]) [ -z "$slot" ] || fail 'duplicate slot'; slot=${word#*=} ;;
-        forgephase=fresh|forgephase=reopen) [ -z "$phase" ] || fail 'duplicate phase'; phase=${word#*=} ;;
-        forgefleet=1) [ -z "$fleet" ] || fail 'duplicate fleet selector'; fleet=1 ;;
+        forgephase=fresh|forgephase=reopen|forgephase=steady) [ -z "$phase" ] || fail 'duplicate phase'; phase=${word#*=} ;;
+        forgefleet=[12]) [ -z "$fleet" ] || fail 'duplicate fleet selector'; fleet=${word#*=} ;;
         forgeid=*|forgephase=*|forgefleet=*) fail 'invalid boot selector' ;;
     esac
 done
 set +f
 [ -n "$slot" ] && [ -n "$phase" ] || fail 'missing boot selector'
-[ "$slot" != 7 ] || [ "$fleet" = 1 ] || fail 'slot 7 requires fleet mode'
+[ "$slot" != 7 ] || [ -n "$fleet" ] || fail 'slot 7 requires fleet mode'
+if [ "$phase" = steady ]; then
+    [ "$fleet" = 2 ] && [ "$slot" != 3 ] || fail 'steady requires a surviving rolling slot'
+fi
 IFS= read -r boot </proc/sys/kernel/random/boot_id
 printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ||
     fail 'invalid kernel boot ID'
@@ -36,9 +39,20 @@ done
 for marker in go ac0-cut routes-closed finish; do
     [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] || fail "stale marker $marker"
 done
-if [ "$fleet" = 1 ]; then
+if [ -n "$fleet" ]; then
     [ -f /host/fleet.sh ] && [ ! -L /host/fleet.sh ] || fail 'missing staged fleet script'
-    for marker in candidate roots prepare-2 prepared-1 prepared-2 mixed active-1 active-2 all-active; do
+    set -- candidate roots prepared-1 prepared-2 active-1 active-2 all-active
+    if [ "$fleet" = 1 ]; then
+        set -- "$@" prepare-2 mixed
+    else
+        [ -f /host/rolling.sh ] && [ ! -L /host/rolling.sh ] || fail 'missing staged rolling script'
+        set -- "$@" original-1 original-2 cas0-cut substitute
+        if [ "$phase" = steady ]; then
+            [ -f /host/retired-map ] && [ ! -L /host/retired-map ] &&
+                [ "$(wc -c </host/retired-map)" -eq 284 ] || fail 'invalid original member map'
+        fi
+    fi
+    for marker do
         [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] || fail "stale fleet marker $marker"
     done
 fi
@@ -109,7 +123,7 @@ on_exit() {
             tail -c 2048 "$out/$log.err" >&2
             printf '\n' >&2
         done
-        if [ "$fleet" = 1 ] && [ -n "${fleet_log:-}" ] && [ -f "$out/$fleet_log.err" ]; then
+        if [ -n "$fleet" ] && [ -n "${fleet_log:-}" ] && [ -f "$out/$fleet_log.err" ]; then
             printf '%s stderr:\n' "$fleet_log" >&2
             tail -c 2048 "$out/$fleet_log.err" >&2
             printf '\n' >&2
@@ -197,6 +211,9 @@ wait_line() (
 
 wait_marker members
 [ "$(wc -c </host/members)" -eq 284 ] || fail 'wrong members length'
+if [ "$phase" = steady ]; then
+    cmp -s /host/members /host/retired-map || fail 'steady member map differs from the original'
+fi
 {
     IFS= read -r cas_members
     IFS= read -r action_members
@@ -205,9 +222,10 @@ printf '%s\n' "$cas_members" | grep -Eq '^19101=[0-9a-f]{64},19102=[0-9a-f]{64}$
     fail 'invalid CAS roster'
 printf '%s\n' "$action_members" | grep -Eq '^19201=[0-9a-f]{64},19202=[0-9a-f]{64}$' ||
     fail 'invalid action roster'
-if [ "$fleet" = 1 ]; then
+if [ -n "$fleet" ]; then
     . /host/fleet.sh
     fleet_candidate
+    if [ "$fleet" = 2 ]; then . /host/rolling.sh; fi
 fi
 case "$slot" in
     3) expected=${cas_members%%,*} ;;
@@ -230,17 +248,19 @@ if [ "$role" = action ] && [ "$phase" = fresh ]; then
     timeout -k 1 15 env -i PATH="$PATH" LC_ALL=C TMPDIR=/run "$forge" disposable-bind "$layout" "$port" "$store" >"$out/bind.out" 2>"$out/bind.err"
 fi
 
-if [ "$fleet" = 1 ]; then
-    /host/relay "$slot" --fleet >"$out/relay.out" 2>"$out/relay.err" &
-else
-    /host/relay "$slot" >"$out/relay.out" 2>"$out/relay.err" &
-fi
+case "$fleet:$phase" in
+    1:*) set -- --fleet ;;
+    2:steady) set -- --steady ;;
+    2:*) set -- --rolling ;;
+    *) set -- ;;
+esac
+/host/relay "$slot" "$@" >"$out/relay.out" 2>"$out/relay.err" &
 relay_pid=$!
 wait_line "$out/relay.out" "RELAY_READY slot=$slot"
 case "$role" in
     edge)
-        if [ "$fleet" = 1 ]; then
-            fleet_setup_edge
+        if [ -n "$fleet" ]; then
+            if [ "$fleet" = 2 ]; then fleet_setup_edge --rolling; else fleet_setup_edge --fleet; fi
             set -- "$forge" disposable-live-edge "$layout" "$fleet_root" "$port" --fleet "$fleet_sha"
         else
             set -- "$forge" disposable-edge "$layout" "$port"
@@ -249,7 +269,7 @@ case "$role" in
     cas)
         set -- FORGE_REQUIRE_EXISTING_STORE=1 "$forge" "$store" "$port"
         # Fleet growth probes writable capacity on the pinned CAS service.
-        if [ "$fleet" = 1 ]; then set -- FORGE_PREFILL_SOURCE=1 "$@"; fi
+        if [ -n "$fleet" ]; then set -- FORGE_PREFILL_SOURCE=1 "$@"; fi
         ;;
     action) set -- "$forge" disposable-actions "$layout" "$port" "$store" ;;
 esac
@@ -267,7 +287,9 @@ run_probe() (
 )
 
 wait_marker go
-if [ "$fleet" = 1 ]; then
+if [ "$fleet" = 2 ]; then
+    if [ "$role" = edge ]; then rolling_run; fi
+elif [ "$fleet" = 1 ]; then
     if [ "$role" = edge ]; then fleet_run; fi
 elif [ "$slot" = 1 ]; then
     run_probe "$phase"

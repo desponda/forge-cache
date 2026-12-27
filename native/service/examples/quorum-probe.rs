@@ -3,7 +3,7 @@
 //! quorum-probe seed|verify|action-miss|unavailable|missing|read-only|owner-outage PORT FIRST COUNT
 //! quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT
 //! quorum-probe race ROUTER_PORT SECOND_PORT COUNT
-//! quorum-probe owner-audit OWNER_PORT FIRST COUNT
+//! quorum-probe owner-audit|owner-absent OWNER_PORT FIRST COUNT
 //!
 //! action-miss requires GetActionResult itself to return NOT_FOUND. It makes
 //! no statement about whether the original outputs remain in the CAS.
@@ -51,7 +51,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: quorum-probe seed|verify|action-miss|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
+const USAGE: &str = "usage: quorum-probe seed|verify|action-miss|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit|owner-absent OWNER_PORT FIRST COUNT";
 const PHASE: Duration = Duration::from_secs(240);
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -68,6 +68,7 @@ enum Mode {
     ReadOnly,
     OwnerOutage,
     OwnerAudit,
+    OwnerAbsent,
 }
 
 impl Mode {
@@ -81,6 +82,7 @@ impl Mode {
             Self::ReadOnly => "read-only",
             Self::OwnerOutage => "owner-outage",
             Self::OwnerAudit => "owner-audit",
+            Self::OwnerAbsent => "owner-absent",
         }
     }
 }
@@ -104,6 +106,7 @@ impl Options {
             "read-only" => Mode::ReadOnly,
             "owner-outage" => Mode::OwnerOutage,
             "owner-audit" => Mode::OwnerAudit,
+            "owner-absent" => Mode::OwnerAbsent,
             _ => return Err(USAGE.into()),
         };
         let port = port_number(port)?;
@@ -113,7 +116,7 @@ impl Options {
         let last = first
             .checked_add(count - 1)
             .ok_or_else(|| failure("record range overflow"))?;
-        let max = if matches!(mode, Mode::Missing | Mode::OwnerAudit) {
+        let max = if matches!(mode, Mode::Missing | Mode::OwnerAudit | Mode::OwnerAbsent) {
             MAX_ID
         } else {
             REFUSAL_BASE - 1
@@ -242,8 +245,8 @@ async fn check_record(
                 &result,
             )?;
         }
-        Mode::Missing | Mode::ActionMiss => {
-            if mode == Mode::Missing {
+        Mode::Missing | Mode::OwnerAbsent | Mode::ActionMiss => {
+            if mode != Mode::ActionMiss {
                 client.check_blobs(&record, Visibility::Absent).await?;
             }
             expect_error(
@@ -347,7 +350,7 @@ async fn check_record(
 
 async fn run(options: Options) -> Result<Value> {
     let mut client = Client::connect(options.port).await?;
-    let owner_identity = if options.mode == Mode::OwnerAudit {
+    let owner_identity = if matches!(options.mode, Mode::OwnerAudit | Mode::OwnerAbsent) {
         Some(client.pin_owner().await?)
     } else {
         None
@@ -365,7 +368,7 @@ async fn run(options: Options) -> Result<Value> {
         client.capabilities().await?;
     }
     if let Some(owner_identity) = owner_identity {
-        return Ok(json!({
+        let mut report = json!({
             "schema": "forge-quorum-probe-v1",
             "mode": options.mode.name(),
             "port": options.port,
@@ -375,8 +378,12 @@ async fn run(options: Options) -> Result<Value> {
             "verified_records": evidence.verified_records,
             "verified_blobs": 3 * evidence.verified_records,
             "verified_bytes": evidence.verified_bytes,
-            "missing_actions": evidence.verified_records,
-        }));
+            "missing_actions": evidence.verified_records + evidence.missing_records,
+        });
+        if options.mode == Mode::OwnerAbsent {
+            report["missing_blobs"] = json!(3 * evidence.missing_records);
+        }
+        return Ok(report);
     }
     let refused_first = match options.mode {
         Mode::Unavailable | Mode::OwnerOutage => Some(options.first),

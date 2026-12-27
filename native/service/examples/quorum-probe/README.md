@@ -25,7 +25,7 @@ probe=native/service/target/debug/examples/quorum-probe
 ```
 
 Ranges are half-open and `COUNT` is 1–32. Primary record IDs are 0–2147483647.
-`missing` and `owner-audit` also accept the reserved upper half of the 32-bit ID space.
+`missing`, `owner-audit` and `owner-absent` also accept the reserved upper half of the 32-bit ID space.
 `read-only` verifies the primary range and attempts writes to its companion
 range, starting at `FIRST + 2147483648`. Give `unavailable` its own unused
 primary range. Reuse the same IDs across routers when checking the same records.
@@ -76,6 +76,13 @@ all of those bytes. Repeat it after a cold reopen to check persistence.
 "$probe" missing 19103 2147483648 2
 "$probe" missing 9093 2147483648 2
 ```
+
+Use `owner-absent OWNER_PORT FIRST COUNT` to check the *other* disk of a
+one-copy layout. It binds the owner's advertised identity and requires all
+three blobs and the action record to be absent for every ID. A disconnect
+or partial absence fails. Check the reported identity against the pin of
+the expected disk. The report includes `missing_blobs` and `missing_actions`
+and reports zero verified bytes.
 
 `owner-audit` pins the standard owner's advertised replica identity on all
 read requests. It requires exact presence, bytes in batch and full and ranged
