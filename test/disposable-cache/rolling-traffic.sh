@@ -125,17 +125,26 @@ rolling_traffic_audit() {
         BEGIN {
             n = split("baseline outage prepared mixed promoted refilled done", states, " ")
             for (i = 1; i <= n; i++) rank[states[i]] = i
+            required = split("loss-healthy:begin loss-healthy:end refill:begin refill:end", keys, " ")
         }
-        FNR == NR {
-            if (NF != 3 || $1 !~ /^(loss-healthy|refill)$/ || $2 !~ /^(begin|end)$/ ||
-                !decimal($3) || ($1 SUBSEP $2) in marks) bad = 1
-            marks[$1, $2] = $3 + 0
+        FILENAME == ARGV[1] {
+            boundaries++
+            if (boundaries > required || NF != 3 || ($1 ":" $2) != keys[boundaries] ||
+                !decimal($3) || (boundaries > 1 && $3 + 0 <= previous_mark)) {
+                bad = 1
+                exit 1
+            }
+            previous_mark = marks[$1, $2] = $3 + 0
             next
         }
         {
-            rows++
+            # Check before indexing: an awk lookup creates a missing array entry.
+            if (boundaries != required || ++rows > 1800) {
+                bad = 1
+                exit 1
+            }
             s = rank[$4]; e = rank[$5]
-            if (NF != 8 || $1 != rows || !decimal($2) || !decimal($3) ||
+            if (NF != 8 || ("x" $1) != ("x" rows) || !decimal($2) || !decimal($3) ||
                 $3 < $2 || $3 - $2 > 600 || !s || s >= n || e < s ||
                 (rows > 1 && ($2 < last || $2 - last > 200 || s < last_state)) ||
                 ($6 != "-" && $6 !~ /^(loss-healthy|refill):[1-9][0-9]*:[0-9]+$/) ||
@@ -149,11 +158,7 @@ rolling_traffic_audit() {
                 $3 < marks["refill", "end"]) overlap["refill"]++
         }
         END {
-            if (rows > 1800 || length(marks) != 4 ||
-                marks["loss-healthy", "begin"] >= marks["loss-healthy", "end"] ||
-                marks["loss-healthy", "end"] >= marks["refill", "begin"] ||
-                marks["refill", "begin"] >= marks["refill", "end"] ||
-                !overlap["loss-healthy"] || !overlap["refill"]) bad = 1
+            if (boundaries != required || !overlap["loss-healthy"] || !overlap["refill"]) bad = 1
             for (i = 1; i < n; i++) if (!observed[states[i]]) bad = 1
             if (bad) exit 1
             printf "port=%s verified_probes=%d outage_build_overlap=%d refill_build_overlap=%d\n",
