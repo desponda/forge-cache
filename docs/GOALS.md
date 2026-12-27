@@ -8,6 +8,23 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Packed scratch replay](PACKED_UPLOADS.md) reduced owner read calls from
+14,880 to 8,343 in four write-only pairs. All eight trials recorded 250
+device writes. Measure the combined read view and packed replay under
+sustained mixed traffic before extrapolating to build costs.
+
+[Committed reads during large uploads](READ_CONTENTION.md) served
+3,196 of 3,200 scheduled reads during fresh appends in four Linux trials.
+The previous owner served 3,177. No write was lost. Four late arrivals
+still failed the schedule, and device write counts remained comparable.
+Measure across routers and longer mixed traffic before sizing a cluster.
+
+[Exact large repeats](REPEAT_UPLOAD_COST.md) avoided a temporary file
+while rechecking client and resident data. Five paired Linux trials with
+writeback forced during a repeat cut median device writes from 87 to 2.
+Median device counts were unchanged for ordinary short runs. Count device
+operations per successful build before changing capacity assumptions.
+
 In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
 one client retrieved both files from an action hit after a storage VM
 was forcibly stopped. The HTTP/2 connection stayed open and both routers

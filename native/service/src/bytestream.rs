@@ -10,9 +10,15 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
+#[cfg(test)]
+mod batch_view_tests;
 mod large;
 mod staging;
+#[cfg(test)]
+mod view_tests;
+
 mod timed;
+pub(crate) mod view;
 
 pub(crate) use large::AbortQueued;
 pub(crate) mod replay;
@@ -127,12 +133,13 @@ enum Upload {
 }
 
 enum ScratchTarget<'a> {
-    Owner(&'a Budget, &'a mut Option<OwnedSemaphorePermit>),
+    Owner(&'a Cache, &'a Budget, &'a mut Option<OwnedSemaphorePermit>),
     Router(&'a SpoolLease, &'a mut Option<OwnedSemaphorePermit>),
 }
 
 enum ScratchWriter {
     Owner(staging::Writer),
+    Repeat(staging::RepeatWriter),
     Router(SpoolWriter),
 }
 
@@ -151,10 +158,24 @@ async fn receive(
     let mut bytes = Vec::new();
     let mut scratch = if size > OBJECT_LIMIT as u64 {
         let scratch = match target {
-            Some(ScratchTarget::Owner(budget, permit)) => {
+            Some(ScratchTarget::Owner(cache, budget, permit)) => {
                 let reserved = budget.reserve(key, size).map_err(large::scratch_error)?;
-                let writer = large::blocking(permit, move || reserved.open()).await?;
-                (ScratchWriter::Owner(writer), permit)
+                let store = Arc::clone(&cache.store);
+                let writer = large::blocking(permit, move || {
+                    // This hint only selects a backing. Never queue behind an
+                    // active writer, or hold a store guard across client I/O.
+                    let resident = store.try_read().ok().is_some_and(|db| {
+                        matches!(&*db, crate::Backend::Standard(owner)
+                            if owner.contains(key, size).unwrap_or(false))
+                    });
+                    if resident {
+                        reserved.repeat().map(ScratchWriter::Repeat)
+                    } else {
+                        reserved.open().map(ScratchWriter::Owner)
+                    }
+                })
+                .await?;
+                (writer, permit)
             }
             Some(ScratchTarget::Router(lease, permit)) => {
                 if size > LARGE_OBJECT_LIMIT as u64 {
@@ -194,6 +215,9 @@ async fn receive(
                 ScratchWriter::Owner(writer) => {
                     writer.append(offset, &data).map(ScratchWriter::Owner)
                 }
+                ScratchWriter::Repeat(writer) => {
+                    writer.append(offset, &data).map(ScratchWriter::Repeat)
+                }
                 ScratchWriter::Router(writer) => {
                     writer.append(offset, &data).map(ScratchWriter::Router)
                 }
@@ -217,6 +241,9 @@ async fn receive(
     }
     match scratch {
         Some((ScratchWriter::Owner(writer), permit)) => Ok(Upload::Staged(
+            large::blocking(permit, move || writer.prepare()).await?,
+        )),
+        Some((ScratchWriter::Repeat(writer), permit)) => Ok(Upload::Staged(
             large::blocking(permit, move || writer.prepare()).await?,
         )),
         Some((ScratchWriter::Router(writer), permit)) => {
@@ -247,14 +274,13 @@ impl ByteStream for Cache {
             }
             return large::read(self, key, size, start as usize..end as usize, permit).await;
         }
+        let budget = self.staging.clone();
         let flights = self.flights.clone();
         let (mut data, permit) = self
             .run(move |store| {
-                let db = store
-                    .read()
-                    .map_err(|_| Status::internal("store unavailable"))?;
+                let db = view::read(store, budget.as_ref())?;
                 let missing = || Status::not_found("missing blob");
-                let data = if start == 0 && end == size {
+                let data = if start == 0 && end == size && !db.frozen() {
                     flights.read(key, size, || {
                         db.get(key, size)
                             .map_err(storage_error)?
@@ -262,7 +288,7 @@ impl ByteStream for Cache {
                             .ok_or_else(missing)
                     })?
                 } else {
-                    // Range buffers never enter the whole-object flight table.
+                    // Never share range bytes or a pre-write result with a later revision.
                     flights.record_origin();
                     db.get_range(key, size, start as usize..end as usize)
                         .map_err(storage_error)?
@@ -293,8 +319,9 @@ impl ByteStream for Cache {
         let staging = self
             .staging
             .as_ref()
-            .map(|budget| ScratchTarget::Owner(budget, &mut permit));
+            .map(|budget| ScratchTarget::Owner(self, budget, &mut permit));
         let upload = receive(request.into_inner(), staging).await?;
+        let budget = self.staging.clone();
         let standard = self.standard_store;
         let updates = self.updates.clone();
         let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();
@@ -327,13 +354,10 @@ impl ByteStream for Cache {
                     }
                     size
                 }
-                Upload::Staged(prepared) => {
-                    let mut db = lock()?;
-                    let crate::Backend::Standard(owner) = &mut *db else {
-                        return Err(Status::internal("large owner policy changed"));
-                    };
-                    prepared.admit(owner).map_err(storage_error)?
-                }
+                Upload::Staged(prepared) => budget
+                    .as_ref()
+                    .ok_or_else(|| Status::internal("missing staging budget"))?
+                    .admit(store, |owner| prepared.admit(owner).map_err(storage_error))?,
                 Upload::Routed(RouterUpload::Sealed(..)) => {
                     return Err(Status::internal("unexpected router upload"));
                 }
@@ -350,10 +374,9 @@ impl ByteStream for Cache {
         request: Request<QueryWriteStatusRequest>,
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let (key, size) = resource(&request.get_ref().resource_name, true)?;
+        let budget = self.staging.clone();
         self.run(move |store| {
-            let db = store
-                .read()
-                .map_err(|_| Status::internal("store unavailable"))?;
+            let db = view::read(store, budget.as_ref())?;
             if !db.contains(key, size).map_err(storage_error)? {
                 return Err(Status::not_found("no committed upload"));
             }

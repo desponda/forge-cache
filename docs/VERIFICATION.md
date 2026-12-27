@@ -404,6 +404,56 @@ through both routers and all three owners. This exercises the application
 quota with larger test voter backends. It gives no evidence of reclaiming
 etcd file space or payload bytes.
 
+## Packed upload replay
+
+Run from the repository root on Linux.
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --lib -- packed_tests
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib -- packed_replay
+```
+
+Check the 64-chunk and 4 MiB limits, short scratch reads, repeated
+chunks, altered bytes, length mismatch, transaction failure and adjacent
+live data. Use the [paired trial](PACKED_UPLOADS.md#reproduce) for owner
+call counts, device writes, skipped reads and strict reopen. Preserve
+failed arrivals when comparing mixed-load latency.
+
+## Committed reads during admission
+
+From `native/service` on Linux, run the storage, RPC and trial fixtures.
+
+```sh
+cargo test --offline --locked --lib -- store::large_snapshot:: store::snapshot:: store::large_read::
+cargo test --offline --locked --bin forge-service -- bytestream::view bytestream::batch_view_tests local_verify::
+cargo test --offline --locked --example streamed-owner-cost -- contention::
+```
+
+Hold admission after the inner commit, with the exclusive backend lock
+still held. Require a read of the prior object and a miss for the new one.
+Verify whole batches, presence, write status, member identity and the
+first read after release. Cover two queued writers, commit failure,
+unwind, cancellation, wrong identity, extent bounds and corruption outside
+a requested range. Reproduce [the mixed trial](READ_CONTENTION.md) with
+pinned service binaries. Include every skipped slot in the outcomes.
+
+## Repeated large uploads
+
+From `native/service` on Linux with anonymous scratch support, run
+
+```sh
+cargo test --locked --offline --test large_boundaries --bin forge-service --example streamed-owner-cost -- repeat_ repeat:: writeback:: pause::
+```
+
+Hold two repeats open and check the owner has no scratch files for those
+requests. Check the third upload is refused, cancellation restores both
+slots, and both a wrong request and damaged resident bytes fail. Keep the
+strict restart checks. The writeback harness must exit its runtime even
+if the kernel still has the flush in progress. Follow the
+[ordinary and paused trials](REPEAT_UPLOAD_COST.md#reproduce-on-disposable-volumes)
+on fresh guest filesystems. Keep every pair, including unchanged write
+counts, and reject incomplete runs.
+
 ## Persistent large files
 
 Run the [large launcher acceptance](../test/try-forge/large/README.md)

@@ -1,5 +1,5 @@
 use super::{Key, OBJECTS, Store, digest};
-use redb::ReadOnlyTable;
+use redb::{ReadOnlyTable, ReadTransaction};
 use std::io::{self, Error};
 use std::marker::PhantomData;
 
@@ -7,18 +7,31 @@ use std::marker::PhantomData;
 pub struct PresenceIndex<'store> {
     objects: ReadOnlyTable<&'static Key, (u32, &'static [u8])>,
     object_limit: usize,
-    // The table owns its redb snapshot. Keep the Store borrowed while it lives.
+    // The table owns its redb snapshot. Keep its owner borrowed while it lives.
     store: PhantomData<&'store Store>,
 }
 
-fn immediate_presence(key: &Key, size: u64, object_limit: usize) -> Option<bool> {
+pub(super) fn immediate_presence(key: &Key, size: u64, object_limit: usize) -> Option<bool> {
     if size == 0 {
         return Some(*key == digest(&[]));
     }
     (size > object_limit as u64).then_some(false)
 }
 
-impl PresenceIndex<'_> {
+impl<'store> PresenceIndex<'store> {
+    pub(super) fn open(
+        tx: &ReadTransaction,
+        object_limit: usize,
+        _owner: &'store impl Sized,
+    ) -> io::Result<Self> {
+        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+        Ok(Self {
+            objects,
+            object_limit,
+            store: PhantomData,
+        })
+    }
+
     /// Check the indexed size. A successful get separately verifies content.
     pub fn contains(&self, key: Key, size: u64) -> io::Result<bool> {
         if let Some(present) = immediate_presence(&key, size, self.object_limit) {
@@ -27,7 +40,7 @@ impl PresenceIndex<'_> {
         self.contains_indexed(&key, size)
     }
 
-    fn contains_indexed(&self, key: &Key, size: u64) -> io::Result<bool> {
+    pub(super) fn contains_indexed(&self, key: &Key, size: u64) -> io::Result<bool> {
         Ok(self
             .objects
             .get(key)
@@ -51,12 +64,7 @@ impl Store {
     /// ```
     pub fn presence_index(&self) -> io::Result<PresenceIndex<'_>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
-        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
-        Ok(PresenceIndex {
-            objects,
-            object_limit: self.object_limit(),
-            store: PhantomData,
-        })
+        PresenceIndex::open(&tx, self.object_limit(), self)
     }
 
     /// Metadata presence only. A successful get separately verifies content.

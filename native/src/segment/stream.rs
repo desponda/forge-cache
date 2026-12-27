@@ -1,6 +1,7 @@
-use super::{Location, Segment, verify_chunk};
+use super::{Location, Segment, SegmentReader, validate_manifest, verify_chunk};
 use sha2::{Digest, Sha256};
 use std::{
+    fs::File,
     io::{self, Error, ErrorKind},
     ops::Range,
     os::unix::fs::FileExt,
@@ -19,45 +20,70 @@ impl Segment {
         digest: [u8; 32],
         range: Range<usize>,
     ) -> io::Result<Vec<u8>> {
-        if range.start > range.end || range.end > size {
-            return Err(Error::new(ErrorKind::InvalidInput, "invalid blob range"));
-        }
-        self.validate_manifest(locations, size)?;
-
-        let mut scratch = vec![0; size.min(WINDOW_BYTES)];
-        let mut output = Vec::with_capacity(range.len());
-        let mut object_hash = Sha256::new();
-        let mut object_offset = 0;
-        let mut previous: &[Location] = &[];
-        for (window, len) in windows(locations) {
-            let bytes = &mut scratch[..len];
-            // Scratch still holds the previous verified window. Reuse it
-            // only for identical extents and hash it at every logical position.
-            if window != previous {
-                self.file.read_exact_at(bytes, window[0].offset)?;
-                let mut chunk_offset = 0;
-                for loc in window {
-                    let end = chunk_offset + loc.len as usize;
-                    verify_chunk(&bytes[chunk_offset..end], loc)?;
-                    chunk_offset = end;
-                }
-                previous = window;
-            }
-            object_hash.update(&*bytes);
-
-            let end = object_offset + len;
-            let start = range.start.max(object_offset);
-            let stop = range.end.min(end);
-            if start < stop {
-                output.extend_from_slice(&bytes[start - object_offset..stop - object_offset]);
-            }
-            object_offset = end;
-        }
-        if <[u8; 32]>::from(object_hash.finalize()) != digest {
-            return Err(Error::new(ErrorKind::InvalidData, "object digest mismatch"));
-        }
-        Ok(output)
+        read_verified_range(&self.file, self.end, locations, size, digest, range)
     }
+}
+
+impl SegmentReader {
+    /// Authenticate a complete object of up to 16 MiB and return the requested
+    /// range. All locations must fit the end pinned when this reader was made.
+    pub fn read_verified_range(
+        &self,
+        locations: &[Location],
+        size: usize,
+        digest: [u8; 32],
+        range: Range<usize>,
+    ) -> io::Result<Vec<u8>> {
+        read_verified_range(&self.file, self.end, locations, size, digest, range)
+    }
+}
+
+fn read_verified_range(
+    file: &File,
+    limit: u64,
+    locations: &[Location],
+    size: usize,
+    digest: [u8; 32],
+    range: Range<usize>,
+) -> io::Result<Vec<u8>> {
+    if range.start > range.end || range.end > size {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid blob range"));
+    }
+    validate_manifest(limit, locations, size)?;
+
+    let mut scratch = vec![0; size.min(WINDOW_BYTES)];
+    let mut output = Vec::with_capacity(range.len());
+    let mut object_hash = Sha256::new();
+    let mut object_offset = 0;
+    let mut previous: &[Location] = &[];
+    for (window, len) in windows(locations) {
+        let bytes = &mut scratch[..len];
+        // Scratch still holds the previous verified window. Reuse it
+        // only for identical extents and hash it at every logical position.
+        if window != previous {
+            file.read_exact_at(bytes, window[0].offset)?;
+            let mut chunk_offset = 0;
+            for loc in window {
+                let end = chunk_offset + loc.len as usize;
+                verify_chunk(&bytes[chunk_offset..end], loc)?;
+                chunk_offset = end;
+            }
+            previous = window;
+        }
+        object_hash.update(&*bytes);
+
+        let end = object_offset + len;
+        let start = range.start.max(object_offset);
+        let stop = range.end.min(end);
+        if start < stop {
+            output.extend_from_slice(&bytes[start - object_offset..stop - object_offset]);
+        }
+        object_offset = end;
+    }
+    if <[u8; 32]>::from(object_hash.finalize()) != digest {
+        return Err(Error::new(ErrorKind::InvalidData, "object digest mismatch"));
+    }
+    Ok(output)
 }
 
 // Keep manifest order and stop only at chunk boundaries. Manifest validation
@@ -167,6 +193,56 @@ mod tests {
     }
 
     #[test]
+    fn cloned_reader_pins_the_committed_end_across_later_appends() {
+        use crate::segment::{cas_dir::Dir, location};
+
+        let dir = Dir::new();
+        let path = dir.0.join("segment");
+        let mut segment = Segment::create(&path, 32).unwrap();
+        let committed = segment.append_batch(&[b"ab", b"cd"]).unwrap();
+        let end = segment.len();
+        let unpublished = segment.append(b"old").unwrap();
+        let reader = segment.committed_reader(end).unwrap();
+        let snapshot = reader.clone();
+        drop(reader);
+        let later = segment.append(b"new").unwrap();
+
+        let digest = Sha256::digest(b"abcd").into();
+        assert_eq!(
+            snapshot
+                .read_verified_range(&committed, 4, digest, 1..3)
+                .unwrap(),
+            b"bc"
+        );
+        let mut reordered = committed;
+        reordered.swap(0, 1);
+        assert_eq!(
+            snapshot
+                .read_verified_range(&reordered, 4, digest, 0..0)
+                .unwrap_err()
+                .to_string(),
+            "object digest mismatch"
+        );
+        for loc in [unpublished, later, location(end - 1, b"do")] {
+            let manifest = std::slice::from_ref(&loc);
+            let size = loc.len as usize;
+            segment
+                .read_verified_range(manifest, size, loc.digest, 0..0)
+                .unwrap();
+            let error = snapshot
+                .read_verified_range(manifest, size, loc.digest, 0..0)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "invalid chunk range");
+        }
+
+        drop(segment);
+        assert!(Segment::open(&path, 32).is_err());
+        drop(snapshot);
+        assert_eq!(Segment::open(&path, 32).unwrap().len(), 10);
+    }
+
+    #[test]
     fn corruption_outside_the_range_rejects_small_and_empty_reads() {
         let data = vec![17; MAX];
         let parts = [data.as_slice(); 5];
@@ -183,13 +259,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let reader = segment.reader().unwrap();
+        assert_eq!(
+            reader
+                .read_verified_range(&locations, size, digest, 0..1)
+                .unwrap(),
+            [17]
+        );
         segment.file.write_all_at(&[0], (size - 1) as u64).unwrap();
         for range in [0..1, 0..0, size..size] {
-            let error = segment
-                .read_verified_range(&locations, size, digest, range)
-                .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidData);
-            assert_eq!(error.to_string(), "chunk digest mismatch");
+            for result in [
+                segment.read_verified_range(&locations, size, digest, range.clone()),
+                reader.read_verified_range(&locations, size, digest, range),
+            ] {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidData);
+                assert_eq!(error.to_string(), "chunk digest mismatch");
+            }
         }
     }
 
