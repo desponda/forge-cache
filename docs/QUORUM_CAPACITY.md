@@ -122,6 +122,14 @@ Match the next step to the exhausted dimension. Catalog limits stay fixed as you
   `quorum-inventory CONFIG actions 64 -` and follow each `next_cursor` until
   the row is visible. [Retire only a known-obsolete action](QUORUM_ACTION_RETIRE.md)
   by its exact row revision.
+- For action rows or bytes in an active two-ack shared-large catalog, use
+  the separately fenced [action-pressure procedure](LARGE_ACTION_PRESSURE.md),
+  one operator at a time. It removes action rows only. CAS receipts, owner
+  payloads, and physical disk usage remain unchanged.
+- For shared-large receipt slots, [protected withdrawal](LARGE_RECEIPT_PRESSURE.md)
+  requires two acknowledgements and an explicit one-way upgrade. Each cohort
+  waits at least 60 seconds before a full action scan and returns receipt
+  quota only.
 - For repair tickets, reduce incoming writes, restore the pinned owner or
   voter majority, and let a matching router drain verified repairs. Never
   clear tickets or reset the counter. Growth requires zero repair debt.
@@ -129,7 +137,9 @@ Match the next step to the exhausted dimension. Catalog limits stay fixed as you
   the limiting owner. A standard append can add prospective capacity, but
   leaves existing bytes in place. See [online growth](QUORUM_GROWTH.md).
   The narrow [sweep](QUORUM_TURNOVER.md#optional-sweep-of-one-stopped-owner)
-  applies only to exact retired receipts on one stopped, pin-checked owner.
+  applies only to exact retired receipts on one stopped, pin-checked standard
+  owner. The [large owner sweep](LARGE_VOLUME_REUSE.md) also requires stopping
+  the selected owner. An interior refill can leave filesystem allocation unchanged.
 
 Stop on incomplete samples, an unknown or write-fenced owner, pin mismatch,
 `copying`/`rebuilding` state or an ambiguous mutation. Preserve stores and

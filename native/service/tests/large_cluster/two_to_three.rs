@@ -1,6 +1,7 @@
 //! Verify that an expanded three-group authority has exactly one valid CLI order.
 
 use super::*;
+use crate::restart_ports::{release, reserve};
 use std::{io::Read as _, process::Command};
 
 const WEIGHT: u16 = 2;
@@ -99,10 +100,21 @@ async fn large_live_two_to_three_requires_committed_cli_order() {
     let root = TestRoot::new().unwrap();
     let dir = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
+    let [router_listener, retired_0, retired_1, retired_2] = reserve::<4>().unwrap();
+    let mut retired_listeners = [Some(retired_0), Some(retired_1), Some(retired_2)];
     let owners = [[0, 1, 2], [3, 4, 5], [6, 7, 8]].map(|group| {
         group.map(|slot| {
             let owner_dir = root.store(&format!("owner-{slot}")).unwrap();
-            let mut command = root.owner(&owner_dir, 0);
+            let port = if slot < 3 {
+                release(
+                    retired_listeners[slot]
+                        .take()
+                        .expect("one reserved port for each retired owner"),
+                )
+            } else {
+                0
+            };
+            let mut command = root.owner(&owner_dir, port);
             command
                 .env("FORGE_LARGE_BLOBS", "1")
                 .env("FORGE_LARGE_INVENTORY", "1")
@@ -125,7 +137,10 @@ async fn large_live_two_to_three_requires_committed_cli_order() {
             );
         command
     };
-    let authority = root.start(router(0, &ports[..2], false), START).unwrap();
+    let router_port = release(router_listener);
+    let authority = root
+        .start(router(router_port, &ports[..2], false), START)
+        .unwrap();
     let address = authority.ready.address;
     let manifest = dir.join("placement.v1");
     let members = dir.join("members.v1");
@@ -208,7 +223,7 @@ async fn large_live_two_to_three_requires_committed_cli_order() {
     assert_eq!(receipt(&dir), committed);
 
     let authority = root
-        .start(router(address.port(), &ports, true), START)
+        .start(router(router_port, &ports, true), START)
         .unwrap();
     let [retired_for_test, stationary_owners, added] = owners;
     // Original copies of the moving object are allowed to remain on disk.

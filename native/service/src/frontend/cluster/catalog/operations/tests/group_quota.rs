@@ -168,7 +168,7 @@ async fn a_mark_blocks_the_whole_client_and_leaves_the_slot_for_another() {
         catalog
             .client
             .turnover(
-                (&enabled.bytes, enabled.revision),
+                &enabled,
                 marked.encode(&catalog.base).unwrap(),
                 &cohort,
                 None,

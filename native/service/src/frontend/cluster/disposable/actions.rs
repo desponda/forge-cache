@@ -1,0 +1,182 @@
+//! A disposable action is usable only while its whole closure verifies.
+use super::{super::ranges::Plan, Disposable};
+use crate::{
+    action_record::Edge,
+    actions::{Closure, Stored, action_key, validate_publication},
+    api::{
+        ActionResult, GetActionResultRequest, UpdateActionResultRequest,
+        action_cache_server::ActionCache,
+    },
+    bytestream::transfer,
+    frontend::{Frontend, OWNER_TIMEOUT},
+    scope,
+};
+use forge_service::store::OBJECT_LIMIT;
+use std::future::Future;
+use tokio::time::{Instant, timeout_at};
+use tonic::{Code, Request, Response, Status};
+
+impl Disposable {
+    async fn prove_action(
+        &self,
+        closure: Closure,
+        recorded: Option<&[Edge]>,
+    ) -> Result<Option<Closure>, Status> {
+        let deadline = Instant::now() + OWNER_TIMEOUT;
+        timeout_at(deadline, async {
+            let transport = self.transport();
+            let _permit = transfer(&transport.transfers, &transport.transfer_waiters).await?;
+            verify_closure(closure, recorded, |edge, tree| {
+                read_dependency(self.peer(&edge.0), edge, tree)
+            })
+            .await
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("disposable action proof timed out"))?
+    }
+}
+
+async fn read_dependency(
+    peer: &Frontend,
+    (key, size): Edge,
+    tree: bool,
+) -> Result<Option<Vec<u8>>, Status> {
+    if peer.replica.is_none() {
+        return Err(Status::failed_precondition(
+            "disposable action requires a pinned owner",
+        ));
+    }
+    let plan = if tree {
+        Plan::whole(key, size)
+    } else {
+        Plan::verify_only(key, size, false)
+    };
+    match super::stream::read_verified(peer, &plan).await {
+        Err(error) if error.code() == Code::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn owner_size((_, size): Edge) -> Result<(), Status> {
+    if size > OBJECT_LIMIT as u64 {
+        return Err(Status::resource_exhausted(
+            "action dependency exceeds disposable owner limit",
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_closure<F, Read>(
+    mut closure: Closure,
+    recorded: Option<&[Edge]>,
+    mut read: F,
+) -> Result<Option<Closure>, Status>
+where
+    F: FnMut(Edge, bool) -> Read,
+    Read: Future<Output = Result<Option<Vec<u8>>, Status>>,
+{
+    for edge in closure
+        .payloads()
+        .chain(recorded.into_iter().flatten().copied())
+    {
+        owner_size(edge)?;
+    }
+    let mut missing_tree = false;
+    for edge in closure.descriptors() {
+        if let Some(bytes) = read(edge, true).await? {
+            closure.expand(edge, &bytes)?;
+        } else {
+            missing_tree = true;
+        }
+    }
+    if !missing_tree && recorded.is_some() {
+        closure.check(recorded)?;
+    }
+    let mut missing = missing_tree;
+    // Recorded edges are authenticated as part of the stored row. If a
+    // descriptor is missing, still check the leaves we already know about.
+    // The closure remains a miss until it can be expanded and checked.
+    let payloads: Vec<_> = if let Some(edges) = recorded.filter(|_| missing_tree) {
+        if closure
+            .payloads()
+            .any(|edge| edges.binary_search(&edge).is_err())
+        {
+            return Err(Status::data_loss("invalid stored action closure"));
+        }
+        edges
+            .iter()
+            .copied()
+            .filter(|&edge| !closure.is_descriptor(edge))
+            .collect()
+    } else {
+        closure.payloads().collect()
+    };
+    for edge in payloads {
+        owner_size(edge)?;
+        missing |= read(edge, false).await?.is_none();
+    }
+    Ok((!missing).then_some(closure))
+}
+
+#[tonic::async_trait]
+impl ActionCache for Disposable {
+    async fn get_action_result(
+        &self,
+        request: Request<GetActionResultRequest>,
+    ) -> Result<Response<ActionResult>, Status> {
+        let request = request.into_inner();
+        scope(&request.instance_name, request.digest_function, 0)?;
+        let (key, size) = action_key(request.action_digest.as_ref())?;
+        let bytes = self.actions.get((key, size)).await?;
+        let stored = Stored::decode(&bytes)?;
+        let closure = Closure::new(&stored.result).map_err(|error| {
+            if error.code() == Code::NotFound {
+                Status::data_loss("invalid stored action dependency")
+            } else {
+                error
+            }
+        })?;
+        if let Some(edges) = &stored.edges {
+            closure.validate_recorded(edges)?;
+        }
+        drop(bytes);
+        if self
+            .prove_action(closure, stored.edges.as_deref())
+            .await?
+            .is_none()
+        {
+            return Err(Status::not_found("disposable action output unavailable"));
+        }
+        Ok(Response::new(stored.result))
+    }
+
+    async fn update_action_result(
+        &self,
+        request: Request<UpdateActionResultRequest>,
+    ) -> Result<Response<ActionResult>, Status> {
+        let request = request.into_inner();
+        scope(&request.instance_name, request.digest_function, 0)?;
+        let (key, size) = action_key(request.action_digest.as_ref())?;
+        let result = request
+            .action_result
+            .ok_or_else(|| Status::invalid_argument("missing action result"))?;
+        validate_publication(&result)?;
+        let closure = Closure::new(&result).map_err(|error| {
+            if error.code() == Code::NotFound {
+                Status::failed_precondition("invalid or unsupported action dependency")
+            } else {
+                error
+            }
+        })?;
+        let closure = self
+            .prove_action(closure, None)
+            .await?
+            .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
+        let bytes = closure.encode(&result)?;
+        self.actions.put((key, size), bytes).await?;
+        Ok(Response::new(result))
+    }
+}
+
+#[cfg(test)]
+mod tests;

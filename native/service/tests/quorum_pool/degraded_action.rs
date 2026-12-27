@@ -1,12 +1,12 @@
 //! Verify degraded ActionCache publication against three real, local voters.
 use super::{ActionResult, Digest, Result, START, TestRoot, api, catalog, fs, get, process, put};
-use crate::{child, support::Service, triple, wire};
+use crate::{support::Service, triple, wire};
 use protocol::{Blob, client, connect, owner_pin, read, status, write};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap, io::ErrorKind, os::unix::process::ExitStatusExt as _, path::Path,
-    process::Command, time::Duration,
+    time::Duration,
 };
 use tokio::{
     net::TcpStream,
@@ -20,9 +20,17 @@ use voters::Voters;
 mod format;
 #[path = "../large_two_ack/protocol.rs"]
 mod protocol;
-#[path = "../quorum_large_loss/voters.rs"]
-mod voters;
+use crate::large_voters as voters;
 
+#[path = "compact_repair.rs"]
+mod compact_repair;
+#[path = "compact_repair_capacity.rs"]
+mod compact_repair_capacity;
+#[path = "compact_repair_refusal.rs"]
+mod compact_repair_refusal;
+#[path = "../quorum_large_loss/cut.rs"]
+#[allow(dead_code)]
+mod cut;
 #[path = "degraded_pool.rs"]
 mod degraded_pool;
 

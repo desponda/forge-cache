@@ -214,7 +214,7 @@ const USAGE: &str = "usage: verify-load FORGE_SERVICE [--quick] [--isolated-loop
 \
                      verify-load FORGE_SERVICE --large BYTES [--quick] [--isolated-loopback | --no-tcp-proxy] [--parallel-owners]
 \
-                     verify-load FORGE_SERVICE --shared-large BYTES ETCD ETCDCTL --isolated-loopback [--quick]";
+                     verify-load FORGE_SERVICE --shared-large BYTES ETCD ETCDCTL --isolated-loopback [--quick | --repair-proof streamed|compact]";
 
 struct Arguments {
     binary: OsString,
@@ -223,6 +223,7 @@ struct Arguments {
     large_controls: large::Controls,
     shared_tools: Option<[OsString; 2]>,
     shared_large: Option<(usize, [OsString; 2])>,
+    repair_proof: Option<shared::repair_trial::Proof>,
     large_size: Option<usize>,
 }
 
@@ -232,6 +233,7 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments
     let mut large_controls = large::Controls::default();
     let mut shared_tools = None;
     let mut shared_large = None;
+    let mut repair_proof = None;
     let mut large_size = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -251,6 +253,11 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments
                     large::size(&args.next().ok_or(USAGE)?)?,
                     [args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?],
                 ));
+            }
+            Some("--repair-proof") if repair_proof.is_none() => {
+                repair_proof = Some(shared::repair_trial::Proof::parse(
+                    &args.next().ok_or(USAGE)?,
+                )?);
             }
             Some("--shared") if shared_tools.is_none() => {
                 shared_tools = Some([args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?]);
@@ -275,6 +282,9 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments
     if large_controls.parallel_owners && (large_size.is_none() || shared_tools.is_some()) {
         return Err("--parallel-owners requires --large without --shared".into());
     }
+    if repair_proof.is_some() && (shared_large.is_none() || quick) {
+        return Err("--repair-proof requires --shared-large without --quick".into());
+    }
     Ok(Arguments {
         binary,
         quick,
@@ -282,6 +292,7 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments
         large_controls,
         shared_tools,
         shared_large,
+        repair_proof,
         large_size,
     })
 }
@@ -295,6 +306,7 @@ async fn main() -> Result<()> {
         large_controls,
         shared_tools,
         shared_large,
+        repair_proof,
         large_size,
     } = parse_arguments(env::args_os().skip(1))?;
     if !cfg!(target_os = "linux") {
@@ -310,6 +322,14 @@ async fn main() -> Result<()> {
     let run = async {
         if let Some((bytes, [etcd, etcdctl])) = shared_large {
             let tools = shared::Tools::new(etcd, etcdctl)?;
+            if let Some(proof) = repair_proof {
+                use shared::repair_trial;
+                return timeout(
+                    repair_trial::LIMIT,
+                    repair_trial::run(&binary, &tools, bytes, proof),
+                )
+                .await?;
+            }
             return timeout(
                 shared::large_trial::LIMIT,
                 shared::large_trial::run(&binary, &tools, bytes, quick),
@@ -409,6 +429,33 @@ mod tests {
         }
         valid[1] = "16777216";
         assert!(parse(&valid).is_err());
+    }
+
+    #[test]
+    fn repair_proof_is_an_explicit_shared_large_arm() {
+        use shared::repair_trial::Proof;
+        let base = [
+            "--shared-large",
+            "16777253",
+            "etcd",
+            "etcdctl",
+            "--isolated-loopback",
+        ];
+        assert_eq!(parse(&base).unwrap().repair_proof, None);
+        for (name, proof) in [("streamed", Proof::Streamed), ("compact", Proof::Compact)] {
+            let mut valid = base.to_vec();
+            valid.extend(["--repair-proof", name]);
+            assert_eq!(parse(&valid).unwrap().repair_proof, Some(proof));
+            for extra in [&["--quick"][..], &["--repair-proof", name][..]] {
+                let mut bad = valid.clone();
+                bad.extend(extra);
+                assert!(parse(&bad).is_err());
+            }
+        }
+        assert!(parse(&["--repair-proof", "compact"]).is_err());
+        let mut bad = base.to_vec();
+        bad.extend(["--repair-proof", "auto"]);
+        assert!(parse(&bad).is_err());
     }
 
     #[test]

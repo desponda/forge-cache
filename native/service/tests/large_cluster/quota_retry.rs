@@ -1,6 +1,7 @@
 //! A reachable destination with a full durable quota refuses a moving spool.
 
 use super::*;
+use crate::restart_ports::{release, reserve};
 use forge_service::store::Store;
 use std::{io::Read as _, process::Command};
 use tokio::task::JoinHandle;
@@ -89,6 +90,7 @@ async fn large_growth_retries_same_target_after_quota_refusal() {
     let root = TestRoot::new().unwrap();
     let actions = root.store("authority").unwrap();
     let scratch = root.store("scratch").unwrap().canonicalize().unwrap();
+    let [target_listener] = reserve::<1>().unwrap();
     let sources: [_; 3] = std::array::from_fn(|i| {
         inventory_owner(
             &root,
@@ -101,7 +103,13 @@ async fn large_growth_retries_same_target_after_quota_refusal() {
     let [first, second] = ["target-first", "target-second"]
         .map(|name| inventory_owner(&root, &root.store(name).unwrap(), 0, OWNER_BYTES, false));
     let target_path = root.store("target-quota").unwrap();
-    let constrained = inventory_owner(&root, &target_path, 0, FILLED_BYTES, false);
+    let constrained = inventory_owner(
+        &root,
+        &target_path,
+        release(target_listener),
+        FILLED_BYTES,
+        false,
+    );
     let address = constrained.ready.address;
     let direct = connect(address).await;
     let old_pin = owner_pin(direct.clone(), None).await;

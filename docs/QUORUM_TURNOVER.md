@@ -162,13 +162,22 @@ references under the durable mark.
 
 Selection and retirement make separate passes. Both visit the full key
 range at a pinned revision, even for a catalog reported as empty. The
-sealed action count only chooses the number of disjoint ranges. Below
-256 actions there is one range, through 4,096 there are 16, and above
-that there are 256. Each pass still reads every action value and
-reconciles the row and byte totals. An operator page may use up to
-8 MiB plus 32 KiB of wire data. Budget extra memory for decoded rows,
-the current action and the receipt table. The public inventory cursor
-and ordinary request limits are unchanged.
+sealed `USAGE.action_bytes` at that cut selects the internal action-page
+size and range layout. This is the global charged payload-byte sum at
+the cut. At or below 4 MiB, pages request up to 64 rows. There is one
+contiguous key range for up to 4,096 actions, or 16 contiguous ranges
+for 4,097 through 16,384 actions. Above 4 MiB, the legacy eight-row
+page and count-based range estimator remain in effect. Use one range through
+255 actions, 16 ranges for 256 through 4,096, and 256 ranges above that.
+Every range is visited, including empty ranges. Each pass still reads
+every action value and reconciles both action count and charged bytes
+against the pinned usage record. The 8 MiB plus 32 KiB wire-response
+bound is unchanged. With one compact range, at most 4,096 actions require
+64 pages. Across 16 compact ranges, a skewed distribution can require up
+to 271 pages at the 16,384-action limit. See the [measured scan](VERIFICATION.md#bounded-action-scan).
+Budget extra memory for decoded rows, the current
+action and the receipt table. Public inventory cursors and the 512-row
+candidate-receipt cap are unchanged.
 
 ## Mark, then retire or cancel
 

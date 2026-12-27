@@ -1,5 +1,7 @@
-//! Validate two offline fresh-upload receipts against an operator manifest.
+//! Validate saved owner upload receipts and compare matched device observations.
+mod device_cost;
 use crate::{Result, block::Snapshot, sample::IO, workload::FRAGMENTS};
+pub(super) use device_cost::run as cost;
 use rustix::fs::{Mode, OFlags, open};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -204,10 +206,22 @@ fn accounting(row: &Value) -> Result<()> {
 }
 
 fn validate(row: &Value, owner: &str, kernel: &str) -> Result<()> {
+    check(
+        row["workload"]["version"] == "owner-stream-fresh-v1"
+            && row["environment"]["arch"] == "aarch64"
+            && row["environment"]["filesystem_type"] == 0xef53,
+        "expected ARM64 ext4 fresh workload",
+    )?;
+    validate_receipt(row, owner, kernel)
+}
+
+fn validate_receipt(row: &Value, owner: &str, kernel: &str) -> Result<()> {
     let workload = &row["workload"];
     check(
-        workload["version"] == "owner-stream-fresh-v1"
-            && workload["objects"] == COUNT
+        matches!(
+            workload["version"].as_str(),
+            Some("owner-stream-fresh-v1" | "owner-stream-mixed-v1"),
+        ) && workload["objects"] == COUNT
             && workload["object_bytes"] == OBJECT
             && workload["logical_bytes"] == BYTES
             && workload["capacity_bytes"] == (1u64 << 30)
@@ -220,11 +234,7 @@ fn validate(row: &Value, owner: &str, kernel: &str) -> Result<()> {
     )?;
     let env = &row["environment"];
     check(
-        sha256(owner)
-            && env["owner_sha256"] == owner
-            && env["kernel"] == kernel
-            && env["arch"] == "aarch64"
-            && env["filesystem_type"] == 0xef53,
+        sha256(owner) && env["owner_sha256"] == owner && env["kernel"] == kernel,
         "owner SHA, kernel, architecture, or filesystem differs from expected",
     )?;
     check(

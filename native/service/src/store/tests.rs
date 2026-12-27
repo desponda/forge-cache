@@ -773,6 +773,9 @@ fn preview_requires_a_complete_dependency_audit_even_on_miss() {
     assert_eq!(store.get_action([7; 32], 1).unwrap().unwrap(), b"bad");
 }
 
+#[cfg(target_os = "linux")]
+#[path = "tests/buffered_gap_mixed.rs"]
+mod buffered_gap_mixed;
 #[path = "tests/gap.rs"]
 mod gap;
 #[path = "tests/gap_group.rs"]

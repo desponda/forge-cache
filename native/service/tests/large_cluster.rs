@@ -40,6 +40,8 @@ mod owner_local;
 mod profile_growth;
 #[path = "large_cluster/quota_retry.rs"]
 mod quota_retry;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[path = "large_cluster/restore_profile.rs"]
 mod restore_profile;
 #[path = "large_cluster/supervised_file.rs"]
@@ -60,6 +62,7 @@ mod wire {
     tonic::include_proto!("api");
 }
 
+use restart_ports::{release, reserve};
 use sha2::{Digest as _, Sha256};
 use std::{fs, net::SocketAddrV4, path::Path, time::Duration};
 use support::{Service, TestRoot};
@@ -381,12 +384,14 @@ async fn exercise(size: usize) {
     } else {
         64 << 20
     };
+    let [a, b, c, front] = reserve().expect("reserve large restart endpoints");
+    let mut ports = [a, b, c].into_iter();
     let owners = dirs
         .each_ref()
-        .map(|dir| owner(&root, dir, 0, max_bytes, false));
+        .map(|dir| owner(&root, dir, release(ports.next().unwrap()), max_bytes, false));
     let addresses = owners.each_ref().map(|owner| owner.ready.address);
     let peers = addresses.map(|address| address.port());
-    let cluster = router(&root, &authority, &spool, 0, peers, false);
+    let cluster = router(&root, &authority, &spool, release(front), peers, false);
     let address = cluster.ready.address;
     let membership_file = authority.join("members.v1");
     let membership = fs::read(&membership_file).expect("initial pinned membership");
@@ -459,11 +464,12 @@ async fn large_cluster_reopens_with_one_offline_owner_and_keeps_strict_writes() 
     let authority = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
     let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
-    let [first, second, third] = dirs
-        .each_ref()
-        .map(|dir| owner(&root, dir, 0, QUOTA, false));
+    let [lost, front] = reserve().expect("reserve outage endpoints");
+    let first = owner(&root, &dirs[0], 0, QUOTA, false);
+    let second = owner(&root, &dirs[1], 0, QUOTA, false);
+    let third = owner(&root, &dirs[2], release(lost), QUOTA, false);
     let peers = [&first, &second, &third].map(|owner| owner.ready.address.port());
-    let cluster = router(&root, &authority, &spool, 0, peers, false);
+    let cluster = router(&root, &authority, &spool, release(front), peers, false);
     let address = cluster.ready.address;
     let membership_file = authority.join("members.v1");
     let membership = fs::read(&membership_file).unwrap();
