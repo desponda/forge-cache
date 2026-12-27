@@ -88,7 +88,7 @@ start() {
     deadline=$((SECONDS + 15))
     while ((SECONDS < deadline)); do
         kill -0 "$pid" 2>/dev/null || fail "$actor exited before readiness"
-        if IFS= read -r address <"$log.out"; then
+        if [[ -s $log.out ]] && IFS= read -r address <"$log.out"; then
             [[ $address == "127.0.0.1:$port" ]] || fail "$actor announced an unexpected listener"
             if dial "$port" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then return; fi
         fi
@@ -139,8 +139,8 @@ start_edges() {
 stop_edges() { stop edge0; stop edge1; }
 
 point() {
-    local mode=$1 port=$2 id=$3 bytes=$4 rc=0 log=$run/$stage-$mode-$2-$3
-    local command=$mode
+    local mode=$1 port=$2 id=$3 bytes=$4 rc=0
+    local command=$mode log=$run/$stage-$mode-$port-$id
     if [[ $mode == miss ]]; then command=verify; fi
     timeout -k 2s 30s "${clean[@]}" "$probe" "$command" "$port" "$id" 1 \
         >"$log.json" 2>"$log.err" || rc=$?
@@ -208,7 +208,7 @@ start_edges
 for i in "${!ids[@]}"; do
     digest=$(printf 'forge-quorum-probe-v1 action %s' "${ids[$i]}" | sha256sum)
     ((16#${digest:2:2}${digest:0:2} % 2 == actions[i])) || fail 'unexpected action fixture placement'
-    point seed "${edge_ports[0]}" "${ids[$i]}" "${sizes[$i]}"
+    point seed "${edge_ports[${owners[$i]}]}" "${ids[$i]}" "${sizes[$i]}"
 done
 check_edges healthy
 

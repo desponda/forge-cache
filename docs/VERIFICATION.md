@@ -33,13 +33,18 @@ target layout, or substitute the absolute paths of both built binaries.
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges --test disposable_bind \
-  --test disposable_record_completion --test disposable_proof_isolation
+  --test disposable_record_completion --test disposable_proof_isolation \
+  --test disposable_shared_outputs
 cargo build --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service --example quorum-probe
 bin="$PWD/native/service/target/debug"
 bash test/disposable-cache/action-shards.sh \
   "$bin/forge-service" "$bin/examples/quorum-probe" "$(mktemp -d)"
 ```
+
+The single-router shared-output test checks twelve action results, one
+8 KiB blob and a cold reopening. Both pinned owners together must still
+report one object and one committed part after retries.
 
 Require exact results across both edges for every combination of two
 action and two payload slots. Drop an action store, then a payload store.
