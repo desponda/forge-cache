@@ -43,6 +43,7 @@ rolling_upload_loss() {
     unset 'jobs[2]'
     [[ $lost_exit == 137 ]] || fail "expected SIGKILL exit for fixture CAS, received $lost_exit"
     closed "$((base + 2))"
+    rolling_traffic_checkpoint outage
     printf 'slot=0 port=%d exit=137\n' "$((base + 2))" >"$run/loss.exit"
 
     # Keep the retired store intact and outside the new owner's directory.

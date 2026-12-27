@@ -5,17 +5,24 @@ umask 077
 export LC_ALL=C PATH=/usr/bin:/bin
 unset CDPATH
 
-usage() { printf '%s\n' 'Usage: rolling.sh [--with-uploads] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'; }
+usage() { printf '%s\n' 'Usage: rolling.sh [--with-uploads] [--with-traffic ABS_PROBE EMPTY_CANDIDATE_VOLUME] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'; }
 fail() { printf 'disposable rolling: %s\n' "$*" >&2; exit 1; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-with_uploads=0
+with_uploads=0 traffic_probe= candidate_root=
 if [[ ${1:-} == --with-uploads ]]; then with_uploads=1; shift; fi
+if [[ ${1:-} == --with-traffic ]]; then
+    [[ $# -ge 3 ]] || fail '--with-traffic requires ABS_PROBE and EMPTY_CANDIDATE_VOLUME'
+    traffic_probe=$2 candidate_root=$3
+    [[ $traffic_probe == /* && -f $traffic_probe && -x $traffic_probe ]] || fail 'use an absolute quorum-probe executable'
+    shift 3
+fi
 if [[ $# != 3 && $# != 4 ]]; then usage >&2; exit 2; fi
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'requires unprivileged Linux'
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/fixture.sh"
 source "$here/child.sh"
 source "$here/rolling-uploads.sh"
+source "$here/rolling-traffic.sh"
 forge=$1 bazel=$2 scratch=$3 base=${4:-19000}
 for bin in "$forge" "$bazel"; do
     [[ $bin == /* && -f $bin && -x $bin ]] || fail 'use absolute executable paths'
@@ -25,6 +32,19 @@ done
 scratch=$(realpath -e -- "$scratch")
 contents=$(find "$scratch" -mindepth 1 -maxdepth 1 -print -quit)
 [[ $scratch != / && -z $contents ]] || fail 'scratch must be empty'
+if [[ $traffic_probe ]]; then
+    [[ -r /proc/$BASHPID/task/$BASHPID/children ]] || fail 'foreground evidence requires procfs child tracking'
+    [[ $candidate_root == /* && -d $candidate_root && ! -L $candidate_root &&
+        -O $candidate_root && -w $candidate_root ]] || fail 'candidate volume must be an owned writable absolute directory'
+    candidate_root=$(realpath -e -- "$candidate_root")
+    contents=$(find "$candidate_root" -mindepth 1 -maxdepth 1 -print -quit)
+    [[ $candidate_root != / && -z $contents &&
+        $(stat -c %d -- "$candidate_root") != "$(stat -c %d -- "$scratch")" ]] ||
+        fail 'candidate volume must be empty and separate from the original stores'
+    candidate_device=$(stat -c '%Hd:%Ld' -- "$candidate_root")
+    [[ -e /sys/dev/block/$candidate_device ]] || fail 'candidate filesystem must be block-backed'
+    candidate_identity=$(stat -c '%d:%i' -- "$candidate_root")
+fi
 [[ $base =~ ^[1-9][0-9]{3,4}$ ]] && ((base >= 1024 && base <= 65527)) ||
     fail 'base port must be in 1024..65527'
 available=$(df -Pk -- "$scratch" | awk 'END {print $4}')
@@ -70,7 +90,7 @@ stop_jobs() {
         while same_child "$pid" "${births[slot]-}" && ((SECONDS < deadline)); do sleep .1; done
         if same_child "$pid" "${births[slot]-}"; then
             printf 'Trial child %s exceeded its shutdown deadline.\n' "$pid" >&2
-            if ((slot == 9)); then
+            if ((slot >= 9)); then
                 # GNU timeout starts a process group for this foreground command.
                 kill -KILL -- "-$pid" 2>/dev/null || :
             else
@@ -98,6 +118,7 @@ cleanup() {
     local rc=$? failed=0
     trap '' HUP INT TERM
     trap - EXIT
+    stop_jobs 10 11 || failed=1
     stop_jobs 9 || failed=1
     stop_jobs 0 1 || failed=1
     stop_jobs 2 3 4 5 6 7 8 || failed=1
@@ -125,7 +146,7 @@ launch() {
     if child_stat "${jobs[slot]}" && [[ $child_parent == "$launcher_pid" ]]; then
         births[slot]=$child_birth
     elif ((slot != 9)); then
-        fail "cannot establish child identity for ${actors[slot]}"
+        fail "cannot establish child identity for slot $slot"
     fi
     launching=0
     if ((signal_status)); then exit "$signal_status"; fi
@@ -134,7 +155,9 @@ command_to() {
     local label=$1 duration=$2 rc=0
     shift 2
     launch 9 "$run/$label.out" "$run/$label.err" timeout -k 5s "$duration" "${clean[@]}" "$@"
+    rolling_traffic_mark "$label" begin
     wait "${jobs[9]}" || rc=$?
+    rolling_traffic_mark "$label" end
     unset 'jobs[9]'
     ((rc == 0)) || fail "$label failed with exit $rc"
 }
@@ -177,10 +200,15 @@ hex_line() {
     [[ $value =~ ^[0-9a-f]{64}$ && $value != "$(printf '%064d' 0)" ]] || fail "$1 invalid digest"
     printf '%s\n' "$value"
 }
+actor_dir() {
+    if [[ $1 == 8 && $traffic_probe ]]; then printf '%s/store\n' "$candidate_dir"
+    else printf '%s/%s\n' "$run" "${actors[$1]}"; fi
+}
 prepare() {
-    local slot=$1 label=${actors[$1]} pin previous
-    mkdir -- "$run/$label"
-    operator "pin-$label" prepare-member "$run/$label"
+    local slot=$1 label=${actors[$1]} pin previous dir
+    dir=$(actor_dir "$slot")
+    mkdir -- "$dir"
+    operator "pin-$label" prepare-member "$dir"
     pin=$(hex_line "pin-$label")
     for previous in "${pins[@]+"${pins[@]}"}"; do [[ $pin != "$previous" ]] || fail 'repeated owner pin'; done
     pins[slot]=$pin
@@ -188,7 +216,7 @@ prepare() {
 member() { printf '%d=%s' "$((base + $1))" "${pins[$1]}"; }
 start_cas() {
     start "$1" FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
-        "$forge" "$run/${actors[$1]}" "$((base + $1))"
+        "$forge" "$(actor_dir "$1")" "$((base + $1))"
 }
 start_edges() {
     local slot
@@ -279,7 +307,9 @@ build() {
 cd -- "$workspace"
 command_to bazel-version 15s "$bazel" --version
 grep -Fxq 'bazel 7.6.1' "$run/bazel-version.out" || fail 'expected Bazel 7.6.1'
-sha256sum -- "$forge" "$bazel" >"$run/binaries.sha256"
+binaries=("$forge" "$bazel")
+if [[ $traffic_probe ]]; then binaries+=("$traffic_probe"); fi
+sha256sum -- "${binaries[@]}" >"$run/binaries.sha256"
 cp -- "$here/BUILD.bazel" "$workspace/BUILD.bazel"
 write_fixture "$workspace"
 expected_outputs >"$run/expected.tsv"
@@ -315,6 +345,7 @@ observe_active genesis 0 "$genesis"
 
 build seed 0 --remote_upload_local_results 0 2
 build warm 1 --noremote_upload_local_results 2 0
+rolling_traffic_begin
 if ((with_uploads)); then
     rolling_upload_loss
 else
@@ -322,6 +353,7 @@ else
     still_live 0 1 2 3 4 5 6 7
     stop_jobs 2 || fail 'original CAS owner did not stop cleanly'
     closed "$((base + 2))"
+    rolling_traffic_checkpoint outage
     # Only affected-a routes to slot zero. Both actions still have exact output
     # bytes, but one must execute locally while uploads are disabled.
     build loss-healthy 1 --noremote_upload_local_results 1 0 healthy
@@ -329,6 +361,12 @@ else
 fi
 
 phase=replace
+if [[ $traffic_probe ]]; then
+    [[ $(stat -c '%d:%i' -- "$candidate_root") == "$candidate_identity" ]] || fail 'candidate volume changed'
+    candidate_dir=$(mktemp -d -- "$candidate_root/forge-rolling-candidate.XXXXXXXX")
+    [[ $(stat -c '%Hd:%Ld' -- "$candidate_dir") == "$candidate_device" ]] || fail 'candidate volume changed'
+    stat -c '%d:%i %n' -- "$candidate_dir" "$run/cas-0" >"$run/traffic/volumes.tsv"
+fi
 prepare 8
 start_cas 8
 replacement=("$(member 8)" "$run/genesis-0.out" "$run/genesis-1.out")
@@ -337,13 +375,23 @@ head=$(report_head prepared-0 0 prepared 1)
 operator prepared-1 disposable-live-replace "$layout" "${roots[1]}" "$genesis" 0 "${pins[2]}" "${replacement[@]}" \
     "$run/prepared-0.out"
 [[ $head != "$genesis" && $(report_head prepared-1 1 prepared 1) == "$head" ]] || fail 'prepared heads disagree'
+rolling_traffic_checkpoint prepared
 operator active-0 disposable-live-activate "$layout" "${roots[0]}" "$head" "$run/prepared-0.out" "$run/prepared-1.out"
 [[ $(report_head active-0 0 active 1) == "$head" ]] || fail 'first activation reported another head'
+rolling_traffic_checkpoint mixed
 operator active-1 disposable-live-activate "$layout" "${roots[1]}" "$head" "$run/active-0.out" "$run/prepared-1.out"
 [[ $(report_head active-1 1 active 1) == "$head" ]] || fail 'second activation reported another head'
 observe_active replaced 1 "$head"
+rolling_traffic_checkpoint promoted
 build refill 0 --remote_upload_local_results 0 1 affected
-if ((with_uploads)); then rolling_upload_warm; fi
+if ((with_uploads)); then rolling_upload_warm
+elif [[ $traffic_probe ]]; then build warm-live 1 --noremote_upload_local_results 2 0
+fi
+rolling_traffic_checkpoint refilled
+rolling_traffic_finish
+if [[ $traffic_probe ]]; then
+    [[ $(stat -c '%d:%i' -- "$candidate_root") == "$candidate_identity" ]] || fail 'candidate volume changed'
+fi
 still_live 0 1 3 4 5 6 7 8
 closed "$((base + 2))"
 
