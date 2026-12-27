@@ -11,9 +11,14 @@ assets=(bazel-live-repair-plan bazel-live-repair.sh bazel-hit.sh bazel-pins baze
 fail() { echo "Bazel live-repair stage: $*" >&2; exit 2; }
 plain() { [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || fail "expected regular input $1"; }
 sha() { shasum -a 256 -- "$1" | cut -d ' ' -f 1; }
+case "$(uname -s)" in
+    Linux) bytes() { stat -c '%s' -- "$1"; } ;;
+    Darwin) bytes() { stat -f '%z' -- "$1"; } ;;
+    *) fail 'unsupported host for file-size checks' ;;
+esac
 pin() {
     plain "$1"
-    [ "$(stat -f '%z' -- "$1")" = "$2" ] && [ "$(sha "$1")" = "$3" ] ||
+    [ "$(bytes "$1")" = "$2" ] && [ "$(sha "$1")" = "$3" ] ||
         fail "wrong size or digest for $1"
 }
 kit() {
@@ -28,7 +33,7 @@ pins() { printf '%s %s\n' "$bazel_sha" "$rootfs_sha"; }
 stage_manifest() {
     local root=$1 manifest=$2 names entry limit
     plain "$root/$manifest"
-    [ "$(stat -f '%z' -- "$root/$manifest")" -le 16384 ] ||
+    [ "$(bytes "$root/$manifest")" -le 16384 ] ||
         fail "oversized pilot manifest $manifest"
     [ "$(tail -c 1 "$root/$manifest" | od -An -tx1 | tr -d '[:space:]')" = 0a ] ||
         fail "unterminated pilot manifest $manifest"
@@ -60,7 +65,7 @@ stage_manifest() {
             bazel-rootfs.tgz) limit=29936675 ;;
             *) limit=100663296 ;;
         esac
-        [ "$(stat -f '%z' -- "$root/$entry")" -le "$limit" ] ||
+        [ "$(bytes "$root/$entry")" -le "$limit" ] ||
             fail "oversized pilot manifest input $entry"
     done <<<"$names"
 }
@@ -139,8 +144,8 @@ case "${1:-}" in
                 *) continue ;;
             esac
             [ "$hash" = "$expected" ] &&
-                [ "$(stat -f '%z' -- "$root/inputs/$name")" = "$size" ] &&
-                [ "$(stat -f '%z' -- "$root/live-repair/bin/$name")" = "$size" ] ||
+                [ "$(bytes "$root/inputs/$name")" = "$size" ] &&
+                [ "$(bytes "$root/live-repair/bin/$name")" = "$size" ] ||
                 fail "wrong size or digest for $name"
         done
         (cd "$root" &&
