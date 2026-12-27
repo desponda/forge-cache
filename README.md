@@ -89,7 +89,7 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 | Where | First step | What to expect |
 | --- | --- | --- |
 | **Local** | [Cache a project](#cache-your-own-project) | Run `./try-forge --new-cache DIR` on one Linux host. Keep the directory and reuse builds after restart. |
-| **Cluster** | [Try a disk replacement](docs/TRY_ROLLING.md) | Run `./try-forge --rolling` to watch two frontends serve builds while you replace a storage node. The trial stops when the checks finish. |
+| **Cluster** | [Try a disk replacement and expansion](docs/TRY_ROLLING.md) | Run `./try-forge --rolling` to replace a lost disk, grow from two stores to four and verify the same builds after restart. The trial stops when the checks finish. |
 
 ### What survives a failure?
 
@@ -104,8 +104,9 @@ remain available. [Compare storage costs and recovery](docs/CHOOSE_A_CACHE.md).
 
 ### Before sizing a cache
 
-Both walkthroughs use a single host. Standard rolling storage allows
-[one addition up to eight stores](docs/OWNER_ROTATION.md#add-capacity).
+Both walkthroughs use a single host. Rolling clusters can
+[add storage repeatedly](docs/OWNER_ROTATION.md#add-capacity) up to eight
+stores. Each upload goes to one store. Existing files stay in place.
 The team kit can [grow from three to six owners](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
 and has separate [catalog limits](docs/QUORUM_CAPACITY.md).
 

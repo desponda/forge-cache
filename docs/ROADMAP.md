@@ -27,10 +27,14 @@ requires a [fresh destination](CACHE_MIGRATION.md).
 
 The next cluster acceptance checks are shared across those choices.
 
-1. Add capacity more than once. Keep an old build usable without a bulk
-   rewrite. Bound the additional lookup work after each change.
-2. Mix small files and large streams through the same growing endpoint.
-   Limit memory, spool bytes and verification time under concurrent load.
+1. [Add storage during service](OWNER_ROTATION.md#add-capacity). Two
+   frontends can now grow a one-copy cluster repeatedly to eight stores.
+   The [15-build trial](TRY_ROLLING.md) reuses outputs written before
+   and between additions. Test larger fleets and bound the cost of
+   historical reads as placement changes accumulate.
+2. [Mix file sizes on a growing endpoint](VERIFICATION.md#replace-and-expand-a-large-rolling-fleet).
+   Files through 128 MiB need a large layout from the start. Measure
+   memory, spool bytes and verification time under concurrent load.
 3. Fill disks, add empty ones and lose a storage machine during a build.
    Verify the surviving hits, count local executions and report every
    interrupted download. Repeat under skew on independent hosts.
