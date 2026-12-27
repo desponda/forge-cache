@@ -3,10 +3,10 @@ use super::{
         ranges::Plan,
         stream::{payload_peer_timeout, replay_fetch, verify_frames, write_peer},
     },
-    Disposable,
+    Disposable, Routes,
 };
 use crate::{
-    bytestream::{FRAME, ReadRange, resource, timed, transfer, upload, validate_read},
+    bytestream::{FRAME, ReadRange, resource, timed, transfer, upload_checked, validate_read},
     frontend::{
         Frontend, OWNER_TIMEOUT,
         completion::{self, after_evidence},
@@ -32,6 +32,15 @@ mod large;
 mod large_write;
 #[cfg(test)]
 mod tests;
+
+impl Routes {
+    fn admit_upload(&self, key: &[u8; 32]) -> Result<(), Status> {
+        if self.blocked_write == Some(self.index(key)) {
+            return Err(Status::unavailable("replacement CAS slot pending adoption"));
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8>, Status> {
@@ -190,7 +199,10 @@ impl ByteStream for Disposable {
             return large_write::write(self, request, permit, lease).await;
         }
         timeout_at(Instant::now() + OWNER_TIMEOUT, async {
-            let (key, name, bytes) = upload(request.into_inner()).await?;
+            // A paused client must not occupy transfer capacity for a
+            // destination we already know cannot accept a write.
+            let (key, name, bytes) =
+                upload_checked(request.into_inner(), |key| self.routes().admit_upload(key)).await?;
             large_write::verify_buffered(key, &bytes).await?;
             let committed_size = bytes.len() as i64;
             let payload = Arc::new(Upload {
@@ -198,6 +210,8 @@ impl ByteStream for Disposable {
                 _transfer: permit,
             });
             let routes = self.routes();
+            // A transition may also have begun while receiving the body.
+            routes.admit_upload(&key)?;
             write_peer(routes.primary(&key), name, &payload).await?;
             Ok(Response::new(WriteResponse { committed_size }))
         })

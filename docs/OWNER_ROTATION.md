@@ -1,0 +1,207 @@
+# Replace a lost disk while two frontends keep serving
+
+Use this procedure for a **rolling one-copy fleet** on a trusted Linux network.
+A replacement changes one CAS destination. It starts empty. The other disks
+keep their contents. A client rebuilds outputs that existed only on the lost
+disk. An affected upload can warn or fail during the outage. Losing a disk
+after an action hit can still interrupt a download.
+
+Use a stable disk for every control root and action store. Both the immutable
+[layout](DISPOSABLE_CACHE.md#independent-action-shards) and the action roster
+stay fixed. Give every edge a route to the pinned loopback ports on its host.
+Exchange complete reports over a trusted operator channel. Never copy a root,
+restore it from an earlier snapshot or let an unenrolled frontend serve
+the same clients.
+
+## Set up the fleet once
+
+Use fresh control roots. For each one run
+`disposable-live-init FILE ROOT --rolling COUNT`, where `COUNT` is the number
+of roots from 2 to 8. Use `disposable-live-id FILE ROOT` to recover a lost
+initializer response. Pass the same comma-separated set of root IDs to
+`disposable-live-bind FILE ROOT ROOT_IDS` on every host. Compare the returned
+fleet digests before starting listeners. Start each with
+`disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`.
+The root with the lowest lowercase hexadecimal ID selects each change.
+An existing fixed fleet or single-directory deployment cannot be converted.
+
+The commands below show two roots on one machine, with A as the proposer.
+For separate machines run the commands where each root lives. Copy the
+reports without editing them and keep the command arguments in the same order.
+Use a new receipts directory for every change. With more than two roots,
+include all active reports and give the proposer's prepared report to each
+follower. Activation also needs one report per root.
+
+## Check the current roster and fence the loss
+
+Run with the same `FORGE`, `MAP`, and `ROOT` used by each edge. Keep receipt files outside the durable roots.
+
+```sh
+set -eu
+umask 077
+FORGE=/absolute/path/to/forge-service
+MAP="$HOME/forge-action-shards/layout"
+ROOT_A="$HOME/forge-edge-a/state"
+ROOT_B="$HOME/forge-edge-b/state"
+RECEIPTS="$HOME/forge-rotation-receipts"
+mkdir -m 700 "$RECEIPTS"
+"$FORGE" disposable-live-status "$MAP" "$ROOT_A" > "$RECEIPTS/a-before.json"
+"$FORGE" disposable-live-status "$MAP" "$ROOT_B" > "$RECEIPTS/b-before.json"
+```
+
+Both reports must be active, identify the expected root and fleet, and agree on `generation` and `head_sha256`.
+Confirm the failed slot and old pin in `cas` (slots are zero-based). Stop if a root is unavailable or the
+reported placements differ.
+
+**Fence the old disk and stop its writers before proposing a replacement.**
+Confirm isolation on every route. An in-flight request may still use its earlier
+placement. The command probes the candidate. The operator must establish that
+the old process cannot return. Never reattach the retired disk or reuse its pin.
+
+## Prepare a fresh candidate and select it
+
+Choose a new port and fresh private directory on the intended volume. Keep it isolated from other writers and
+running at its pinned port before selection.
+
+```sh
+NEW_DIR="$HOME/forge-action-shards/cas-replacement-01"
+NEW_PORT=19120
+mkdir -m 700 "$NEW_DIR"
+NEW_PIN=$("$FORGE" prepare-member "$NEW_DIR")
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
+  "$FORGE" "$NEW_DIR" "$NEW_PORT" > "$RECEIPTS/candidate.log" 2>&1 &
+```
+
+Wait for the candidate to announce its loopback address. Selection checks
+the pin, writability and empty store. Take `CURRENT_HEAD` and `OLD_PIN` from
+the matching active reports. Set `SLOT` to the failed slot.
+
+```sh
+CURRENT_HEAD=copy-current-head-sha256
+SLOT=0
+OLD_PIN=copy-current-pin-for-slot
+CANDIDATE="$NEW_PORT=$NEW_PIN"
+"$FORGE" disposable-live-replace "$MAP" "$ROOT_A" "$CURRENT_HEAD" \
+  "$SLOT" "$OLD_PIN" "$CANDIDATE" \
+  "$RECEIPTS/a-before.json" "$RECEIPTS/b-before.json" \
+  > "$RECEIPTS/a-prepared.json"
+```
+
+The first report selects the next roster. The follower still passes the
+**previous active head** and both original reports, with the prepared
+proposal last.
+
+```sh
+"$FORGE" disposable-live-replace "$MAP" "$ROOT_B" "$CURRENT_HEAD" \
+  "$SLOT" "$OLD_PIN" "$CANDIDATE" \
+  "$RECEIPTS/a-before.json" "$RECEIPTS/b-before.json" \
+  "$RECEIPTS/a-prepared.json" > "$RECEIPTS/b-prepared.json"
+```
+
+Both roots must report the same prepared head, next generation and `cas` list. Do not start another proposal
+after an error. Preserve roots, prior head and receipts until status is understood.
+
+## Activate the proposal on every root
+
+Set `TARGET_HEAD` to the **new** `head_sha256` in both prepared reports.
+Start with both prepared reports, then pass A's active report to B with
+B's prepared report.
+
+```sh
+TARGET_HEAD=copy-prepared-head-sha256
+"$FORGE" disposable-live-activate "$MAP" "$ROOT_A" "$TARGET_HEAD" \
+  "$RECEIPTS/a-prepared.json" "$RECEIPTS/b-prepared.json" \
+  > "$RECEIPTS/a-active.json"
+"$FORGE" disposable-live-activate "$MAP" "$ROOT_B" "$TARGET_HEAD" \
+  "$RECEIPTS/a-active.json" "$RECEIPTS/b-prepared.json" \
+  > "$RECEIPTS/b-active.json"
+```
+
+A prepared root reads the candidate and refuses writes to that slot.
+Other slots remain writable. An active root accepts uploads to the candidate.
+A held action check that relied on a changed slot must miss or reject the
+update if the change is visible before proof completion.
+Capture fresh status reports and verify the new head on every root.
+
+```sh
+"$FORGE" disposable-live-status "$MAP" "$ROOT_A" > "$RECEIPTS/a-final.json"
+"$FORGE" disposable-live-status "$MAP" "$ROOT_B" > "$RECEIPTS/b-final.json"
+"$FORGE" disposable-live-verify "$MAP" "$ROOT_A" "$TARGET_HEAD" \
+  "$RECEIPTS/a-final.json" "$RECEIPTS/b-final.json"
+"$FORGE" disposable-live-verify "$MAP" "$ROOT_B" "$TARGET_HEAD" \
+  "$RECEIPTS/a-final.json" "$RECEIPTS/b-final.json"
+```
+
+Keep every owner directory, map and root. Missing data assigned to the new owner stays missing. An action with
+missing output cannot be served as a hit. Rebuild missing artifacts through normal clients. Rotation creates no
+replica and runs no background repair.
+
+## Add capacity
+
+A rolling fleet can append CAS slots once, up to eight owners in total.
+Use the same active reports and proposal order. Instead of replacing a
+slot, run `disposable-live-prepare FILE ROOT CURRENT_HEAD ADDITIONS ACTIVE_REPORTS...`
+where `ADDITIONS` is a comma-separated list of fresh `PORT=PIN` pairs.
+Each follower also appends the leader's prepared report. Activate and verify
+the new head as above. During an append, prepared edges still write the
+original placement and can read both. Keep the original owners for old
+content. Either set of slots can subsequently receive replacements.
+
+## If the selected candidate is lost
+
+Fencing only finishes a proposal selected by the lowest-ID root while the candidate was reachable. It cannot
+select another candidate or bypass wrong identity, capacity, timeout or ambiguous errors.
+
+1. Stop and fence the failed candidate. Confirm its port refuses connections.
+   Do not restart it or reuse its directory.
+
+2. Preserve the exact leader prepared report and prior active reports. The follower can record only
+   that proposal. Set `TARGET_HEAD` from the leader's prepared report. The
+   first head argument is still the original active head.
+
+```sh
+"$FORGE" disposable-live-replace "$MAP" "$ROOT_B" "$CURRENT_HEAD" \
+  "$SLOT" "$OLD_PIN" "$CANDIDATE" \
+  "$RECEIPTS/a-before.json" "$RECEIPTS/b-before.json" \
+  "$RECEIPTS/a-prepared.json" --finish-fenced "$TARGET_HEAD" \
+  > "$RECEIPTS/b-prepared.json"
+```
+
+3. Once every root is prepared at that head, activate each with one current receipt per root and
+   append `--finish-fenced "$TARGET_HEAD"`. For a single replacement, a
+   reachable or indeterminate candidate makes this fail. For a multi-slot
+   append, each reachable member must still pass the normal checks. At
+   least one fenced endpoint must actively refuse a connection. Check
+   every status after an uncertain response.
+
+4. This activates a roster with an unavailable slot. Other slots can serve, but that slot has no
+copy. Rotate it again from the new active head, using the current slot pin, fresh active reports, and another
+fresh candidate. The lowest-ID root must select this next proposal.
+
+If the lowest-ID root is lost before it emits a prepared report, no follower can invent a proposal. Recover the
+original root. If it is lost afterward, preserve its prepared report and all prior receipts. Other roots may
+continue only that exact proposal. Receipts cannot recreate a root or prove every edge is running. Never
+initialize a new root to replace lost control state.
+
+## Stop conditions and fixture
+
+A stale head, wrong old pin, mismatched root or fleet ID, missing or repeated receipt, nonempty/wrong candidate,
+or reachable fenced candidate is a hard stop. Preserve all roots, owner directories and receipts. Read status on
+the original roots before retrying. Do not edit receipts, delete pending state, roll back one root, reuse a
+failed disk, or start a second proposal before the first is resolved. There is no rollback command.
+
+Reports depend on trusted transfer. The fleet has no consensus service. Reproduce the local
+fixture on unprivileged Linux with Bash 4.4+, GNU coreutils, Bazel 7.6.1, an empty private scratch directory
+with at least 1 GiB free, and a service binary from the checkout.
+
+```sh
+bash test/disposable-cache/rolling.sh \
+  /absolute/path/to/forge-service /absolute/path/to/bazel \
+  /absolute/path/to/empty-scratch
+```
+
+The default trial stops the owner cleanly and disables uploads during
+the outage. Repeat with `--with-uploads` immediately after `rolling.sh`
+and a new empty directory. That run kills the owner, checks the exact
+affected upload warning, and verifies a warm read on the other edge before
+restarting either. See [the observed outcomes](VERIFICATION.md#replace-a-live-one-copy-slot).

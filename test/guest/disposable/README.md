@@ -144,3 +144,41 @@ and manifests. Retry in a new trial directory. This fixture exercises
 staggered activation and cold reopen on independent guest filesystems.
 It keeps both action shards online and provides no evidence about host
 loss, network partitions, or production throughput.
+
+## Replace a lost CAS guest
+
+This separate profile exercises [rolling roots](../../../docs/OWNER_ROTATION.md)
+and needs a service revision that supports them. Use the same clean
+checkout for the service, probe and launcher. The first two boots use seven
+guests. The third attaches only the six survivors. Run the build and stock
+preparation steps above once, then use a new lab directory.
+
+```sh
+sh "$lab/tests/rolling-verify.sh"
+revision=$(git rev-parse HEAD)
+bash "$lab/rehearse.sh" "$work/rolling" "$work/tools" "$work/stock" \
+  "$BOOT" "$EMPTY" --rolling "$revision"
+sh "$lab/rolling-verify.sh" "$work/rolling"
+```
+
+1. Enroll two roots. Seed four actions spanning the two action shards
+   and the two CAS owners. Confirm each result at both frontends and
+   audit its three blobs on the assigned owner.
+2. Reopen the original disks. Check all four actions again before the
+   host stops slot 3. After confirmation of the VM stop, both frontends
+   close their local routes to 19101. Only IDs 1 and 8 can now miss.
+   Activate the empty owner at 19103 with matching receipts on both roots.
+   Seed only those two records and check all four again.
+3. Reboot both frontends, both action shards and the two current CAS
+   owners on their surviving disks. Leave slot 3 disconnected. Require
+   the same generation and active reports. Without uploads, verify eight
+   hits, all twelve blobs at the correct pins and their absence on the
+   opposite pins. This checks where the fixture bytes live. It does not
+   measure filesystem allocation or device write amplification.
+
+Keep the input and evidence manifests with all three transcripts.
+The runner compares the requested revision and input binaries before
+launch. Build provenance still depends on a trusted local build. The
+offline verifier checks each phase and transferred report. It rejects
+omitted, reordered or duplicated probes, old boot IDs and wrong pins.
+The cut occurs between requests on a single physical machine.
