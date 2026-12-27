@@ -1,8 +1,34 @@
 # Verification and benchmark protocol
 
+## Mixed upload replay
+
 Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
 volumes. Save the full attempts, per-method tails, guest block counters,
 owner counters and cold reopen audit for both executable hashes.
+
+## One-copy outage
+
+Use an isolated Linux account with writable temporary storage and free
+loopback ports. From the repository root with locked dependencies cached,
+run the Rust checks and the [Bazel trial](../test/disposable-cache/README.md).
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service disposable::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_actions --test disposable_integrity --test disposable_router \
+  --test disposable_capacity --test disposable_enrollment
+bash test/disposable-cache/test.sh
+```
+
+The failure cases include incomplete enrollment, a valid foreign roster,
+a new identity at an old port, lost dependencies and truncated replies.
+The Bazel 7.6.1 trial uses separate output bases for cold and warm builds,
+two read-only outage builds, one combined build with uploads and a warm
+build after strict reopen. The combined build must succeed with one
+local action and one remote hit. Accept upload warnings only for the
+stopped slot and require the failed output digest. Check all four
+materialized outputs by length and hash.
 
 ## Protected large receipt retirement
 
@@ -1878,6 +1904,38 @@ with a fixed placement. These are bounded process drills on one physical
 host. Collect p99, refusals, scratch occupancy and device traffic in
 separate trials. [Large repair measurement protocol](LARGE_REPAIR_COST.md)
 
+### Owner-local checks for large repair
+
+Run the [two wire-cost arms](../native/service/examples/verify-load/SHARED_REPAIR.md)
+in separate isolated guests. For the process checks below, export
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` as absolute paths to the pinned
+Linux binaries. Allow at least 768 MiB of disposable test scratch and
+separate build space.
+
+```sh
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service repair::large:: -- --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service verify_completion_tests:: -- --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool compact_repair -- --include-ignored --test-threads=1
+```
+
+Three real voters and one returning owner exercised both settings.
+The streamed worker made four ByteStream read attempts including the
+miss. The opt-in worker made one, the verified source. Foreground reads
+and direct checks ran outside those counters. The router confirmed complete
+upload status after the ticket drained. During repair a reachable, empty
+owner can still report a miss to an upload status query.
+
+A separate trial kept the exact ticket after wrong-digest and wrong-pin
+proofs across retries. Wire fixtures reject partial and contradictory
+replies, including a late miss. An old owner without verification support
+blocks the compact attempt before mutation. A streamed retry restores the
+copy. See [observed traffic and limits](LARGE_REPAIR_COST.md#measured-transfer).
+Mixed-version pools, loaded repair, physical media and independent hosts
+remain rollout gates.
+
 ## Rust REAPI service
 
 For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)
@@ -3137,6 +3195,14 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 `repo-checks` validates local Markdown targets and anchors, active maintenance
 commands and fixture paths, and the native configuration inventory.
 Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
+
+The [disposable cache](DISPOSABLE_CACHE.md) CLI check requires the three
+usage forms and accepts only rosters of 1, 2, 4 or 8 owners. Run it with:
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example repo-checks disposable_cli_checks_exact_usage_and_roster_arity
+```
 
 On Linux, build the default service executable and run the real fixtures. They
 generate fixture data in the local temporary directory. Use IPv4 loopback, a

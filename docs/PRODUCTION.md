@@ -100,6 +100,12 @@ and device I/O as separate observations. [Large repair measurement protocol](LAR
 Independent host and disk loss, power-loss recovery, sustained mixed load
 and authority-loss qualification remain open.
 
+Keep `FORGE_LARGE_REPAIR_VERIFY` off by default. The [single-miss
+trials](LARGE_REPAIR_COST.md#measured-transfer) measured router–owner bytes.
+Require sustained repair with independent persistent devices and a mixed
+router rollout. Track device traffic, CPU, RSS, backlog age and foreground
+tail latency. Preserve every ticket on failed owner verification.
+
 The [large team profile](LARGE_TEAM.md) adds a shared voter
 quorum and two routers. Budget 256 MiB of scratch per worker, 512 MiB for a
 pair, plus owner staging and durable storage. Single-host tests exercise
@@ -122,6 +128,18 @@ Forge Cache is a Linux content-addressed storage service for build infrastructur
 The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. The [action database receipt](MEMBERSHIP_RECOVERY.md#action-database-receipt) rejects an older membership file when the current action index survives. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a coordinated rollback of both files. Three local acknowledgements still share a failure domain. The [growth experiment](decisions/0008-weighted-growth.md) measures reassignment and checks offline transfer within one host. A prefill rate limits logical input per process. Measure aggregate disk and network costs, foreground p99 and shutdown duration on real volumes. The [restart trial](VERIFICATION.md#rolling-owner-restarts) exercises a single failed owner per triple on loopback. Qualify prolonged outages, queue exhaustion, network partitions and router loss separately. The production replication, scale and recovery gates below remain open.
 
 For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity and recheck the store on every start. Require an independently recorded acknowledgement ledger, tests for partial writes and uncertain index commits, fencing of the prior writer, and a recovery trial on the intended storage class. The local ext4 drill covers capacity exhaustion across clean reboots. Power loss and attachment on a different host remain open.
+
+## Disposable data
+
+The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
+experiments. It has one action authority, fixed placement and no repair.
+Keep the shared service gates separate. Before using replaceable disks
+at scale, measure how many local recomputations, upload warnings, failed
+downloads and retries each removal causes. Include disk-full responses,
+cold restart, loss immediately after a hit and complete erasure of one
+owner under concurrent traffic. Demand correct surviving hits and zero
+false write acknowledgements. Evaluate the cost per successful build
+including lost compute, traffic, service time and storage.
 
 ## Data contract
 
