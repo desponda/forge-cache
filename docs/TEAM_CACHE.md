@@ -133,6 +133,8 @@ Use a **persistent** data volume here. Removing that volume would also
 remove the metadata needed to rebuild. For a replaceable payload disk,
 use independently hosted voters and owners as described in the
 [volume qualification plan](decisions/0030-replaceable-data-volumes.md).
+The kit does not support a separate ephemeral owner mount. For separately
+managed owners, see the [ephemeral owner-storage guide](EPHEMERAL_STORAGE.md).
 The mount check below guards the kit's state directory. It cannot protect
 an entire cache from losing the machine.
 
@@ -195,6 +197,67 @@ A missing volume, foreign volume marker or lost store is a refusal.
 Stop the team before planned unmounts or storage changes. Reattach the
 original volume before retrying. A byte-for-byte clone can retain these
 identities, so keep any clone fenced from the original team.
+
+### Check an installed owner before reopen
+
+The no-slot `volume-check` above remains a mount and marker check for first
+installation. It can succeed before the state root or owner stores exist.
+Both forms require the enrolled mount interlock and matching markers. The
+helper does not create them.
+After restoring an enrolled volume, use the optional owner slot to check
+one installed owner before reopening the team. Run the whole procedure
+from the checkout that matches the installed helper, and use that
+installation's state and kit paths. The installed version must support
+`volume-check SLOT`. If it lacks the slot form, stop this preflight.
+Use the matching checkout for team stop and strict reopen under your
+existing recovery procedure. Before retrying this recipe, qualify and
+install a bundle that supports the slot form and use its matching checkout.
+The [upgrade rehearsal](TEAM_UPGRADE.md) covers standard owners on
+disposable test data. Production, large-owner and restored installations
+require separate upgrade qualification.
+
+Stop the team first and confirm the mount is the intended writable filesystem.
+
+```sh
+state="$HOME/.local/state"
+root="$state/forge-team-cache"
+bin="$HOME/.local/bin"
+kit="$HOME/.local/libexec/forge-team-cache"
+slot=2
+
+./team-cache stop &&
+  findmnt --mountpoint "$state" --submounts -o TARGET,SOURCE,FSTYPE,OPTIONS &&
+  "$kit" "$root" "$bin" volume-check "$slot"
+```
+
+If the stop or mount inspection fails, resolve that failure before
+checking any owner. Use a slot from 1 through 6 and repeat for each owner
+you need to preflight.
+The check requires the installed state and bootstrap marker. It verifies
+the selected owner's local directory and profile-specific index and payload
+files, the installed profile markers, readability, and the catalog file's
+size and profile header. For slots 4 through 6 it also requires the
+completed extra-triple marker.
+
+This is a local layout check, not a store audit or a live catalog check. It
+does not verify an owner's pinned identity, the full `quorum.conf` checksum,
+payload contents, or active placement. A successful check is not proof that
+the owner can reopen. Reopen through the installed strict roles, then check
+the team and known bytes before resuming clients.
+
+```sh
+./team-cache start && ./team-cache status
+```
+
+Use the [workspace hit check](#attach-and-verify-a-workspace) to confirm a
+known result and its materialized bytes through the client endpoint.
+
+The installed kit still keeps voters and owners under the same state root.
+Use persistent storage for that root. A separate replaceable owner disk
+needs independently managed owners and stable voter directories outside
+the owner disks. The slot check does not configure or qualify that layout.
+See [replaceable owner storage](EPHEMERAL_STORAGE.md) for its recovery
+limits.
 
 ## Install the large profile
 
