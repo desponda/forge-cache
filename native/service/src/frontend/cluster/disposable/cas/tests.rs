@@ -315,6 +315,7 @@ async fn disposable_batch_read_requests_each_digest_once_and_keeps_all_positions
         ram: None,
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),
+        local_verify: false,
         growth: None,
         spool: None,
         actions: crate::frontend::cluster::disposable::records::Records::Local(Cache::new(

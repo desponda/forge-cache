@@ -250,6 +250,7 @@ async fn disposable_action_fallback_requires_a_clean_miss() {
             Some(&fallback),
             payload,
             false,
+            false,
             Instant::now() + OWNER_TIMEOUT,
         )
         .await
@@ -268,6 +269,7 @@ async fn disposable_action_fallback_requires_a_clean_miss() {
             &primary,
             Some(&fallback),
             payload,
+            false,
             false,
             Instant::now() + OWNER_TIMEOUT,
         )
@@ -290,6 +292,7 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     let router = Disposable {
         ram: None,
         growth: None,
+        local_verify: false,
         owners: owners.into(),
         placement,
         spool: None,

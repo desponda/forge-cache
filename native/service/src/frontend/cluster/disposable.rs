@@ -36,6 +36,7 @@ struct Disposable {
     placement: Arc<Placement>,
     actions: records::Records,
     growth: Option<Arc<growth::Switch>>,
+    local_verify: bool,
     spool: Option<crate::frontend::spool_lease::SpoolLease>,
     handoff: Option<handoff::Handoff>,
 }
@@ -106,6 +107,7 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
                 name,
                 "disposable-router" | "disposable-edge" | "disposable-live-edge"
             ) && (setting == "FORGE_DIRECTORY_OUTPUTS"
+                || setting == "FORGE_LOCAL_VERIFY"
                 || setting == "FORGE_DISPOSABLE_HANDOFF"
                 || ram_setting(&setting)))
         {
@@ -191,6 +193,7 @@ fn configured_handoff(large: bool) -> Result<Option<handoff::Handoff>> {
 // An edge owns no mutable authority. It can start with any subset of
 // shards reachable. Never rebuild the route from that subset.
 async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<()> {
+    let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
     let handoff = configured_handoff(map.large)?;
@@ -211,6 +214,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
         owners: large::connect(&blobs, map.large)?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
+        local_verify,
     };
     if shutdown.requested().await {
         return Ok(());
@@ -220,6 +224,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
 }
 
 async fn run(dir: &str, port: u16) -> Result<()> {
+    let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
     let handoff = configured_handoff(false)?;
@@ -243,6 +248,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
         owners: roster.connect()?.into(),
         placement: Arc::new(placement),
         actions: records::Records::Local(Cache::new(store)),
+        local_verify,
         handoff,
     };
     if shutdown.requested().await {

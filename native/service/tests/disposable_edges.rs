@@ -24,6 +24,8 @@ mod growth_cli;
 mod growth_failure;
 #[path = "disposable_edges/growth_inflight.rs"]
 mod growth_inflight;
+#[path = "disposable_edges/growth_proof.rs"]
+mod growth_proof;
 #[path = "disposable_edges/growth_stream.rs"]
 mod growth_stream;
 #[path = "disposable_edges/handoff.rs"]

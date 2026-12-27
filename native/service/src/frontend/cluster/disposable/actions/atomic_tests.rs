@@ -111,6 +111,7 @@ impl Fixture {
             ram: None,
             owners: vec![frontend].into(),
             placement: Arc::new(Placement::initial(1).unwrap()),
+            local_verify: false,
             handoff: Some(Handoff::new()),
             growth: None,
             spool: None,

@@ -304,13 +304,17 @@ opening connection refusal or reset into an affected miss. After response
 evidence, faults stay errors.
 
 Proof of an action hit checks its output graph anew. It shares the four
-transfer slots with ordinary ByteStream calls. By default it discards
-verified leaf data. The [optional download window](decisions/0039-action-handoff.md)
-reserves a complete small closure and publishes it in RAM for five seconds
-before returning a hit. It cannot serve an action lookup. Only exact
-batch and ByteStream downloads can use the verified copy. Each distinct
-batch miss goes to storage once per request. A range miss verifies the full
-object and retains the requested slice. The permit follows the returned bytes.
+transfer slots with ordinary ByteStream calls. By default a lookup discards
+verified file data. With `FORGE_LOCAL_VERIFY=1` a pinned owner can instead
+check a file and return its exact digest and size. The router requires one
+receipt, a matching pin and successful completion within the same bounded
+walk. Only absence allows fallback. Tree expansion, publication and filling
+a [download window](decisions/0039-action-handoff.md) still require bytes.
+A window holds a complete small closure in RAM for five seconds for batch
+and ByteStream downloads. A new action lookup always checks storage, even
+when the file is already held. Each distinct batch miss goes to storage once
+per request. A range miss verifies the full object and retains the requested
+slice. The permit follows the returned bytes.
 
 One-copy routers and edges can also use a
 [process-local recency cache](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
@@ -338,7 +342,9 @@ No payload moves during replacement.
 separate static layout for multiple disposable edges. Each edge resolves
 one record shard by action digest and one CAS owner per output digest.
 The record store checks the pinned layout. The edge proves the output
-closure after the record lookup releases the index. The two placements
+closure after the record lookup releases the index. Each edge can opt in
+to fresh file proofs on the CAS owners. The action shard returns only the
+stored record and closure. The two placements
 can use different shard counts. Neither uses a shared quota counter.
 
 [Live disposable edges](decisions/0044-edge-growth.md) support one

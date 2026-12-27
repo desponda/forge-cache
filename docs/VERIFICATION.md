@@ -6,6 +6,55 @@ Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
 volumes. Save the full attempts, per-method tails, guest block counters,
 owner counters and cold reopen audit for both executable hashes.
 
+## One-copy action lookup traffic
+
+Run on a quiet, unprivileged Linux guest with loopback only. Use Bash
+4.4 or newer and GNU coreutils. Supply a private scratch directory with
+at least 128 MiB free and a readable loopback TX counter.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edge_verify --test disposable_edge_verify_cli --test disposable_edges \
+  --test disposable_local_receipt --test disposable_local_proof --example quorum-probe
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example quorum-probe
+bin=$PWD/native/service/target/release
+bash test/disposable-cache/proof-cost.sh "$bin/forge-service" \
+  "$bin/examples/quorum-probe" "$SCRATCH"
+```
+
+The [runner](../test/disposable-cache/proof-cost.sh) seeds 32 records
+once. It keeps the same pinned owner, reopens the authority with each
+router, checks a warmup request and measures `quorum-probe action-hit`
+with a fresh client connection. Each sample requires all 32 exact action
+results and zero client blob downloads. A separate direct read checks
+all 96 original payloads and the same owner pin afterward. The fixture
+also tests a missing dependency, an unavailable verifier, malformed
+receipts and a reset after success headers.
+
+Two fresh Linux ARM64 guests on one machine ran `639be7be`. The four
+windows in each row ran left to right. Values are aggregate loopback
+transmit bytes from `/sys/class/net/lo/statistics/tx_bytes`.
+
+| Guest | Default | Owner proof | Owner proof | Default |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 5,570,817 | 58,772 | 58,772 | 5,570,609 |
+| 2 | 5,570,713 | 58,772 | 58,772 | 5,570,557 |
+
+This corpus transferred about 99% fewer bytes during lookup. The counter
+includes connections, framing, acknowledgements and other loopback traffic.
+The result excludes subsequent artifact downloads. It says nothing about
+the bytes read on disk, CPU cost, network latency or build speed. See the
+[owner-first rollout](DISPOSABLE_CACHE.md#avoid-fetching-outputs-twice-on-a-hit)
+for setup and rollback.
+
+The fixed-layout tests run two edges against the same action and CAS
+shards. Compare the default file read with the opt-in proof on a real
+owner. Check download bytes and stop one owner. Only affected hits should
+miss. The growth test checks old and new placements with the verifier on
+each owner. Require an error on corrupt data or a verifier mismatch.
+The traffic table covers the local authority only.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free
@@ -473,6 +522,25 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service coalescing_keys_include_the_last_historical_pin
 ```
+
+## Verify owner-local proofs across repeated append
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::repeated::large_rolling_second_append_retains_distinct_historical_homes
+```
+
+Run on Linux with the large spool prerequisites. The fixture records
+ordered Verify attempts for an output above 16 MiB and a small sidecar
+through 2, 3 and 4 owners. On the proof-enabled edge each lookup must
+complete with zero payload Read calls. Compare the distinct copies,
+a terminal error after a valid receipt, actual intermediate-owner loss
+and fresh proofs after strict reopen. The same edge enables RAM with a
+1 KiB payload budget. A verified download can survive intermediate-owner
+loss while the action misses. A failed terminal status during Verify
+still fails a lookup for a RAM-resident output. Check exact bytes after
+eviction and confirm a CAS refill restores the action with a fresh proof.
+The test measures RPC counts and integrity on loopback.
 
 ## Protected large receipt retirement
 

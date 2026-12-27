@@ -30,6 +30,11 @@ keeps small verified outputs in one frontend for five seconds from
 publication. Measure the effect of reservation misses on completed
 builds. A late read or change of frontend can still lose the output.
 
+[Fresh owner verification](VERIFICATION.md#one-copy-action-lookup-traffic)
+reduced loopback traffic on 32 action lookups from about 5.57 MB to
+58.8 kB in two Linux guests. Check end-to-end builds with output
+downloads, real network latency and competing verification work.
+
 In a [four-boot Bazel trial](BAZEL_BUILD_COST.md#four-fresh-boots-with-version-2),
 each cold plus edited build pair averaged 2,173.5 guest device writes
 and 1,979 busy ms with one copy versus 6,901 and 5,353 with three.

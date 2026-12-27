@@ -16,7 +16,13 @@ use tonic::{
 };
 use tower::{ServiceExt, service_fn};
 
-type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProofCall {
+    Read,
+    Verify,
+}
+
+type Hold = (oneshot::Sender<ProofCall>, oneshot::Receiver<()>);
 
 struct ReadGate {
     holds: Arc<Mutex<Vec<Hold>>>,
@@ -32,13 +38,16 @@ impl ReadGate {
         let holds = Arc::new(Mutex::new(Vec::<Hold>::new()));
         let queued = holds.clone();
         let proxy = service_fn(move |request: http::Request<Body>| {
-            let hold = (request.uri().path() == "/google.bytestream.ByteStream/Read")
-                .then(|| queued.lock().unwrap().pop())
-                .flatten();
+            let call = match request.uri().path() {
+                "/google.bytestream.ByteStream/Read" => Some(ProofCall::Read),
+                "/forge.migration.v1.ContentVerifier/Verify" => Some(ProofCall::Verify),
+                _ => None,
+            };
+            let hold = call.and_then(|call| queued.lock().unwrap().pop().map(|hold| (call, hold)));
             let upstream = upstream.clone();
             async move {
-                if let Some((arrived, release)) = hold {
-                    let _ = arrived.send(());
+                if let Some((call, (arrived, release))) = hold {
+                    let _ = arrived.send(call);
                     if !matches!(timeout(RPC, release).await, Ok(Ok(()))) {
                         return Ok::<_, Infallible>(
                             Status::unavailable("fixture read gate closed").into_http(),
@@ -61,7 +70,7 @@ impl ReadGate {
         Self { holds, proxy }
     }
 
-    fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    fn arm(&self) -> (oneshot::Receiver<ProofCall>, oneshot::Sender<()>) {
         let (arrived, arrival) = oneshot::channel();
         let (release, held) = oneshot::channel();
         self.holds.lock().unwrap().push((arrived, held));
@@ -75,7 +84,22 @@ impl Drop for ReadGate {
     }
 }
 
-async fn exercise() {
+fn proof_owner(root: &TestRoot, dir: &Path, port: u16, local_verify: bool) -> Service {
+    if !local_verify {
+        return owner(root, dir, port);
+    }
+    let mut cmd = command();
+    cmd.arg(dir)
+        .arg(port.to_string())
+        .env("FORGE_REQUIRE_EXISTING_STORE", "1")
+        .env("FORGE_PREFILL_SOURCE", "1")
+        .env("FORGE_LOCAL_VERIFY", "1");
+    let service = root.start(cmd, START).expect("strict proof-capable owner");
+    assert_eq!(service.ready.address.port(), port);
+    service
+}
+
+async fn exercise(local_verify: bool) {
     let Shards {
         root,
         layout,
@@ -90,13 +114,24 @@ async fn exercise() {
     // Retain the real survivor's store, pin and public port. Only its
     // test-side endpoint is relayed. No service policy is mocked.
     let [upstream, replacement] = restart_ports::reserve().unwrap();
+    let lost = if local_verify {
+        stop(lost);
+        proof_owner(&root, &cas_dirs[0], cas_ports[0], true)
+    } else {
+        lost
+    };
     stop(survivor);
-    let survivor = owner(&root, &cas_dirs[1], restart_ports::release(upstream));
+    let survivor = proof_owner(
+        &root,
+        &cas_dirs[1],
+        restart_ports::release(upstream),
+        local_verify,
+    );
     let gate = ReadGate::start(cas_ports[1], &survivor).await;
     let candidate_dir = root.store("proof-replacement").unwrap();
     let candidate_pin = prepare(&candidate_dir);
     let candidate_port = restart_ports::release(replacement);
-    let replacement = owner(&root, &candidate_dir, candidate_port);
+    let replacement = proof_owner(&root, &candidate_dir, candidate_port, local_verify);
     let candidate = format!("{candidate_port}={candidate_pin}");
 
     let roots = ["proof-a", "proof-b"].map(|name| root.path().join(name));
@@ -105,6 +140,9 @@ async fn exercise() {
     let edges = [0, 1].map(|i| {
         let mut cmd = fleet.edge_command(i, 0);
         cmd.env("FORGE_DIRECTORY_OUTPUTS", "1");
+        if local_verify {
+            cmd.env("FORGE_LOCAL_VERIFY", "1");
+        }
         root.start(cmd, START).expect("rolling edge ready")
     });
     let [a, b] = edges.each_ref().map(Client::new);
@@ -148,14 +186,22 @@ async fn exercise() {
     let (get_arrived, get_release) = gate.arm();
     let (put_arrived, put_release) = gate.arm();
     let replace = async {
-        timeout(RPC, async {
-            get_arrived.await.expect("first proof reached the survivor");
-            put_arrived
+        let (first, second) = timeout(RPC, async {
+            let first = get_arrived.await.expect("first proof reached the survivor");
+            let second = put_arrived
                 .await
                 .expect("second proof reached the survivor");
+            (first, second)
         })
         .await
         .expect("both proofs acquired old-route evidence");
+        // Both arrived on the survivor, after proving the lost Tree. The
+        // lookup uses one compact receipt when enabled. The update streams.
+        let verifies = [first, second]
+            .into_iter()
+            .filter(|call| *call == ProofCall::Verify)
+            .count();
+        assert_eq!(verifies, usize::from(local_verify), "{first:?}, {second:?}");
         lose(lost).await;
         let propose = |i| {
             let mut cmd = cli(i, "replace");
@@ -222,7 +268,14 @@ async fn exercise() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rolling_replacement_invalidates_held_action_proofs() {
-    timeout(Duration::from_secs(90), exercise())
+    timeout(Duration::from_secs(90), exercise(false))
         .await
         .expect("rolling proof fixture deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rolling_replacement_invalidates_held_compact_action_receipt() {
+    timeout(Duration::from_secs(90), exercise(true))
+        .await
+        .expect("rolling compact receipt fixture deadline");
 }

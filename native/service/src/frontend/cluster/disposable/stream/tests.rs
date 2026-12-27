@@ -163,6 +163,7 @@ fn router(peer: Frontend, dir: &Dir) -> Disposable {
     Disposable {
         ram: None,
         growth: None,
+        local_verify: false,
         spool: None,
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),

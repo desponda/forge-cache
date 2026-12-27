@@ -245,6 +245,49 @@ failed command may first resolve a prepared change on strict open.
 The [replacement decision](decisions/0037-disposable-replacement.md)
 describes the 256-change limit and recovery boundaries.
 
+## Avoid fetching outputs twice on a hit
+
+By default, the router streams each dependency before returning an action.
+Downloading the result later can send those bytes through the router a
+second time. To check file contents at the storage process, start **every**
+pinned CAS owner with `FORGE_LOCAL_VERIFY=1`. This includes dedicated
+large owners for [large layouts](DISPOSABLE_LARGE.md). Use the same flag
+on `disposable-router`, `disposable-edge` or `disposable-live-edge`.
+For live growth, also enable it on every new owner before preparation.
+On a confirmed opening miss the edge checks only the key’s enrolled
+historical homes, once each, under one deadline. A retired pin cannot
+contribute to a fresh proof. Unsupported verification, identity errors
+and failed terminal status stop the lookup.
+Keep the action stores unchanged. For a local authority, run the following in
+separate terminals after preparing the stores and initializing the authority.
+
+```sh
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_LOCAL_VERIFY=1 "$FORGE" "$ROOT/owner-1" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_LOCAL_VERIFY=1 "$FORGE" "$ROOT/owner-2" 19102
+FORGE_LOCAL_VERIFY=1 "$FORGE" disposable-router "$ROOT/authority" 19000
+```
+
+An action lookup checks each distinct file, including output tree leaves,
+with a fresh digest and size receipt from its owner. The router still reads
+Tree descriptors and streams bytes when publishing an action. Verification
+alone cannot protect the interval between a hit and its download.
+
+With the [download window](#keep-outputs-for-immediate-download) enabled,
+the first reservation for a file needs a verified full read to fill RAM.
+A later action lookup can use an owner receipt while those bytes are held.
+It must still prove every file against storage. A retained file can serve
+a download even if the next action lookup fails.
+
+A router can start while a peer is offline. If a reachable owner lacks the
+verifier, a lookup that needs it returns an error. There is no silent retry
+as a full read. A pin mismatch, invalid proof or interrupted response also
+fails the lookup. The [outage rules](#misses-writes-and-downloads) still
+apply before the owner responds. To roll back, first restart the router or edges
+with the flag unset or `0`. Then disable the verifier on the owners.
+
+See [measuring lookup traffic](VERIFICATION.md#one-copy-action-lookup-traffic)
+for a controlled test and the limits of these measurements.
+
 ## Restart and cost
 
 Stop the router and each owner cleanly. Restart owners against the same

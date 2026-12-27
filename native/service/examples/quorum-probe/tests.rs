@@ -22,6 +22,9 @@ fn cli_bounds_primary_and_reserved_ranges() {
         (opts.port, opts.first, opts.count),
         (65535, REFUSAL_BASE - 32, 32)
     );
+    let opts = Options::parse(["action-hit", "9093", "2147483616", "32"]).unwrap();
+    assert_eq!(opts.mode.name(), "action-hit");
+    assert_eq!(opts.first + opts.count, REFUSAL_BASE);
     let opts = Options::parse(["missing", "1", "4294967264", "32"]).unwrap();
     assert_eq!(opts.first + opts.count - 1, MAX_ID);
     let opts = Options::parse(["owner-audit", "19101", "2147483648", "8"]).unwrap();
@@ -36,6 +39,8 @@ fn cli_bounds_primary_and_reserved_ranges() {
         ["verify", "1", "-1", "1"],
         ["verify", "1", "0", "0"],
         ["verify", "1", "0", "33"],
+        ["action-hit", "1", "2147483647", "2"],
+        ["action-hit", "1", "0", "33"],
         ["read-only", "1", "2147483647", "2"],
         ["unavailable", "1", "2147483648", "1"],
         ["seed", "1", "2147483648", "1"],
@@ -121,12 +126,21 @@ fn action_lookup_requires_exact_replacement() {
 // at that boundary. Give every RPC after GetActionResult a NotFound status.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn action_miss_requires_the_lookup_itself_to_miss() {
+async fn action_probes_require_the_exact_lookup_outcome_without_fetching_outputs() {
     use prost::Message as _;
     use tokio::net::TcpListener;
     use tonic::codegen::{Bytes, http};
 
-    async fn trial(mode: &str, action_status: &'static str) -> (Result<Value>, Vec<String>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Reply {
+        Final,
+        Superseded,
+        FailedTrailers,
+        Missing,
+        Unavailable,
+    }
+
+    async fn trial(mode: &str, reply: Reply) -> (Result<Value>, Vec<String>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let peer = tokio::spawn(async move {
@@ -138,23 +152,31 @@ async fn action_miss_requires_the_lookup_itself_to_miss() {
                 let method = request.uri().path().rsplit('/').next().unwrap();
                 calls.push(method.to_string());
                 assert!(calls.len() <= 2);
-                let status = if method == "GetActionResult" {
-                    action_status
-                } else {
-                    "5"
+                let status = match (method, reply) {
+                    ("GetActionResult", Reply::Unavailable) => "14",
+                    ("GetActionResult", Reply::Missing) => "5",
+                    ("GetActionResult", _) => "0",
+                    _ => "5",
                 };
                 let headers = http::Response::builder().header("content-type", "application/grpc");
                 if status == "0" {
                     let mut stream = send
                         .send_response(headers.body(()).unwrap(), false)
                         .unwrap();
-                    let msg = Record::new(1).result(false).encode_to_vec();
+                    let msg = Record::new(1)
+                        .result(reply == Reply::Superseded)
+                        .encode_to_vec();
                     let mut frame = vec![0];
                     frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
                     frame.extend_from_slice(&msg);
                     stream.send_data(Bytes::from(frame), false).unwrap();
                     let mut trailers = http::HeaderMap::new();
-                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    let final_status = if reply == Reply::FailedTrailers {
+                        "14"
+                    } else {
+                        "0"
+                    };
+                    trailers.insert("grpc-status", http::HeaderValue::from_static(final_status));
                     stream.send_trailers(trailers).unwrap();
                 } else {
                     send.send_response(
@@ -172,7 +194,7 @@ async fn action_miss_requires_the_lookup_itself_to_miss() {
     }
 
     timeout(Duration::from_secs(8), async {
-        let (whole, methods) = trial("verify", "0").await;
+        let (whole, methods) = trial("verify", Reply::Final).await;
         assert_eq!(methods, ["GetActionResult", "FindMissingBlobs"]);
         assert!(
             whole
@@ -180,20 +202,34 @@ async fn action_miss_requires_the_lookup_itself_to_miss() {
                 .to_string()
                 .contains("Some requested entity was not found")
         );
-        for status in ["0", "14", "5"] {
-            let (report, methods) = trial("action-miss", status).await;
-            assert_eq!(methods, ["GetActionResult"]);
-            if status == "5" {
+        for reply in [
+            Reply::Final,
+            Reply::Superseded,
+            Reply::FailedTrailers,
+            Reply::Missing,
+            Reply::Unavailable,
+        ] {
+            for (mode, expected) in [
+                ("action-hit", Reply::Final),
+                ("action-miss", Reply::Missing),
+            ] {
+                let (report, methods) = trial(mode, reply).await;
+                assert_eq!(methods, ["GetActionResult"]);
+                if reply != expected {
+                    assert!(report.is_err(), "{mode} accepted a conflicting response");
+                    continue;
+                }
                 let report = report.unwrap();
-                assert_eq!(report["mode"], "action-miss");
-                assert_eq!(report["missing_records"], 1);
-                assert_eq!(report["verified_records"], 0);
+                assert_eq!(report["mode"], mode);
+                assert_eq!(
+                    report["missing_records"],
+                    u64::from(reply == Reply::Missing)
+                );
+                assert_eq!(report["verified_records"], u64::from(reply == Reply::Final));
                 assert_eq!(report["verified_bytes"], 0);
-            } else {
-                assert!(report.is_err());
             }
         }
     })
     .await
-    .expect("action-miss trial timed out");
+    .expect("action probe trial timed out");
 }
