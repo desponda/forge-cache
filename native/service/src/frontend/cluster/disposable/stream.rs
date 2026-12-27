@@ -3,10 +3,10 @@ use super::{
         ranges::Plan,
         stream::{PEER_TIMEOUT, open_replica, verify_frames, write_peer},
     },
-    Disposable,
+    Disposable, Routes,
 };
 use crate::{
-    bytestream::{FRAME, ReadRange, resource, timed, transfer, upload, validate_read},
+    bytestream::{FRAME, ReadRange, resource, timed, transfer, upload_checked, validate_read},
     frontend::{
         Frontend, OWNER_TIMEOUT,
         completion::{self, after_evidence},
@@ -30,6 +30,15 @@ use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 
 #[cfg(test)]
 mod tests;
+
+impl Routes {
+    fn admit_upload(&self, key: &[u8; 32]) -> Result<(), Status> {
+        if self.blocked_write == Some(self.index(key)) {
+            return Err(Status::unavailable("replacement CAS slot pending adoption"));
+        }
+        Ok(())
+    }
+}
 
 fn check_size(size: u64) -> Result<(), Status> {
     if size > OBJECT_LIMIT as u64 {
@@ -185,7 +194,10 @@ impl ByteStream for Disposable {
     ) -> Result<Response<WriteResponse>, Status> {
         let permit = self.stream_permit().await?;
         timeout_at(Instant::now() + OWNER_TIMEOUT, async {
-            let (key, name, bytes) = upload(request.into_inner()).await?;
+            // A paused client must not occupy transfer capacity for a
+            // destination we already know cannot accept a write.
+            let (key, name, bytes) =
+                upload_checked(request.into_inner(), |key| self.routes().admit_upload(key)).await?;
             let mut hash = Sha256::new();
             for chunk in bytes.chunks(1 << 20) {
                 hash.update(chunk);
@@ -200,6 +212,8 @@ impl ByteStream for Disposable {
                 _transfer: permit,
             });
             let routes = self.routes();
+            // A transition may also have begun while receiving the body.
+            routes.admit_upload(&key)?;
             write_peer(routes.primary(&key), name, &payload).await?;
             Ok(Response::new(WriteResponse { committed_size }))
         })

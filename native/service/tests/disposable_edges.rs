@@ -209,6 +209,20 @@ async fn miss(client: &Client, key: &api::Digest) {
 
 #[path = "disposable_edges/disk_loss.rs"]
 mod disk_loss;
+#[path = "disposable_edges/rolling_failures.rs"]
+mod rolling_failures;
+#[path = "disposable_edges/rolling_fenced.rs"]
+mod rolling_fenced;
+#[path = "disposable_edges/rolling_growth.rs"]
+mod rolling_growth;
+#[path = "disposable_edges/rolling_guard.rs"]
+mod rolling_guard;
+#[path = "disposable_edges/rolling_loss.rs"]
+mod rolling_loss;
+#[path = "disposable_edges/rolling_proof.rs"]
+mod rolling_proof;
+#[path = "disposable_edges/rolling_upload.rs"]
+mod rolling_upload;
 
 struct Shards {
     cas_pins: [String; 2],
