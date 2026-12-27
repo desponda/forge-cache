@@ -186,7 +186,7 @@ async fn exercise() -> Result<()> {
     let mut repair = compact_router(&root, &config, &spool)?;
     // With one ticket, a third proof means the worker retried after both
     // forms of malformed success, rather than merely starting one probe.
-    child::until(
+    crate::child::until(
         Duration::from_secs(50),
         "three compact repair proofs",
         || (requests.load(Ordering::SeqCst) >= 3).then_some(()),
