@@ -5,7 +5,10 @@ use sha2::{Digest as _, Sha256};
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddrV4},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::{net::TcpListener as AsyncListener, sync::oneshot, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -21,15 +24,16 @@ use wire::google::bytestream::{ReadRequest, byte_stream_client::ByteStreamClient
 const READ: &str = "/google.bytestream.ByteStream/Read";
 const REPLICA: &str = "x-forge-static-replica-v1";
 
-struct Gate {
-    port: u16,
-    arrived: oneshot::Receiver<()>,
+pub(super) struct Gate {
+    pub(super) port: u16,
+    pub(super) arrived: oneshot::Receiver<()>,
     release: Option<oneshot::Sender<()>>,
+    reads: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
 impl Gate {
-    async fn start(owner: SocketAddrV4, pin: String) -> Self {
+    pub(super) async fn start(owner: SocketAddrV4, pin: String, deadline: Duration) -> Self {
         let listener = AsyncListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let endpoint = Endpoint::from_shared(format!("http://{owner}"))
@@ -38,9 +42,12 @@ impl Gate {
         let (notify, arrived) = oneshot::channel();
         let (release, hold) = oneshot::channel();
         let gate = Arc::new(Mutex::new(Some((notify, hold))));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
         let proxy = service_fn(move |request: http::Request<Body>| {
             let read = request.uri().path() == READ;
             if read {
+                observed.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(request.headers()[REPLICA].to_str().unwrap(), pin);
             }
             let hold = if read {
@@ -54,7 +61,7 @@ impl Gate {
                 if let Some((notify, hold)) = hold {
                     assert_eq!(reply.headers()["grpc-status"], "5");
                     notify.send(()).unwrap();
-                    if !matches!(timeout(RPC, hold).await, Ok(Ok(()))) {
+                    if !matches!(timeout(deadline, hold).await, Ok(Ok(()))) {
                         return Ok::<_, Infallible>(
                             Status::unavailable("fixture did not release old read").into_http(),
                         );
@@ -73,8 +80,21 @@ impl Gate {
             port,
             arrived,
             release: Some(release),
+            reads,
             task,
         }
+    }
+
+    pub(super) fn release(&mut self) {
+        self.release
+            .take()
+            .unwrap()
+            .send(())
+            .expect("old read is still held");
+    }
+
+    pub(super) fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
     }
 }
 
@@ -84,20 +104,33 @@ impl Drop for Gate {
     }
 }
 
-async fn read(channel: Channel, name: &str, size: usize) -> Result<Vec<u8>, Status> {
+pub(super) async fn read(
+    channel: Channel,
+    name: &str,
+    size: usize,
+    deadline: Duration,
+) -> Result<Vec<u8>, Status> {
     let mut wire = ByteStreamClient::new(channel);
     let mut request = Request::new(ReadRequest {
         resource_name: name.into(),
         ..Default::default()
     });
-    request.set_timeout(RPC);
+    request.set_timeout(deadline);
     let mut stream = wire.read(request).await?.into_inner();
     let mut bytes = Vec::with_capacity(size);
-    while let Some(frame) = stream.message().await? {
-        assert!(!frame.data.is_empty() && bytes.len() + frame.data.len() <= size);
-        bytes.extend_from_slice(&frame.data);
+    loop {
+        match stream.message().await {
+            Ok(Some(frame)) => {
+                assert!(!frame.data.is_empty() && bytes.len() + frame.data.len() <= size);
+                bytes.extend_from_slice(&frame.data);
+            }
+            Ok(None) => return Ok(bytes),
+            Err(error) => {
+                assert!(bytes.is_empty(), "failed read emitted payload");
+                return Err(error);
+            }
+        }
     }
-    Ok(bytes)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -119,7 +152,7 @@ async fn exercise() {
     let base = owner(&root, &base_dir, restart_ports::release(old_socket));
     let port = restart_ports::release(added_socket);
     let added = owner(&root, &added_dir, port);
-    let mut gate = Gate::start(base.ready.address, base_pin.clone()).await;
+    let mut gate = Gate::start(base.ready.address, base_pin.clone(), RPC).await;
     let action_ports = [&a_socket, &b_socket].map(|socket| socket.local_addr().unwrap().port());
     setup(
         command()
@@ -151,7 +184,7 @@ async fn exercise() {
         .unwrap()
         .connect_timeout(RPC)
         .connect_lazy();
-    let first = read(channel.clone(), &name, blob.data.len());
+    let first = read(channel.clone(), &name, blob.data.len(), RPC);
     tokio::pin!(first);
     tokio::select! {
         result = &mut first => panic!("old read completed before gate: {result:?}"),
@@ -171,16 +204,12 @@ async fn exercise() {
     assert_eq!(client.upload(&blob).await.unwrap(), id.size_bytes);
     Client::new(&added).read(&[&blob], &[Code::Ok]).await;
 
-    let second = read(channel, &name, blob.data.len());
+    let second = read(channel, &name, blob.data.len(), RPC);
     tokio::pin!(second);
     // A correct edge can complete this read while the old route is held.
     // On failure, open the gate and record both results from the same RPCs.
     let early = timeout(Duration::from_secs(2), &mut second).await;
-    gate.release
-        .take()
-        .unwrap()
-        .send(())
-        .expect("old read is still held");
+    gate.release();
     let old = timeout(RPC, &mut first).await.unwrap();
     let new = match early {
         Ok(result) => result,

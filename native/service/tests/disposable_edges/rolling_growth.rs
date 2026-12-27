@@ -15,13 +15,13 @@ fn witness(label: &str, predicate: impl Fn(&[u8; 32]) -> bool) -> Blob {
     panic!("no placement witness for {label}");
 }
 
-struct Reports {
-    paths: [PathBuf; 2],
-    head: String,
+pub(super) struct Reports {
+    pub(super) paths: [PathBuf; 2],
+    pub(super) head: String,
 }
 
 impl Fleet<'_> {
-    fn capture_pair(
+    pub(super) fn capture_pair(
         &self,
         generation: u64,
         phase: &str,

@@ -243,6 +243,8 @@ mod rolling_fenced;
 mod rolling_growth;
 #[path = "disposable_edges/rolling_guard.rs"]
 mod rolling_guard;
+#[path = "disposable_edges/rolling_hot.rs"]
+mod rolling_hot;
 #[path = "disposable_edges/rolling_loss.rs"]
 mod rolling_loss;
 #[path = "disposable_edges/rolling_proof.rs"]
