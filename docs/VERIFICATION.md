@@ -450,6 +450,25 @@ before enabling large actions. None of these trials used independent hosts.
 
 ## Shared fixed-roster large catalog
 
+For opt-in [owner verification](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
+on Linux, use the service tests below from `native/service`. Supply
+trusted absolute paths to etcd and etcdctl 3.7.5 in `FORGE_TEST_ETCD`
+and `FORGE_TEST_ETCDCTL`. Set `TMPDIR` to a fresh disposable filesystem
+with anonymous temporary file support and at least 2 GiB free.
+
+```sh
+cargo test --locked --offline --example verify-load
+cargo test --locked --offline --bin forge-service -- large_proof_race catalog::large:: catalog::pool::tests shared_large_read large_actions
+cargo test --locked --offline --test quorum_pool -- --ignored --test-threads=1 large_action_proof invalid_transitions_preserve_large_catalog_and_scratch
+```
+
+Verify an exact hit during owner loss, continued publication refusal under
+the original three-owner policy, a failed startup probe and no stale hit
+after CONFIG changes. For traffic and CPU, follow the [paired large action
+replay](../native/service/examples/verify-load/SHARED_LARGE.md).
+Keep packet accounting separate from logical data volume, CPU time and
+physical disk reads.
+
 Run the [shared large Bazel trial](../test/try-forge/large-team/README.md)
 on a disposable Debian or compatible ARM64 Linux guest. It requires Bazel
 7.6.1, etcd and etcdctl 3.7.5, a Rust compiler with edition 2024 support,

@@ -1,6 +1,7 @@
 use super::{
     Authority, Cluster,
     live::{ReplacementWrite, Router},
+    stream::DependencyCheck,
 };
 use crate::{
     Backend,
@@ -201,6 +202,11 @@ impl Cluster {
         } else {
             None
         };
+        let check = if publish {
+            DependencyCheck::Publish
+        } else {
+            DependencyCheck::ActionHit
+        };
         let verify = async {
             for (key, size) in edges() {
                 if let Some(replacement) = &replacement
@@ -213,7 +219,7 @@ impl Cluster {
                 // The initial Tree fetch already checked unaffected
                 // descriptors. Payloads still need their own owner proof.
                 if !outputs.is_descriptor((key, size))
-                    && verifier.verify_dependency(key, size, publish).await?
+                    && verifier.verify_dependency(key, size, check).await?
                 {
                     pending.push((key, size));
                 }

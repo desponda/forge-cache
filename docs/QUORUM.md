@@ -31,7 +31,12 @@ publication requires three verified copies per dependency. Use
 [the large-file expansion procedure](QUORUM_GROWTH.md#large-quorum-append)
 to add storage. Use [large owner recovery](QUORUM_REPLACE.md#replace-a-large-owner)
 for a lost volume. Reclaim, turnover and sweep remain unavailable in
-that profile. The procedures below apply to standard owners.
+that profile. Its optional `FORGE_LOCAL_VERIFY=1` rollout checks file
+dependencies on `GetActionResult` at pinned large owners. Start with the
+[rollout and scope](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)
+before changing any owner or router. It does not alter streamed CAS
+downloads, action publication or repair. The procedures below apply to
+standard catalogs and owners.
 
 ## Choose one authority
 
@@ -290,6 +295,10 @@ Every successful pass checks all three pinned members. The retry hints
 are bounded by the group limit and reset on router restart.
 
 ### Verify files without downloading them
+
+This section describes the standard-catalog rollout. The shared large
+catalog has a separate, opt-in `FORGE_LOCAL_VERIFY=1` procedure in the
+[large team guide](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers).
 
 By default the router reads and verifies output bytes when checking
 an action. For a trusted loopback deployment, a pinned owner can instead

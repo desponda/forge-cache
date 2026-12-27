@@ -1,4 +1,4 @@
-use super::{Cluster, Frontend, WaveKind, live::ReplacementWrite};
+use super::{Cluster, Frontend, WaveKind, live::ReplacementWrite, stream::DependencyCheck};
 use crate::{
     ContentAddressableStorage,
     api::{
@@ -392,7 +392,8 @@ impl Cluster {
         for (group, items) in groups.iter().enumerate() {
             if items.len() < MIN_BATCH {
                 for &(key, size) in items {
-                    self.verify_dependency(key, size, false).await?;
+                    self.verify_dependency(key, size, DependencyCheck::Presence)
+                        .await?;
                 }
                 continue;
             }
@@ -428,7 +429,10 @@ impl Cluster {
                     // Once one file cannot be verified, do no further I/O.
                     // Still account for every failure already seen in the page.
                     if attempted.is_err() && failure.is_none() {
-                        match self.verify_dependency(key, size, false).await {
+                        match self
+                            .verify_dependency(key, size, DependencyCheck::Presence)
+                            .await
+                        {
                             Ok(_) => continue,
                             Err(error) => code = read_failure(code, error.code()),
                         }

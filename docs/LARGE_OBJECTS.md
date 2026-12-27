@@ -29,7 +29,9 @@ FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=0 forge-service "$LARGE_STORE_D
 
 Keep retention, owner tracking and prefill disabled. Direct requests
 already check action dependencies locally. Leave `FORGE_LOCAL_VERIFY`
-off unless enrolling in a [large authority that verifies at its owners](LARGE_ROUTER.md#opt-in-to-action-dependency-verification). Optional loopback inventory exposes occupancy and
+off unless the owner serves a [local large authority](LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
+or a [shared large catalog](NATIVE_CONFIG.md#quorum-lab) with owner-side
+verification enabled. Optional loopback inventory exposes occupancy and
 manifest metadata. The persisted member ID supports strict reopen and
 is advertised separately for pinned large-owner enrollment. Ordinary
 cluster enrollment uses the standard owner identity header. Guest owners

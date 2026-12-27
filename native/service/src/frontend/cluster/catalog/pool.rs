@@ -98,16 +98,7 @@ impl Settings {
             (false, None) => Ok(None),
             (false, Some(_)) => Err("standard quorum-pool cannot use a scratch directory".into()),
             (true, None) => Err("large quorum-pool requires FORGE_CLUSTER_SPOOL_DIR".into()),
-            (true, Some(path)) => {
-                if self
-                    .env
-                    .iter()
-                    .any(|(key, value)| key == "FORGE_LOCAL_VERIFY" && value == "1")
-                {
-                    return Err("large quorum-pool does not support FORGE_LOCAL_VERIFY=1".into());
-                }
-                Ok(Some(path))
-            }
+            (true, Some(path)) => Ok(Some(path)),
         }
     }
 }

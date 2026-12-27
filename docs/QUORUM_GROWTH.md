@@ -466,8 +466,10 @@ restarting routers or rerunning operator commands.
 
 Use three fresh owner directories and ports distinct from every voter,
 current owner and router port. Start the new owners with the same dedicated
-large profile flags as the current owners. Example for one target owner (run
-the same command separately for each target):
+large profile flags as the current owners. If the serving routers or pool
+use `FORGE_LOCAL_VERIFY=1`, add it to each destination owner before preparing
+the append. Example for one target owner (run the same command separately
+for each target):
 
 ```sh
 env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_LARGE_BLOBS=1 \
@@ -509,7 +511,8 @@ filesystem must support `O_TMPFILE` and read-only reopen through
 `/proc/self/fd`. Set `FORGE_CLUSTER_SPOOL_DIR` on the coordinator's
 `quorum-grow` and `quorum-resume` invocations. Leave it unset for
 `quorum-prepare`, `quorum-abort` and status checks. Keep
-`FORGE_LOCAL_VERIFY` unset and preserve the routers' own spool paths.
+`FORGE_LOCAL_VERIFY` unset on the coordinator and preserve the routers'
+own spool paths.
 
 ```sh
 GROW_SPOOL="$LAB/grow-scratch"

@@ -56,8 +56,10 @@ For a large quorum catalog, both serving forms require `FORGE_MIRROR_ACKS=2`
 and `FORGE_CLUSTER_SPOOL_DIR`. The pool assigns one scratch lease to each
 worker. The configured port must be nonzero and separate from voter and owner
 ports. Standard quorum routers and pools reject `FORGE_CLUSTER_SPOOL_DIR`;
-large quorum routers reject startup without it. Large quorum serving rejects
-`FORGE_LOCAL_VERIFY=1`.
+large quorum routers reject startup without it. Large quorum serving accepts
+`FORGE_LOCAL_VERIFY=1` for action lookup file proofs after every dedicated
+owner has the verifier enabled.
+[Verifier settings](NATIVE_CONFIG.md#quorum-lab)
 
 ### Coordinator scratch for large append and rebuild
 
