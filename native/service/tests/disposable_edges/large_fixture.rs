@@ -51,3 +51,35 @@ pub(super) fn refused(cli: &mut Command) {
     assert!(result.stdout.is_empty(), "{cli:?}: {result:?}");
     assert!(!result.stderr.is_empty(), "{cli:?}: {result:?}");
 }
+
+pub(super) fn live_edge(map: &Path, state: &Path, spool: Option<&Path>) -> Command {
+    let mut command = fleet_command("edge", map, state);
+    command.arg("0");
+    if let Some(path) = spool {
+        command.arg("--spool").arg(path);
+    }
+    command
+}
+
+pub(super) fn inventory_owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
+    let mut child = command();
+    child
+        .arg(dir)
+        .arg(port.to_string())
+        .env("FORGE_LARGE_BLOBS", "1")
+        .env("FORGE_LARGE_INVENTORY", "1")
+        .env("FORGE_REQUIRE_EXISTING_STORE", "1")
+        .env("FORGE_MAX_BYTES", (129 << 20).to_string());
+    let service = root
+        .start(child, START)
+        .expect("strict inventory-enabled large owner");
+    assert_eq!(service.ready.address.port(), port);
+    service
+}
+
+pub(super) fn live_report(cmd: &mut Command) -> serde_json::Value {
+    let output = setup(cmd);
+    let line = output.strip_suffix('\n').expect("LF-terminated report");
+    assert!(!line.contains('\n'), "{output:?}");
+    serde_json::from_str(line).expect("one placement report")
+}

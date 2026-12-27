@@ -108,6 +108,12 @@ async fn rolling_refuses_invalid_transitions_without_advancing_either_root() {
     );
     assert_eq!(a0.head, b0.head);
     let genesis = [&a0, &b0];
+    let spool = root.store("rolling-spool").unwrap();
+    rolling.refuse(
+        rolling.edge_command(0, 0).arg("--spool").arg(&spool),
+        genesis,
+    );
+    assert!(fs::read_dir(&spool).unwrap().next().is_none());
     let active = [a0.path.as_path(), b0.path.as_path()];
     let [candidate_socket] = restart_ports::reserve().unwrap();
     let candidate_dir = root.store("rolling-candidate").unwrap();

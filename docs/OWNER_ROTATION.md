@@ -1,8 +1,9 @@
 # Replace a lost disk while two frontends keep serving
 
-Use this procedure for a **rolling one-copy fleet** on a trusted Linux network.
-A replacement changes one CAS destination. It starts empty. The other disks
-keep their contents. A client rebuilds outputs that existed only on the lost
+Use this procedure for a **rolling one-copy fleet** with a standard or large
+layout on a trusted Linux deployment. A replacement changes one CAS
+destination. It starts empty. The other disks keep their contents. A client
+rebuilds outputs that existed only on the lost
 disk. An affected upload can warn or fail during the outage. Losing a disk
 after an action hit can still interrupt a download.
 
@@ -21,7 +22,10 @@ of roots from 2 to 8. Use `disposable-live-id FILE ROOT` to recover a lost
 initializer response. Pass the same comma-separated set of root IDs to
 `disposable-live-bind FILE ROOT ROOT_IDS` on every host. Compare the returned
 fleet digests before starting listeners. Start each with
-`disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`.
+`disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`. For a
+[large layout](DISPOSABLE_LARGE.md), append `--spool DIR` using a separate
+canonical, empty private directory per edge. Reuse that spool and root on
+restart.
 The root with the lowest lowercase hexadecimal ID selects each change.
 An existing fixed fleet or single-directory deployment cannot be converted.
 
@@ -71,6 +75,11 @@ NEW_PIN=$("$FORGE" prepare-member "$NEW_DIR")
 FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
   "$FORGE" "$NEW_DIR" "$NEW_PORT" > "$RECEIPTS/candidate.log" 2>&1 &
 ```
+
+For a large layout use `prepare-member --large "$NEW_DIR"` and start the owner with
+`FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=1`.
+Use those settings for appended owners too. Both prepare and activate
+verify the typed pin, large capability and writable inventory.
 
 Wait for the candidate to announce its loopback address. Selection checks
 the pin, writability and empty store. Take `CURRENT_HEAD` and `OLD_PIN` from
@@ -138,14 +147,50 @@ replica and runs no background repair.
 
 ## Add capacity
 
-A rolling fleet can append CAS slots once, up to eight owners in total.
-Use the same active reports and proposal order. Instead of replacing a
-slot, run `disposable-live-prepare FILE ROOT CURRENT_HEAD ADDITIONS ACTIVE_REPORTS...`
-where `ADDITIONS` is a comma-separated list of fresh `PORT=PIN` pairs.
-Each follower also appends the leader's prepared report. Activate and verify
-the new head as above. During an append, prepared edges still write the
-original placement and can read both. Keep the original owners for old
-content. Either set of slots can subsequently receive replacements.
+Add storage more than once, up to **eight CAS owners total**. A standard or large
+rolling fleet can grow from one to two, then four, then five stores at
+the original client addresses. Its action stores and control roots stay
+fixed. There is no automatic copy or disk drain.
+
+> [!IMPORTANT]
+> Before a second addition, upgrade every running frontend and every
+> copy of the operator CLI. The second prepare writes a v2 roster before
+> waiting for listeners to adopt it. Earlier binaries cannot open it.
+> If an older listener delays adoption, upgrade it against its original
+> control root, check status again and finish the selected proposal.
+> Preserve the root. Rolling back the roster can lose access to uploads.
+
+1. Collect fresh active reports at the **current** head from all roots.
+   Use a new receipts directory for each operation. Keep the original
+   map even if its initial owner pins have since changed.
+2. Start only fresh, empty CAS candidates. Use the same preparation
+   procedure as for a replacement. Use distinct pins and ports. Set
+   `ADDITIONS` to one or more comma-separated `PORT=PIN` pairs.
+3. Have the lowest-ID root prepare first. Each follower receives the
+   prior active reports and the leader's selected proposal. For the
+   two-root example with A as leader, run these commands.
+
+```sh
+ADDITIONS="$NEW_PORT=$NEW_PIN"
+"$FORGE" disposable-live-prepare "$MAP" "$ROOT_A" "$CURRENT_HEAD" \
+  "$ADDITIONS" "$RECEIPTS/a-before.json" "$RECEIPTS/b-before.json" \
+  > "$RECEIPTS/a-prepared.json"
+"$FORGE" disposable-live-prepare "$MAP" "$ROOT_B" "$CURRENT_HEAD" \
+  "$ADDITIONS" "$RECEIPTS/a-before.json" "$RECEIPTS/b-before.json" \
+  "$RECEIPTS/a-prepared.json" > "$RECEIPTS/b-prepared.json"
+```
+
+[Activate and verify](#activate-the-proposal-on-every-root) this head
+on every root before another change. During preparation, uploads go to
+the most recent active placement. After activation, new writes go to
+the expanded placement. Reads can still find content at earlier homes.
+Keep the disks from every stage. An old slot can still be replaced
+after fencing, at the cost of the files found only there.
+
+Adding several stores together can reduce the number of probes for a
+cold miss. For example, growing from two to four to eight stores allows
+at most three possible homes per key. Adding one store at a time from
+one to eight allows up to eight. [See the placement costs](decisions/0052-repeated-growth.md#cost-and-alternatives).
 
 ## If the selected candidate is lost
 

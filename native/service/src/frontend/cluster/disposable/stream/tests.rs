@@ -326,6 +326,45 @@ async fn rf1_transport_refusal_is_a_read_miss() {
 }
 
 #[tokio::test]
+async fn historical_homes_stop_on_the_first_hit_or_definitive_error() {
+    let key = Sha256::digest(PAYLOAD).into();
+    let plan = Plan::whole(key, PAYLOAD.len() as u64);
+    for (wire, terminal) in [
+        (Reply::Missing, None),
+        (Reply::Exact, None),
+        (Reply::WrongMember, Some(Code::Unavailable)),
+        (Reply::Unavailable, Some(Code::Unavailable)),
+        (Reply::CorruptTail, Some(Code::DataLoss)),
+        (Reply::LateMissingWithoutData, Some(Code::DataLoss)),
+        (Reply::GatewayMissing, Some(Code::DataLoss)),
+    ] {
+        let (primary, first, a) = observed_owner(Reply::Missing, member_header(&ID)).await;
+        let (middle, second, b) = observed_owner(wire, member_header(&[8; 32])).await;
+        let (oldest, third, c) = observed_owner(Reply::Exact, member_header(&[9; 32])).await;
+        let result = read_verified_sources(
+            &primary,
+            [&middle, &oldest],
+            &plan,
+            Instant::now() + Duration::from_secs(6),
+        )
+        .await;
+        match terminal {
+            Some(code) => assert_eq!(result.unwrap_err().code(), code),
+            None => assert_eq!(result.unwrap(), PAYLOAD),
+        }
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            third.load(Ordering::Relaxed),
+            usize::from(matches!(wire, Reply::Missing))
+        );
+        for task in [a, b, c] {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
 async fn rf1_gateway_status_cannot_prove_a_hit_or_trigger_fallback() {
     let key = Sha256::digest(PAYLOAD).into();
     let plan = Plan::whole(key, PAYLOAD.len() as u64);
@@ -338,7 +377,7 @@ async fn rf1_gateway_status_cannot_prove_a_hit_or_trigger_fallback() {
             observed_owner(wire, member_header(&ID)).await;
         let (secondary, secondary_requests, secondary_task) =
             observed_owner(Reply::Exact, member_header(&[8; 32])).await;
-        let result = read_verified_pair(
+        let result = read_verified_sources(
             &primary,
             Some(&secondary),
             &plan,
