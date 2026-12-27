@@ -92,7 +92,7 @@ impl Disposable {
 }
 
 async fn read_dependency_with_fallback<'a>(
-    primary: &Frontend,
+    primary: &'a Frontend,
     alternatives: impl IntoIterator<Item = &'a Frontend>,
     (key, size): Edge,
     retain: bool,
