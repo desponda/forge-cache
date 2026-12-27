@@ -97,6 +97,7 @@ mod tests {
 
     fn setup() -> (Layout, Stage, Fleet) {
         let map = Layout {
+            large: false,
             digest: [1; 32],
             blobs: vec![(19101, [2; 32])],
             actions: vec![(19201, [3; 32])],

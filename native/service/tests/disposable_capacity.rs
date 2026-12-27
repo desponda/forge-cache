@@ -2,11 +2,23 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+
+#[path = "disposable_capacity/large.rs"]
+mod large;
 #[allow(dead_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[allow(dead_code)]
 mod support;
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire {
+    tonic::include_proto!("api");
+}
 
 use serde_json::{Value, json};
 use std::{
@@ -69,7 +81,10 @@ fn owner(root: &TestRoot, dir: &Path, port: u16, quota: u64) -> Service {
 }
 
 fn prepare(dir: &Path) -> String {
-    let output = run(&mut cli("prepare-member", dir));
+    prepared_pin(run(&mut cli("prepare-member", dir)))
+}
+
+fn prepared_pin(output: Output) -> String {
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let pin = text.strip_suffix('\n').expect("newline-terminated pin");

@@ -128,6 +128,11 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
     let path = Path::new(file);
     let root = Path::new(root);
     let map = Layout::load(path)?;
+    // Live placement has no large-owner enrollment or private edge spool.
+    // Refuse this profile before creating, recovering or opening any root.
+    if map.large {
+        return Err("live growth requires a standard disposable layout".into());
+    }
     match (name, options) {
         ("disposable-live-init", []) => {
             State::create(&map, root)?;

@@ -18,6 +18,45 @@ fn read(digest: &api::Digest, data: &'static [u8]) -> ReadItem {
 }
 
 #[test]
+fn large_presence_accepts_the_exact_stream_limit_without_widening_batches() {
+    let (mut request, (key, _)) = digest(b"presence key");
+    request.size_bytes = LARGE_OBJECT_LIMIT as i64;
+    assert_eq!(
+        presence_blob(&request, true).unwrap(),
+        (key, LARGE_OBJECT_LIMIT as u64)
+    );
+    assert_eq!(
+        batch(std::iter::once(&request)).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    request.size_bytes += 1;
+    assert_eq!(
+        presence_blob(&request, true).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert!(presence_blob(&request, false).is_ok());
+    request.size_bytes = -1;
+    assert!(presence_blob(&request, true).is_err());
+}
+
+#[tokio::test]
+async fn expired_batch_cannot_admit_another_owner_call() {
+    let peer = Frontend::new(super::super::super::connect_owner(19101).unwrap(), false);
+    let _held = peer.unary.clone().try_acquire_many_owned(4).unwrap();
+    for large in [false, true] {
+        let result: Result<api::FindMissingBlobsResponse, Status> = owner_reply(
+            &peer,
+            api::FindMissingBlobsRequest::default(),
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+            Instant::now(),
+            large,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code(), Code::DeadlineExceeded);
+    }
+}
+
+#[test]
 fn mixed_shards_keep_all_ordered_positions_including_duplicates() {
     let placement = super::super::super::Placement::initial(4).unwrap();
     let keys = [[3; 32], [0; 32], [3; 32], [0; 32], [1; 32]];
