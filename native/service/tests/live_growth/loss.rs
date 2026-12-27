@@ -1,5 +1,6 @@
 //! The two-ack authority must roll back the live write bridge on target loss.
 use super::*;
+use crate::restart_ports::{release, reserve};
 
 // Keep the entire loss witness below the copy Gate's four-second timeout.
 // Its synthetic Unavailable must never be the event that aborts this growth.
@@ -8,6 +9,8 @@ const HELD_COPY_WINDOW: Duration = Duration::from_secs(3);
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_new_owner_aborts_growth_and_keeps_the_original_write_quorum_live() {
     let root = TestRoot::new().unwrap();
+    let [lost_listener, source_listeners @ ..] =
+        reserve::<4>().expect("reserve ports for the original owners and lost target");
     let authority = root.store("authority").unwrap();
     let current = Placement::initial(1).unwrap();
     let next = current.append(WEIGHT).unwrap();
@@ -17,10 +20,17 @@ async fn lost_new_owner_aborts_growth_and_keeps_the_original_write_quorum_live()
 
     let source_paths =
         std::array::from_fn::<_, 3, _>(|slot| root.store(&format!("old-{slot}")).unwrap());
-    let mut sources = source_paths.each_ref().map(|path| owner(&root, path, 0));
+    let mut listeners = source_listeners.into_iter();
+    let mut sources = source_paths
+        .each_ref()
+        .map(|path| owner(&root, path, release(listeners.next().unwrap())));
     let source_ports = sources.each_ref().map(|source| source.ready.address.port());
 
-    let mut lost = owner(&root, &root.store("lost-target").unwrap(), 0);
+    let mut lost = owner(
+        &root,
+        &root.store("lost-target").unwrap(),
+        release(lost_listener),
+    );
     let lost_port = lost.ready.address.port();
     let second = owner(&root, &root.store("second-target").unwrap(), 0);
     let third = owner(&root, &root.store("third-target").unwrap(), 0);

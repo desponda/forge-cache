@@ -40,6 +40,14 @@ modes, holding the corpus and guest allocation fixed for each comparison.
 See the [load receipt format](../quorum-load/README.md#interpret-pressure-readback-and-reconciliation)
 for the RPC and item-level status fields.
 
+Always build the loader and pressure verifier together, even for
+a historical service comparison. The verifier requires
+[ordered timing evidence](../quorum-load/README.md#separate-successful-calls-from-fast-refusals)
+and rejects earlier receipts without it. It reconstructs the lane and
+pooled percentiles from the timed call outcomes before interpreting
+a refusal. A good RPC status with a refused item is excluded from the
+successful-call distribution. The 1 MiB input cap is unchanged.
+
 ## Healthy and historical baseline
 
 ```sh

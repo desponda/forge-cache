@@ -570,7 +570,27 @@ pub(super) fn publish_bytes(
     bytes: &[u8],
     sync: impl Fn(&File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let staging = dir.join("members.pending");
+    publish_file(dir, ("members.pending", FILE), bytes, sync)
+}
+
+/// Disposable placement uses the same sync and rename protocol. Its caller
+/// holds a stable directory lock, not a lock on the inode being replaced.
+pub(super) fn publish_disposable(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_file(
+        dir,
+        ("disposable.pending", "placement.v1"),
+        bytes,
+        File::sync_all,
+    )
+}
+
+fn publish_file(
+    dir: &Path,
+    (temp, target): (&str, &str),
+    bytes: &[u8],
+    sync: impl Fn(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let staging = dir.join(temp);
     match fs::remove_file(&staging) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -578,7 +598,7 @@ pub(super) fn publish_bytes(
     let mut file = File::create_new(&staging)?;
     file.write_all(bytes)?;
     sync(&file)?;
-    fs::rename(staging, dir.join(FILE))?;
+    fs::rename(staging, dir.join(target))?;
     sync(&File::open(dir)?)
 }
 

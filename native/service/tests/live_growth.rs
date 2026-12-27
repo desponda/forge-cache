@@ -29,6 +29,8 @@ mod oracle;
 #[allow(dead_code)]
 #[path = "../examples/growth-load/process.rs"]
 mod process;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[allow(dead_code)]
 mod support;
 
@@ -41,6 +43,7 @@ mod wire {
     tonic::include_proto!("api");
 }
 
+use crate::restart_ports::{release, reserve};
 use gate::{Gate, WriteKind};
 use oracle::Placement;
 use process::{POLL, Process};
@@ -433,6 +436,12 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
         [during_failure, during_interrupt, during_success, after],
         [old_upload, bridge_probe, after_cancel],
     ) = corpus(&expanded);
+    let [
+        first_listener,
+        second_listener,
+        third_listener,
+        router_listener,
+    ] = reserve::<4>().unwrap();
     let sources = std::array::from_fn::<_, 3, _>(|i| {
         owner(&root, &root.store(&format!("source-{i}")).unwrap(), 0)
     });
@@ -440,12 +449,12 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
     let mut source_ports = sources.each_ref().map(|member| member.ready.address.port());
     source_ports[0] = source_gate.port;
     let first_store = root.store("target-0").unwrap();
-    let mut first_target = owner(&root, &first_store, 0);
+    let mut first_target = owner(&root, &first_store, release(first_listener));
     let first_address = first_target.ready.address;
     let second_store = root.store("target-1").unwrap();
     let third_store = root.store("target-2").unwrap();
-    let second_target = owner(&root, &second_store, 0);
-    let third_target = owner(&root, &third_store, 0);
+    let second_target = owner(&root, &second_store, release(second_listener));
+    let third_target = owner(&root, &third_store, release(third_listener));
     let gate = Gate::start(first_address).await;
     let target_ports = [
         second_target.ready.address.port(),
@@ -454,7 +463,7 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
     ];
     let groups = [source_ports, target_ports];
 
-    let mut live_router = router(&root, &authority, 0, &groups[..1]);
+    let mut live_router = router(&root, &authority, release(router_listener), &groups[..1]);
     let port = live_router.ready.address.port();
     let foreground = channel(live_router.ready.address);
     write(&foreground, &seed).await;

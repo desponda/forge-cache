@@ -67,6 +67,14 @@ pub(in super::super) struct Admission {
     pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
 }
 
+impl Admission {
+    // A completed prepare/abort can restore the old peer list, but cannot
+    // restore the original CONFIG revision used for grouped debt accounting.
+    pub(in super::super) fn initial(&self, catalog: &Catalog) -> bool {
+        self.epoch.revision == self.epoch.origin && self.epoch.bytes == catalog.config
+    }
+}
+
 impl std::fmt::Debug for Admission {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fmt.debug_struct("Admission")
@@ -492,6 +500,13 @@ impl Catalog {
         let len = data.len() as u64;
         snapshot.usage.put_action(Some(len), len)?;
         Ok((data.to_vec(), snapshot.epoch.revision))
+    }
+
+    pub(in super::super) async fn confirm_batch_epoch(&self, expected: i64) -> Result<(), Status> {
+        if self.snapshot(&[]).await?.epoch.revision != expected {
+            return Err(Status::aborted("placement changed during batch admission"));
+        }
+        Ok(())
     }
 
     pub(in super::super) async fn confirm_action_epoch(&self, expected: i64) -> Result<(), Status> {

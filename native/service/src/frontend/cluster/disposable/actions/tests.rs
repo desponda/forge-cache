@@ -192,7 +192,9 @@ async fn disposable_action_miss_and_refused_overwrite_preserve_the_previous_row(
     let router = Disposable {
         owners: owners.into(),
         placement,
-        actions: Cache::new(Store::open(&dir.0, 1 << 20, 16, 32).unwrap()),
+        actions: super::super::records::Records::Local(Cache::new(
+            Store::open(&dir.0, 1 << 20, 16, 32).unwrap(),
+        )),
     };
     let absent_blob = (0u8..=255)
         .map(|byte| [byte])

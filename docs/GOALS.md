@@ -12,11 +12,31 @@ The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
-after the original store returned. A [separate Bazel trial](BAZEL_BUILD_COST.md) recorded a mean of
-2,154 device writes per cold and edited build pair with one copy and
-6,864 with three on a single guest disk. Repeat under loss and turnover,
-counting recomputation and unsuccessful builds. An outage between a hit and its
-download remains a client-visible risk.
+after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+keeps the other shards and the action index. In a four-owner Bazel
+trial the first combined build with an empty replacement reused one
+action and rebuilt one. Both actions hit after cold reopen. An outage
+between a hit and its download remains a client-visible risk.
+
+A [separate Bazel trial](BAZEL_BUILD_COST.md) recorded a mean of
+2,154 guest device writes per cold and edited build pair with one copy
+and 6,864 with three. Repeat under loss and turnover, counting
+recomputation and unsuccessful builds.
+
+[Independent action shards](VERIFICATION.md#one-copy-action-shards)
+separate public edges from fixed one-copy metadata and payload stores.
+After a cold restart in [six guests](../test/guest/disposable/README.md),
+both edges returned four hits each. With one action guest stopped each
+returned two hits and two misses. All four payloads survived. Measure
+the extra metadata hop, skew and recomputation on separate hosts before
+recommending this layout for shared use.
+
+[Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
+1,024 objects accounted for in eight short runs on one guest. Earlier
+limits refused requests. [Grouping queued writes](BATCH_ADMISSION.md#grouping-queued-singleton-writes)
+reduced guest write counts in both orders of an additional eight-run
+comparison. Recovery took longer. Repeat on separate devices, including
+single-client traffic, mixed request sizes and a stalled owner.
 
 [Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
 one catalog slot after a real 60-second wait. Four voter-backed fixtures

@@ -1,5 +1,6 @@
 //! Interrupt the selected real owner after forwarding a bounded read prefix.
 use super::*;
+use crate::restart_ports::{release, reserve};
 use http_body_util::{BodyStream, StreamBody};
 use redb::{Database, TableDefinition};
 use std::{
@@ -313,6 +314,7 @@ async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
     const SIZE: usize = 37;
     const QUOTA: usize = 64 << 20;
     let root = TestRoot::new().unwrap();
+    let [router_listener] = reserve::<1>().expect("reserve the restartable router port");
     let authority = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
     let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
@@ -325,7 +327,14 @@ async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
         second.ready.address.port(),
         relay.port,
     ];
-    let cluster = router(&root, &authority, &spool, 0, peers, false);
+    let cluster = router(
+        &root,
+        &authority,
+        &spool,
+        release(router_listener),
+        peers,
+        false,
+    );
     stop(third);
 
     // Copy only the valid identity row into a separately initialized standard

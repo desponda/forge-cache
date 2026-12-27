@@ -2,14 +2,14 @@
 use super::{super::ranges::Plan, Disposable};
 use crate::{
     action_record::Edge,
-    actions::{Closure, Stored, action_key, stored_dependencies, validate_publication},
+    actions::{Closure, Stored, action_key, validate_publication},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
         action_cache_server::ActionCache,
     },
     bytestream::transfer,
     frontend::{Frontend, OWNER_TIMEOUT},
-    scope, storage_error,
+    scope,
 };
 use forge_service::store::OBJECT_LIMIT;
 use std::future::Future;
@@ -127,18 +127,7 @@ impl ActionCache for Disposable {
         let request = request.into_inner();
         scope(&request.instance_name, request.digest_function, 0)?;
         let (key, size) = action_key(request.action_digest.as_ref())?;
-        let bytes = self
-            .actions
-            .run(move |store| {
-                store
-                    .read()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .get_action(key, size)
-                    .map_err(storage_error)?
-                    .ok_or_else(|| Status::not_found("missing action"))
-            })
-            .await?
-            .into_inner();
+        let bytes = self.actions.get((key, size)).await?;
         let stored = Stored::decode(&bytes)?;
         let closure = Closure::new(&stored.result).map_err(|error| {
             if error.code() == Code::NotFound {
@@ -147,16 +136,12 @@ impl ActionCache for Disposable {
                 error
             }
         })?;
-        let recorded = if stored.edges.is_some() {
-            // Validate the saved graph's size budget and direct-edge
-            // inclusion even if an unavailable Tree prevents expansion.
-            Some(stored_dependencies(&bytes).map_err(storage_error)?)
-        } else {
-            None
-        };
+        if let Some(edges) = &stored.edges {
+            closure.validate_recorded(edges)?;
+        }
         drop(bytes);
         if self
-            .prove_action(closure, recorded.as_deref())
+            .prove_action(closure, stored.edges.as_deref())
             .await?
             .is_none()
         {
@@ -188,16 +173,8 @@ impl ActionCache for Disposable {
             .await?
             .ok_or_else(|| Status::failed_precondition("disposable action output unavailable"))?;
         let bytes = closure.encode(&result)?;
-        self.actions
-            .run(move |store| {
-                store
-                    .write()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .put_action(key, size, &bytes)
-                    .map_err(storage_error)?;
-                Ok(result)
-            })
-            .await
+        self.actions.put((key, size), bytes).await?;
+        Ok(Response::new(result))
     }
 }
 
