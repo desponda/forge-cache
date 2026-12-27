@@ -364,6 +364,21 @@ impl Cluster {
             return Ok((Cow::Borrowed(self), 0, false));
         };
         let epoch = catalog.installed()?.ok_or_else(invalid)?;
+        self.route_epoch(&epoch)
+    }
+
+    pub(in super::super) fn admitted_route(
+        &self,
+        admission: Option<&super::operations::Admission>,
+    ) -> Result<(Cow<'_, Self>, i64, bool), Status> {
+        match (self.catalog(), admission) {
+            (Some(_), Some(check)) => self.route_epoch(&check.epoch),
+            (None, None) => Ok((Cow::Borrowed(self), 0, false)),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn route_epoch(&self, epoch: &Epoch) -> Result<(Cow<'_, Self>, i64, bool), Status> {
         if epoch.routes.current.added.is_empty()
             && epoch.routes.next.is_none()
             && !epoch.routes.has_replacements()

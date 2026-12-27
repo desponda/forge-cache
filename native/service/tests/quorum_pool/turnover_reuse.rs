@@ -26,11 +26,11 @@ use tonic::{Code, Request, transport::Channel};
 use wire::google::bytestream as bs;
 
 #[path = "turnover_reuse/evidence.rs"]
-mod evidence;
+pub(crate) mod evidence;
 use evidence::Cut;
 #[cfg(feature = "guest-lab")]
 #[path = "turnover_reuse/gate.rs"]
-mod gate;
+pub(crate) mod gate;
 
 const BLOCK: usize = 4096;
 const CAP: u64 = (5 * BLOCK) as u64;

@@ -124,31 +124,30 @@ async fn only_one_decoded_message_with_an_explicit_ok_trailer_counts() {
     }
 }
 
+pub(in super::super) async fn refused_then_contradicted() -> [Failure; 3] {
+    let budget = Duration::from_secs(1);
+    let refused = || Status::resource_exhausted("RPC capacity exhausted").into_http();
+    [
+        probe(refused(), budget).await.unwrap_err(),
+        probe(refused(), budget).await.unwrap_err(),
+        probe(reply(vec![data(7), trailers(&["8"])], false), budget)
+            .await
+            .unwrap_err(),
+    ]
+}
+
 #[tokio::test]
 async fn rejected_and_contradicted_results_keep_their_codes() {
-    let budget = Duration::from_secs(1);
-    let refused = Status::resource_exhausted("RPC capacity exhausted").into_http();
-    let failure = probe(refused, budget).await.unwrap_err();
-    assert!(matches!(&failure, Failure::Before(_)));
-    let write = super::super::failed(failure, true);
-    assert_eq!(write.transport, Code::ResourceExhausted);
-    assert!(write.items.is_none() && write.fatal.is_none());
-
-    let refused = Status::resource_exhausted("RPC capacity exhausted").into_http();
-    let failure = probe(refused, budget).await.unwrap_err();
-    let read = super::super::failed(failure, false);
-    assert_eq!(read.transport, Code::ResourceExhausted);
-    assert!(read.items.is_none());
-    assert_eq!(read.fatal, Some("read RPC admission capacity exhausted"));
-
-    let failure = probe(reply(vec![data(7), trailers(&["8"])], false), budget)
-        .await
-        .unwrap_err();
-    let contradicted = super::super::failed(failure, true);
-    assert_eq!(contradicted.transport, Code::ResourceExhausted);
-    assert!(contradicted.items.is_none());
+    let [write, read, contradicted] = refused_then_contradicted().await;
+    for failure in [write, read] {
+        assert!(matches!(&failure, Failure::Before(_)));
+        assert_eq!(failure.code(), Code::ResourceExhausted);
+        assert_eq!(failure.protocol_reason(), None);
+    }
+    assert!(matches!(&contradicted, Failure::After(_)));
+    assert_eq!(contradicted.code(), Code::ResourceExhausted);
     assert_eq!(
-        contradicted.fatal,
+        contradicted.protocol_reason(),
         Some("gRPC failed after response message")
     );
 }

@@ -71,7 +71,7 @@ impl<'a> PageRead<'a> {
 }
 
 impl Catalog {
-    pub(super) async fn publish_group(
+    pub(in crate::frontend::cluster) async fn publish_group(
         &self,
         revision: i64,
         batches: &[Vec<Blob>],

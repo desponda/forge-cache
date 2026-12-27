@@ -4,6 +4,7 @@ use super::{
     TestRoot, WriteRequest, api, assert_empty_spool, connect, fill, large_digest, owner_pin,
     read_exact, request, stop, timeout, upload_frames,
 };
+use crate::restart_ports::{release, reserve};
 use api::action_cache_client::ActionCacheClient;
 use prost::Message as _;
 use sha2::Digest as _;
@@ -189,9 +190,10 @@ async fn exercise() {
     let dir = root.store("authority").unwrap();
     let spool = root.store("spool").unwrap().canonicalize().unwrap();
     let dirs = [0, 1, 2].map(|slot| root.store(&format!("owner-{slot}")).unwrap());
-    let a = start_owner(&root, &dirs[0], 0, true, false);
+    let [a_port, c_port, router_port] = reserve::<3>().expect("reserve outage and restart ports");
+    let a = start_owner(&root, &dirs[0], release(a_port), true, false);
     let b = start_owner(&root, &dirs[1], 0, true, false);
-    let c = start_owner(&root, &dirs[2], 0, false, false);
+    let c = start_owner(&root, &dirs[2], release(c_port), false, false);
     let ports = [&a, &b, &c].map(|owner| owner.ready.address.port());
     let pin_c = owner_pin(connect(c.ready.address).await, None).await;
 
@@ -211,7 +213,10 @@ async fn exercise() {
     owner_pin(connect(c.ready.address).await, Some(&pin_c)).await;
 
     let router = root
-        .start(authority(&root, &dir, &spool, 0, ports, false), START)
+        .start(
+            authority(&root, &dir, &spool, release(router_port), ports, false),
+            START,
+        )
         .expect("start opt-in large authority with three supporting owners");
     let port = router.ready.address.port();
     let (mut actions, mut routed) = clients(&router).await;

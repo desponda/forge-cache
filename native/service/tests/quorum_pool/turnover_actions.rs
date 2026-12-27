@@ -8,6 +8,9 @@
 //!   --ignored --exact turnover_actions::full_action_catalog_retires_one_orphan --nocapture
 //! ```
 
+#[path = "turnover_trace.rs"]
+mod turnover_trace;
+
 use super::*;
 use prost::Message;
 use rpc::{Blob, Client};
@@ -20,6 +23,10 @@ const ACTIONS: u64 = 16_384;
 const ACTION_BYTES: u64 = 64 << 20;
 const BUDGET: Duration = Duration::from_secs(600);
 const SCAN_LIMIT: Duration = Duration::from_secs(310);
+// A full scan can now finish before a 250 ms sampler even wakes up.
+// Issue a short burst, then retain the original sustained cadence.
+// Bound both the total attempts per lane and the overall duration.
+const BURST: usize = 100;
 const INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CALLS: usize = 2401;
 
@@ -225,8 +232,13 @@ async fn foreground(
         if index == 0 {
             ready.wait().await;
         }
+        let interval = if index < BURST {
+            Duration::from_millis(10)
+        } else {
+            INTERVAL
+        };
         tokio::select! {
-            _ = tokio::time::sleep(INTERVAL) => (),
+            _ = tokio::time::sleep(interval) => (),
             _ = done.wait_for(|stop| *stop) => break,
         }
         if *done.borrow() {
@@ -455,7 +467,7 @@ async fn exercise(start: Instant) -> Result<()> {
     println!(
         "{}",
         json!({
-            "schema": "forge-full-turnover-traffic-v1", "actions": ACTIONS,
+            "schema": "forge-full-turnover-traffic-v2", "actions": ACTIONS,
             "charged_bytes": charged, "fill_ms": fill_ms, "mark_ms": mark_ms,
             "retire_ms": (window.1 - window.0).as_millis(),
             "reads": read_stats, "writes": write_stats, "retire_error": retirement.as_ref().err(),

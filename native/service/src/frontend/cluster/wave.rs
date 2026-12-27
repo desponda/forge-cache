@@ -31,10 +31,16 @@ impl WaveKind {
         let Self::AdmittedUnary(deadline) = self else {
             return Err(Status::resource_exhausted(busy));
         };
-        tokio::time::timeout_at(deadline, pool.clone().acquire_owned())
+        let permit = tokio::time::timeout_at(deadline, pool.clone().acquire_owned())
             .await
             .map_err(|_| Status::resource_exhausted(busy))?
-            .map_err(|_| Status::unavailable("owner unary queue closed"))
+            .map_err(|_| Status::unavailable("owner unary queue closed"))?;
+        // A delayed poll can see both the timer and a newly granted permit
+        // ready. Only the immediate attempt above may bypass the cutoff.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Status::resource_exhausted(busy));
+        }
+        Ok(permit)
     }
 
     async fn reserve_member(self, peer: &Frontend) -> Result<OwnedSemaphorePermit, Status> {

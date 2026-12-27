@@ -1,6 +1,6 @@
-//! One FIFO for short batch publications. Full acknowledgements can
-//! share a transaction. A degraded batch needs an exclusive turn to
-//! renew its own tickets and validate its exact placement.
+//! One FIFO for short batch publications. Independent healthy calls can
+//! share a transaction. Pre-grouped writes and degraded batches each
+//! need an exclusive turn to preserve their own receipt boundaries.
 use super::Blob;
 use std::{
     collections::VecDeque,
@@ -66,6 +66,11 @@ fn leader_lost() -> Status {
 }
 
 impl Gather {
+    #[cfg(test)]
+    pub(super) fn waiting_len(&self) -> usize {
+        self.state.lock().expect("publication queue").waiting.len()
+    }
+
     pub(super) async fn enter(
         &self,
         revision: i64,
@@ -217,17 +222,15 @@ impl Gather {
 }
 
 impl super::Catalog {
-    // Acquired only after the two surviving owners replied. Never wait
+    // Acquire only after the last required owner reply. Never wait
     // for a remote owner or a second queue entry while holding the turn.
-    pub(in crate::frontend::cluster) async fn batch_repair_turn(
+    pub(in crate::frontend::cluster) async fn batch_publication_turn(
         &self,
     ) -> Result<impl Drop + '_, Status> {
         match self.publications.enqueue(None, &[]).await? {
             Admission::Leader(turn) => Ok(turn),
             Admission::Direct => Err(Status::resource_exhausted("catalog publication queue full")),
-            Admission::Completed(_) => {
-                Err(Status::internal("repair ticket publication was grouped"))
-            }
+            Admission::Completed(_) => Err(Status::internal("exclusive publication was grouped")),
         }
     }
 }

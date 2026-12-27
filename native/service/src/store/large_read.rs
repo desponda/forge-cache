@@ -130,7 +130,7 @@ impl Store {
         else {
             return Ok(None);
         };
-        let reader = self.payload.committed_reader(committed_end)?;
+        let reader = self.payload.indexed_reader(committed_end)?;
         let mut whole = Sha256::new();
         let mut runs = locations.chunk_by(|left, right| left == right).peekable();
         while let Some(run) = runs.next() {

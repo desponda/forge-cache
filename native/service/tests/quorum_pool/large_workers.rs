@@ -1,6 +1,14 @@
 //! Real shared-large pool with independent worker scratch and one stable listener.
+#[path = "large_action_pressure.rs"]
+mod large_action_pressure;
 #[path = "large_action_proof.rs"]
 mod large_action_proof;
+#[path = "large_turnover_fences.rs"]
+mod large_turnover_fences;
+#[path = "large_turnover_race.rs"]
+mod large_turnover_race;
+#[path = "large_turnover_rebuild.rs"]
+mod large_turnover_rebuild;
 #[path = "large_refusals.rs"]
 mod refusals;
 use super::{
@@ -45,7 +53,11 @@ fn local_binary(setting: &str) -> PathBuf {
 
 // The existing Catalog fixture enrolls a standard catalog as part of startup.
 // Provision just the same real voting topology here, leaving enrollment to this test.
-async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
+pub(super) async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
+    voters_with_quota(root, 16 << 20).await
+}
+
+async fn voters_with_quota(root: &TestRoot, quota: usize) -> ([u16; 3], Vec<Managed>) {
     let etcd = local_binary("FORGE_TEST_ETCD");
     let etcdctl = local_binary("FORGE_TEST_ETCDCTL");
     let held: [[TcpListener; 2]; 3] = std::array::from_fn(|_| [reserve(), reserve()]);
@@ -93,7 +105,7 @@ async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
             .args(["--initial-cluster-state", "new", "--log-level", "warn"])
             .args([
                 "--quota-backend-bytes",
-                "16777216",
+                &quota.to_string(),
                 "--max-wals",
                 "2",
                 "--max-snapshots",
@@ -127,7 +139,7 @@ async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
     (ports.map(|[client, _]| client), voters)
 }
 
-fn pool_command(config: &Path, addr: SocketAddrV4) -> Command {
+pub(super) fn pool_command(config: &Path, addr: SocketAddrV4) -> Command {
     let mut command = service("quorum-pool");
     command
         .env("FORGE_MIRROR_ACKS", "2")
@@ -145,13 +157,13 @@ fn reject_scratch(command: &mut Command, addr: SocketAddrV4) {
     TcpListener::bind(addr).expect("refused pool left a listener");
 }
 
-fn path_identity(path: &Path) -> (u64, u64) {
+pub(super) fn path_identity(path: &Path) -> (u64, u64) {
     let stat = fs::symlink_metadata(path).unwrap();
     assert!(stat.is_dir());
     (stat.dev(), stat.ino())
 }
 
-fn scratch_slot(worker: &Process, paths: &[PathBuf; 2]) -> Option<usize> {
+pub(super) fn scratch_slot(worker: &Process, paths: &[PathBuf; 2]) -> Option<usize> {
     let mut attached = [false; 2];
     for (i, fd) in fs::read_dir(format!("/proc/{}/fd", worker.pid))
         .ok()?
@@ -173,7 +185,7 @@ fn scratch_slot(worker: &Process, paths: &[PathBuf; 2]) -> Option<usize> {
     }
 }
 
-fn assert_released(paths: &[PathBuf; 2], identities: [(u64, u64); 2]) {
+pub(super) fn assert_released(paths: &[PathBuf; 2], identities: [(u64, u64); 2]) {
     for (path, expected) in paths.iter().zip(identities) {
         assert_eq!(path_identity(path), expected, "scratch replaced: {path:?}");
         assert!(

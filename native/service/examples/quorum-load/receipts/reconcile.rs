@@ -43,7 +43,7 @@ pub(super) async fn run(
             continue;
         }
         offered_items += remaining.len();
-        let mut endpoint = wave::Endpoint::default();
+        let mut endpoint = wave::Endpoint::with_capacity(remaining.len().div_ceil(BATCH));
         let mut verified = BTreeSet::new();
         let mut attempted = 0;
 

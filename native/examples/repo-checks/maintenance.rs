@@ -8,6 +8,10 @@ use std::{
 };
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const DISPOSABLE_GUIDE: &str = "docs/DISPOSABLE_CACHE.md";
+const DISPOSABLE_GROWTH_GUIDE: &str = "docs/DISPOSABLE_GROWTH.md";
+const ACTION_PRESSURE_GUIDE: &str = "docs/LARGE_ACTION_PRESSURE.md";
+const RECEIPT_PRESSURE_GUIDE: &str = "docs/LARGE_RECEIPT_PRESSURE.md";
 const GUIDES: &[&str] = &[
     "README.md",
     "docs/HEALTH.md",
@@ -18,8 +22,10 @@ const GUIDES: &[&str] = &[
     "docs/QUORUM_RECLAIM.md",
     "docs/TEAM_RESTORE.md",
     "docs/QUORUM_TURNOVER.md",
+    RECEIPT_PRESSURE_GUIDE,
     "docs/QUORUM_INVENTORY.md",
     "docs/QUORUM_ACTION_RETIRE.md",
+    ACTION_PRESSURE_GUIDE,
     "docs/OPERATIONS.md",
     "docs/RECLAIM.md",
     "docs/RECLAIM_BATCH.md",
@@ -31,6 +37,8 @@ const GUIDES: &[&str] = &[
     DOC,
     "docs/LIVE_GROWTH.md",
     "docs/LOCAL_CLUSTER.md",
+    DISPOSABLE_GUIDE,
+    DISPOSABLE_GROWTH_GUIDE,
 ];
 // Standalone operator verbs. Keep recognition independent
 // of the usage and inventory so removing both still exposes stale examples.
@@ -62,15 +70,36 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-reclaim",
     "team-copy",
     "quorum-turnover",
+    "quorum-large-turnover",
     "quorum-sweep",
+    "quorum-large-sweep",
     "quorum-inventory",
     "quorum-retire-action",
+    "quorum-action-pressure",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
     "quorum-resume",
     "cluster-current",
     "local-cluster",
+    "disposable-init",
+    "disposable-router",
+    "disposable-capacity",
+    "disposable-replace",
+    "disposable-layout",
+    "disposable-bind",
+    "disposable-actions",
+    "disposable-edge",
+    "disposable-edge-capacity",
+    "disposable-live-init",
+    "disposable-live-id",
+    "disposable-live-bind",
+    "disposable-live-edge",
+    "disposable-live-prepare",
+    "disposable-live-activate",
+    "disposable-live-verify",
+    "disposable-live-status",
+    "disposable-live-capacity",
     "grow",
     "finish-growth",
     "enroll",
@@ -185,6 +214,21 @@ fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
     let second = args.get(1).copied().unwrap_or("(missing)");
     let mut stale = None;
     for form in forms.iter().filter(|form| named(form, first)) {
+        // Fleet variants precede their local forms in the inventory. Preserve
+        // local arity checks when an invocation does not select a variant.
+        let fleet = match form["id"].as_str() {
+            Some("disposable-live-init-fleet") => {
+                args.len() >= 5 || args.get(3) == Some(&"--fleet")
+            }
+            Some("disposable-live-edge-fleet") => {
+                args.len() >= 6 || args.get(4) == Some(&"--fleet")
+            }
+            Some("disposable-live-activate-fleet") => args.len() >= 6,
+            _ => true,
+        };
+        if !fleet {
+            continue;
+        }
         let prefix = list(form, "prefix")?;
         if args.len() < prefix.len()
             || prefix
@@ -244,6 +288,14 @@ impl<'a> Scan<'a> {
         let count = args.len() as u64;
         let min = form["minArgs"].as_u64();
         let max = form["maxArgs"].as_u64();
+        let invalid_option = match (id, count) {
+            ("disposable-capacity" | "disposable-edge-capacity", 3)
+            | ("disposable-live-capacity", 4) => args.last() != Some(&"--require-writable"),
+            ("disposable-live-init-fleet", 5) | ("disposable-live-edge-fleet", 6) => {
+                args[args.len() - 2] != "--fleet"
+            }
+            _ => false,
+        };
         if let Some(min) = min.filter(|&min| count < min) {
             self.issue(
                 file,
@@ -253,6 +305,15 @@ impl<'a> Scan<'a> {
             self.issue(
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
+            );
+        } else if invalid_option {
+            self.issue(file, &format!("unsupported {id} option"));
+        } else if let Some(counts) = form["argCounts"].as_array()
+            && !counts.iter().any(|allowed| allowed.as_u64() == Some(count))
+        {
+            self.issue(
+                file,
+                &format!("unsupported argument count for {id}: got {count}"),
             );
         } else if let (Some(min), Some(width)) = (min, form["argGroupSize"].as_u64())
             && width > 1
@@ -346,6 +407,14 @@ impl<'a> Scan<'a> {
 
     fn shell(&mut self, source: &str, file: &str) {
         let mut aliases = BTreeMap::new();
+        // These procedures take the service path from their setup.
+        match file {
+            ACTION_PRESSURE_GUIDE | DISPOSABLE_GUIDE | DISPOSABLE_GROWTH_GUIDE => {
+                aliases.insert("FORGE", "forge-service")
+            }
+            RECEIPT_PRESSURE_GUIDE => aliases.insert("service", "forge-service"),
+            _ => None,
+        };
         let mut joined: Vec<String> = Vec::new();
         for line in source
             .lines()
@@ -482,6 +551,23 @@ impl<'a> Scan<'a> {
                     &format!("invalid argument group size or bounds for {id}"),
                 );
             }
+            if let Some(counts) = form.get("argCounts") {
+                let valid = counts.as_array().is_some_and(|counts| {
+                    let first = counts.first().and_then(Value::as_u64);
+                    let last = counts.last().and_then(Value::as_u64);
+                    first.is_some()
+                        && first == min
+                        && last == max
+                        && counts.iter().all(|count| count.as_u64().is_some())
+                        && counts
+                            .windows(2)
+                            .all(|pair| pair[0].as_u64() < pair[1].as_u64())
+                        && form.get("argGroupSize").is_none()
+                });
+                if !valid {
+                    self.issue(DOC, &format!("invalid discrete argument counts for {id}"));
+                }
+            }
             for evidence in list(form, "evidence")? {
                 let name = field(evidence, "file")?;
                 let expected = field(evidence, "text")?;
@@ -555,6 +641,338 @@ pub(super) fn check(root: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disposable_cli_checks_exact_usage_and_roster_arity() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms: list(&data, "forms").unwrap(),
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        for expected in [
+            "disposable-init ACTION_DIR OWNER_PORT...",
+            "disposable-router ACTION_DIR PORT",
+            "disposable-capacity ACTION_DIR [--require-writable]",
+            "disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN",
+            "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-bind FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-edge FILE PORT",
+            "disposable-edge-capacity FILE [--require-writable]",
+        ] {
+            assert!(usage.split(" | ").any(|command| command == expected));
+        }
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing native configuration inventory",
+        )
+        .unwrap();
+        for expected in [
+            "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-bind FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-edge FILE PORT",
+            "disposable-edge-capacity FILE [--require-writable]",
+        ] {
+            assert!(matches(&config["usageCommands"], expected), "{expected}");
+        }
+        scan.guide(doc, DOC);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for id in [
+            "disposable-init",
+            "disposable-router",
+            "disposable-capacity",
+            "disposable-replace",
+            "disposable-edge-capacity",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+        }
+        assert!(GUIDES.contains(&DISPOSABLE_GUIDE));
+        let guide = include_str!("../../../docs/DISPOSABLE_CACHE.md");
+        scan.documented.clear();
+        scan.guide(guide, DISPOSABLE_GUIDE);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for id in [
+            "prepare-member",
+            "owner",
+            "disposable-init",
+            "disposable-router",
+            "disposable-capacity",
+            "disposable-replace",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+        }
+
+        // The executable assignment is in the setup fence. The malformed
+        // router invocation must still be checked in the later fence.
+        let router = r#""$FORGE" disposable-router "$ROOT/authority" 19000"#;
+        assert!(guide.contains(router));
+        let malformed = guide.replacen(router, &format!("{router} EXTRA"), 1);
+        scan.guide(&malformed, DISPOSABLE_GUIDE);
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [format!(
+                "{DISPOSABLE_GUIDE}: extra arguments for disposable-router: got 4, max 3"
+            )],
+        );
+
+        for owner_count in 0..=9 {
+            scan.shell(
+                &format!(
+                    "disposable-init ACTION_DIR{}",
+                    (1..=owner_count)
+                        .map(|port| format!(" {port}"))
+                        .collect::<String>()
+                ),
+                DISPOSABLE_GUIDE,
+            );
+            assert_eq!(
+                std::mem::take(&mut scan.errors).len(),
+                usize::from(![1, 2, 4, 8].contains(&owner_count)),
+                "owner count {owner_count}",
+            );
+        }
+        scan.shell(
+            "forge-service disposable-router ACTION_DIR\n\
+             disposable-router ACTION_DIR 0 EXTRA\n\
+             disposable-capacity\n\
+             disposable-capacity ACTION_DIR EXTRA\n\
+             disposable-capacity ACTION_DIR --require-writable EXTRA\n\
+             disposable-replace ACTION_DIR 1 HASH 0 OLD\n\
+             disposable-replace ACTION_DIR 1 HASH 0 OLD NEW EXTRA\n\
+             disposable-layout FILE CAS_MEMBERS\n\
+             disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS EXTRA\n\
+             disposable-bind FILE PORT\n\
+             disposable-bind FILE PORT ACTION_DIR EXTRA\n\
+             disposable-actions FILE PORT\n\
+             disposable-actions FILE PORT ACTION_DIR EXTRA\n\
+             disposable-edge FILE\n\
+             disposable-edge FILE PORT EXTRA\n\
+             disposable-edge-capacity\n\
+             disposable-edge-capacity FILE --writable\n\
+             disposable-edge-capacity FILE --require-writable EXTRA",
+            DISPOSABLE_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "missing arguments for disposable-router: got 2, need 3",
+                "extra arguments for disposable-router: got 4, max 3",
+                "missing arguments for disposable-capacity: got 1, need 2",
+                "unsupported disposable-capacity option",
+                "extra arguments for disposable-capacity: got 4, max 3",
+                "missing arguments for disposable-replace: got 6, need 7",
+                "extra arguments for disposable-replace: got 8, max 7",
+                "missing arguments for disposable-layout: got 3, need 4",
+                "extra arguments for disposable-layout: got 5, max 4",
+                "missing arguments for disposable-bind: got 3, need 4",
+                "extra arguments for disposable-bind: got 5, max 4",
+                "missing arguments for disposable-actions: got 3, need 4",
+                "extra arguments for disposable-actions: got 5, max 4",
+                "missing arguments for disposable-edge: got 2, need 3",
+                "extra arguments for disposable-edge: got 4, max 3",
+                "missing arguments for disposable-edge-capacity: got 1, need 2",
+                "unsupported disposable-edge-capacity option",
+                "extra arguments for disposable-edge-capacity: got 4, max 3",
+            ]
+            .map(|error| format!("{DISPOSABLE_GUIDE}: {error}")),
+        );
+    }
+
+    #[test]
+    fn disposable_growth_checks_exact_cli_and_guide_aliases() {
+        assert!(GUIDES.contains(&DISPOSABLE_GROWTH_GUIDE));
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing native configuration inventory",
+        )
+        .unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms: list(&data, "forms").unwrap(),
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            include_str!("../../../docs/DISPOSABLE_GROWTH.md"),
+            DISPOSABLE_GROWTH_GUIDE,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for (expected, required, max) in [
+            ("disposable-live-init FILE ROOT", 3, 3),
+            ("disposable-live-edge FILE ROOT PORT", 4, 4),
+            (
+                "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]",
+                4,
+                4,
+            ),
+            ("disposable-live-activate FILE ROOT STAGE_SHA256", 4, 4),
+            ("disposable-live-status FILE ROOT", 3, 3),
+            (
+                "disposable-live-capacity FILE ROOT [--require-writable]",
+                3,
+                4,
+            ),
+        ] {
+            assert!(usage.split(" | ").any(|command| command == expected));
+            assert!(matches(&config["usageCommands"], expected), "{expected}");
+            let mut words: Vec<_> = expected.split_ascii_whitespace().collect();
+            let id = words[0];
+            assert!(scan.documented.contains(id), "{id}");
+            if max > required {
+                *words.last_mut().unwrap() = "--require-writable";
+            }
+            let accepted = words.join(" ");
+            let missing = words[..required - 1].join(" ");
+            let fixture = format!(
+                r#"```sh
+FORGE=/absolute/path/to/forge-service
+"$FORGE" {accepted}
+```
+
+```sh
+FORGE=/another/path/to/forge-service
+"${{FORGE}}" {accepted} EXTRA
+```
+
+```sh
+"$FORGE" {missing}
+```"#
+            );
+            scan.guide(&fixture, DISPOSABLE_GROWTH_GUIDE);
+            assert_eq!(
+                std::mem::take(&mut scan.errors),
+                [
+                    format!(
+                        "{DISPOSABLE_GROWTH_GUIDE}: extra arguments for {id}: got {}, max {max}",
+                        max + 1,
+                    ),
+                    format!(
+                        "{DISPOSABLE_GROWTH_GUIDE}: missing arguments for {id}: got {}, need {required}",
+                        required - 1,
+                    ),
+                ],
+            );
+        }
+
+        scan.shell(
+            r#""$FORGE" disposable-live-capacity FILE ROOT
+"$FORGE" disposable-live-capacity FILE ROOT --writable"#,
+            DISPOSABLE_GROWTH_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            [format!(
+                "{DISPOSABLE_GROWTH_GUIDE}: unsupported disposable-live-capacity option"
+            )],
+        );
+    }
+
+    #[test]
+    fn disposable_fleet_checks_flags_and_receipt_counts() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing native configuration inventory",
+        )
+        .unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms,
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(doc, DOC);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for (id, usage) in [
+            (
+                "disposable-live-init-fleet",
+                "disposable-live-init FILE ROOT --fleet COUNT",
+            ),
+            (
+                "disposable-live-bind",
+                "disposable-live-bind FILE ROOT ROOT_IDS",
+            ),
+            ("disposable-live-id", "disposable-live-id FILE ROOT"),
+            (
+                "disposable-live-edge-fleet",
+                "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256",
+            ),
+            (
+                "disposable-live-activate-fleet",
+                "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...",
+            ),
+            (
+                "disposable-live-verify",
+                "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...",
+            ),
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+            assert!(matches(&config["usageCommands"], usage), "{usage}");
+            assert!(
+                forms
+                    .iter()
+                    .any(|form| form["id"] == id && form["usage"] == usage)
+            );
+        }
+
+        scan.shell(
+            "disposable-live-init FILE ROOT --fleet
+             disposable-live-init FILE ROOT --group 2
+             disposable-live-bind FILE ROOT
+             disposable-live-bind FILE ROOT ROOT_IDS EXTRA
+             disposable-live-id FILE
+             disposable-live-id FILE ROOT EXTRA
+             disposable-live-edge FILE ROOT PORT --fleet
+             disposable-live-edge FILE ROOT PORT --group FLEET_SHA256",
+            DISPOSABLE_GROWTH_GUIDE,
+        );
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [
+                "missing arguments for disposable-live-init-fleet: got 4, need 5",
+                "unsupported disposable-live-init-fleet option",
+                "missing arguments for disposable-live-bind: got 3, need 4",
+                "extra arguments for disposable-live-bind: got 5, max 4",
+                "missing arguments for disposable-live-id: got 2, need 3",
+                "extra arguments for disposable-live-id: got 4, max 3",
+                "missing arguments for disposable-live-edge-fleet: got 5, need 6",
+                "unsupported disposable-live-edge-fleet option",
+            ]
+            .map(|error| format!("{DISPOSABLE_GROWTH_GUIDE}: {error}")),
+        );
+        for verb in ["disposable-live-activate", "disposable-live-verify"] {
+            for receipts in 0..=9 {
+                let command = format!(
+                    "{verb} FILE ROOT STAGE_SHA256{}",
+                    " RECEIPT".repeat(receipts)
+                );
+                scan.shell(&command, DISPOSABLE_GROWTH_GUIDE);
+                let valid = (2..=8).contains(&receipts)
+                    || (verb == "disposable-live-activate" && receipts == 0);
+                assert_eq!(
+                    std::mem::take(&mut scan.errors).len(),
+                    usize::from(!valid),
+                    "{command}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn selects_full_usage_after_launcher_specific_error() {
@@ -730,6 +1148,72 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
     }
 
     #[test]
+    fn action_pressure_checks_all_modes_usage_arity_and_guide() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let command = "quorum-action-pressure";
+        let expected =
+            "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION";
+        assert!(usage.split(" | ").any(|form| form == expected));
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing configuration inventory",
+        )
+        .unwrap();
+        assert!(matches(&config["usageCommands"], expected));
+        assert_eq!(forms.iter().filter(|form| named(form, command)).count(), 3);
+        assert!(GUIDES.contains(&ACTION_PRESSURE_GUIDE));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut scan = Scan {
+            root,
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            include_str!("../../../docs/LARGE_ACTION_PRESSURE.md"),
+            ACTION_PRESSURE_GUIDE,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for mode in ["preview", "once", "watch"] {
+            let id = format!("{command}-{mode}");
+            let entry = form(forms, &[command, mode]).unwrap();
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["prefix"], json!([command, mode]));
+            assert_eq!(entry["usage"], expected);
+            assert_eq!(
+                (entry["minArgs"].as_u64(), entry["maxArgs"].as_u64()),
+                (Some(5), Some(5))
+            );
+            assert!(scan.documented.contains(id.as_str()));
+            scan.shell(
+                &format!("{command} {mode} CONFIG 1\n{command} {mode} CONFIG 1 15 EXTRA"),
+                ACTION_PRESSURE_GUIDE,
+            );
+            assert_eq!(
+                std::mem::take(&mut scan.errors),
+                [
+                    format!("{ACTION_PRESSURE_GUIDE}: missing arguments for {id}: got 4, need 5"),
+                    format!("{ACTION_PRESSURE_GUIDE}: extra arguments for {id}: got 6, max 5"),
+                ],
+            );
+        }
+        scan.shell(
+            r#"env -i FORGE_MIRROR_ACKS=2 "$FORGE" quorum-action-pressure CONFIG watch 1 15"#,
+            ACTION_PRESSURE_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            ["docs/LARGE_ACTION_PRESSURE.md: stale quorum-action-pressure subcommand CONFIG"],
+        );
+    }
+
+    #[test]
     fn quorum_replacement_checks_both_operator_forms() {
         let (data, _) = inventory(
             include_str!("../../../docs/MAINTENANCE_COMMANDS.md"),
@@ -823,6 +1307,9 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
         let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
         let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        assert!(usage.split(" | ").any(|form| {
+            form == "quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ..."
+        }));
         let guide = "docs/QUORUM_TURNOVER.md";
         assert!(GUIDES.contains(&guide));
         let forms = list(&data, "forms").unwrap();
@@ -849,6 +1336,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             "quorum-turnover-cancel",
             "quorum-turnover-retire",
             "quorum-sweep",
+            "quorum-large-sweep",
         ] {
             assert!(scan.documented.contains(id), "{id}");
             assert!(
@@ -866,6 +1354,10 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         for (head, group) in [
             ("quorum-turnover mark CONFIG 1 15", " HASH SIZE CREATED"),
             ("quorum-sweep CONFIG 1 15 PORT DIRECTORY", " HASH SIZE"),
+            (
+                "quorum-large-sweep CONFIG 1 15 PORT DIRECTORY",
+                " HASH SIZE",
+            ),
         ] {
             for count in 1..=16 {
                 scan.shell(&format!("{head}{}", group.repeat(count)), guide);
@@ -892,13 +1384,16 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
              quorum-turnover mark CONFIG 1 15\n\
              quorum-turnover mark CONFIG 1 15 H1 N1 C1 H2 N2\n\
              quorum-sweep CONFIG 1 15 PORT DIRECTORY\n\
-             quorum-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2",
+             quorum-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2\n\
+             quorum-large-sweep CONFIG 1 15 PORT DIRECTORY\n\
+             forge-service quorum-large-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2",
             guide,
         );
         scan.shell(
             &format!(
-                "quorum-turnover mark CONFIG 1 15{}\nquorum-sweep CONFIG 1 15 PORT DIRECTORY{}",
+                "quorum-turnover mark CONFIG 1 15{}\nquorum-sweep CONFIG 1 15 PORT DIRECTORY{}\nquorum-large-sweep CONFIG 1 15 PORT DIRECTORY{}",
                 " HASH SIZE CREATED".repeat(17),
+                " HASH SIZE".repeat(17),
                 " HASH SIZE".repeat(17),
             ),
             guide,
@@ -919,8 +1414,11 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "incomplete group of 3 arguments for quorum-turnover-mark",
                 "missing arguments for quorum-sweep: got 6, need 8",
                 "incomplete group of 2 arguments for quorum-sweep",
+                "missing arguments for quorum-large-sweep: got 6, need 8",
+                "incomplete group of 2 arguments for quorum-large-sweep",
                 "extra arguments for quorum-turnover-mark: got 56, max 53",
                 "extra arguments for quorum-sweep: got 40, max 38",
+                "extra arguments for quorum-large-sweep: got 40, max 38",
             ]
             .map(|error| format!("{guide}: {error}"))
         );
@@ -936,7 +1434,9 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             errors: Vec::new(),
         };
         scan.shell(
-            "quorum-turnover enable CONFIG 1 15\nquorum-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE",
+            "quorum-turnover enable CONFIG 1 15\n\
+             quorum-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE\n\
+             quorum-large-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE",
             DOC,
         );
         assert_eq!(
@@ -944,7 +1444,108 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             [
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-turnover",
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-sweep",
+                "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-large-sweep",
             ],
+        );
+    }
+
+    #[test]
+    fn large_turnover_checks_the_receipt_guide_and_rejects_stale_syntax() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let command = "quorum-large-turnover";
+        let preview = "quorum-large-turnover candidates/plan CONFIG LIMIT";
+        let mutation = "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]";
+        for expected in [preview, mutation] {
+            assert!(usage.split(" | ").any(|form| form == expected));
+        }
+
+        let guide = RECEIPT_PRESSURE_GUIDE;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut scan = Scan {
+            root,
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        assert!(GUIDES.contains(&guide));
+        scan.guide(&read(&root.join(guide)).unwrap(), guide);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(forms.iter().filter(|form| named(form, command)).count(), 6);
+        for (mode, usage, min, max, group) in [
+            ("protect", mutation, 5, 5, None),
+            ("candidates", preview, 4, 4, None),
+            ("plan", preview, 4, 4, None),
+            ("mark", mutation, 8, 53, Some(3)),
+            ("retire", mutation, 5, 5, None),
+            ("cancel", mutation, 5, 5, None),
+        ] {
+            let id = format!("{command}-{mode}");
+            let entry = form(forms, &[command, mode]).unwrap();
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["prefix"], json!([command, mode]));
+            assert_eq!(entry["usage"], usage);
+            assert_eq!(entry["minArgs"].as_u64(), Some(min));
+            assert_eq!(entry["maxArgs"].as_u64(), Some(max));
+            assert_eq!(entry["argGroupSize"].as_u64(), group);
+            assert!(scan.documented.contains(id.as_str()), "{id}");
+        }
+        for count in 1..=16 {
+            scan.shell(
+                &format!(
+                    "{command} mark CONFIG 1 15{}",
+                    " HASH SIZE CREATED".repeat(count)
+                ),
+                guide,
+            );
+        }
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+
+        scan.shell(
+            r#""$service" quorum-large-turnover enable CONFIG 1 15
+               "$service" quorum-large-turnover sweep CONFIG 1 15
+               "$service" quorum-large-turnover protect CONFIG 1 15 60
+               "$service" quorum-large-turnover candidates CONFIG
+               "$service" quorum-large-turnover plan CONFIG 16 EXTRA
+               "$service" quorum-large-turnover mark CONFIG 1 15
+               "$service" quorum-large-turnover mark CONFIG 1 15 H1 N1 C1 H2 N2
+               "$service" quorum-large-turnover retire CONFIG 1 15 HASH SIZE CREATED
+               "$service" quorum-large-turnover cancel CONFIG 1"#,
+            guide,
+        );
+        scan.shell(
+            &format!(
+                "{command} mark CONFIG 1 15{}",
+                " HASH SIZE CREATED".repeat(17)
+            ),
+            guide,
+        );
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [
+                "stale quorum-large-turnover subcommand enable",
+                "stale quorum-large-turnover subcommand sweep",
+                "extra arguments for quorum-large-turnover-protect: got 6, max 5",
+                "missing arguments for quorum-large-turnover-candidates: got 3, need 4",
+                "extra arguments for quorum-large-turnover-plan: got 5, max 4",
+                "missing arguments for quorum-large-turnover-mark: got 5, need 8",
+                "incomplete group of 3 arguments for quorum-large-turnover-mark",
+                "extra arguments for quorum-large-turnover-retire: got 8, max 5",
+                "missing arguments for quorum-large-turnover-cancel: got 4, need 5",
+                "extra arguments for quorum-large-turnover-mark: got 56, max 53",
+            ]
+            .map(|error| format!("{guide}: {error}"))
+        );
+
+        scan.forms = &[];
+        scan.usage = "";
+        scan.shell("quorum-large-turnover protect CONFIG 1 15", guide);
+        assert_eq!(
+            scan.errors,
+            [format!("{guide}: unknown forge-service command {command}")]
         );
     }
 

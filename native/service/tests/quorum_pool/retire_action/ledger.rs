@@ -3,20 +3,20 @@ use serde_json::Value;
 use std::{collections::BTreeMap, env, path::PathBuf, process::Command, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub(super) mod_revision: i64,
     value: String,
 }
 
-pub(super) type Rows = BTreeMap<String, Entry>;
+pub(crate) type Rows = BTreeMap<String, Entry>;
 
-pub(super) struct Ledger {
+pub(crate) struct Ledger {
     client: PathBuf,
     endpoint: String,
 }
 
 impl Ledger {
-    pub(super) fn new(endpoints: [u16; 3]) -> Self {
+    pub(crate) fn new(endpoints: [u16; 3]) -> Self {
         let urls = endpoints
             .map(|port| format!("http://127.0.0.1:{port}"))
             .join(",");
@@ -82,11 +82,11 @@ impl Ledger {
         self.rows("/forge/v1/a/")
     }
 
-    pub(super) fn receipts(&self) -> Rows {
+    pub(crate) fn receipts(&self) -> Rows {
         self.rows("/forge/v1/b/")
     }
 
-    pub(super) fn usage(&self) -> [u64; 3] {
+    pub(crate) fn usage(&self) -> [u64; 3] {
         let value = self.read(&["--print-value-only"], "/forge/v1/usage");
         // One format byte, a 32-byte seal and three big-endian counters.
         let encoded = value.strip_suffix(b"\n").expect("etcdctl value terminator");
