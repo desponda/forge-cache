@@ -1,7 +1,8 @@
 //! One real appended triple for a large leaf referenced only through a Tree.
 use super::{growth::WEIGHT, *};
+use crate::restart_ports::{release, reserve};
 use prost::Message;
-use std::{io::Read as _, path::PathBuf, process::Command};
+use std::{io::Read as _, net::TcpListener, path::PathBuf, process::Command};
 
 #[allow(dead_code)]
 #[path = "../../examples/forge-verify/operator/rpc.rs"]
@@ -63,20 +64,35 @@ fn start_group(
     ports: [u16; 3],
     reopen: bool,
 ) -> [Service; 3] {
+    std::array::from_fn(|i| start_owner(root, &dirs[i], ports[i], reopen))
+}
+
+fn start_reserved_group(
+    root: &TestRoot,
+    dirs: &[PathBuf; 3],
+    listeners: [TcpListener; 3],
+    reopen: bool,
+) -> [Service; 3] {
+    let mut listeners = listeners.into_iter();
     std::array::from_fn(|i| {
-        let mut command = root.owner(&dirs[i], ports[i]);
-        command
-            .env("TOKIO_WORKER_THREADS", "2")
-            .env("FORGE_LARGE_BLOBS", "1")
-            .env("FORGE_LARGE_INVENTORY", "1")
-            .env("FORGE_MAX_BYTES", (64 << 20).to_string())
-            .env(
-                "FORGE_REQUIRE_EXISTING_STORE",
-                if reopen { "1" } else { "0" },
-            );
-        root.start(command, START)
-            .expect("start pinned large owner")
+        let port = release(listeners.next().expect("one reserved listener per owner"));
+        start_owner(root, &dirs[i], port, reopen)
     })
+}
+
+fn start_owner(root: &TestRoot, dir: &PathBuf, port: u16, reopen: bool) -> Service {
+    let mut command = root.owner(dir, port);
+    command
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("FORGE_LARGE_BLOBS", "1")
+        .env("FORGE_LARGE_INVENTORY", "1")
+        .env("FORGE_MAX_BYTES", (64 << 20).to_string())
+        .env(
+            "FORGE_REQUIRE_EXISTING_STORE",
+            if reopen { "1" } else { "0" },
+        );
+    root.start(command, START)
+        .expect("start pinned large owner")
 }
 
 fn start_authority(
@@ -203,14 +219,24 @@ async fn exercise() {
     let root = TestRoot::new().unwrap();
     let dir = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
+    let [
+        router_listener,
+        source_0,
+        source_1,
+        source_2,
+        target_0,
+        target_1,
+        target_2,
+    ] = reserve::<7>().unwrap();
     let paths = [[0, 1, 2], [3, 4, 5]]
         .map(|group| group.map(|i| root.store(&format!("owner-{i}")).unwrap()));
-    let source = start_group(&root, &paths[0], [0; 3], false);
-    let target = start_group(&root, &paths[1], [0; 3], false);
+    let source = start_reserved_group(&root, &paths[0], [source_0, source_1, source_2], false);
+    let target = start_reserved_group(&root, &paths[1], [target_0, target_1, target_2], false);
     let addresses =
         [&source, &target].map(|group| group.each_ref().map(|owner| owner.ready.address));
     let ports = addresses.map(|group| group.map(|address| address.port()));
-    let authority = start_authority(&root, &dir, &spool, 0, &ports[..1], false);
+    let router_port = release(router_listener);
+    let authority = start_authority(&root, &dir, &spool, router_port, &ports[..1], false);
     let address = authority.ready.address;
     let base = fs::read(dir.join("placement.v1")).unwrap();
     let before_members = fs::read(dir.join("members.v1")).unwrap();
@@ -297,7 +323,7 @@ async fn exercise() {
 
     let source = start_group(&root, &paths[0], ports[0], true);
     let target = start_group(&root, &paths[1], ports[1], true);
-    let reopened = start_authority(&root, &dir, &spool, address.port(), &ports, true);
+    let reopened = start_authority(&root, &dir, &spool, router_port, &ports, true);
     assert_eq!(reopened.ready.address, address);
     assert_eq!(fs::read(dir.join("placement.v1")).unwrap(), base);
     assert_eq!(fs::read(dir.join("members.v1")).unwrap(), committed);

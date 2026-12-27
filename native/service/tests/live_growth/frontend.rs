@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     cas_dir::Dir,
+    restart_ports::{release, reserve},
     wire::{
         build::bazel::remote::execution::v2::{
             ActionResult, Digest, UpdateActionResultRequest, action_cache_client::ActionCacheClient,
@@ -21,7 +22,7 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use std::{
     fs, io,
-    net::SocketAddrV4,
+    net::{SocketAddrV4, TcpListener},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -158,9 +159,17 @@ struct Group {
 }
 
 impl Group {
-    async fn start(root: &TestRoot, name: &str, gate_last: bool) -> Self {
+    async fn start(
+        root: &TestRoot,
+        name: &str,
+        gate_last: bool,
+        listeners: [TcpListener; 3],
+    ) -> Self {
         let dirs = std::array::from_fn(|i| root.store(&format!("{name}-{i}")).unwrap());
-        let services = dirs.each_ref().map(|dir| owner(root, dir, 0));
+        let mut listeners = listeners.into_iter();
+        let services = dirs
+            .each_ref()
+            .map(|dir| owner(root, dir, release(listeners.next().unwrap())));
         let gate = if gate_last {
             Some(Gate::start(services[2].ready.address).await)
         } else {
@@ -311,6 +320,10 @@ async fn read_from_new_edge(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persistent_ram_frontend_and_fresh_edges_survive_two_live_appends() {
     let root = TestRoot::new().unwrap();
+    let [router_listener, owner_listeners @ ..] =
+        reserve::<10>().expect("reserve ports for the restarted authority and owners");
+    let mut owner_listeners = owner_listeners.into_iter();
+    let mut next_group = || std::array::from_fn(|_| owner_listeners.next().unwrap());
     let authority = root.store("frontend-authority").unwrap();
     let one = Placement::initial(1).unwrap();
     let two = one.append(WEIGHT).unwrap();
@@ -327,8 +340,13 @@ async fn persistent_ram_frontend_and_fresh_edges_survive_two_live_appends() {
     let second_live = choose(6, plans, [1, 2]);
     let post_cutover = choose(7, plans, [0, 2]);
 
-    let source = Group::start(&root, "source", false).await;
-    let original = router(&root, &authority, 0, &[source.ports()]);
+    let source = Group::start(&root, "source", false, next_group()).await;
+    let original = router(
+        &root,
+        &authority,
+        release(router_listener),
+        &[source.ports()],
+    );
     let port = original.ready.address.port();
     let frontend = Frontend::start(port).await;
     let client = frontend.connect_once().await;
@@ -336,7 +354,7 @@ async fn persistent_ram_frontend_and_fresh_edges_survive_two_live_appends() {
     stream_exact(&client, hot).await;
     frontend.assert_cache(0).await;
 
-    let first = Group::start(&root, "append-one", true).await;
+    let first = Group::start(&root, "append-one", true, next_group()).await;
     append_through_frontend(&authority, 1, &first, &client, hot, &first_live).await;
     inspect(&authority, 2, &[source.ports(), first.ports()], &two).await;
     stream_exact(&client, hot).await;
@@ -351,7 +369,7 @@ async fn persistent_ram_frontend_and_fresh_edges_survive_two_live_appends() {
     let first_action = publish_action(&client, b"gen2 frontend action", &first_live).await;
     read_from_new_edge(&root, &authority, port, &first_action).await;
 
-    let second = Group::start(&root, "append-two", true).await;
+    let second = Group::start(&root, "append-two", true, next_group()).await;
     let layout = [source.ports(), first.ports(), second.ports()];
     append_through_frontend(&authority, 2, &second, &client, hot, &second_live).await;
     inspect(&authority, 3, &layout, &three).await;
