@@ -14,6 +14,13 @@ was forcibly stopped. The HTTP/2 connection stayed open and both routers
 served subsequent reads. Repeat under sustained traffic and measure
 retry costs on independent hardware.
 
+In a [separate live repair run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
+both router sessions completed held downloads through an owner stop.
+They returned the same action before, during and after the outage.
+The team accepted a new file on two owners, tracked one repair, then
+restored the third copy on the original disk. Exercise prolonged loss
+with continued writes and verify recovery under disk pressure.
+
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
 accepted all 512 writes in eight one-owner outages and verified all
 affected objects on the returned volume after every repair. The

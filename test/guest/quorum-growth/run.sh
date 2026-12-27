@@ -98,7 +98,7 @@ cleanup() {
 live_log() {
     case "$1" in
         router-pool) [ "${growth_pool_spool:-0}" = 0 ] ;;
-        relay|large-live-stream) [ "${growth_live_relay:-0}" = 1 ] ;;
+        relay|large-live-stream|large-live-repair) [ "${growth_live_relay:-0}" = 1 ] ;;
         *) return 1 ;;
     esac
 }
@@ -136,7 +136,9 @@ launch() {
         # reader can buffer those lines until EOF. Only use file limits
         # for roles that write no other data here.
         (
-            if [ "$launch_name" = relay ]; then ulimit -f 128; else ulimit -f 16; fi
+            # BusyBox ash counts 512-byte blocks. Use the same byte
+            # budget that collect enforces for this job's stdout.
+            ulimit -f "$(((launch_cap + 511) / 512))" || exit 1
             exec env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@"
         ) >"$out/$launch_name.out" 2>"$out/$launch_name.err" &
     else

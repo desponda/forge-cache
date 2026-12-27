@@ -536,8 +536,39 @@ Mac. This duration does not measure failover latency.
 Two earlier attempts stopped before the cut. The first had no routed
 payload witness. The second buffered the held client's warm rows until
 exit. Require the real launcher capture test as well as the shell
-transcript cases. Interruption during an RPC, independent hardware and
-writes during the outage remain separate checks.
+transcript cases. This trial stopped the owner between calls.
+
+### Rejoin during an upload and repair trial
+
+Follow the [same-disk live repair procedure](../test/guest/quorum-growth/vm/dual/large/README.md#rejoin-the-original-owner-during-live-repair).
+From the repository root, run the transcript checks on the resulting
+stage, then exercise the capture budget in the guest's BusyBox shell.
+
+```sh
+dual=test/guest/quorum-growth/vm/dual
+bash "$dual/tests/repair-transcripts.sh" "$SCRATCH/live-repair"
+sh "$dual/tests/pool-capture.sh"
+```
+
+On one ARM64 Mac, fresh and strict reopen verified all 12 copies in
+23.027 and 15.538 seconds. The third boot took 18.829 seconds. During
+that phase the host stopped owner 4 after the two client streams each
+received a prefix. The connected routers completed the reads and
+returned the original action during the outage. One 16,777,253-byte
+upload succeeded on owners 5 and 6 with one matching repair ticket.
+Owner 4 returned on its original volume with a different boot ID.
+Both routers then verified the action again. Generation 2 and CONFIG
+revision 10 stayed fixed. The host recorded the outstanding repair at
+11.741 seconds and the completion marker at 15.159 seconds. These
+timestamps include polling and restart coordination.
+
+An earlier attempt exited 153 after repair. The capture shell imposed
+an 8 KiB file limit on a 16 KiB report. The isolated BusyBox fixture
+reproduced the failure and passed after the launcher derived the limit
+from the declared byte budget. The verifier rejected 32 altered
+transcripts. The held reads prove continuity of public responses.
+A router may already have staged the owner payload before the cut.
+Independent hardware and sustained concurrent builds remain open.
 
 ### Recover a large owner volume
 

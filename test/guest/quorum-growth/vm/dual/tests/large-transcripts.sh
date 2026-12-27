@@ -21,9 +21,10 @@ sources=()
 for file in "$here"/host/*.swift; do
     if [ "$file" != "$entry" ]; then sources+=("$file"); fi
 done
+repair=("$here/host/tests/LiveRepairFixture.swift" "$here/host/tests/RepairReportsFixture.swift")
 xcrun swiftc -j1 -warnings-as-errors -target arm64-apple-macos14.0 \
     -module-cache-path "$scratch/swift-cache" "${sources[@]}" "$here/../host/PendingEvidence.swift" \
-    "$scratch/Launcher.swift" "$scratch/main.swift" -o "$scratch/test-launch"
+    "${repair[@]}" "$scratch/Launcher.swift" "$scratch/main.swift" -o "$scratch/test-launch"
 # Use the actual command parser for bad arity and legacy disk-loss launch forms.
 xcrun swiftc -j1 -warnings-as-errors -target arm64-apple-macos14.0 \
     -module-cache-path "$scratch/swift-cache" "${sources[@]}" "$here/../host/PendingEvidence.swift" \
