@@ -193,6 +193,32 @@ The scripts leave evidence under the scratch directory. This trial
 covers one host and a fixed layout. See the [operator guide](DISPOSABLE_LARGE.md)
 for deployment limits.
 
+### Expand while serving large outputs
+
+Run the large transfer tests above, then use a second empty ext4
+directory for the [Bazel append drill](../test/disposable-cache/large-growth.sh).
+
+```sh
+bash test/disposable-cache/large-growth.sh \
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+```
+
+The seed build uploads two outputs. Five fresh output bases must return
+two remote hits apiece with uploads disabled across prepare, activation
+and cold reopen. The added store must stay empty through those reads.
+Then upload one fresh 16,777,232-byte file, check its bytes on that
+store and read it through the other edge with uploads disabled. The
+original payload segment may grow slightly because Bazel also uploads
+the new action and command. Check the unchanged prefix and both segment
+hashes across the final hit. Require `FORGE_DISPOSABLE_LARGE_GROWTH_PASS`.
+This trial measures placement and delivery. It cannot count transferred
+bytes or device operations.
+
+Separate Rust cases exercise two enrolled roots at different phases,
+a held 64 KiB prefix whose upload finishes after activation, and a
+restart with the original owner offline. The prefix check needs access
+to the fixture child's `/proc` file descriptors.
+
 To capture device work per build, use an otherwise idle guest with
 scratch on a separate whole virtio disk. Build the `disk-deltas`
 example in release mode. Set both `FORGE_COST_DISK_STAT` to that

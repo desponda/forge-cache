@@ -139,11 +139,14 @@ directory after an append.
 
 ## Inspect space on the CAS owners
 
-The setup above leaves inventory off. To get a complete capacity
+The fixed setup leaves inventory off. To get a complete capacity
 report, start each dedicated CAS owner with the additional setting
 `FORGE_LARGE_INVENTORY=1`. Keep its other flags unchanged. This
 setting is independent of the HTTP dashboard (`FORGE_INVENTORY_PORT`).
-Use the saved map to inspect the CAS owners in slot order.
+For live edges use `disposable-live-capacity "$MAP" "$STATE" --require-writable`.
+It follows the current write placement, including added owners after
+activation. The following fixed command always samples **only the
+original map**, even after an append.
 
 ```sh
 env -i PATH="$PATH" "$FORGE" disposable-edge-capacity "$MAP" --require-writable

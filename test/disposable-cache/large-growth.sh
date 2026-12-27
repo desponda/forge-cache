@@ -226,13 +226,24 @@ empty_candidate after-reopen
 cmp -s -- "$run/before-prepare.candidate" "$run/after-reopen.candidate" || fail 'candidate payload file changed identity'
 phase=fresh-target
 add_fresh_target
-sha256sum -- "$run/cas0/payload.v1.seg" >"$run/base-payload.before.sha256"
+original="$run/cas0/payload.v1.seg"
+base_bytes=$(stat -c '%s' -- "$original")
+read -r base_digest _ < <(sha256sum <"$original")
 build fresh-upload edge0
 verify_fresh_extent "$workspace/bazel-bin/fresh.bin"
-sha256sum --check --status "$run/base-payload.before.sha256" || fail 'fresh upload changed original owner payload'
-sha256sum -- "$run/cas1/payload.v1.seg" >"$run/added-payload.after-upload.sha256"
+# The client also uploads the Action and Command by their own digests.
+# Permit a small append on the original disk. Preserve its entire old
+# prefix and rule out a second copy of this nonrepeating output.
+final_bytes=$(stat -c '%s' -- "$original")
+((base_bytes > 0 && final_bytes >= base_bytes && final_bytes - base_bytes <= 65536 &&
+    final_bytes < fresh_size)) || fail 'unexpected original payload size after fresh build'
+prefix=$(head -c "$base_bytes" -- "$original" | sha256sum)
+[[ ${prefix%% *} == "$base_digest" ]] || fail 'fresh upload changed the original payload prefix'
+printf 'before_bytes\tafter_bytes\tappended_bytes\n%s\t%s\t%s\n' \
+    "$base_bytes" "$final_bytes" "$((final_bytes - base_bytes))" >"$run/original.extent.tsv"
+sha256sum -- "$original" "$run/cas1/payload.v1.seg" >"$run/payloads.after-upload.sha256"
 build fresh-hit edge1
-sha256sum --check --status "$run/base-payload.before.sha256" "$run/added-payload.after-upload.sha256" ||
+sha256sum --check --status "$run/payloads.after-upload.sha256" ||
     fail 'read-only hit changed an owner payload'
 sha256sum --check --status "$run/layout.sha256" "$run/executables.sha256" || fail 'trial inputs changed'
 phase=cleanup
