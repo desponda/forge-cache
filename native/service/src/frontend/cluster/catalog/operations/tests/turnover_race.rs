@@ -34,7 +34,14 @@ async fn stale_full_ack_cannot_republish_a_withdrawn_receipt_with_unchanged_pins
     // This is a duplicate at admission, but v3 still fences its owner ACKs.
     let writer = Arc::new(Catalog::new(&operator.base).unwrap());
     let root = base_router(writer.clone()).unwrap();
-    assert!(writer.preflight(&[FIRST, SECOND]).await.unwrap().is_empty());
+    assert!(
+        writer
+            .preflight(&[FIRST, SECOND])
+            .await
+            .unwrap()
+            .missing
+            .is_empty()
+    );
     let (admitted, revision) = root.routed().unwrap();
     assert_eq!(revision, enabled.revision);
     assert_eq!(admitted.receipt_serial(), enabled.routes.serial());
@@ -45,7 +52,7 @@ async fn stale_full_ack_cannot_republish_a_withdrawn_receipt_with_unchanged_pins
         operator
             .client
             .turnover(
-                (&enabled.bytes, enabled.revision),
+                &enabled,
                 marked.encode(&operator.base).unwrap(),
                 &cohort,
                 None,
@@ -108,7 +115,7 @@ async fn stale_full_ack_cannot_republish_a_withdrawn_receipt_with_unchanged_pins
     );
 
     // A fresh admission on the same router can publish a new incarnation.
-    let missing = writer.preflight(&[FIRST, SECOND]).await.unwrap();
+    let missing = writer.preflight(&[FIRST, SECOND]).await.unwrap().missing;
     assert_eq!(missing, HashSet::from([FIRST]));
     let (fresh, revision) = root.routed().unwrap();
     assert_eq!(revision, barrier.revision);

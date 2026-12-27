@@ -208,12 +208,7 @@ impl Lab {
         assert!(
             catalog
                 .client
-                .turnover(
-                    (&epoch.bytes, epoch.revision),
-                    marked.encode(&catalog.base).unwrap(),
-                    &cohort,
-                    None,
-                )
+                .turnover(&epoch, marked.encode(&catalog.base).unwrap(), &cohort, None,)
                 .await
                 .unwrap()
         );

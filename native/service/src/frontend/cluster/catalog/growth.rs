@@ -259,10 +259,21 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
 pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
     let policy = super::policy(role)?;
     let base = bootstrap(Path::new(file), &policy)?;
+    if role == Role::ActionPressure && (!base.members.large || !base.two_copy) {
+        return Err("action pressure requires a shared large catalog".into());
+    }
+    if role == Role::LargeTurnover && (!base.members.large || !base.two_copy) {
+        return Err("large receipt turnover requires a shared large catalog".into());
+    }
     if base.members.large
         && !matches!(
             role,
-            Role::Inspect | Role::Append | Role::AppendWorker | Role::RecoveryWorker
+            Role::Inspect
+                | Role::Append
+                | Role::AppendWorker
+                | Role::RecoveryWorker
+                | Role::ActionPressure
+                | Role::LargeTurnover
         )
     {
         return Err("large catalogs support append, owner recovery and inspection only".into());

@@ -34,6 +34,9 @@ FORGE_MIRROR_ACKS=2 "$service" quorum-reclaim preview "$CONFIG" "$GENERATION" "$
 "$service" quorum-inventory "$CONFIG" receipts 64 -
 "$service" quorum-inventory "$CONFIG" actions 16 -
 "$service" quorum-retire-action "$CONFIG" "$HASH" "$SIZE" "$ACTION_REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-action-pressure preview "$CONFIG" "$GENERATION" "$PLACEMENT_REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-action-pressure once "$CONFIG" "$GENERATION" "$PLACEMENT_REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-action-pressure watch "$CONFIG" "$GENERATION" "$PLACEMENT_REVISION"
 "$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
 "$service" plan-growth "$ACTION_DIR" 2
 "$service" estimate-growth "$ACTION_DIR" 2 0 32 start
@@ -76,6 +79,12 @@ at the corresponding stage of the procedure.
 For [historical copies in an expanded team cache](QUORUM_RECLAIM.md),
 use `quorum-reclaim` on one stopped owner. Preview the batch before
 applying it and check health and repair debt after rejoining.
+
+Use `quorum-action-pressure` with an active shared large catalog and
+`FORGE_MIRROR_ACKS=2`. Check the generation and placement revision before
+running `preview`. Use `once` for at most one retirement or `watch` for
+supervised polling. Retiring an action leaves its CAS receipts, owner
+bytes and repair tickets in place. [Action pressure procedure](LARGE_ACTION_PRESSURE.md)
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
 
@@ -200,6 +209,47 @@ service=native/service/target/release/forge-service
 FORGE_MIRROR_ACKS=2 "$service" quorum-sweep "$CONFIG" "$GENERATION" "$REVISION" "$PORT" "$DIRECTORY" "$HASH" "$SIZE"
 ```
 
+## Protected large quorum receipt turnover
+
+Follow [large receipt pressure](LARGE_RECEIPT_PRESSURE.md) on an active
+shared-large two-ACK catalog. Before activating v5, drain clients and
+confirm all running or restartable Forge roles can read v5. Protection is
+one-way. Use the current generation and CONFIG modification revision
+with no mark or placement transition in progress.
+
+```bash
+service=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover protect "$CONFIG" "$GENERATION" "$REVISION"
+```
+
+Require `protected grace_seconds=60` and confirm
+`retirement_grace_seconds: 60` in `quorum-status`. The read-only
+`candidates` and `plan` commands suggest up to 16 receipts. Plan totals
+describe logical receipt bytes. Review the cohort and use the report's
+`placement_revision` for `mark`. Each mark takes one to 16 exact digest,
+size and receipt creation revision triples.
+
+```bash
+service=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover candidates "$CONFIG" 16
+FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover plan "$CONFIG" 16
+FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover mark "$CONFIG" "$GENERATION" "$REVISION" "$HASH" "$SIZE" "$CREATED"
+```
+
+Actions that reference a marked receipt miss while ordinary CAS reads
+remain available. Refresh the CONFIG revision after marking. Choose
+`retire` to check the cohort, wait a full 60 monotonic seconds, then
+recheck and scan for action references before withdrawing receipts.
+Choose `cancel` to clear the mark and keep the receipts. A new retirement
+attempt starts a fresh wait. Successful retirement frees catalog receipt
+slots. Owner files remain on disk.
+
+```bash
+service=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover retire "$CONFIG" "$GENERATION" "$REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-large-turnover cancel "$CONFIG" "$GENERATION" "$REVISION"
+```
+
 ## Machine-checkable CLI inventory
 
 The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the listed bare maintenance and quorum verbs, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`. A `null` maximum means the command accepts a variable-length tail. For bounded repeated arguments, `minArgs` includes the first group and `argGroupSize` is the number of tokens per group.
@@ -244,10 +294,19 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-turnover-mark", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "mark"], "minArgs": 8, "maxArgs": 53, "argGroupSize": 3, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut mark(&config, 1, enabled, &target, original_created));" }] },
     { "id": "quorum-turnover-cancel", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "cancel"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut turnover(&config, \"cancel\", 1, marked_again));" }] },
     { "id": "quorum-turnover-retire", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "retire"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut turnover(&config, \"retire\", 1, marked));" }] },
+    { "id": "quorum-large-turnover-protect", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "protect"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "run(&mut mutation(&config, \"protect\", base), START)?" }] },
+    { "id": "quorum-large-turnover-candidates", "usage": "quorum-large-turnover candidates/plan CONFIG LIMIT", "prefix": ["quorum-large-turnover", "candidates"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover_fences.rs", "text": "let candidates = report(turnover(TURNOVER, \"candidates\", config).arg(\"16\"));" }] },
+    { "id": "quorum-large-turnover-plan", "usage": "quorum-large-turnover candidates/plan CONFIG LIMIT", "prefix": ["quorum-large-turnover", "plan"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "let plan = report(turnover(&config, \"plan\").arg(\"4\"))?;" }] },
+    { "id": "quorum-large-turnover-mark", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "mark"], "minArgs": 8, "maxArgs": 53, "argGroupSize": 3, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "mark(&config, cancelled, orphan_row)?;" }] },
+    { "id": "quorum-large-turnover-cancel", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "cancel"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "run(&mut mutation(&config, \"cancel\", marked_live), START)?" }] },
+    { "id": "quorum-large-turnover-retire", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "retire"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "run(&mut mutation(&config, \"retire\", marked), RETIRE_LIMIT)?" }] },
     { "id": "quorum-sweep", "usage": "quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/retired_disk.rs", "text": "success(&mut sweep(config, before_sweep, port, &dir, &[&retired]));" }] },
     { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },
+    { "id": "quorum-action-pressure-preview", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "preview"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_action_pressure.rs", "text": "pressure(&config, revision, \"preview\", \"candidate\", FIRST_HIGH)?" }] },
+    { "id": "quorum-action-pressure-once", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "once"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_action_pressure.rs", "text": "pressure(&config, revision, \"once\", \"retired\", LIMIT)?" }] },
+    { "id": "quorum-action-pressure-watch", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "watch"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/src/frontend/cluster/catalog/pressure/tests.rs", "text": "for mode in [\"preview\", \"once\", \"watch\"]" }] },
     { "id": "quorum-prepare", "usage": "quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-prepare"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-prepare \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-grow", "usage": "quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-grow"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/run.sh", "text": "quorum-grow \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-abort", "usage": "quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION", "prefix": ["quorum-abort"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-abort \"$config\" 1 1 \"$target_triple\"" }] },

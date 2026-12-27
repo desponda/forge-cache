@@ -1,7 +1,8 @@
 //! Test the retirement check against sealed action rows.
 use super::*;
-use crate::api::{ActionResult, Digest, OutputDirectory};
+use crate::api::{ActionResult, Digest, ExecutedActionMetadata, OutputDirectory, OutputFile};
 use prost::Message;
+use std::collections::BTreeSet;
 use tonic::Code;
 
 pub(super) fn tree_row(edges: &[crate::action_record::Edge]) -> (Entry, u64) {
@@ -67,64 +68,201 @@ fn corrupt_or_incomplete_closure_cannot_prove_absence() {
     }
 }
 
-#[tokio::test]
-async fn skewed_walk_checks_all_buckets_and_finds_the_last_protected_leaf() {
-    let total = 16_384_u64;
-    for protected in [false, true] {
-        let payload = if protected {
-            let (row, _) = tree_row(&[STDOUT, TREE, LEAF]);
-            record::open_action(&row.key, &row.value).unwrap().to_vec()
-        } else {
-            Vec::new()
-        };
-        let usage = record::Usage {
-            actions: total,
+const COMPACT_BYTES: u64 = 4 << 20;
+const COMPACT_ROWS: usize = 64;
+const TOTAL: u64 = 16_384;
+
+fn inline_payload(worker_len: usize) -> Vec<u8> {
+    ActionResult {
+        execution_metadata: Some(ExecutedActionMetadata {
+            worker: "w".repeat(worker_len),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+fn sealed_action(key: Vec<u8>, payload: &[u8]) -> Entry {
+    let value = record::seal_action(&key, payload).unwrap();
+    Entry {
+        key,
+        value,
+        created: 5,
+        revision: 5,
+        version: 1,
+        lease: 0,
+    }
+}
+
+fn file_row(size: u64) -> (Entry, record::Usage) {
+    let payload = ActionResult {
+        output_files: vec![
+            OutputFile {
+                path: "small".into(),
+                digest: Some(Digest {
+                    hash: "11".repeat(32),
+                    size_bytes: 7,
+                }),
+                ..Default::default()
+            },
+            OutputFile {
+                path: "large".into(),
+                digest: Some(Digest {
+                    hash: "33".repeat(32),
+                    size_bytes: size as i64,
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    (
+        sealed_action(record::action_key([0xab; 32], 0), &payload),
+        record::Usage {
+            actions: 1,
             action_bytes: payload.len() as u64,
             ..Default::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn large_retirement_scan_protects_exact_small_and_large_references() {
+    let size = LARGE_OBJECT_LIMIT as u64;
+    let (row, usage) = file_row(size);
+    let cases = [
+        ([0x11; 32], 7, true),
+        ([0x33; 32], size, true),
+        ([0x33; 32], size - 1, false),
+    ];
+    for (key, size, protected) in cases {
+        let cohort = [(key, size, 4)];
+        validate_retirement_cohort(&cohort, OutputProfile::Large).unwrap();
+        let result = scan_actions(
+            usage,
+            1,
+            OutputProfile::Large,
+            async |_, cursor: Option<&[u8]>| {
+                assert!(cursor.is_none());
+                Ok((vec![row.clone()], 1))
+            },
+            |edges| reject_referenced(edges, &cohort),
+        )
+        .await;
+        if protected {
+            assert_scan_error(
+                result.unwrap_err(),
+                Code::FailedPrecondition,
+                "receipt is referenced by a stored action",
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+    assert!(validate_retirement_cohort(&[([0x33; 32], size, 4)], OutputProfile::Standard).is_err());
+    assert!(
+        validate_retirement_cohort(&[([0x33; 32], size + 1, 4)], OutputProfile::Large).is_err()
+    );
+}
+
+#[tokio::test]
+async fn incompatible_or_corrupt_action_cannot_supply_retirement_evidence() {
+    let (standard_overflow, standard_usage) = file_row(OBJECT_LIMIT as u64 + 1);
+    let (large_overflow, large_usage) = file_row(LARGE_OBJECT_LIMIT as u64 + 1);
+    let (mut corrupt, corrupt_usage) = file_row(LARGE_OBJECT_LIMIT as u64);
+    corrupt.value[1] ^= 1;
+    for (profile, row, usage) in [
+        (OutputProfile::Standard, standard_overflow, standard_usage),
+        (OutputProfile::Large, large_overflow, large_usage),
+        (OutputProfile::Large, corrupt, corrupt_usage),
+    ] {
+        let result = scan_actions(
+            usage,
+            1,
+            profile,
+            async |_, cursor: Option<&[u8]>| {
+                assert!(cursor.is_none());
+                Ok((vec![row.clone()], 1))
+            },
+            |_| panic!("invalid action supplied retirement evidence"),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+}
+
+fn assert_scan_error(error: Box<dyn Error>, code: Code, message: &str) {
+    let status = error.downcast_ref::<Status>().expect("catalog scan status");
+    assert_eq!(status.code(), code);
+    assert_eq!(status.message(), message);
+}
+
+#[test]
+fn historical_action_plan_uses_the_inclusive_compact_charge_cutoff() {
+    for (actions, bytes, limit, buckets) in [
+        (0, 0, COMPACT_ROWS, 1),
+        (4096, COMPACT_BYTES, COMPACT_ROWS, 1),
+        (4097, COMPACT_BYTES, COMPACT_ROWS, 16),
+        (TOTAL, COMPACT_BYTES, COMPACT_ROWS, 16),
+        (255, COMPACT_BYTES + 1, 8, 1),
+        (256, COMPACT_BYTES + 1, 8, 16),
+        (4096, COMPACT_BYTES + 1, 8, 16),
+        (4097, COMPACT_BYTES + 1, 8, 256),
+        (TOTAL, COMPACT_BYTES + 1, 8, 256),
+    ] {
+        let mut count = 0;
+        for bucket in ActionBucket::all(actions, bytes) {
+            assert_eq!(bucket.limit(), limit, "{actions} actions, {bytes} bytes");
+            count += 1;
+        }
+        assert_eq!(count, buckets, "{actions} actions, {bytes} bytes");
+    }
+}
+
+async fn walk(buckets: &[u64], limit: usize, inline_worker: usize, expected_requests: usize) {
+    assert_eq!(buckets.iter().sum::<u64>(), TOTAL);
+    let inline = inline_payload(inline_worker);
+    let (tree, _) = tree_row(&[STDOUT, TREE, LEAF]);
+    let tree = record::open_action(&tree.key, &tree.value).unwrap();
+    for protected in [false, true] {
+        let last = if protected { tree } else { inline.as_slice() };
+        let usage = record::Usage {
+            actions: TOTAL,
+            action_bytes: (TOTAL - 1) * inline.len() as u64 + last.len() as u64,
+            ..Default::default()
         };
-        let mut visited = 0;
+        assert_eq!(usage.action_bytes <= COMPACT_BYTES, limit == COMPACT_ROWS);
         let mut ranges = 0;
         let mut fetched = 0;
+        let mut range_start = 0;
+        let mut visited = 0;
         let mut requests = 0;
         let result = scan_actions(
             usage,
             1,
             OutputProfile::Standard,
-            async |_, cursor: Option<&[u8]>| {
+            async |bucket, cursor: Option<&[u8]>| {
+                assert_eq!(bucket.limit(), limit);
                 requests += 1;
+                assert!(requests <= expected_requests);
                 if cursor.is_none() {
                     ranges += 1;
+                    range_start = fetched;
                 }
-                if ranges < 256 {
-                    assert!(cursor.is_none());
-                    return Ok((vec![], 0));
-                }
-                assert_eq!(ranges, 256);
-                // All keys are in the last bucket. The final row alone
-                // contains the nested leaf, with no direct output edge to it.
-                if fetched > 0 {
-                    let previous = record::action_key([0xff; 32], fetched - 1);
-                    assert_eq!(cursor, Some(previous.as_slice()));
-                }
-                let remaining = total - fetched;
-                let count = remaining.min(8);
+                let remaining = buckets[ranges - 1] - (fetched - range_start);
+                let high = (ranges * (256 / buckets.len()) - 1) as u8;
+                let key = |index| record::action_key([high; 32], index);
+                let (start, end) = bucket.bounds();
+                assert!((start..end).contains(&key(fetched)));
+                let previous = (fetched > range_start).then(|| key(fetched - 1));
+                assert_eq!(cursor, previous.as_deref());
+                let count = remaining.min(limit as u64);
                 let rows = (fetched..fetched + count)
                     .map(|index| {
-                        let key = record::action_key([0xff; 32], index);
-                        let data = if index == total - 1 {
-                            payload.as_slice()
-                        } else {
-                            b""
-                        };
-                        let value = record::seal_action(&key, data).unwrap();
-                        Entry {
-                            key,
-                            value,
-                            created: 5,
-                            revision: 5,
-                            version: 1,
-                            lease: 0,
-                        }
+                        let payload = if index == TOTAL - 1 { last } else { &inline };
+                        sealed_action(key(index), payload)
                     })
                     .collect();
                 fetched += count;
@@ -132,71 +270,177 @@ async fn skewed_walk_checks_all_buckets_and_finds_the_last_protected_leaf() {
             },
             |dependencies| {
                 visited += 1;
+                // All earlier inline results are dependency-free; only the final
+                // sealed Tree closure may supply the protected nested child.
+                if protected && visited == TOTAL {
+                    assert_eq!(
+                        dependencies.iter().copied().collect::<BTreeSet<_>>(),
+                        BTreeSet::from([STDOUT, TREE, LEAF])
+                    );
+                } else {
+                    assert!(dependencies.is_empty());
+                }
                 reject_referenced(dependencies, &[(LEAF.0, LEAF.1, 9)])
             },
         )
         .await;
         if protected {
-            assert_eq!(
-                result.unwrap_err().downcast_ref::<Status>().unwrap().code(),
-                Code::FailedPrecondition
+            assert_scan_error(
+                result.unwrap_err(),
+                Code::FailedPrecondition,
+                "receipt is referenced by a stored action",
             );
         } else {
             result.unwrap();
         }
-        assert_eq!(visited, total);
-        assert_eq!(requests, 2303);
+        assert_eq!(ranges, buckets.len());
+        assert_eq!(fetched, TOTAL);
+        assert_eq!(visited, TOTAL);
+        assert_eq!(requests, expected_requests);
     }
 }
 
 #[tokio::test]
+async fn skewed_walk_checks_all_buckets_and_finds_the_last_protected_leaf() {
+    let mut legacy = [0; 256];
+    legacy[255] = TOTAL;
+    // 255 empty queries and 2,048 eight-row pages. Valid inline execution
+    // metadata puts the sealed usage above the compact charge cutoff.
+    walk(&legacy, 8, 256, 2303).await;
+
+    let mut compact = [0; 16];
+    compact[15] = TOTAL;
+    // 15 empty queries and 256 full 64-row pages.
+    walk(&compact, COMPACT_ROWS, 240, 271).await;
+}
+
+#[tokio::test]
+async fn sparse_compact_walk_restarts_cursors_across_empty_ranges() {
+    let mut sparse = [0; 16];
+    sparse[0] = 65;
+    sparse[6] = 1;
+    sparse[15] = TOTAL - 66;
+    // 13 empty queries and 2 + 1 + 255 nonempty pages.
+    walk(&sparse, COMPACT_ROWS, 240, 271).await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Missing,
+    Shrinking,
+    Undersized,
+    Oversized,
+}
+
+#[tokio::test]
 async fn action_walk_rejects_missing_rows_and_changed_suffix_or_charge() {
-    for (actions, bytes, mode) in [(0, 0, 0), (2, 0, 1), (9, 0, 2), (1, 1, 3), (1, 0, 4)] {
-        let usage = record::Usage {
-            actions,
-            action_bytes: bytes,
-            ..Default::default()
-        };
-        let mut requests = 0;
-        let error = scan_actions(
-            usage,
-            1,
-            OutputProfile::Standard,
-            async |_, _: Option<&[u8]>| {
-                requests += 1;
-                let (rows, count, data) = match (mode, requests) {
-                    (0, 1) => (1, 1, b"".as_slice()), // Unexpected row with zero usage.
-                    (1, 1) => (1, 1, b"".as_slice()), // Missing row at completion.
-                    (2, 1) => (8, 9, b"".as_slice()),
-                    (2, 2) => (0, 0, b"".as_slice()), // Shrinking suffix is impossible.
-                    (3, 1) => (1, 1, b"".as_slice()), // Charged payload absent.
-                    (4, 1) => (1, 1, b"\x20\x07".as_slice()), // Charged payload exceeds usage.
-                    _ => panic!("unexpected action page"),
-                };
-                let rows = (0..rows)
-                    .map(|i| {
-                        let key = record::action_key([7; 32], i);
-                        let value = record::seal_action(&key, data).unwrap();
-                        Entry {
-                            key,
-                            value,
-                            created: 5,
-                            revision: 5,
-                            version: 1,
-                            lease: 0,
-                        }
-                    })
-                    .collect();
-                Ok((rows, count))
-            },
-            |_| Ok(()),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<Status>().unwrap().code(),
-            Code::DataLoss
-        );
-        assert_eq!(requests, if mode == 2 { 2 } else { 1 });
+    // The heavy fixture charges over 4 MiB while holding only eight
+    // generated rows at once. The compact fixture needs two pages.
+    for (limit, total, worker_len) in [(8_usize, 65_u64, 64 << 10), (COMPACT_ROWS, 65, 8)] {
+        let payload = inline_payload(worker_len);
+        for fault in [
+            Fault::Missing,
+            Fault::Shrinking,
+            Fault::Undersized,
+            Fault::Oversized,
+        ] {
+            let exact_charge = total * payload.len() as u64;
+            let declared_charge = match fault {
+                Fault::Undersized => exact_charge - 1,
+                Fault::Oversized => exact_charge + 1,
+                _ => exact_charge,
+            };
+            let usage = record::Usage {
+                actions: total,
+                action_bytes: declared_charge,
+                ..Default::default()
+            };
+            assert_eq!(usage.action_bytes <= COMPACT_BYTES, limit == COMPACT_ROWS);
+            let row_count = total - u64::from(fault == Fault::Missing);
+            let key = |i| record::action_key([7; 32], i);
+            let mut fetched = 0;
+            let mut visited = 0;
+            let mut requests = 0;
+            let error = scan_actions(
+                usage,
+                1,
+                OutputProfile::Standard,
+                async |bucket, cursor: Option<&[u8]>| {
+                    assert_eq!(bucket.limit(), limit);
+                    requests += 1;
+                    assert!(requests <= row_count.div_ceil(limit as u64));
+                    let previous = (fetched > 0).then(|| key(fetched - 1));
+                    assert_eq!(cursor, previous.as_deref());
+                    // A correctly shaped page advertises a smaller historical
+                    // suffix than the preceding page promised.
+                    let remaining =
+                        row_count - fetched - u64::from(fault == Fault::Shrinking && requests == 2);
+                    let count = remaining.min(limit as u64);
+                    let rows = (fetched..fetched + count)
+                        .map(|index| sealed_action(key(index), &payload))
+                        .collect();
+                    fetched += count;
+                    Ok((rows, remaining))
+                },
+                |dependencies| {
+                    assert!(dependencies.is_empty());
+                    visited += 1;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            let (message, expected_visited, expected_requests) = match fault {
+                Fault::Missing => (
+                    "action row count disagrees with the catalog cut",
+                    row_count,
+                    row_count.div_ceil(limit as u64),
+                ),
+                Fault::Shrinking => (
+                    "action row count disagrees with the catalog cut",
+                    limit as u64,
+                    2,
+                ),
+                Fault::Undersized => (
+                    "charged action bytes disagree with the catalog cut",
+                    row_count - 1,
+                    row_count.div_ceil(limit as u64),
+                ),
+                Fault::Oversized => (
+                    "charged action bytes disagree with the catalog cut",
+                    row_count,
+                    row_count.div_ceil(limit as u64),
+                ),
+            };
+            assert_scan_error(error, Code::DataLoss, message);
+            assert_eq!(visited, expected_visited, "{limit} rows/page, {fault:?}");
+            assert_eq!(requests, expected_requests, "{limit} rows/page, {fault:?}");
+        }
     }
+}
+
+#[tokio::test]
+async fn action_walk_rejects_a_row_outside_zero_usage() {
+    let mut requests = 0;
+    let error = scan_actions(
+        record::Usage::default(),
+        1,
+        OutputProfile::Standard,
+        async |bucket, cursor: Option<&[u8]>| {
+            assert_eq!(bucket.limit(), COMPACT_ROWS);
+            assert!(cursor.is_none());
+            requests += 1;
+            assert_eq!(requests, 1);
+            Ok((vec![sealed_action(record::action_key([7; 32], 0), b"")], 1))
+        },
+        |_| panic!("inconsistent row count reached the action visitor"),
+    )
+    .await
+    .unwrap_err();
+    assert_scan_error(
+        error,
+        Code::DataLoss,
+        "action row count disagrees with the catalog cut",
+    );
+    assert_eq!(requests, 1);
 }

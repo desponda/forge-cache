@@ -72,6 +72,14 @@ fn object_limit(profile: OutputProfile) -> u64 {
     }
 }
 
+fn snapshot_profile(snapshot: &Snapshot) -> OutputProfile {
+    if snapshot.epoch.routes.current.large {
+        OutputProfile::Large
+    } else {
+        OutputProfile::Standard
+    }
+}
+
 pub(crate) async fn inventory(file: &str, kind: &str, limit: &str, cursor: &str) -> Result<()> {
     let kind = match kind {
         "receipts" => Kind::Receipts,
@@ -107,7 +115,7 @@ async fn observe(
     let catalog = growth::open(file, Role::Inspect).await?;
     let snapshot = catalog.snapshot(&[]).await?;
     let epoch = &snapshot.epoch;
-    let profile = catalog.action_profile();
+    let profile = snapshot_profile(&snapshot);
     let collection = kind.collection();
     let offset = match continuation {
         Some(cursor) => {
@@ -207,13 +215,31 @@ pub(super) async fn ensure_unreferenced(
     snapshot: &Snapshot,
     candidates: &[(Key, u64, i64)],
 ) -> Result<()> {
-    if !(1..=16).contains(&candidates.len()) {
-        return Err(Status::invalid_argument("invalid receipt retirement cohort size").into());
-    }
+    validate_retirement_cohort(candidates, snapshot_profile(snapshot))?;
     visit_actions(catalog, snapshot, |dependencies| {
         reject_referenced(dependencies, candidates)
     })
     .await
+}
+
+fn validate_retirement_cohort(
+    candidates: &[(Key, u64, i64)],
+    profile: OutputProfile,
+) -> std::result::Result<(), Status> {
+    if !(1..=16).contains(&candidates.len()) {
+        return Err(Status::invalid_argument(
+            "invalid receipt retirement cohort size",
+        ));
+    }
+    if candidates
+        .iter()
+        .any(|&(_, size, _)| !Kind::Receipts.valid_size(size, profile))
+    {
+        return Err(Status::invalid_argument(
+            "invalid receipt retirement object size",
+        ));
+    }
+    Ok(())
 }
 
 async fn visit_actions(
@@ -224,7 +250,7 @@ async fn visit_actions(
     scan_actions(
         snapshot.usage,
         snapshot.epoch.origin,
-        catalog.action_profile(),
+        snapshot_profile(snapshot),
         async |bucket, cursor| {
             catalog
                 .client
@@ -253,7 +279,7 @@ async fn scan_actions(
 ) -> Result<()> {
     let mut remaining = usage.actions;
     let mut bytes_left = usage.action_bytes;
-    for bucket in ActionBucket::all(usage.actions) {
+    for bucket in ActionBucket::all(usage.actions, usage.action_bytes) {
         let mut after = None::<Vec<u8>>;
         let mut suffix = None;
         loop {
@@ -362,6 +388,21 @@ fn action_row(row: &Entry, profile: OutputProfile) -> Result<ActionRow> {
         charged_bytes: payload.len(),
         dependencies,
     })
+}
+
+/// Check the same row and closure as inventory before considering an action
+/// for pressure relief. A newer action than the usage row cannot be charged.
+pub(super) fn pressure_row(
+    row: &Entry,
+    origin: i64,
+    usage_revision: i64,
+) -> std::result::Result<(Key, u64, u64), Status> {
+    if row.revision > usage_revision {
+        return Err(damaged());
+    }
+    let (digest, size) = row_identity(Kind::Actions, row, origin, OutputProfile::Large)?;
+    let action = action_row(row, OutputProfile::Large).map_err(|_| damaged())?;
+    Ok((digest, size, action.charged_bytes as u64))
 }
 
 fn summarize(

@@ -8,6 +8,14 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Protected shared-large withdrawal](LARGE_RECEIPT_PRESSURE.md) returned
+one catalog slot after a real 60-second wait. Four voter-backed fixtures
+also exercised action and publication fences, rebuild exclusion and
+cancellation. At most 16 receipts can retire per minute before scan time.
+The next capacity gates are faster withdrawal and physical space reuse
+without copying retained payloads. Keep the owner sweep disabled for
+large stores until interrupted recovery and shared extents are proven.
+
 A [Bazel build during owner loss](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
 published a new 16 MiB output and action with the large file opt-in.
 The installed strict pool served the hit, the recovered owner served it
@@ -154,7 +162,7 @@ disks. Sustained metadata growth remains a separate qualification gate.
 
 [Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for
 receipt and action audits. At the 64 MiB action limit,
-[retiring one revision](QUORUM_ACTION_RETIRE.md) let a second router
+[standard action retirement](QUORUM_ACTION_RETIRE.md) let a second router
 publish the refused result. The original receipt and three copies stayed
 intact. [After an append](QUORUM_RECLAIM.md), verified historical
 copies can be removed one owner at a time. A capped standard owner
@@ -174,8 +182,10 @@ at 16,384 actions. These caps remain. [Plan a batch](QUORUM_TURNOVER.md#plan-a-b
 to distinguish protected rows from repair obligations before retiring
 anything. The [repeat and refill checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
 cover three small cycles and an owner at a fixed segment length.
-Next measure sustained foreground latency and repair backlog as the
-working set changes. Full scans and manually stopping each owner for a
+The [small-action trial](VERIFICATION.md#bounded-action-scan) reduced
+historical page requests from 2,048 to 256 for a balanced 16,384-action
+catalog. Next measure sustained foreground latency and repair backlog as
+the working set changes, including catalogs above 4 MiB. Full scans and manually stopping each owner for a
 physical sweep still limit routine reclamation.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a

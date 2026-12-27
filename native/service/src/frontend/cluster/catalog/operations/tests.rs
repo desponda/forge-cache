@@ -13,7 +13,10 @@ mod group_fences;
 mod group_handoff;
 mod group_quota;
 mod large_actions;
+mod large_grace;
 mod large_proof_race;
+mod pressure_count;
+mod pressure_fences;
 mod protected_lookup;
 mod protected_retire;
 mod rebuild_fence;
@@ -1035,7 +1038,8 @@ async fn compare_conflict_preserves_the_winner_and_replans_only_missing_objects(
             .catalog
             .missing(&[(FIRST.0, FIRST.1 + 1)])
             .await
-            .unwrap(),
+            .unwrap()
+            .missing,
         HashSet::from([(FIRST.0, FIRST.1 + 1)])
     );
     fixture
