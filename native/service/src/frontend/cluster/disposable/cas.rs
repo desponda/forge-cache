@@ -7,17 +7,55 @@ use crate::{
     },
     batch,
     codec::BatchCodec,
-    frontend::{Frontend, completion, disconnected, forward_until},
+    frontend::{Frontend, completion, disconnected, forward_until, ram},
     parse, scope, status,
 };
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 
 type Blob = ([u8; 32], u64);
 type ReadOutcome = Result<Bytes, Code>;
+
+struct BatchRam<'a> {
+    cache: &'a ram::Cache,
+    lookups: HashMap<Blob, Option<Bytes>>,
+}
+
+impl<'a> BatchRam<'a> {
+    fn new(cache: &'a ram::Cache) -> Self {
+        Self {
+            cache,
+            lookups: HashMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, blob: Blob) -> Option<Bytes> {
+        self.lookups
+            .entry(blob)
+            // Bound outbound data by the batch's byte allowance, without
+            // keeping an evicted cache allocation alive in a slow reply.
+            .or_insert_with(|| {
+                self.cache
+                    .lookup(blob)
+                    .map(|bytes| Bytes::copy_from_slice(&bytes))
+            })
+            .clone()
+    }
+
+    fn record_read(&mut self, blob: Blob, outcome: &ReadOutcome) {
+        if let Ok(data) = outcome
+            && matches!(self.lookups.remove(&blob), Some(None))
+        {
+            self.cache.admit_batch(blob, data);
+        }
+    }
+}
 
 fn malformed() -> Status {
     Status::data_loss("inconsistent disposable owner reply")
@@ -255,12 +293,20 @@ impl ContentAddressableStorage for Disposable {
             .map(|d| parse(d).ok())
             .collect::<Vec<_>>();
         let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
-        for (peer, positions) in self.batch_groups(
-            blobs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, blob)| blob.map(|(key, _)| (i, key))),
-        ) {
+        let mut ram = self.ram.as_deref().map(BatchRam::new);
+        let pending = blobs.iter().enumerate().filter_map(|(i, blob)| {
+            let blob = (*blob)?;
+            if let Some(hit) = ram.as_mut().and_then(|cache| cache.lookup(blob)) {
+                outcomes[i] = Ok(hit);
+                return None;
+            }
+            Some((i, blob.0))
+        });
+        let groups = assign(self.owners.len(), |key| self.index(key), pending);
+        for (peer, positions) in self.owners.iter().zip(groups) {
+            if positions.is_empty() {
+                continue;
+            }
             let query = api::BatchReadBlobsRequest {
                 digest_function: 1,
                 digests: positions
@@ -288,6 +334,9 @@ impl ContentAddressableStorage for Disposable {
             match result {
                 Ok(reads) => {
                     for (position, read) in positions.into_iter().zip(reads) {
+                        if let Some(ram) = &mut ram {
+                            ram.record_read(blobs[position].expect("validated read digest"), &read);
+                        }
                         outcomes[position] = read;
                     }
                 }
@@ -398,3 +447,39 @@ impl ContentAddressableStorage for Disposable {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod batch_ram_tests {
+    use super::*;
+
+    #[test]
+    fn batch_ram_counts_one_verified_fill_per_digest_and_size() {
+        let cache = ram::Cache::configured(8, ram::Admission::SecondHit, false)
+            .unwrap()
+            .unwrap();
+        let data = Bytes::from_static(b"blob");
+        let key: [u8; 32] = Sha256::digest(&data).into();
+        let blob = (key, 4);
+        let wrong_size = (key, 3);
+
+        let mut first = BatchRam::new(&cache);
+        assert!(first.lookup(blob).is_none());
+        assert!(first.lookup(blob).is_none());
+        first.record_read(blob, &Err(Code::Unavailable));
+        first.record_read(blob, &Ok(data.clone()));
+        first.record_read(blob, &Ok(data.clone()));
+        assert!(cache.lookup(blob).is_none());
+
+        let mut second = BatchRam::new(&cache);
+        assert!(second.lookup(blob).is_none());
+        second.record_read(blob, &Ok(data.clone()));
+        let resident = cache.lookup(blob).unwrap();
+
+        let mut warm = BatchRam::new(&cache);
+        assert!(warm.lookup(wrong_size).is_none());
+        let hit = warm.lookup(blob).unwrap();
+        assert_eq!(hit, data);
+        assert_ne!(hit.as_ptr(), resident.as_ptr());
+        assert_eq!(warm.lookup(blob).unwrap().as_ptr(), hit.as_ptr());
+    }
+}

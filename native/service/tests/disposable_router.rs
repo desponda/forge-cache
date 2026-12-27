@@ -306,3 +306,6 @@ async fn disposable_routes_one_copy_and_fences_an_offline_or_substituted_owner()
         assert!(service.terminate(START).unwrap().status.success());
     }
 }
+
+#[path = "disposable_router/hot_reads.rs"]
+mod hot_reads;

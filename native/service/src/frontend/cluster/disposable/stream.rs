@@ -10,7 +10,7 @@ use crate::{
     frontend::{
         Frontend, OWNER_TIMEOUT,
         completion::{self, after_evidence},
-        disconnected, forward_until,
+        disconnected, forward_until, ram,
         stream::Upload,
     },
     wire::google::bytestream::{
@@ -75,19 +75,19 @@ pub(super) async fn read_verified(peer: &Frontend, plan: &Plan) -> Result<Vec<u8
 
 // Protobuf slices can outlive their source stream. Keep the reservation
 // with the retained bytes until the final slice is dropped.
-struct ReadBuffer {
-    bytes: Vec<u8>,
+struct ReadBuffer<B> {
+    bytes: B,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
-impl AsRef<[u8]> for ReadBuffer {
+impl<B: AsRef<[u8]>> AsRef<[u8]> for ReadBuffer<B> {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 }
 
 fn response_frames(
-    bytes: Vec<u8>,
+    bytes: impl AsRef<[u8]> + Send + 'static,
     permit: OwnedSemaphorePermit,
     deadline: Instant,
 ) -> BoxStream<ReadResponse> {
@@ -106,6 +106,41 @@ fn response_frames(
     timed(Box::pin(frames), permit, deadline)
 }
 
+// Only public reads use RAM. Publication, action validation, presence
+// and upload status still need direct confirmation from the pinned owner.
+async fn read_resident(
+    cache: &Arc<ram::Cache>,
+    peer: &Frontend,
+    range: &ReadRange,
+    deadline: Instant,
+) -> Result<Option<Bytes>, Status> {
+    if let Some(bytes) = cache.get(range) {
+        return Ok(Some(bytes.slice(range.start as usize..range.end as usize)));
+    }
+    if !cache.can_fill(range) {
+        return Ok(None);
+    }
+
+    let bytes = if cache.coalesces() {
+        let peer = peer.clone();
+        let shared = cache.clone();
+        cache
+            .coalesce(range, deadline, move |range| async move {
+                let plan = Plan::whole(range.key, range.size);
+                shared
+                    .fill_verified(&range, deadline, read_verified(&peer, &plan))
+                    .await
+            })
+            .await?
+    } else {
+        let plan = Plan::whole(range.key, range.size);
+        cache
+            .fill_verified(range, deadline, read_verified(peer, &plan))
+            .await?
+    };
+    Ok(Some(bytes))
+}
+
 impl Disposable {
     async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
         let pool = self.transport();
@@ -119,15 +154,22 @@ impl ByteStream for Disposable {
         &self,
         request: Request<ReadRequest>,
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
+        let range = validate_read(request.get_ref())?;
+        check_size(range.size)?;
+        let permit = self.stream_permit().await?;
+        let deadline = Instant::now() + OWNER_TIMEOUT;
+        if let Some(cache) = &self.ram
+            && let Some(bytes) =
+                read_resident(cache, self.peer(&range.key), &range, deadline).await?
+        {
+            return Ok(Response::new(response_frames(bytes, permit, deadline)));
+        }
         let ReadRange {
             key,
             size,
             start,
             end,
-        } = validate_read(request.get_ref())?;
-        check_size(size)?;
-        let permit = self.stream_permit().await?;
-        let deadline = Instant::now() + OWNER_TIMEOUT;
+        } = range;
         let mut plan = Plan::whole(key, size);
         plan.retain = start as usize..end as usize;
         let bytes = read_verified(self.peer(&key), &plan).await?;

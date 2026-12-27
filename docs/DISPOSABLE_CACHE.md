@@ -97,8 +97,10 @@ answer or reports a write fence. It cannot reserve quota or guarantee a
 subsequent write. Owners must expose the capacity method through
 `FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
 
-The number of slots, their ordering and ports are fixed. Online expansion,
-retaining volumes and router RAM caching are unavailable here.
+The number of slots, their ordering and ports are fixed. Online expansion
+and retaining volumes are unavailable here. Router-local verified read
+caching is an optional process setting described in the
+[router RAM guide](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -122,6 +124,12 @@ finish a cache-only build with a failed-upload warning. A write must
 receive the selected owner's exact successful acknowledgement before it
 can be acknowledged. An unavailable owner is not a successful write and
 must not produce a published ActionResult.
+
+The optional router RAM cache affects eligible CAS read responses only. It
+does not bypass ActionCache output-closure verification, change
+`FindMissingBlobs`, `QueryWriteStatus` or mutations, or populate from an
+upload. A warm byte read may survive an owner outage while resident, but an
+ActionResult lookup still follows its normal proof path.
 
 Bazel may download outputs after accepting an ActionResult. The lookup
 checks the referenced bytes at that time, but there is no lease across the

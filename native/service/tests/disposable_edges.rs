@@ -468,3 +468,6 @@ async fn disposable_edges_missing_tree_preserves_saved_leaf_integrity_error() {
     .await
     .expect("missing Tree fixture deadline");
 }
+
+#[path = "disposable_edges/hot_reads.rs"]
+mod hot_reads;

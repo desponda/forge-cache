@@ -197,6 +197,15 @@ impl Cache {
     ) -> io::Result<Option<Arc<Self>>> {
         let coalesces =
             parse_coalescing(std::env::var_os("FORGE_FRONTEND_RAM_COALESCE").as_deref())?;
+        Self::with_policy(capacity, admission, observed, coalesces)
+    }
+
+    pub(super) fn with_policy(
+        capacity: u64,
+        admission: Admission,
+        observed: bool,
+        coalesces: bool,
+    ) -> io::Result<Option<Arc<Self>>> {
         validate_capacity(capacity)?;
         if capacity == 0 {
             return Ok(None);

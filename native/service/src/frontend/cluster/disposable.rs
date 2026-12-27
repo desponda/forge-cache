@@ -26,6 +26,8 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 #[derive(Clone)]
 struct Disposable {
+    // One resident budget per public process, independent of owner count.
+    ram: Option<Arc<crate::frontend::ram::Cache>>,
     owners: Arc<[Frontend]>,
     placement: Arc<Placement>,
     actions: records::Records,
@@ -63,7 +65,15 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
     for (setting, _) in std::env::vars_os() {
         if setting.as_encoded_bytes().starts_with(b"FORGE_")
             && !(matches!(name, "disposable-router" | "disposable-edge")
-                && setting == "FORGE_DIRECTORY_OUTPUTS")
+                && matches!(
+                    setting.to_str(),
+                    Some(
+                        "FORGE_DIRECTORY_OUTPUTS"
+                            | "FORGE_FRONTEND_RAM_BYTES"
+                            | "FORGE_FRONTEND_RAM_ADMISSION"
+                            | "FORGE_FRONTEND_RAM_COALESCE"
+                    )
+                ))
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
@@ -76,7 +86,7 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
         ("disposable-layout", [file, blobs, actions]) => layout::Layout::create(Path::new(file), blobs, actions),
         ("disposable-bind", [file, port, dir]) => records::bind(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir),
         ("disposable-actions", [file, port, dir]) => records::run(&layout::Layout::load(Path::new(file))?, parse_port(port)?, dir).await,
-        ("disposable-edge", [file, port]) => edge(layout::Layout::load(Path::new(file))?, parse_port(port)?).await,
+        ("disposable-edge", [file, port]) => edge(Path::new(file), parse_port(port)?).await,
         ("disposable-replace", [dir, generation, fingerprint, slot, old, new]) => {
             replacement::Intent::parse(generation, fingerprint, slot, old, new)?
                 .apply(dir)
@@ -123,8 +133,10 @@ fn parse_port(value: &str) -> Result<u16> {
 
 // An edge owns no mutable authority. It can start with any subset of
 // shards reachable. Never rebuild the route from that subset.
-async fn edge(map: layout::Layout, port: u16) -> Result<()> {
+async fn edge(path: &Path, port: u16) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
+    let map = layout::Layout::load(path)?;
     let actions = records::Records::remote(&map)?;
     let blobs = Roster::checked(map.blobs)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -134,6 +146,7 @@ async fn edge(map: layout::Layout, port: u16) -> Result<()> {
         return Err("edge cannot listen on a storage or action port".into());
     }
     let service = Disposable {
+        ram,
         owners: blobs.connect()?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
@@ -147,6 +160,7 @@ async fn edge(map: layout::Layout, port: u16) -> Result<()> {
 
 async fn run(dir: &str, port: u16) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let (roster, mut store, authority) = Authority::open(dir)?;
     let placement = Placement::initial(roster.len())?;
     let (notify, failed) = tokio::sync::oneshot::channel();
@@ -161,6 +175,7 @@ async fn run(dir: &str, port: u16) -> Result<()> {
     // Dial lazily on restart so an absent volume cannot block healthy shards.
     // Every data request carries the identity enrolled for its exact slot.
     let service = Disposable {
+        ram,
         owners: roster.connect()?.into(),
         placement: Arc::new(placement),
         actions: records::Records::Local(Cache::new(store)),

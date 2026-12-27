@@ -25,8 +25,9 @@ owners before enrollment.
   old owner and follow the [replacement procedure](DISPOSABLE_CACHE.md#replace-a-lost-owner).
   The roster digest covers the whole file, including its final newline.
 
-Run these commands with `FORGE_` environment variables unset.
-Only `disposable-router` accepts `FORGE_DIRECTORY_OUTPUTS=0` or `1`.
+Leave `FORGE_` variables unset for initialization and maintenance.
+Only the serving `disposable-router` accepts `FORGE_DIRECTORY_OUTPUTS=0`
+or `1` and the three [read cache settings](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
 Owner processes retain their own standard configuration.
 
 The mapped one-copy profile adds `disposable-layout FILE CAS_MEMBERS
@@ -35,7 +36,8 @@ ACTION_MEMBERS`, `disposable-bind FILE PORT ACTION_DIR`,
 Create the file as `layout` or with a `.layout` suffix outside the store
 directories. This keeps publication clear of reserved storage filenames.
 The layout lists are ordered comma-separated `PORT=LOWERCASE_SHA256`
-members. Only `disposable-edge` accepts `FORGE_DIRECTORY_OUTPUTS=0` or `1`.
+members. In this layout only `disposable-edge` accepts the directory-output
+and RAM settings. Each edge has its own budget.
 
 `disposable-edge-capacity FILE [--require-writable]` reads the same layout
 without opening an action store or stopping the edges. It reports pinned
@@ -453,7 +455,7 @@ reject the three RAM settings, even when set to zero.
 | `FORGE_FRONTEND_RAM_BYTES` | `0` (disabled) | `0`–`268435456` bytes | Single-upstream frontends and [serving routers](ROUTER_RAM.md). Storage owners ignore this setting. Bounds the optional volatile read cache. It does not change owner storage quotas or durability. |
 | `FORGE_FRONTEND_RAM_ADMISSION` | `first-hit` | `first-hit`, `second-hit` | Single-upstream frontends and [serving routers](ROUTER_RAM.md). Storage owners ignore this setting. Selects admission for the optional RAM cache. The value is validated even when the byte budget is zero. |
 | `FORGE_FRONTEND_RAM_COALESCE` | `0` | `0` or `1` | Single-upstream frontends and serving routers. Enables [overlapping whole ByteStream reads](RAM_COALESCING.md) with a positive RAM budget. The value is validated even when the byte budget is zero. |
-| `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Single-upstream frontend only. Binds loopback HTTP metrics at `/metrics` on a port distinct from the owner. Routers reject this setting and use `FORGE_INVENTORY_PORT`. |
+| `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Single-upstream frontend only. Binds loopback HTTP metrics at `/metrics` on a port distinct from the owner. Routers reject this setting. Replicated routers use `FORGE_INVENTORY_PORT`. One-copy routers and edges have no metrics listener. |
 | `FORGE_SHARE_READS` | `0` | `0` or `1` | Frontend only. Enables sharing concurrent singleton batch reads before owner dispatch. Cluster router rejects it; the storage owner does not use it. |
 
 The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRACK_OWNERS`, `FORGE_RETENTION`, `FORGE_MAX_BYTES`, `FORGE_MAX_PARTS`, `FORGE_MAX_OBJECTS`, `FORGE_MIN_FREE_BYTES`, `FORGE_REQUIRE_EXISTING_STORE`, `FORGE_LARGE_BLOBS`, `FORGE_LARGE_INVENTORY` and `FORGE_CLUSTER_SPOOL_DIR` whenever present. Keep storage and frontend settings in separate process environments.

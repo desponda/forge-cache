@@ -301,8 +301,16 @@ evidence, faults stay errors.
 
 Proof of an action hit checks its output graph anew. It shares the four
 transfer slots with ordinary ByteStream calls and streams verified leaf
-data without retaining it. A range request verifies the full object and
-retains the requested slice. The permit follows the returned bytes.
+data without retaining it. A cold range request verifies the full object
+and retains the requested slice. The permit follows the returned bytes.
+
+A one-copy router or fixed edge can share one [RAM budget](ROUTER_RAM.md#disposable-one-copy-router-and-edge)
+across its CAS owners. Only successful public reads of verified whole
+objects can populate it. A cached range keeps its transfer permit through
+the last returned frame. Batch hits copy the item once per distinct key
+to bound the response independently of eviction. Reads can outlive the
+owner while resident. Presence and action proofs always use the assigned
+stores. RAM is off by default for deployments requiring immediate eviction.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and fixed shard assignment.
 

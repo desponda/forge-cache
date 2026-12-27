@@ -52,6 +52,20 @@ reused one. Both hit after restarting the launcher with `--resume`.
 This checks process recovery on one host. Loss of a physical device
 and replacement across hosts remain unqualified.
 
+## One-copy RAM reads
+
+Exercise verified full, range and batch reads before and after stopping
+the owner. Check that the other edge starts cold, a digest at the wrong
+size misses, duplicate batch positions count once for second-hit admission,
+and incomplete replies never become resident. Cancel the first reader of
+a shared fetch and retain a response slice after dropping the stream.
+
+```sh
+cd native/service
+cargo test --locked --offline --bin forge-service -- disposable::
+cargo test --locked --offline --test disposable_router --test disposable_edges -- hot_reads
+```
+
 ## One-copy action shards
 
 Use a fresh scratch directory owned by an unprivileged Linux user.
