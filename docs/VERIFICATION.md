@@ -111,9 +111,13 @@ requests. It did not measure throughput or loss of a control disk.
 
 Use [the one-command trial](TRY_ROLLING.md) to exercise the replacement
 from Bazel. To check live reads, use the [traffic fixture](../test/disposable-cache/README.md#rolling-replacement-with-foreground-traffic).
-Two ARM64 guest runs with uploads enabled and disabled completed 128
-and 132 exact probes respectively. Both frontends served the surviving
-action during staggered activation. For measured writes, use
+Two ARM64 guest runs, one with uploads enabled and one with uploads
+disabled during the outage, each completed 124 exact probes. Each
+frontend completed at least 11 probes inside each of the two measured
+Bazel processes. The original fixture also recorded 128 and 132 probes
+before the verifier required all four timing boundaries. Missing or
+reordered boundaries now fail the check. Both frontends served the
+surviving action during staggered activation. For measured writes, use
 [the separate disk trial](TRY_ROLLING.md#measure-outage-and-refill).
 
 Run the [rolling procedure](OWNER_ROTATION.md) on Linux with a service

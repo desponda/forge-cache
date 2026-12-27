@@ -86,60 +86,33 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
 
 ## Choose a deployment
 
-Start with where you want to run Kiln.
-
-| | Start here | What to expect |
+| Where | First step | What to expect |
 | --- | --- | --- |
-| **Local** | [Cache your own project](#cache-your-own-project) | One Linux host, persistent storage and a dashboard. Restart the cache and check that the next build reuses your work. |
-| **Cluster** | [Try a disk replacement](docs/TRY_ROLLING.md) | Keep two frontends running. Lose a storage node, rebuild only the affected target and bring an empty disk into service at the same client addresses. |
-
-### Local
-
-Run `./try-forge --new-cache DIR` for a persistent project cache. The
-launcher manages three storage processes on one host. For a single
-process and one volume, use the [standalone server](docs/README.md#rust-service)
-or its [Helm chart](deploy/helm/forge-cache/README.md).
-
-### Cluster
-
-Start with `./try-forge --rolling` to rehearse a failure on one Linux host.
-This is an isolated Bazel trial. It leaves no service running.
-
-For a longer trial, choose how to handle a missing disk.
-
-- **Rebuild missing outputs.** [Store one copy](docs/OWNER_ROTATION.md)
-  per file. Keep healthy shards online while replacing a lost disk.
-  A build can still fail if a file disappears after a cache hit.
-- **Keep serving from another copy.** The [team kit](docs/TEAM_CACHE.md#start-from-source)
-  runs two routers behind one address and keeps three copies of each
-  distinct blob. It needs a shared catalog and more storage.
-  [Compare capacity and failure behavior](docs/CHOOSE_A_CACHE.md#how-many-copies-will-i-pay-for).
-
-**Plan before provisioning.** These layouts have different on-disk state.
-Moving between them requires a fresh destination and a
-[staged migration](docs/CACHE_MIGRATION.md). Online growth is limited to
-[one addition up to eight stores](docs/OWNER_ROTATION.md#add-capacity)
-for a standard rolling cluster or [three to six owners](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
-for the installed team kit. Files over 16 MiB need a
-[large-file layout](docs/CHOOSE_A_CACHE.md#which-setup-fits) from the start.
-
-Both walkthroughs use a single physical host. Separate hosts, sustained
-turnover and much larger clusters are [qualification work](docs/ROADMAP.md).
+| **Local** | [Cache a project](#cache-your-own-project) | Run `./try-forge --new-cache DIR` on one Linux host. Keep the directory and reuse builds after restart. |
+| **Cluster** | [Try a disk replacement](docs/TRY_ROLLING.md) | Run `./try-forge --rolling` to watch two frontends serve builds while you replace a storage node. The trial stops when the checks finish. |
 
 ### What survives a failure?
 
-With one copy, expect a miss when the only owner is down. With three
-copies, a surviving owner can serve verified bytes. Any client that
-loses an open connection must reconnect. The team kit also needs
-two of its three catalog voters. Review [failure behavior](docs/CHOOSE_A_CACHE.md#what-happens-when-an-owner-stops)
-and [recovery trials](docs/VERIFICATION.md#deferred-bazel-downloads)
-before relying on either policy.
+With [one copy](docs/OWNER_ROTATION.md), healthy shards keep serving.
+A missing file can mean a local rebuild. Losing the only copy between
+a hit and a download can still break the build.
+
+With [three copies](docs/TEAM_CACHE.md#start-from-source), another owner
+can serve the file. The team kit runs two routers at a single address.
+Clients may need to reconnect. Two of the three catalog voters must
+remain available. [Compare storage costs and recovery](docs/CHOOSE_A_CACHE.md).
 
 ### Before sizing a cache
 
-Check [catalog limits](docs/QUORUM_CAPACITY.md) separately from disk
-capacity. Adding storage does not lift the team catalog's limit of 65,536
-blob receipts and 16,384 actions.
+Both walkthroughs use a single host. Standard rolling storage allows
+[one addition up to eight stores](docs/OWNER_ROTATION.md#add-capacity).
+The team kit can [grow from three to six owners](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
+and has separate [catalog limits](docs/QUORUM_CAPACITY.md).
+
+Choose a [large-file layout](docs/CHOOSE_A_CACHE.md#file-size-and-growth)
+up front for files over 16 MiB and through 128 MiB. Switching layouts
+requires a [fresh destination](docs/CACHE_MIGRATION.md).
+[Multi-host and scale testing](docs/ROADMAP.md) remains open.
 
 ## Build and contribute
 
