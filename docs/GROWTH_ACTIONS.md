@@ -32,6 +32,19 @@ The benchmark checks committed generation, scanned row count, moved object count
 
 Elapsed time spans process launch to first observation of exit. The driver reads `/proc/<pid>/io` while the exited child is still waitable, before reaping it. `rchar` and `wchar` count bytes returned by read-like and write-like calls, including page-cache hits, metadata and the report itself. `syscr` and `syscw` count calls. `read_bytes`, `write_bytes` and `cancelled_write_bytes` are kernel task I/O accounting. These values are separate from device counters or segment lengths. In particular, a warm cache or tmpfs can make storage-byte counters small while logical I/O remains substantial.
 
+The measurement requires permission to read a direct child's final
+`/proc/<pid>/io` after exit and before `wait`. Some Linux environments
+allow live counters but deny this final read. In that case the benchmark
+fails without a trial record for that cutover. Discard incomplete pairs.
+Do not substitute live samples or change the runner's privileges.
+
+The Linux test checks this permission independently with a second
+waitable child. It requires either the reported output and final write
+counters or, only when the probe also gets `EACCES`, that exact error
+at the final counter read. The tests also exercise live write accounting
+and validate all seven counter fields on every Linux run. A passing test
+on a restricted runner does not qualify it for this benchmark.
+
 RSS and kernel lifetime high-water RSS are sampled from `/proc/<pid>/status` every two milliseconds while the process is live. Both can miss an unsampled final peak. Very short trials may have no RSS observation, reported as `null` with the sample count. Because the fixture starts stopped stores and uses direct verification, it measures the offline command and leaves service shutdown, traffic interruption, and restart time outside the sample. It does not establish live growth or device-level write amplification.
 
 ## Local baseline

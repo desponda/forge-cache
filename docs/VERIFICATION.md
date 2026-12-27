@@ -4304,11 +4304,20 @@ has ten minutes with unchanged command deadlines. Linux requires every
 planned completion at the tested SHA and successful planner and matrix
 results. Publishing a tag requires both platform checks.
 
-From the repo root run the offline driver checks and print the full plan.
+Linux selects [service example harnesses](../test/ci/README.md#example-tests)
+from locked Cargo metadata. The default shards still build ordinary
+examples. The `examples` suite tests them except for the targets assigned
+to `guest-tools`, which retains its feature-specific checks. The isolated
+Rust guard parses the manifest with `toml` and rejects custom
+example harnesses before Cargo can run their application entry points.
+
+From the repo root fetch the guard dependencies, then run the offline checks.
 
 ```sh
+cargo fetch --locked --manifest-path test/ci/example-guard/Cargo.toml
 bash test/ci/verify-test.sh
 bash test/ci/service-test.sh
+bash test/ci/examples-test.sh
 GITHUB_EVENT_NAME=workflow_dispatch bash scripts/verify-plan.sh
 ```
 

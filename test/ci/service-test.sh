@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Compare all ten driver shards against real, unsharded Cargo on a small package.
-# No third-party packages, product build or Linux services are needed.
+# Fetch only the locked CI guard before putting the fixture itself offline.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+cargo fetch --locked --manifest-path "$here/example-guard/Cargo.toml"
 export CARGO_NET_OFFLINE=true
 mkdir -p "$tmp"/{native/service/{src,tests,examples},test/ci}
-cp "$here"/{service.sh,service-plan.rs,service-targets.jq} "$tmp/test/ci/"
+cp "$here"/{service.sh,service-plan.rs,service-targets.jq,examples.sh} "$tmp/test/ci/"
+ln -s "$here/example-guard" "$tmp/test/ci/example-guard"
 cd "$tmp/native/service"
 cat > Cargo.toml <<'TOML'
 [package]
@@ -84,10 +86,32 @@ for shard in {1..10}; do
     fi
 done
 test -s "$tmp/failure.log"
+cp "$tmp/test/ci/service-times.tsv" "$tmp/valid.tsv"
 printf 'test:missing\t5\n' >>"$tmp/test/ci/service-times.tsv"
 if bash test/ci/service.sh 1 >"$tmp/bad-timing.log" 2>&1; then
     echo 'stale timing accepted' >&2
     exit 1
 fi
 grep -q 'unknown, invalid or repeated timing test:missing' "$tmp/bad-timing.log"
+mv "$tmp/valid.tsv" "$tmp/test/ci/service-times.tsv"
+
+# Repeat the shard that actually ran the automatic example. A custom
+# harness would silently execute main and skip a failing Rust test.
+printf 'harness = false\n' >>native/service/Cargo.toml
+cat >native/service/examples/harness.rs <<'RS'
+fn main() { std::fs::write("MAIN_RAN", b"").unwrap(); }
+#[test] fn missed_test() { panic!("must run"); }
+RS
+for shard in {1..10}; do
+    if grep -q '^  example:harness ' "$tmp/out$shard.log"; then
+        export CARGO_TARGET_DIR="$tmp/shard$shard"
+        if bash test/ci/service.sh "$shard" >"$tmp/custom.log" 2>&1 || [[ -e native/service/MAIN_RAN ]]; then
+            cat "$tmp/custom.log" >&2
+            echo 'automatic example bypassed the test harness' >&2
+            exit 1
+        fi
+        break
+    fi
+done
+grep -Fq 'custom example harness: harness' "$tmp/custom.log"
 echo 'service shard fixture passed'

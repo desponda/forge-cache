@@ -9,11 +9,16 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 cd "$here/../../native/service"
-service=$(pwd -P)
+source "$here/examples.sh"
 
-# Use Cargo's live inventory, including implicit targets. The planner is
-# deliberately independent of the service build and its feature graph.
-cargo metadata --offline --locked --no-deps --format-version 1 |
-    jq -er --arg manifest "$service/Cargo.toml" -f "$here/service-targets.jq"         >"$scratch/targets.tsv"
+# Use the same validated inventory for dispatch and for deciding whether
+# this package can run automatic example tests. Build-only examples never
+# execute here and need no guard dependency on these runners.
+service_inventory >"$scratch/targets.tsv"
+automatic=$(automatic_examples <"$scratch/targets.tsv")
+if [[ $automatic != false ]]; then
+    cargo fetch --locked --manifest-path "$here/example-guard/Cargo.toml"
+    check_example_harnesses Cargo.toml
+fi
 rustc --edition 2024 "$here/service-plan.rs" -o "$scratch/plan"
 "$scratch/plan" "$scratch/targets.tsv" "$here/service-times.tsv" "$1"

@@ -430,6 +430,17 @@ fn field<T: std::str::FromStr>(text: &str, name: &str) -> Option<T> {
         .ok()
 }
 
+#[derive(Debug)]
+struct FinalIo(io::Error);
+
+impl std::fmt::Display for FinalIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reading final /proc/<pid>/io before reap: {}", self.0)
+    }
+}
+
+impl std::error::Error for FinalIo {}
+
 fn proc_io(text: &str) -> Result<BTreeMap<&'static str, u64>> {
     let names = [
         "rchar",
@@ -506,7 +517,7 @@ fn cutover(mut command: Command, scratch: &Scratch) -> Result<(String, Value)> {
     };
     // A direct child stays waitable. Reading its final counters before wait
     // avoids sampling away the final writes or following a reused PID.
-    let counters = proc_io(&fs::read_to_string(proc.join("io"))?)?;
+    let counters = proc_io(&fs::read_to_string(proc.join("io")).map_err(FinalIo)?)?;
     let status = run.child.wait()?;
     run.reaped = true;
     drain(&mut out, &mut stdout)?;
@@ -690,11 +701,90 @@ mod tests {
     }
 
     #[test]
+    fn final_io_requires_all_seven_counters() -> Result<()> {
+        let sample = "rchar: 2048\nwchar: 18\nsyscr: 3\nsyscw: 1\nread_bytes: 512\nwrite_bytes: 4096\ncancelled_write_bytes: 0\n";
+        let expected = BTreeMap::from([
+            ("rchar", 2048),
+            ("wchar", 18),
+            ("syscr", 3),
+            ("syscw", 1),
+            ("read_bytes", 512),
+            ("write_bytes", 4096),
+            ("cancelled_write_bytes", 0),
+        ]);
+        assert_eq!(proc_io(sample)?, expected);
+        for line in sample.lines() {
+            assert!(proc_io(&sample.replace(line, "")).is_err());
+            assert!(proc_io(&sample.replace(line, &format!("{line}x"))).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_io_accounts_for_a_real_write() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let before = proc_io(&fs::read_to_string("/proc/thread-self/io")?)?;
+        let bytes = b"final child output";
+        fs::write(scratch.path.join("payload"), bytes)?;
+        let after = proc_io(&fs::read_to_string("/proc/thread-self/io")?)?;
+        assert!(after["wchar"] >= before["wchar"] + bytes.len() as u64);
+        assert!(after["syscw"] > before["syscw"]);
+        Ok(())
+    }
+
+    // Independently establish whether the runner allows a final read.
+    // waitid observes exit without reaping or relying on cutover's status parser.
+    #[cfg(target_os = "linux")]
+    fn final_io_denied(scratch: &Scratch) -> Result<bool> {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        let mut probe = CutoverChild {
+            child: Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .current_dir(&scratch.path)
+                .spawn()?,
+            scratch,
+            reaped: false,
+        };
+        let pid = Pid::from_child(&probe.child);
+        let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let until = Instant::now() + CUTOVER_LIMIT;
+        while waitid(WaitId::Pid(pid), flags)?.is_none() {
+            if Instant::now() >= until {
+                return Err("final I/O probe timed out".into());
+            }
+            thread::sleep(POLL);
+        }
+        let result = fs::read(format!("/proc/{}/io", probe.child.id()));
+        let status = probe.child.wait()?;
+        probe.reaped = true;
+        assert!(status.success());
+        match result {
+            Ok(_) => Ok(false),
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error()) => {
+                Ok(true)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[test]
     fn reads_final_proc_io_after_a_short_child_exits() -> Result<()> {
         let scratch = Scratch::new()?;
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "printf 'final child output'"]);
-        let (output, report) = cutover(cmd, &scratch)?;
+        let result = cutover(cmd, &scratch);
+        #[cfg(target_os = "linux")]
+        if final_io_denied(&scratch)? {
+            let error = result.expect_err("reported counters despite denied final I/O");
+            let denied = error.downcast_ref::<FinalIo>().expect("wrong failure site");
+            assert_eq!(
+                denied.0.raw_os_error(),
+                Some(rustix::io::Errno::ACCESS.raw_os_error())
+            );
+            return Ok(());
+        }
+        let (output, report) = result?;
         assert_eq!(output, "final child output");
         assert!(report["io"]["wchar"].as_u64().unwrap() >= output.len() as u64);
         assert!(report["io"]["syscw"].as_u64().unwrap() > 0);
