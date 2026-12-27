@@ -24,14 +24,20 @@ pub(super) async fn create(file: &Path, blobs: &str, actions: &str) -> Result<()
     let roster = Roster::checked(entries)?;
     // At most eight independently timed probes. Do this before publishing
     // a new layout. Restarting an existing edge needs no live owner quorum.
+    check_peers(&connect(&roster, true)?).await?;
+    layout::Layout::create_large(file, blobs, actions)
+}
+
+pub(super) async fn check_peers(peers: &[Frontend]) -> Result<()> {
     let mut checks = JoinSet::new();
-    for peer in connect(&roster, true)? {
+    for peer in peers {
+        let peer = peer.clone();
         checks.spawn(async move { members::check_large_pin(&peer).await });
     }
     while let Some(result) = checks.join_next().await {
         result??;
     }
-    layout::Layout::create_large(file, blobs, actions)
+    Ok(())
 }
 
 pub(super) fn scratch(large: bool, path: Option<&Path>) -> Result<Option<SpoolLease>> {

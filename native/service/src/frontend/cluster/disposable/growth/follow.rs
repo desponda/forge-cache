@@ -2,7 +2,7 @@
 //! An edge that still needs the old destinations for writes cannot prevent
 //! other edges from serving. It can prevent an unobserved promotion.
 use super::{
-    super::{Disposable, records::Records},
+    super::{Disposable, large, records::Records},
     Layout, Phase, Placement, Result, Roster, Routes, State, Switch, unchanged,
 };
 use std::{
@@ -100,8 +100,15 @@ impl Control {
     }
 }
 
-pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> Result<()> {
+pub(super) async fn serve(
+    map: Layout,
+    path: &Path,
+    state: State,
+    port: u16,
+    scratch: Option<&Path>,
+) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
+    let spool = large::scratch(map.large, scratch)?;
     let guard = state.share()?;
     let phase = state.phase(&map)?;
     let actions = Records::remote(&map)?;
@@ -113,11 +120,11 @@ pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> 
     }
     let switch = Arc::new(Switch::default());
     let service = Disposable {
-        owners: blobs.connect()?.into(),
+        owners: large::connect(&blobs, map.large)?.into(),
         placement: Arc::new(Placement::initial(blobs.len())?),
         actions,
         growth: Some(switch.clone()),
-        spool: None,
+        spool,
     };
     unchanged(path, &map)?;
     let mut edge = Edge {

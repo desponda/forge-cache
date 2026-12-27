@@ -68,7 +68,12 @@ pub(super) fn added_owners(stage: &Stage, base: Option<&Frontend>) -> Result<Vec
             },
             None => Frontend::new(owner, false),
         };
-        peer.replica = Some(incoming::member_header(&pin));
+        let identity = incoming::member_header(&pin);
+        peer.replica = Some(if stage.large {
+            incoming::large_member_pin(&identity)
+        } else {
+            identity
+        });
         peers.push(peer);
     }
     Ok(peers)

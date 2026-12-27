@@ -161,7 +161,15 @@ impl ByteStream for Disposable {
             .as_ref()
             .filter(|_| range.size > OBJECT_LIMIT as u64)
         {
-            return large::read(routes.primary(&range.key), range, permit, lease, deadline).await;
+            return large::read(
+                routes.primary(&range.key),
+                routes.secondary(&range.key),
+                range,
+                permit,
+                lease,
+                deadline,
+            )
+            .await;
         }
         let ReadRange {
             key,

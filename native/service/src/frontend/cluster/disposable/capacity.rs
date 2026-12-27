@@ -59,8 +59,13 @@ async fn observe_profile(
 
 // An append may contain any positive number of additional owners up to
 // the placement limit. The fixed roster still requires a power of two.
-pub(super) async fn expanded(owners: &[Frontend]) -> Result<Report, Box<dyn Error>> {
-    Ok(render(&probe(owners, Profile::Standard).await?))
+pub(super) async fn expanded(owners: &[Frontend], large: bool) -> Result<Report, Box<dyn Error>> {
+    let profile = if large {
+        Profile::Large
+    } else {
+        Profile::Standard
+    };
+    Ok(render(&probe(owners, profile).await?))
 }
 
 async fn probe(owners: &[Frontend], profile: Profile) -> Result<Vec<Reading>, Box<dyn Error>> {
