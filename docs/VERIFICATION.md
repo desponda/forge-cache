@@ -1,5 +1,40 @@
 # Verification and benchmark protocol
 
+## Build through owner filesystem loss
+
+Run the [five-volume guest procedure](../test/guest/disposable-owner/README.md)
+with a fresh disposable Linux guest and a supervisor that can withdraw the
+second guest filesystem. The runner first rejects two roots on one device,
+a hidden file on the spare and a directory replaced at the same path.
+It then checks three owner pins, two routers and three voters through an
+abrupt owner stop, filesystem withdrawal, a new identity at the old port,
+reconstruction and cold reopen.
+
+Require twelve successful Bazel invocations with three local seeds and nine
+remote hits. `explain --output` must link each seed and its first hit to
+the exact action hash and size in the catalog. Compare the action and
+receipt rows after publication,
+after repair and after restart. The strict seed and its cross-router hit
+must finish while the same replacement worker holds its claim. With no
+spare, the two survivors must first publish the large output and keep the
+expected repair tickets until a verified replacement can take over.
+
+## Device operations per successful build
+
+On Linux, run the [matched window](DEVICE_IO.md) and the
+[five-volume capture](BAZEL_DEVICE_IO.md). The two fixture scripts only
+need synthetic inputs. The full build rehearsal requires disposable
+mounts. Reconcile each device's build and between-build intervals.
+Reject a partial run and preserve any reported busy-time overrun.
+
+```sh
+bash test/guest/disposable-owner/build-boundary-test.sh
+bash test/guest/disposable-owner/build-io-test.sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib io_window
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example build-io
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_pressure
+```
+
 ## Public read pressure
 
 Run the [paired replay](READ_PRESSURE.md#reproduce) and compare all
@@ -1222,6 +1257,56 @@ Verify exactly one receipt, 64 actions, 64 MiB charged and the same bytes
 through both routers and all three owners. This exercises the application
 quota with larger test voter backends. It gives no evidence of reclaiming
 etcd file space or payload bytes.
+
+## Packed upload replay
+
+Run from the repository root on Linux.
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --lib -- packed_tests
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib -- packed_replay
+```
+
+Check the 64-chunk and 4 MiB limits, short scratch reads, repeated
+chunks, altered bytes, length mismatch, transaction failure and adjacent
+live data. Use the [paired trial](PACKED_UPLOADS.md#reproduce) for owner
+call counts, device writes, skipped reads and strict reopen. Preserve
+failed arrivals when comparing mixed-load latency.
+
+## Committed reads during admission
+
+From `native/service` on Linux, run the storage, RPC and trial fixtures.
+
+```sh
+cargo test --offline --locked --lib -- store::large_snapshot:: store::snapshot:: store::large_read::
+cargo test --offline --locked --bin forge-service -- bytestream::view bytestream::batch_view_tests local_verify::
+cargo test --offline --locked --example streamed-owner-cost -- contention::
+```
+
+Hold admission after the inner commit, with the exclusive backend lock
+still held. Require a read of the prior object and a miss for the new one.
+Verify whole batches, presence, write status, member identity and the
+first read after release. Cover two queued writers, commit failure,
+unwind, cancellation, wrong identity, extent bounds and corruption outside
+a requested range. Reproduce [the mixed trial](READ_CONTENTION.md) with
+pinned service binaries. Include every skipped slot in the outcomes.
+
+## Repeated large uploads
+
+From `native/service` on Linux with anonymous scratch support, run
+
+```sh
+cargo test --locked --offline --test large_boundaries --bin forge-service --example streamed-owner-cost -- repeat_ repeat:: writeback:: pause::
+```
+
+Hold two repeats open and check the owner has no scratch files for those
+requests. Check the third upload is refused, cancellation restores both
+slots, and both a wrong request and damaged resident bytes fail. Keep the
+strict restart checks. The writeback harness must exit its runtime even
+if the kernel still has the flush in progress. Follow the
+[ordinary and paused trials](REPEAT_UPLOAD_COST.md#reproduce-on-disposable-volumes)
+on fresh guest filesystems. Keep every pair, including unchanged write
+counts, and reject incomplete runs.
 
 ## Persistent large files
 

@@ -123,6 +123,9 @@ impl<'a> Comparison<'a> {
                 report.currency,
                 ratio_text(report.spend.total, Some(report.successes)),
             )?;
+            if let Some(devices) = &report.device_io {
+                devices.write_text(report, out)?;
+            }
         }
         let delta = self
             .delta

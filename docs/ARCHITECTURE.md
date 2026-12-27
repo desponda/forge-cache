@@ -225,6 +225,25 @@ direct service, a [local large cluster](LARGE_CLUSTER.md), or a fresh
 [shared catalog](LARGE_TEAM.md). Single-owner proxies and
 standard clusters use the 16 MiB limit.
 
+[Exact repeats](LARGE_OBJECTS.md#exact-repeats) use the same two upload
+slots. A present digest and size let the owner build the canonical chunk
+manifest directly from the upload. Incoming bytes and the resident
+manifest, chunks and tail must all pass validation before acknowledgement.
+A stale hint fails the write. This avoids both a scratch replay and the
+risk of writing temporary payload pages under [I/O pressure](REPEAT_UPLOAD_COST.md).
+A new upload still stages because it may need to publish missing chunks.
+
+During final staged admission a dedicated large owner makes a temporary
+[committed read view](OWNER_READ_CONCURRENCY.md) available to concurrent
+CAS readers and pinned verifiers. The exclusive writer still serializes
+publication. A reader takes its revision once and cannot borrow a withdrawn
+view through the whole-object flight table.
+
+[Packed replay](PACKED_UPLOADS.md) skips scratch holes and verifies each
+chunk before appending a group to the segment.
+The same buffer holds at most 64 chunks and 4 MiB. The index cannot
+publish the group until the entire payload transaction has synced.
+
 The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback, either directly or through a stateless frontend connected to one local storage owner. Both roles use the same binary. The frontend opens no store. [Separate upload limits](decisions/0006-frontend-storage.md#loopback-prototype) keep rejected HTTP/2 request bodies from retaining buffered blobs and read capacity. It sends presence checks to the owner and can [share overlapping singleton reads](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) before dispatch. The optional HTTP dashboard exposes metadata and aggregate counters, including [upload queue and storage timing](decisions/0004-rust-reapi.md#upload-queue-timing). With owner retention enabled, [replacement counters](decisions/0005-offline-eviction.md#measuring-replacement-under-load) report item outcomes and queue work without acquiring the storage lock. The retaining owner [limits upload grouping](decisions/0005-offline-eviction.md#concurrent-upload-pressure) from the first flush using segment length and committed action bytes. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates. The [role decision](decisions/0006-frontend-storage.md) describes how combined and split deployments will share one product.
 
 ```mermaid
@@ -698,6 +717,11 @@ retrying. Follow [index sync recovery](VERIFICATION.md#index-sync-failures).
 - **Inventory.** The [local dashboard](decisions/0004-rust-reapi.md#local-inventory) pages through CAS and action metadata at one redb revision. It splits the committed segment extent into indexed chunks and interior gaps. Both exclude unpublished tails. It cannot establish payload health or physical disk usage.
 
 ## Capacity and recovery
+
+[Device accounting](DEVICE_IO.md) runs offline. The economics report
+uses matched whole-device snapshots. The optional [Bazel trial](BAZEL_DEVICE_IO.md)
+keeps separate per-volume build and between-build windows through
+withdrawal and replacement. Counters never enter serving metadata.
 
 Both server roles [admit requests before protobuf decoding](decisions/0004-rust-reapi.md#transport-admission). Eight unary calls and eight ByteStream reads can hold response buffers independently per process. An exhausted pool returns RESOURCE_EXHAUSTED. Each response holds one permit until both the producing body and all queued data slices finish. The wrapper releases its own reference on trailers, end of stream or error, even if the transport keeps the wrapper alive. An outstanding data slice keeps its reference and remains subject to drain enforcement. If response bytes or a body remain charged for 45 seconds, a periodic check closes the whole connection. Other RPCs multiplexed on it can also fail. Check publication before retrying a write. ByteStream writes use transfer admission before polling upload messages. The frontend also [charges outgoing unary bodies](decisions/0006-frontend-storage.md#loopback-prototype) against its four owner calls until both the client call and retained request data are released. If a unary, Read or upload permit remains charged for 45 seconds from dispatch, the frontend retires the shared owner channel. This can interrupt other calls. It never replays writes.
 
