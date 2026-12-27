@@ -1306,11 +1306,7 @@ async fn preflight_prices_the_whole_request_across_publication_and_snapshot_boun
         let baseline = [OBJECT_LIMIT - room as u64, 0, 0];
         let fixture = Fixture::start(baseline).await;
         let items = distinct_fixtures(room + 1);
-        fixture
-            .catalog
-            .preflight(&items[..room])
-            .await
-            .unwrap();
+        fixture.catalog.preflight(&items[..room]).await.unwrap();
         let failure = fixture.catalog.preflight(&items).await.unwrap_err();
         assert_eq!(failure.code(), Code::ResourceExhausted);
 
