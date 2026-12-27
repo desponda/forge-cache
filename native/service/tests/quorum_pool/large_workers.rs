@@ -53,7 +53,7 @@ fn local_binary(setting: &str) -> PathBuf {
 
 // The existing Catalog fixture enrolls a standard catalog as part of startup.
 // Provision just the same real voting topology here, leaving enrollment to this test.
-async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
+pub(super) async fn voters(root: &TestRoot) -> ([u16; 3], Vec<Managed>) {
     voters_with_quota(root, 16 << 20).await
 }
 

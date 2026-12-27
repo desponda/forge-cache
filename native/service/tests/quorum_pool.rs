@@ -37,6 +37,8 @@ mod pool_wire;
 mod process;
 #[path = "quorum_pool/ram.rs"]
 mod ram;
+#[path = "quorum_pool/rebuild_many.rs"]
+mod rebuild_many;
 #[path = "quorum_pool/reclaim.rs"]
 mod reclaim;
 #[path = "quorum_pool/reclaim_refusal.rs"]

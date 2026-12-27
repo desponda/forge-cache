@@ -7,7 +7,7 @@ use crate::frontend::cluster::catalog::{
     wire::{Compare, Entry, Op, Txn},
 };
 use crate::{
-    frontend::cluster::{Cluster, live, members::check_large_pin, repair},
+    frontend::cluster::{Cluster, live, repair},
     incoming::{large_member_pin, member_header},
 };
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
@@ -317,17 +317,7 @@ impl CopyWindow {
                     .spool
                     .as_ref()
                     .ok_or("missing large rebuild scratch")?;
-                let permit = current.stream_permit().await?;
-                tokio::try_join!(
-                    check_large_pin(&peers[0]),
-                    check_large_pin(&peers[1]),
-                    check_large_pin(&peers[2]),
-                )?;
-                // The pacer, admission and capability reads may all yield
-                // to a takeover. Check both worker and CONFIG before copying.
-                if catalog.worker_revision(epoch).await? != Some(worker.0) {
-                    return Err("worker claim changed during large rebuild".into());
-                }
+                let permit = super::batch::admit(catalog, epoch, worker, current, peers).await?;
                 rebuild_large::copy(peers, *slot % 3, key, size, permit, spool).await?;
             }
             CopyGoal::Rebuild(slot) => {
