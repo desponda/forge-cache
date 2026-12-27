@@ -196,7 +196,7 @@ async fn fifth_through_eighth_writes_wait_and_cancellation_releases_the_queue() 
 
         // Use the selector called by BatchUpdateBlobs. Age the common deadline
         // by 60ms while the real owner replies are held. A 25ms waiter has
-        // already expired. A 500ms waiter can queue without any timed sleep.
+        // already expired. A one-second waiter can queue without any timed sleep.
         let WaveKind::AdmittedUnary(until) = fixture.route.batch_write_kind() else {
             panic!("quorum batch write has no admission deadline");
         };
