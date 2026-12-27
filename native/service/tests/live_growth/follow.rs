@@ -4,6 +4,7 @@ use super::{
     TestRoot, WEIGHT, WriteKind, action_at, channel, cli, grow, inspect, owner, read, router, stop,
     write, write_stream,
 };
+use crate::restart_ports::{release, reserve};
 use forge_service::store::Store;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
@@ -237,11 +238,12 @@ async fn live_edge_follows_two_appends_on_one_connection_and_reads_without_autho
     let outage = choose(8, place, [1, 2], 128..255);
     let outage_middle = choose(9, place, [1, 1], 128..255);
 
+    let [authority_port] = reserve::<1>().expect("reserve authority outage port");
     let source = Triple::start(&root, "first", false).await;
     let first = Triple::start(&root, "second", true).await;
     let second = Triple::start(&root, "third", true).await;
     let groups = [source.ports(), first.ports(), second.ports()];
-    let mut live = router(&root, &authority, 0, &groups[..1]);
+    let mut live = router(&root, &authority, release(authority_port), &groups[..1]);
     let start_edge = || {
         let mut command = cli(&authority, "cluster-live-edge");
         command.arg("0").arg(live.ready.address.port().to_string());

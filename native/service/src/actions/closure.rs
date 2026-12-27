@@ -157,6 +157,26 @@ impl Closure {
             .map_err(|_| oversized())
     }
 
+    // Check the stored graph before fetching any Tree. A missing Tree still
+    // requires a well-formed, bounded dependency list covering direct outputs.
+    pub(crate) fn validate_recorded(&self, edges: &[Edge]) -> Result<(), Status> {
+        if !self
+            .edges
+            .iter()
+            .all(|edge| edges.binary_search(edge).is_ok())
+        {
+            return Err(inconsistent());
+        }
+        edges
+            .iter()
+            .try_fold(self.profile.logical_limit(), |left, &(_, size)| {
+                left.checked_sub(size)
+                    .filter(|_| size <= self.profile.file_limit())
+            })
+            .ok_or_else(inconsistent)?;
+        Ok(())
+    }
+
     pub(crate) fn check(&self, expected: Option<&[Edge]>) -> Result<(), Status> {
         self.require_expanded()?;
         match expected {
@@ -202,20 +222,7 @@ impl Stored {
             return Ok(dependencies.into_iter().collect());
         };
         let plan = Closure::with_profile(&self.result, profile)?;
-        if !plan
-            .edges
-            .iter()
-            .all(|edge| edges.binary_search(edge).is_ok())
-        {
-            return Err(inconsistent());
-        }
-        edges
-            .iter()
-            .try_fold(profile.logical_limit(), |left, &(_, size)| {
-                left.checked_sub(size)
-                    .filter(|_| size <= profile.file_limit())
-            })
-            .ok_or_else(inconsistent)?;
+        plan.validate_recorded(&edges)?;
         Ok(edges)
     }
 }

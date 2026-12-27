@@ -1,0 +1,513 @@
+//! Fixed IPv4 TCP relay for the isolated six-guest disposable cache trial.
+#![forbid(unsafe_code)]
+
+use std::{
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const PORTS: [u16; 4] = [19101, 19102, 19201, 19202];
+const AC0: SocketAddrV4 = SocketAddrV4::new(LOCAL, PORTS[2]);
+const CUT: &str = "/host/ac0-cut";
+const CONNECT: Duration = Duration::from_millis(450);
+const SESSION: Duration = Duration::from_secs(90);
+const PROCESS: Duration = Duration::from_secs(300);
+const DRAIN: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(2);
+const MAX_ACTIVE: usize = 32;
+const MAX_ACCEPTS: usize = 512;
+
+const fn lan(slot: u8) -> Ipv4Addr {
+    Ipv4Addr::new(203, 0, 113, 10 + slot)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Route {
+    listen: SocketAddrV4,
+    target: SocketAddrV4,
+    peers: [Ipv4Addr; 2],
+}
+
+impl Route {
+    fn local(port: u16, target: SocketAddrV4) -> Self {
+        Self {
+            listen: SocketAddrV4::new(LOCAL, port),
+            target,
+            peers: [LOCAL; 2],
+        }
+    }
+
+    fn allows(self, peer: IpAddr) -> bool {
+        matches!(peer, IpAddr::V4(ip) if self.peers.contains(&ip))
+    }
+}
+
+fn routes(slot: u8) -> Vec<Route> {
+    if slot <= 2 {
+        let mut routes: Vec<_> = PORTS
+            .into_iter()
+            .zip(3..=6)
+            .map(|(port, owner)| Route::local(port, SocketAddrV4::new(lan(owner), port)))
+            .collect();
+        routes.push(if slot == 1 {
+            Route::local(19001, SocketAddrV4::new(lan(2), 19000))
+        } else {
+            Route {
+                listen: SocketAddrV4::new(lan(2), 19000),
+                target: SocketAddrV4::new(LOCAL, 19000),
+                peers: [lan(1); 2],
+            }
+        });
+        routes
+    } else {
+        let port = PORTS[usize::from(slot - 3)];
+        vec![Route {
+            listen: SocketAddrV4::new(lan(slot), port),
+            target: SocketAddrV4::new(LOCAL, port),
+            peers: [lan(1), lan(2)],
+        }]
+    }
+}
+
+fn parse_slot(mut args: impl Iterator<Item = String>) -> io::Result<u8> {
+    match (args.next().as_deref(), args.next()) {
+        (Some(text @ ("1" | "2" | "3" | "4" | "5" | "6")), None) => Ok(text.as_bytes()[0] - b'0'),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: relay SLOT (1..6)",
+        )),
+    }
+}
+
+fn marked(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(info) if info.is_file() && info.len() == 0 => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other("invalid ac0-cut marker")),
+    }
+}
+
+fn pending(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+struct Direction {
+    first: usize,
+    end: usize,
+    eof: bool,
+    bytes: [u8; 8192],
+}
+
+impl Direction {
+    fn new() -> Self {
+        Self {
+            first: 0,
+            end: 0,
+            eof: false,
+            bytes: [0; 8192],
+        }
+    }
+
+    fn pump(&mut self, input: &mut TcpStream, output: &mut TcpStream) -> io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        if self.first == self.end {
+            self.end = match input.read(&mut self.bytes) {
+                Ok(0) => {
+                    self.eof = true;
+                    output.shutdown(Shutdown::Write)?;
+                    return Ok(true);
+                }
+                Ok(n) => n,
+                Err(error) if pending(&error) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            self.first = 0;
+        }
+        match output.write(&self.bytes[self.first..self.end]) {
+            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                self.first += n;
+                Ok(true)
+            }
+            Err(error) if pending(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn transfer(
+    client: &mut TcpStream,
+    server: &mut TcpStream,
+    deadline: Instant,
+    fence: &AtomicBool,
+) -> io::Result<()> {
+    for socket in [&*client, &*server] {
+        socket.set_nonblocking(true)?;
+        socket.set_nodelay(true)?;
+    }
+    let mut request = Direction::new();
+    let mut response = Direction::new();
+    while !(request.eof && response.eof)
+        && !fence.load(Ordering::Acquire)
+        && Instant::now() < deadline
+    {
+        let outbound = request.pump(client, server)?;
+        let inbound = response.pump(server, client)?;
+        if !outbound && !inbound {
+            thread::sleep(POLL);
+        }
+    }
+    Ok(())
+}
+
+struct Listener {
+    socket: TcpListener,
+    route: Route,
+    fence: Arc<AtomicBool>,
+}
+
+impl Listener {
+    fn bind(mut route: Route) -> io::Result<Self> {
+        let socket = TcpListener::bind(route.listen)?;
+        socket.set_nonblocking(true)?;
+        let SocketAddr::V4(listen) = socket.local_addr()? else {
+            return Err(io::Error::other("relay did not bind an IPv4 listener"));
+        };
+        if route.listen.port() != 0 && listen != route.listen {
+            return Err(io::Error::other("relay bound the wrong address"));
+        }
+        // Tests use port zero to obtain listeners without racing another bind.
+        route.listen = listen;
+        Ok(Self {
+            socket,
+            route,
+            fence: Arc::default(),
+        })
+    }
+}
+
+struct Session {
+    listen: SocketAddrV4,
+    worker: JoinHandle<()>,
+}
+
+struct Relay {
+    listeners: Vec<Listener>,
+    sessions: Vec<Session>,
+    accepted: usize,
+}
+
+impl Relay {
+    fn bind(routes: Vec<Route>) -> io::Result<Self> {
+        Ok(Self {
+            listeners: routes
+                .into_iter()
+                .map(Listener::bind)
+                .collect::<io::Result<_>>()?,
+            sessions: Vec::with_capacity(MAX_ACTIVE),
+            accepted: 0,
+        })
+    }
+
+    fn reap(&mut self) -> io::Result<()> {
+        let mut i = 0;
+        while i < self.sessions.len() {
+            if self.sessions[i].worker.is_finished() {
+                self.sessions
+                    .swap_remove(i)
+                    .worker
+                    .join()
+                    .map_err(|_| io::Error::other("relay session panicked"))?;
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, until: Instant) -> io::Result<()> {
+        for listener in &self.listeners {
+            let (mut client, peer) = match listener.socket.accept() {
+                Ok(pair) => pair,
+                Err(error) if pending(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let route = listener.route;
+            if !route.allows(peer.ip()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unexpected relay peer",
+                ));
+            }
+            if self.accepted == MAX_ACCEPTS || self.sessions.len() == MAX_ACTIVE {
+                return Err(io::Error::other("relay session capacity exhausted"));
+            }
+            self.accepted += 1;
+            let fence = Arc::clone(&listener.fence);
+            let deadline = until.min(Instant::now() + SESSION);
+            let worker = thread::Builder::new()
+                .stack_size(128 << 10)
+                .spawn(move || {
+                    let connect = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(CONNECT);
+                    if connect.is_zero() || fence.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(mut server) =
+                        TcpStream::connect_timeout(&route.target.into(), connect)
+                    {
+                        // No replay or alternate destination, including on timeout.
+                        let _ = transfer(&mut client, &mut server, deadline, &fence);
+                        let _ = server.shutdown(Shutdown::Both);
+                    }
+                    let _ = client.shutdown(Shutdown::Both);
+                })?;
+            self.sessions.push(Session {
+                listen: route.listen,
+                worker,
+            });
+        }
+        Ok(())
+    }
+
+    fn start_close(&mut self, address: SocketAddrV4) -> io::Result<()> {
+        let index = self
+            .listeners
+            .iter()
+            .position(|entry| entry.route.listen == address)
+            .ok_or_else(|| io::Error::other("missing AC0 relay listener"))?;
+        let listener = self.listeners.swap_remove(index);
+        listener.fence.store(true, Ordering::Release);
+        drop(listener);
+        Ok(())
+    }
+
+    fn closed(&self, address: SocketAddrV4, deadline: Instant) -> io::Result<bool> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "AC0 relay drain deadline",
+            ));
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|session| session.listen == address)
+        {
+            return Ok(false);
+        }
+        match TcpStream::connect_timeout(&address.into(), remaining.min(CONNECT)) {
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                if Instant::now() < deadline {
+                    Ok(true)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "AC0 refusal proof deadline",
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "closed AC0 relay still accepts connections",
+            )),
+        }
+    }
+}
+
+enum Cut {
+    Open,
+    Draining(Instant),
+    Closed,
+}
+
+fn report(kind: &str, slot: u8) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "RELAY_{kind} slot={slot}")?;
+    stdout.flush()
+}
+
+fn serve(slot: u8) -> io::Result<()> {
+    let edge = slot <= 2;
+    let marker = Path::new(CUT);
+    if edge && marked(marker)? {
+        return Err(io::Error::other("stale ac0-cut marker at relay startup"));
+    }
+    let mut relay = Relay::bind(routes(slot))?;
+    report("READY", slot)?;
+    let until = Instant::now() + PROCESS;
+    let mut cut = Cut::Open;
+    while Instant::now() < until {
+        relay.reap()?;
+        if edge && matches!(cut, Cut::Open) && marked(marker)? {
+            relay.start_close(AC0)?;
+            cut = Cut::Draining(until.min(Instant::now() + DRAIN));
+        }
+        if let Cut::Draining(deadline) = cut
+            && relay.closed(AC0, deadline)?
+        {
+            cut = Cut::Closed;
+            report("CLOSED", slot)?;
+        }
+        relay.accept(until)?;
+        thread::sleep(POLL);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "relay process deadline",
+    ))
+}
+
+fn main() -> std::process::ExitCode {
+    match parse_slot(std::env::args().skip(1)).and_then(serve) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("relay: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_routes_select_only_their_exact_guests_and_peers() {
+        for edge in 1..=2 {
+            let routes = routes(edge);
+            assert_eq!(routes.len(), 5);
+            for (route, (port, host)) in
+                routes
+                    .iter()
+                    .zip([(19101, 13), (19102, 14), (19201, 15), (19202, 16)])
+            {
+                assert_eq!(route.listen, SocketAddrV4::new(LOCAL, port));
+                assert_eq!(
+                    route.target,
+                    SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, host), port)
+                );
+                assert!(route.allows(LOCAL.into()));
+                assert!(!route.allows(lan(edge).into()));
+            }
+        }
+        let opposite = routes(1)[4];
+        assert_eq!(opposite.listen.to_string(), "127.0.0.1:19001");
+        assert_eq!(opposite.target.to_string(), "203.0.113.12:19000");
+        let ingress = routes(2)[4];
+        assert_eq!(ingress.listen, opposite.target);
+        assert_eq!(ingress.target.to_string(), "127.0.0.1:19000");
+        assert!(ingress.allows(lan(1).into()));
+        assert!(!ingress.allows(lan(2).into()));
+        for (slot, port) in [(3, 19101), (4, 19102), (5, 19201), (6, 19202)] {
+            let [owner]: [Route; 1] = routes(slot).try_into().unwrap();
+            assert_eq!(owner.listen, SocketAddrV4::new(lan(slot), port));
+            assert_eq!(owner.target, SocketAddrV4::new(LOCAL, port));
+            assert!(owner.allows(lan(1).into()) && owner.allows(lan(2).into()));
+            assert!(!owner.allows(lan(6).into()) && !owner.allows(LOCAL.into()));
+        }
+        for invalid in ["0", "7", "01", "fresh"] {
+            assert!(parse_slot([invalid.to_owned()].into_iter()).is_err());
+        }
+        assert!(parse_slot(["1".to_owned(), "extra".to_owned()].into_iter()).is_err());
+    }
+
+    fn eventually<T>(until: Instant, mut poll: impl FnMut() -> Option<T>) -> T {
+        loop {
+            if let Some(result) = poll() {
+                return result;
+            }
+            assert!(Instant::now() < until, "relay fixture deadline");
+            thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn closing_one_listener_reaps_its_stream_and_keeps_another_serving() {
+        let backends = [0, 1].map(|_| {
+            let socket = TcpListener::bind((LOCAL, 0)).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+        });
+        let routes = backends
+            .iter()
+            .map(|backend| {
+                let SocketAddr::V4(target) = backend.local_addr().unwrap() else {
+                    unreachable!()
+                };
+                Route::local(0, target)
+            })
+            .collect();
+        let mut relay = Relay::bind(routes).unwrap();
+        let [cut, survivor] = [0, 1].map(|index| relay.listeners[index].route.listen);
+        let until = Instant::now() + Duration::from_secs(5);
+        let [mut client_cut, mut client_live] = [cut, survivor].map(|addr| {
+            let socket = TcpStream::connect_timeout(&addr.into(), CONNECT).unwrap();
+            socket.set_read_timeout(Some(DRAIN)).unwrap();
+            socket.set_write_timeout(Some(DRAIN)).unwrap();
+            socket
+        });
+        let [mut backend_cut, mut backend_live] = backends.map(|backend| {
+            eventually(until, || {
+                relay.accept(until).unwrap();
+                match backend.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket.set_read_timeout(Some(DRAIN)).unwrap();
+                        socket.set_write_timeout(Some(DRAIN)).unwrap();
+                        Some(socket)
+                    }
+                    Err(error) if pending(&error) => None,
+                    Err(error) => panic!("{error}"),
+                }
+            })
+        });
+        let mut byte = [0];
+        client_cut.write_all(b"A").unwrap();
+        backend_cut.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"A");
+        relay.start_close(cut).unwrap();
+        let drain = Instant::now() + DRAIN;
+        assert!(
+            !relay.closed(cut, drain).unwrap(),
+            "unjoined worker counted as closed"
+        );
+        eventually(drain, || {
+            relay.reap().unwrap();
+            relay.closed(cut, drain).unwrap().then_some(())
+        });
+        assert_eq!(client_cut.read(&mut byte).unwrap(), 0);
+        assert_eq!(backend_cut.read(&mut byte).unwrap(), 0);
+        assert_eq!(relay.sessions.len(), 1);
+        client_live.write_all(b"B").unwrap();
+        client_live.shutdown(Shutdown::Write).unwrap();
+        backend_live.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"B");
+        assert_eq!(backend_live.read(&mut byte).unwrap(), 0);
+        backend_live.write_all(b"C").unwrap();
+        backend_live.shutdown(Shutdown::Write).unwrap();
+        client_live.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"C");
+        assert_eq!(client_live.read(&mut byte).unwrap(), 0);
+        eventually(until, || {
+            relay.reap().unwrap();
+            relay.sessions.is_empty().then_some(())
+        });
+    }
+}

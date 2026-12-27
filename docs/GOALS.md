@@ -12,9 +12,20 @@ The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
 remained a remote hit, including with uploads enabled. Both hit again
-after the original store returned. Measure device I/O and cost per
-completed build under repeated loss. An outage between a hit and its
+after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
+keeps the other shards and the action index. In a four-owner Bazel
+trial the first combined build with an empty replacement reused one
+action and rebuilt one. Both actions hit after cold reopen. Measure
+device I/O and cost per completed build under repeated loss. An outage between a hit and its
 download remains a client-visible risk.
+
+[Independent action shards](VERIFICATION.md#one-copy-action-shards)
+separate public edges from fixed one-copy metadata and payload stores.
+After a cold restart in [six guests](../test/guest/disposable/README.md),
+both edges returned four hits each. With one action guest stopped each
+returned two hits and two misses. All four payloads survived. Measure
+the extra metadata hop, skew and recomputation on separate hosts before
+recommending this layout for shared use.
 
 [Disk-backed batch trials](BATCH_ADMISSION.md) finished with all
 1,024 objects accounted for in eight short runs on one guest. Earlier

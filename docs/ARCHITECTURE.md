@@ -301,7 +301,21 @@ transfer slots with ordinary ByteStream calls and streams verified leaf
 data without retaining it. A range request verifies the full object and
 retains the requested slice. The permit follows the returned bytes.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
-loss after a hit and why the roster stays fixed.
+loss after a hit and fixed shard assignment.
+
+[Offline replacement](decisions/0037-disposable-replacement.md) preserves
+every slot and port. It changes one pin in a checksummed roster. The action
+index records the exact successor before the rename and accepts it only
+after a directory sync. A restart can recover either side of an interrupted
+change. Existing actions still have to prove their complete outputs.
+No payload moves during replacement.
+
+[Decision 0040](decisions/0040-disposable-action-shards.md) adds a
+separate static layout for multiple disposable edges. Each edge resolves
+one record shard by action digest and one CAS owner per output digest.
+The record store checks the pinned layout. The edge proves the output
+closure after the record lookup releases the index. The two placements
+can use different shard counts. Neither uses a shared quota counter.
 
 ## Static cluster mode
 

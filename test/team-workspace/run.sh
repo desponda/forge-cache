@@ -38,6 +38,30 @@ trap 'echo "Terminated. Evidence retained at $evidence" >&2; exit 143' TERM
 # standalone trial needs timeout to own the group for each command.
 deadline=(timeout)
 if [[ ${FORGE_WORKSPACE_MANAGED:-} == 1 ]]; then deadline+=(--foreground); fi
+
+build_failed() {
+    local phase=$1 status=$2 log="$evidence/$1.log" available diagnostics
+    if [[ ${FORGE_WORKSPACE_MANAGED:-} != 1 ]]; then
+        fail "$phase Bazel build; inspect $log"
+    fi
+
+    available=$(df -Pk -- "$run" 2>/dev/null | awk 'NR == 2 { print $4 }') || available=unknown
+    [[ $available =~ ^[0-9]{1,20}$ ]] || available=unknown
+    printf 'workspace Bazel phase=%s exit=%s scratch_available_kib=%s\n' "$phase" "$status" "$available" >&2
+
+    # The supervisor only retains the end of stderr on failure. Keep this
+    # excerpt well within that budget. Match fragments, never whole lines:
+    # Bazel can include compiler commands, environment values and host paths.
+    local reasons='No space left on device|Disk quota exceeded|Read-only file system|Permission denied|No such file or directory'
+    reasons+='|OutOfMemoryError|Cannot allocate memory|Could not reserve enough space|Could not create the Java Virtual Machine|UnsupportedClassVersionError'
+    reasons+='|error\[E[0-9]{4}\]|linker `cc` not found|linking with `cc` failed|collect2: error: ld returned [0-9]{1,3} exit status'
+    reasons+='|Remote Cache:|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|UNAVAILABLE|Connection refused|Build did NOT complete successfully'
+    diagnostics=$(tail -c 8192 -- "$log" 2>/dev/null | grep -aEio -- "$reasons" | tail -n 8) || :
+    printf 'Bazel diagnostic tail (last 8192 log bytes, up to 8 recognized fragments):\n%s\n' \
+        "${diagnostics:-No recognized Bazel diagnostics.}" >&2
+    fail "$phase Bazel build"
+}
+
 clean=(env -i "HOME=$run/home" "TMPDIR=$run/tmp" PATH=/usr/bin:/bin LC_ALL=C)
 [[ $("${clean[@]}" "${deadline[@]}" -k 2 10 "$bazel" --version) == 'bazel 7.6.1' ]] || fail "expected Bazel 7.6.1"
 "${clean[@]}" "${deadline[@]}" -k 2 10 "$rustc" -vV > "$evidence/rustc-version"
@@ -76,7 +100,7 @@ for phase in cold warm edit repeat; do
         --noremote_cache_compression --remote_download_outputs=all \
         --action_env="RUSTC=$rustc" --action_env=PATH=/usr/bin:/bin --action_env=LC_ALL=C \
         --execution_log_json_file="$evidence/$phase.json" > "$evidence/$phase.log" 2>&1 ||
-        fail "$phase Bazel build; inspect $evidence/$phase.log"
+        build_failed "$phase" "$?"
     (
         cd -- bazel-bin
         # Record the resolved configuration while the workspace links still
