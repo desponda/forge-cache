@@ -1,5 +1,7 @@
 //! Offline comparison for completed Bazel 7 `--execution_log_json_file` logs.
 //! Match unique records by target label, mnemonic and sorted listed outputs.
+//! Count exact canonical action digests only when both structural keys match
+//! and each log contains a single claim on the digest hash.
 //! An absent label can match only another unlabeled record. Absent evidence
 //! remains unknown because these logs do not cover every analyzed action.
 //! Only recorded fields are evidence. Cache lookup and upload outcomes need
@@ -24,6 +26,7 @@ pub(crate) fn compare(before: &Path, after: &Path) -> Result<String, String> {
 #[derive(Default)]
 struct Findings {
     matched: usize,
+    action_identities: usize,
     changed: usize,
     incomplete: usize,
     before_only: usize,
@@ -213,7 +216,16 @@ fn report(before: &Log, after: &Log) -> String {
     let mut findings = Findings::default();
     for (key, prior) in &before.actions {
         match (prior.as_ref(), after.actions.get(key)) {
-            (Some(prior), Some(Some(next))) => matched(&mut findings, key, prior, next),
+            (Some(prior), Some(Some(next))) => {
+                if let Some(digest) = &prior.digest
+                    && next.digest.as_ref() == Some(digest)
+                    && before.digest_claims.is_unique(digest)
+                    && after.digest_claims.is_unique(digest)
+                {
+                    findings.action_identities += 1;
+                }
+                matched(&mut findings, key, prior, next);
+            }
             (Some(prior), None) => {
                 findings.before_only += 1;
                 note(
@@ -277,6 +289,7 @@ fn report(before: &Log, after: &Log) -> String {
          Before outcomes | {}\n\
          Records before/after: {}/{} | unkeyed: {}/{} | explicitly noncacheable: {}/{}\n\
          Keys matched: {} | changed: {} | incomplete evidence: {} | ambiguous: {} | before only: {} | after only: {}\n\
+         Action identities matched: {}\n\
          Remote lookup and upload outcomes require separate evidence.\n{}\
          Detail rows omitted: {}\n",
         outcomes(after),
@@ -293,6 +306,7 @@ fn report(before: &Log, after: &Log) -> String {
         findings.ambiguous,
         findings.before_only,
         findings.after_only,
+        findings.action_identities,
         details,
         findings.omitted,
     )

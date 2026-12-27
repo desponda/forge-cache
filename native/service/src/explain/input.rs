@@ -56,14 +56,15 @@ fn file_digest(digest: &Value) -> Option<CasDigest<'_>> {
         .then_some(CasDigest { hash, size })
 }
 
-fn decimal(raw: &str) -> Option<u64> {
+pub(super) fn decimal(raw: &str) -> Option<u64> {
     if !raw.bytes().all(|byte| byte.is_ascii_digit()) || (raw.len() > 1 && raw.starts_with('0')) {
         return None;
     }
     raw.parse().ok()
 }
 
-struct ActionDigest {
+#[derive(PartialEq, Eq)]
+pub(super) struct ActionDigest {
     hash: String,
     size: u64,
 }
@@ -73,7 +74,7 @@ struct ActionDigest {
 pub(super) struct DigestClaims(BTreeMap<String, bool>);
 
 impl DigestClaims {
-    fn observe(&mut self, row: &Value) -> Option<ActionDigest> {
+    pub(super) fn observe(&mut self, row: &Value) -> Option<ActionDigest> {
         let raw = &row["digest"];
         let spelling = raw["hash"]
             .as_str()
@@ -100,7 +101,12 @@ impl DigestClaims {
 
     pub(super) fn identity<'a>(&self, action: &'a Action) -> Option<(&'a str, u64)> {
         let digest = action.digest.as_ref()?;
-        (self.0.get(&digest.hash) == Some(&false)).then_some((&digest.hash, digest.size))
+        self.is_unique(digest)
+            .then_some((&digest.hash, digest.size))
+    }
+
+    pub(super) fn is_unique(&self, digest: &ActionDigest) -> bool {
+        self.0.get(&digest.hash) == Some(&false)
     }
 }
 
@@ -116,7 +122,7 @@ pub(super) struct SelectedOutput {
 }
 
 pub(super) struct Action {
-    digest: Option<ActionDigest>,
+    pub(super) digest: Option<ActionDigest>,
     pub(super) inputs: Option<Inputs>,
     pub(super) cas_inputs: BTreeMap<String, (String, u64)>,
     pub(super) command: Option<Fingerprint>,
@@ -168,12 +174,12 @@ impl Outcome {
 
 #[derive(Default)]
 pub(super) struct Log {
-    pub(super) digest_claims: DigestClaims,
     pub(super) records: usize,
     pub(super) unkeyed: usize,
     pub(super) noncacheable: usize,
     pub(super) outcomes: [usize; Outcome::LABELS.len()],
     pub(super) actions: BTreeMap<Key, Option<Action>>,
+    pub(super) digest_claims: DigestClaims,
     pub(super) selected: Option<SelectedOutput>,
     pub(super) prior_output: Option<(String, u64)>,
 }
@@ -435,11 +441,7 @@ pub(super) fn parse_selected(text: &str, selection: Selection<'_>) -> Result<Log
         log.noncacheable += usize::from(cacheable == Some(false));
         // Any row can make the selected producer's hash ambiguous, including
         // unkeyed records and rows before the selected output.
-        let digest = if matches!(selection, Selection::All) {
-            None
-        } else {
-            log.digest_claims.observe(&row)
-        };
+        let digest = log.digest_claims.observe(&row);
         let key = key(&row);
         let selected = match &selection {
             Selection::All => false,
@@ -510,7 +512,11 @@ pub(super) fn parse_selected(text: &str, selection: Selection<'_>) -> Result<Log
             return Err("execution log exceeds 100000 indexed input entries".into());
         }
         action.insert(Some(Action {
-            digest: if selected { digest } else { None },
+            digest: if selected || matches!(selection, Selection::All) {
+                digest
+            } else {
+                None
+            },
             inputs: paths.and_then(|rows| inputs(rows)),
             cas_inputs: if selected {
                 paths
