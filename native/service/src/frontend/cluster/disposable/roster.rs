@@ -20,7 +20,7 @@ type Pin = [u8; 32];
 pub(super) struct Roster(Vec<(u16, Pin)>);
 
 impl Roster {
-    fn checked(entries: Vec<(u16, Pin)>) -> Result<Self> {
+    pub(super) fn checked(entries: Vec<(u16, Pin)>) -> Result<Self> {
         Placement::initial(entries.len())?;
         let mut ports = HashSet::new();
         let mut pins = HashSet::new();

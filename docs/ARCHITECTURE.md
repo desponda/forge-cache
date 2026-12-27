@@ -298,6 +298,13 @@ retains the requested slice. The permit follows the returned bytes.
 [Decision 0035](decisions/0035-disposable-shards.md) covers costs,
 loss after a hit and why the roster stays fixed.
 
+[Decision 0040](decisions/0040-disposable-action-shards.md) adds a
+separate static layout for multiple disposable edges. Each edge resolves
+one record shard by action digest and one CAS owner per output digest.
+The record store checks the pinned layout. The edge proves the output
+closure after the record lookup releases the index. The two placements
+can use different shard counts. Neither uses a shared quota counter.
+
 ## Static cluster mode
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks

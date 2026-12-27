@@ -7,7 +7,8 @@ objects assigned to it. The replicated profiles
 still target three copies, including when they accept two acknowledgements.
 See the [capacity comparison](CHOOSE_A_CACHE.md#how-many-copies-will-i-pay-for).
 
-The profile uses ordinary owner stores and a local authority directory.
+For a single router, use ordinary owner stores and a local authority
+directory. For multiple routers, see [independent action shards](#independent-action-shards).
 Strictly restarting the same stores preserves their contents when the
 underlying filesystem preserves them. A temporary filesystem can disappear
 on reboot. A local disk is still only one copy and is not a recovery source.
@@ -117,3 +118,63 @@ profiles. It does not remove digest checks, index and authority writes,
 filesystem metadata or required durability work. Device totals can also
 include other traffic. No measured write-amplification or performance
 claim is established by this guide.
+
+## Independent action shards
+
+Use this separate layout to share action results between stateless edges
+without tripling payload storage. It is an opt-in, trusted loopback trial.
+Choose 1, 2, 4 or 8 standard CAS owners and 2, 4 or 8 action stores.
+Prepare a new, private directory per store. All pins and ports must be
+distinct. Bind the action stores once, before they hold any records.
+
+```sh
+set -eu
+umask 077
+FORGE=/absolute/path/to/forge-service
+ROOT="$HOME/forge-action-shards-01"
+MAP="$ROOT/layout"
+mkdir "$ROOT"
+for store in cas0 cas1 ac0 ac1
+do
+    mkdir "$ROOT/$store"
+    "$FORGE" prepare-member "$ROOT/$store" > "$ROOT/$store.pin"
+done
+"$FORGE" disposable-layout "$MAP" \
+    "19101=$(cat "$ROOT/cas0.pin"),19102=$(cat "$ROOT/cas1.pin")" \
+    "19201=$(cat "$ROOT/ac0.pin"),19202=$(cat "$ROOT/ac1.pin")"
+"$FORGE" disposable-bind "$MAP" 19201 "$ROOT/ac0"
+"$FORGE" disposable-bind "$MAP" 19202 "$ROOT/ac1"
+```
+
+Run each command in its own shell with the same `FORGE`, `MAP` and `ROOT`
+values. Both edges serve Bazel. Keep all four storage listeners private.
+Their startup lines indicate bound ports, not end-to-end readiness.
+
+```sh
+FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/cas0" 19101
+FORGE_REQUIRE_EXISTING_STORE=1 "$FORGE" "$ROOT/cas1" 19102
+"$FORGE" disposable-actions "$MAP" 19201 "$ROOT/ac0"
+"$FORGE" disposable-actions "$MAP" 19202 "$ROOT/ac1"
+"$FORGE" disposable-edge "$MAP" 19000
+"$FORGE" disposable-edge "$MAP" 19001
+```
+
+For restart, repeat only the listener commands. Keep the exact layout
+and stores paired. The file is created exclusively. Changing a port, pin
+or list order changes the binding. A fresh layout requires fresh stores.
+Stop a failed deployment before replacing it. Never silently remove a
+member from the list. The single-router `disposable-capacity` command
+does not cover this layout.
+
+Every action goes to one record shard. The edge checks all dependencies
+against their assigned owners even if another edge verified them earlier.
+A refused connection at lookup can become an affected miss. A partial
+reply, wrong pin or invalid record remains an error. While an action
+store is unavailable, other record shards can still serve results whose
+dependencies survive. Published objects have no second copy. Lost
+acknowledgements, a full shard or loss during download can fail a client
+request. Keep a working local build path.
+
+Run the [two-edge trial](VERIFICATION.md#one-copy-action-shards) before
+evaluating this design. [Decision 0040](decisions/0040-disposable-action-shards.md)
+explains the routing and failure boundaries.

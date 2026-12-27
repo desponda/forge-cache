@@ -83,6 +83,10 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-init",
     "disposable-router",
     "disposable-capacity",
+    "disposable-layout",
+    "disposable-bind",
+    "disposable-actions",
+    "disposable-edge",
     "grow",
     "finish-growth",
     "enroll",
@@ -614,8 +618,26 @@ mod tests {
             "disposable-init ACTION_DIR OWNER_PORT...",
             "disposable-router ACTION_DIR PORT",
             "disposable-capacity ACTION_DIR",
+            "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-bind FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-edge FILE PORT",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
+        }
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing native configuration inventory",
+        )
+        .unwrap();
+        for expected in [
+            "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS",
+            "disposable-bind FILE PORT ACTION_DIR",
+            "disposable-actions FILE PORT ACTION_DIR",
+            "disposable-edge FILE PORT",
+        ] {
+            assert!(matches(&config["usageCommands"], expected), "{expected}");
         }
         scan.guide(doc, DOC);
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
@@ -674,7 +696,15 @@ mod tests {
             "forge-service disposable-router ACTION_DIR\n\
              disposable-router ACTION_DIR 0 EXTRA\n\
              disposable-capacity\n\
-             disposable-capacity ACTION_DIR EXTRA",
+             disposable-capacity ACTION_DIR EXTRA\n\
+             disposable-layout FILE CAS_MEMBERS\n\
+             disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS EXTRA\n\
+             disposable-bind FILE PORT\n\
+             disposable-bind FILE PORT ACTION_DIR EXTRA\n\
+             disposable-actions FILE PORT\n\
+             disposable-actions FILE PORT ACTION_DIR EXTRA\n\
+             disposable-edge FILE\n\
+             disposable-edge FILE PORT EXTRA",
             DISPOSABLE_GUIDE,
         );
         assert_eq!(
@@ -684,6 +714,14 @@ mod tests {
                 "extra arguments for disposable-router: got 4, max 3",
                 "missing arguments for disposable-capacity: got 1, need 2",
                 "extra arguments for disposable-capacity: got 3, max 2",
+                "missing arguments for disposable-layout: got 3, need 4",
+                "extra arguments for disposable-layout: got 5, max 4",
+                "missing arguments for disposable-bind: got 3, need 4",
+                "extra arguments for disposable-bind: got 5, max 4",
+                "missing arguments for disposable-actions: got 3, need 4",
+                "extra arguments for disposable-actions: got 5, max 4",
+                "missing arguments for disposable-edge: got 2, need 3",
+                "extra arguments for disposable-edge: got 4, max 3",
             ]
             .map(|error| format!("{DISPOSABLE_GUIDE}: {error}")),
         );

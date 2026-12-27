@@ -31,6 +31,7 @@ const REQUIRED_FILES: [&str; 17] = [
     "native/service/build.rs",
     "native/service/src/lib.rs",
     "native/service/src/main.rs",
+    "native/service/protocol/action_records.proto",
     "native/service/protocol/migration.proto",
     "native/service/ui/index.html",
     "native/service/ui/app.js",

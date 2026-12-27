@@ -132,7 +132,10 @@ For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity an
 ## Disposable data
 
 The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
-experiments. It has one action authority, fixed placement and no repair.
+experiments. It uses fixed placement and has no repair. The local router
+owns its index. The [multi-edge layout](DISPOSABLE_CACHE.md#independent-action-shards)
+has one authority per action shard. Verify both action and payload loss,
+including hot-key skew, saturation and restart with no new writes.
 Keep the shared service gates separate. Before using replaceable disks
 at scale, measure how many local recomputations, upload warnings, failed
 downloads and retries each removal causes. Include disk-full responses,

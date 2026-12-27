@@ -23,6 +23,10 @@ service=native/service/target/release/forge-service
 "$service" disposable-init "$ACTION_DIR" "$OWNER_PORT1" "$OWNER_PORT2"
 "$service" disposable-capacity "$ACTION_DIR"
 "$service" disposable-router "$ACTION_DIR" "$PORT"
+"$service" disposable-layout "$LAYOUT_FILE" "$CAS_MEMBERS" "$ACTION_MEMBERS"
+"$service" disposable-bind "$LAYOUT_FILE" "$ACTION_PORT" "$ACTION_DIR"
+"$service" disposable-actions "$LAYOUT_FILE" "$PORT" "$ACTION_DIR"
+FORGE_DIRECTORY_OUTPUTS=1 "$service" disposable-edge "$LAYOUT_FILE" 0
 "$service" team-copy capture "$ROOT" "$COPY"
 "$service" team-copy verify "$COPY" "$EXPECTED"
 "$service" team-copy restore "$COPY" "$EXPECTED" "$NEW_ROOT"
@@ -304,6 +308,10 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "disposable-init", "usage": "disposable-init ACTION_DIR OWNER_PORT...", "prefix": ["disposable-init"], "minArgs": 3, "maxArgs": 10, "argCounts": [3, 4, 6, 10], "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-router", "usage": "disposable-router ACTION_DIR PORT", "prefix": ["disposable-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "disposable-capacity", "usage": "disposable-capacity ACTION_DIR", "prefix": ["disposable-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-layout", "usage": "disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS", "prefix": ["disposable-layout"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-bind", "usage": "disposable-bind FILE PORT ACTION_DIR", "prefix": ["disposable-bind"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-actions", "usage": "disposable-actions FILE PORT ACTION_DIR", "prefix": ["disposable-actions"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
+    { "id": "disposable-edge", "usage": "disposable-edge FILE PORT", "prefix": ["disposable-edge"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_cli_checks_exact_usage_and_roster_arity()" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "cluster-capacity", "usage": "cluster-capacity ACTION_DIR", "prefix": ["cluster-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/support/capacity_report.rs", "text": ".arg(\"cluster-capacity\")" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/repair_contracts/cli.rs", "text": ".arg(\"repair-status\")" }] },

@@ -24,6 +24,32 @@ local action and one remote hit. Accept upload warnings only for the
 stopped slot and require the failed output digest. Check all four
 materialized outputs by length and hash.
 
+## One-copy action shards
+
+Use a fresh scratch directory owned by an unprivileged Linux user.
+Reserve six free loopback ports starting at 19000. Use a standard Cargo
+target layout, or substitute the absolute paths of both built binaries.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges --test disposable_bind \
+  --test disposable_record_completion --test disposable_proof_isolation
+cargo build --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example quorum-probe
+bin="$PWD/native/service/target/debug"
+bash test/disposable-cache/action-shards.sh \
+  "$bin/forge-service" "$bin/examples/quorum-probe" "$(mktemp -d)"
+```
+
+Require exact results across both edges for every combination of two
+action and two payload slots. Drop an action store, then a payload store.
+Check only the affected actions miss. Require identical bytes after strict
+reopen. The process trial reconnects edges to isolate opening failures.
+Separate fixtures withhold a dependency during a concurrent update,
+exercise directory proofs and reject malformed or incomplete record
+replies, including an applied write with a lost acknowledgement. Keep
+[layout limits](DISPOSABLE_CACHE.md#independent-action-shards) in view.
+
 ## Protected large receipt retirement
 
 On a trusted Linux host use fresh disposable directories, with
