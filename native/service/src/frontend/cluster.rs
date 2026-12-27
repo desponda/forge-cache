@@ -20,6 +20,7 @@ pub(crate) use catalog::{
 };
 pub(super) mod dashboard;
 mod debt_wire;
+pub(crate) mod disposable;
 mod edge_repair;
 mod estimate;
 mod growth;

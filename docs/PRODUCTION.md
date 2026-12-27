@@ -123,6 +123,18 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity and recheck the store on every start. Require an independently recorded acknowledgement ledger, tests for partial writes and uncertain index commits, fencing of the prior writer, and a recovery trial on the intended storage class. The local ext4 drill covers capacity exhaustion across clean reboots. Power loss and attachment on a different host remain open.
 
+## Disposable data
+
+The [one-copy profile](DISPOSABLE_CACHE.md) is limited to trusted local
+experiments. It has one action authority, fixed placement and no repair.
+Keep the shared service gates separate. Before using replaceable disks
+at scale, measure how many local recomputations, upload warnings, failed
+downloads and retries each removal causes. Include disk-full responses,
+cold restart, loss immediately after a hit and complete erasure of one
+owner under concurrent traffic. Demand correct surviving hits and zero
+false write acknowledgements. Evaluate the cost per successful build
+including lost compute, traffic, service time and storage.
+
 ## Data contract
 
 Enable [directory publication](DIRECTORY_OUTPUTS.md) only after upgrading
