@@ -57,7 +57,7 @@ mod buffered_budget_tests;
 #[cfg(test)]
 mod degraded_upload_tests;
 pub(super) mod replay_fetch;
-mod replay_response;
+pub(super) mod replay_response;
 pub(super) mod replay_upload;
 #[cfg(test)]
 mod shared_sealed_tests;

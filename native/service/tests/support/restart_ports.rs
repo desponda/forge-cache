@@ -6,11 +6,19 @@ use std::{
     sync::Mutex,
 };
 
-fn stable_candidates(first: u16, last: u16) -> impl Iterator<Item = u16> {
+fn stable_candidates(
+    first: u16,
+    last: u16,
+    issued: &BTreeSet<u16>,
+) -> impl Iterator<Item = u16> + '_ {
+    // Bound bind attempts per reservation. A prior fixture may still need
+    // to restart at its original port after its listener has gone away.
+    let unused = |port: &u16| !issued.contains(port);
     (1024..first)
         .rev()
+        .filter(unused)
         .take(32)
-        .chain((last.max(1023)..=u16::MAX).skip(1).take(32))
+        .chain((last.max(1023)..=u16::MAX).skip(1).filter(unused).take(32))
 }
 
 fn parse_range(range: &str) -> io::Result<(u16, u16)> {
@@ -47,10 +55,8 @@ pub(crate) fn reserve<const N: usize>() -> io::Result<[TcpListener; N]> {
     )?)?;
     let mut issued = ISSUED.lock().unwrap();
     let mut reservations = Vec::with_capacity(N);
-    for port in stable_candidates(first, last) {
-        if issued.contains(&port) {
-            continue;
-        }
+    let candidates: Vec<_> = stable_candidates(first, last, &issued).collect();
+    for port in candidates {
         match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(listener) => reservations.push(listener),
             Err(error)
@@ -84,18 +90,34 @@ pub(crate) fn release(reservation: TcpListener) -> u16 {
 
 #[test]
 fn stable_endpoint_candidates_avoid_the_configured_ephemeral_range() {
-    assert_eq!(stable_candidates(32768, 60999).next(), Some(32767));
-    assert_eq!(stable_candidates(1024, 32000).next(), Some(32001));
-    assert_eq!(stable_candidates(32000, u16::MAX).count(), 32);
-    assert_eq!(stable_candidates(1024, u16::MAX).count(), 0);
+    let issued = BTreeSet::new();
+    assert_eq!(stable_candidates(32768, 60999, &issued).next(), Some(32767));
+    assert_eq!(stable_candidates(1024, 32000, &issued).next(), Some(32001));
+    assert_eq!(stable_candidates(32000, u16::MAX, &issued).count(), 32);
+    assert_eq!(stable_candidates(1024, u16::MAX, &issued).count(), 0);
     for (first, last) in [(32768, 60999), (1024, 32000), (32000, u16::MAX)] {
-        let candidates: Vec<_> = stable_candidates(first, last).collect();
+        let candidates: Vec<_> = stable_candidates(first, last, &issued).collect();
         assert!(candidates.len() <= 64);
         assert!(
             candidates
                 .iter()
                 .all(|port| *port >= 1024 && !(first..=last).contains(port))
         );
+    }
+}
+
+#[test]
+fn previously_issued_ports_do_not_consume_the_next_reservation_budget() {
+    for (first, last, count) in [(32768, 60999, 64), (1024, 32000, 32), (32000, u16::MAX, 32)] {
+        let mut issued = BTreeSet::new();
+        for _ in 0..4 {
+            let candidates: Vec<_> = stable_candidates(first, last, &issued).collect();
+            assert_eq!(candidates.len(), count);
+            for port in candidates {
+                assert!(port >= 1024 && !(first..=last).contains(&port));
+                assert!(issued.insert(port));
+            }
+        }
     }
 }
 

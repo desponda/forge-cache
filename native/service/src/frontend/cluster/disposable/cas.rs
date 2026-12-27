@@ -10,6 +10,7 @@ use crate::{
     frontend::{Frontend, completion, disconnected, forward_until, ram},
     parse, scope, status,
 };
+use forge_service::store::LARGE_OBJECT_LIMIT;
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,6 +19,7 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
+use tower::ServiceExt as _;
 
 type Blob = ([u8; 32], u64);
 type ReadOutcome = Result<Bytes, Code>;
@@ -57,6 +59,16 @@ impl<'a> BatchRam<'a> {
     }
 }
 
+const BATCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn presence_blob(digest: &api::Digest, large: bool) -> Result<Blob, Status> {
+    let blob = parse(digest)?;
+    if large && blob.1 > LARGE_OBJECT_LIMIT as u64 {
+        return Err(Status::invalid_argument("blob exceeds 128 MiB"));
+    }
+    Ok(blob)
+}
+
 fn malformed() -> Status {
     Status::data_loss("inconsistent disposable owner reply")
 }
@@ -88,29 +100,55 @@ fn assign(
     groups
 }
 
-impl Disposable {
-    fn batch_groups(
-        &self,
-        entries: impl Iterator<Item = (usize, [u8; 32])>,
-    ) -> impl Iterator<Item = (&Frontend, Vec<usize>)> {
-        self.owners
-            .iter()
-            .zip(assign(self.owners.len(), |key| self.index(key), entries))
-            .filter(|(_, positions)| !positions.is_empty())
+// Dual lookups and large-profile calls share five seconds across all their
+// destinations. Other calls retain the standard per-owner timeout.
+#[derive(Clone, Copy)]
+struct Budget(Option<Instant>);
+
+impl Budget {
+    fn new(shared: bool) -> Self {
+        Self(shared.then(|| Instant::now() + BATCH_TIMEOUT))
+    }
+
+    fn until(self, now: Instant) -> Instant {
+        self.0.unwrap_or_else(|| now + BATCH_TIMEOUT)
     }
 }
 
-async fn owner_reply<A, B>(peer: &Frontend, query: A, path: &'static str) -> Result<B, Status>
+fn queue_fallback(
+    groups: &mut Vec<Vec<usize>>,
+    position: usize,
+    missing: bool,
+    owners: usize,
+    other: impl FnOnce() -> Option<usize>,
+) {
+    if missing && let Some(owner) = other() {
+        if groups.is_empty() {
+            groups.resize_with(owners, Vec::new);
+        }
+        groups[owner].push(position);
+    }
+}
+
+async fn owner_reply<A, B>(
+    peer: &Frontend,
+    query: A,
+    path: &'static str,
+    until: Instant,
+    large: bool,
+) -> Result<B, Status>
 where
     A: Message + Default + 'static,
     B: Message + Default + 'static,
 {
-    // One pinned call holds a shared unary permit through response completion.
-    use tower::ServiceExt as _;
+    if Instant::now() >= until {
+        return Err(Status::deadline_exceeded("owner timed out"));
+    }
+    // Every pinned reply needs a canonical HTTP envelope, in addition
+    // to the message and trailers checked while holding the unary permit.
     let channel = peer.unary_channel()?.map_response(completion::receipt);
     let mut client =
         tonic::client::Grpc::new(channel).max_decoding_message_size(completion::BATCH_REPLY_LIMIT);
-    let until = Instant::now() + Duration::from_secs(5);
     let response = forward_until(
         async {
             client
@@ -132,13 +170,24 @@ where
     .await?;
     // Once headers arrive, even a locally reset or truncated body cannot
     // establish absence. Do not apply transport classification to this phase.
+    let after_headers = |error| {
+        if large {
+            completion::after_evidence(error)
+        } else {
+            error
+        }
+    };
     timeout_at(until, async {
         let mut body = response.into_inner();
-        let reply = body.message().await?.ok_or_else(malformed)?;
-        if body.message().await?.is_some() {
+        let reply = body
+            .message()
+            .await
+            .map_err(after_headers)?
+            .ok_or_else(malformed)?;
+        if body.message().await.map_err(after_headers)?.is_some() {
             return Err(malformed());
         }
-        completion::finish(&mut body).await?;
+        completion::finish(&mut body).await.map_err(after_headers)?;
         Ok(reply)
     })
     .await
@@ -236,42 +285,73 @@ impl ContentAddressableStorage for Disposable {
             request.digest_function,
             request.blob_digests.len(),
         )?;
+        let large = self.spool.is_some();
+        let large_budget = Budget::new(large);
         let blobs = request
             .blob_digests
             .iter()
-            .map(parse)
+            .map(|digest| presence_blob(digest, large))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut missing = HashSet::new();
-        for (peer, positions) in
-            self.batch_groups(blobs.iter().enumerate().map(|(i, &(key, _))| (i, key)))
-        {
-            let mut requested = HashSet::new();
-            let query = api::FindMissingBlobsRequest {
-                digest_function: 1,
-                blob_digests: positions
-                    .into_iter()
-                    .filter(|&i| requested.insert(blobs[i]))
-                    .map(|i| request.blob_digests[i].clone())
-                    .collect(),
-                ..Default::default()
-            };
-            match owner_reply(
-                peer,
-                query,
-                "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
-            )
-            .await
-            {
-                Ok(reply) => missing.extend(checked_missing(&requested, reply)?),
-                Err(error) if disconnected(&error) => missing.extend(requested),
-                Err(error) => return Err(lookup_error(error)),
+        let routes = self.routes();
+        let budget = if large {
+            large_budget
+        } else {
+            Budget::new(routes.dual())
+        };
+        let mut groups = assign(
+            routes.owners.len(),
+            |key| routes.index(key),
+            blobs.iter().enumerate().map(|(i, &(key, _))| (i, key)),
+        );
+        let mut missing = vec![false; blobs.len()];
+        for secondary in [false, true] {
+            if groups.is_empty() {
+                break;
+            }
+            for (peer, positions) in routes.owners.iter().zip(std::mem::take(&mut groups)) {
+                if positions.is_empty() {
+                    continue;
+                }
+                let mut requested = HashSet::new();
+                let query = api::FindMissingBlobsRequest {
+                    digest_function: 1,
+                    blob_digests: positions
+                        .iter()
+                        .copied()
+                        .filter(|&i| requested.insert(blobs[i]))
+                        .map(|i| request.blob_digests[i].clone())
+                        .collect(),
+                    ..Default::default()
+                };
+                let until = budget.until(Instant::now());
+                let absent = match owner_reply(
+                    peer,
+                    query,
+                    "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+                    until,
+                    large,
+                )
+                .await
+                {
+                    Ok(reply) => checked_missing(&requested, reply)?,
+                    Err(error) if disconnected(&error) => requested,
+                    Err(error) => return Err(lookup_error(error)),
+                };
+                for i in positions {
+                    missing[i] = absent.contains(&blobs[i]);
+                    if !secondary {
+                        queue_fallback(&mut groups, i, missing[i], routes.owners.len(), || {
+                            routes.other(&blobs[i].0)
+                        });
+                    }
+                }
             }
         }
         let missing_blob_digests = request
             .blob_digests
             .into_iter()
-            .zip(blobs)
-            .filter_map(|(digest, blob)| missing.contains(&blob).then_some(digest))
+            .zip(missing)
+            .filter_map(|(digest, absent)| absent.then_some(digest))
             .collect();
         Ok(Response::new(api::FindMissingBlobsResponse {
             missing_blob_digests,
@@ -289,11 +369,19 @@ impl ContentAddressableStorage for Disposable {
             request.digests.len(),
         )?;
         batch(request.digests.iter())?;
+        let large = self.spool.is_some();
+        let large_budget = Budget::new(large);
         let blobs = request
             .digests
             .iter()
             .map(|d| parse(d).ok())
             .collect::<Vec<_>>();
+        let routes = self.routes();
+        let budget = if large {
+            large_budget
+        } else {
+            Budget::new(routes.dual())
+        };
         let mut outcomes = vec![Err(Code::InvalidArgument); blobs.len()];
         let mut ram = self.ram.as_deref().map(BatchRam::new);
         let pending = blobs.iter().enumerate().filter_map(|(i, blob)| {
@@ -304,48 +392,60 @@ impl ContentAddressableStorage for Disposable {
             }
             Some((i, blob.0))
         });
-        let groups = assign(self.owners.len(), |key| self.index(key), pending);
-        for (peer, positions) in self.owners.iter().zip(groups) {
-            if positions.is_empty() {
-                continue;
+        let mut groups = assign(routes.owners.len(), |key| routes.index(key), pending);
+        for secondary in [false, true] {
+            if groups.is_empty() {
+                break;
             }
-            let query = api::BatchReadBlobsRequest {
-                digest_function: 1,
-                digests: positions
-                    .iter()
-                    .map(|&i| request.digests[i].clone())
-                    .collect(),
-                ..Default::default()
-            };
-            let result = owner_reply(
-                peer,
-                query,
-                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
-            )
-            .await
-            .map_err(read_rpc_failure)
-            .and_then(|reply: api::BatchReadBlobsResponse| {
-                let expected = positions.iter().map(|&i| {
-                    (
-                        &request.digests[i],
-                        blobs[i].expect("validated read digest"),
-                    )
-                });
-                checked_reads(expected, reply.responses).map_err(|error| error.code())
-            });
-            match result {
-                Ok(reads) => {
-                    for (position, read) in positions.into_iter().zip(reads) {
-                        if let Some(ram) = &mut ram {
-                            ram.record_read(blobs[position].expect("validated read digest"), &read);
-                        }
-                        outcomes[position] = read;
-                    }
+            for (peer, positions) in routes.owners.iter().zip(std::mem::take(&mut groups)) {
+                if positions.is_empty() {
+                    continue;
                 }
-                Err(code) => {
-                    for position in positions {
-                        outcomes[position] = Err(code);
+                let query = api::BatchReadBlobsRequest {
+                    digest_function: 1,
+                    digests: positions
+                        .iter()
+                        .map(|&i| request.digests[i].clone())
+                        .collect(),
+                    ..Default::default()
+                };
+                let until = budget.until(Instant::now());
+                let result = owner_reply(
+                    peer,
+                    query,
+                    "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+                    until,
+                    large,
+                )
+                .await
+                .map_err(read_rpc_failure)
+                .and_then(|reply: api::BatchReadBlobsResponse| {
+                    let expected = positions.iter().map(|&i| {
+                        (
+                            &request.digests[i],
+                            blobs[i].expect("validated read digest"),
+                        )
+                    });
+                    checked_reads(expected, reply.responses).map_err(|error| error.code())
+                });
+                // A failed validation applies to the entire owner reply.
+                // Only a checked item miss or typed opening disconnect
+                // can leave a position eligible for another owner.
+                let reads = result.unwrap_or_else(|code| vec![Err(code); positions.len()]);
+                for (i, read) in positions.into_iter().zip(reads) {
+                    if !secondary {
+                        queue_fallback(
+                            &mut groups,
+                            i,
+                            matches!(read, Err(Code::NotFound)),
+                            routes.owners.len(),
+                            || routes.other(&blobs[i].expect("validated read digest").0),
+                        );
                     }
+                    if let Some(ram) = &mut ram {
+                        ram.record_read(blobs[i].expect("validated read digest"), &read);
+                    }
+                    outcomes[i] = read;
                 }
             }
         }
@@ -385,6 +485,8 @@ impl ContentAddressableStorage for Disposable {
                 .iter()
                 .filter_map(|item| item.digest.as_ref()),
         )?;
+        let large = self.spool.is_some();
+        let budget = Budget::new(large);
         let mut outcomes = vec![Code::InvalidArgument; request.requests.len()];
         let valid = request.requests.iter().enumerate().filter_map(|(i, item)| {
             let (key, size) = parse(item.digest.as_ref()?).ok()?;
@@ -395,7 +497,12 @@ impl ContentAddressableStorage for Disposable {
         });
         // Process at most one shard sub-batch at a time. Unrelated requests
         // continue to share the router's ordinary bounded unary budget.
-        for (peer, positions) in self.batch_groups(valid) {
+        let routes = self.routes();
+        let groups = assign(routes.owners.len(), |key| routes.index(key), valid);
+        for (peer, positions) in routes.owners.iter().zip(groups) {
+            if positions.is_empty() {
+                continue;
+            }
             let query = api::BatchUpdateBlobsRequest {
                 digest_function: 1,
                 requests: positions
@@ -408,6 +515,8 @@ impl ContentAddressableStorage for Disposable {
                 peer,
                 query,
                 "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+                budget.until(Instant::now()),
+                large,
             )
             .await
             .and_then(|reply: api::BatchUpdateBlobsResponse| {
@@ -451,6 +560,9 @@ impl ContentAddressableStorage for Disposable {
 mod tests;
 
 #[cfg(test)]
+mod dual_tests;
+
+#[cfg(test)]
 mod batch_ram_tests {
     use super::*;
 
@@ -483,5 +595,95 @@ mod batch_ram_tests {
         assert_eq!(hit, data);
         assert_ne!(hit.as_ptr(), resident.as_ptr());
         assert_eq!(warm.lookup(blob).unwrap().as_ptr(), hit.as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod batch_envelope_tests {
+    use super::*;
+    use crate::incoming::{REPLICA, large_member_pin, member_header};
+    use http_body_util::{BodyExt, Limited, StreamBody};
+    use hyper::{StatusCode, body::Frame, header::CONTENT_TYPE};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::{convert::Infallible, net::Ipv4Addr};
+    use tokio::net::TcpListener;
+    use tonic::body::Body;
+
+    #[tokio::test]
+    async fn pinned_batches_require_the_http_envelope_for_both_profiles() {
+        const PATH: &str =
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs";
+
+        for large in [false, true] {
+            let pin = member_header(&[9; 32]);
+            let pin = if large { large_member_pin(&pin) } else { pin };
+            for (status, content_type, expected) in [
+                (StatusCode::OK, "application/grpc", None),
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "application/grpc",
+                    Some(Code::DataLoss),
+                ),
+                (
+                    StatusCode::OK,
+                    "application/octet-stream",
+                    Some(Code::DataLoss),
+                ),
+            ] {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let mut peer = Frontend::new(
+                    crate::frontend::cluster::connect_owner(port).unwrap(),
+                    false,
+                );
+                peer.replica = Some(pin.clone());
+                let expected_pin = pin.clone();
+                let server = tokio::spawn(async move {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let handler = hyper::service::service_fn(move |request: hyper::Request<_>| {
+                        assert_eq!(request.uri().path(), PATH);
+                        assert_eq!(request.headers()[REPLICA], expected_pin);
+                        async move {
+                            Limited::new(request.into_body(), 256)
+                                .collect()
+                                .await
+                                .unwrap();
+                            let mut trailers = hyper::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            // An empty encoded protobuf message and clean trailers.
+                            let frames = [
+                                Frame::data(Bytes::from_static(&[0; 5])),
+                                Frame::trailers(trailers),
+                            ];
+                            let reply = hyper::Response::builder()
+                                .status(status)
+                                .header(CONTENT_TYPE, content_type)
+                                .body(Body::new(StreamBody::new(tokio_stream::iter(
+                                    frames.into_iter().map(Ok::<_, Infallible>),
+                                ))))
+                                .unwrap();
+                            Ok::<_, Infallible>(reply)
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), handler)
+                        .await;
+                });
+                let result: Result<api::BatchReadBlobsResponse, Status> = owner_reply(
+                    &peer,
+                    api::BatchReadBlobsRequest::default(),
+                    PATH,
+                    Instant::now() + BATCH_TIMEOUT,
+                    large,
+                )
+                .await;
+                server.abort();
+                assert_eq!(
+                    result.as_ref().err().map(Status::code),
+                    expected,
+                    "{result:?}"
+                );
+            }
+        }
     }
 }

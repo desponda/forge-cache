@@ -86,6 +86,8 @@ async fn fixture(http_status: StatusCode, expected: Code, resident: usize) {
 
     let dir = Dir::new();
     let router = Disposable {
+        growth: None,
+        spool: None,
         ram: ram::Cache::with_policy(1 << 20, ram::Admission::FirstHit, true, false).unwrap(),
         owners: Arc::from([peer]),
         placement: Arc::new(Placement::initial(1).unwrap()),

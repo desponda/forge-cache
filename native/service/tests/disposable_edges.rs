@@ -2,6 +2,33 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
+#[path = "disposable_edges/fleet_adoption.rs"]
+mod fleet_adoption;
+#[path = "disposable_edges/fleet_partitions.rs"]
+mod fleet_partitions;
+#[path = "disposable_edges/fleet_prepared_reopen.rs"]
+mod fleet_prepared_reopen;
+#[path = "disposable_edges/fleet_refusals.rs"]
+mod fleet_refusals;
+#[path = "disposable_edges/fleet_reopen.rs"]
+mod fleet_reopen;
+#[path = "disposable_edges/growth.rs"]
+mod growth;
+#[path = "disposable_edges/growth_adoption.rs"]
+mod growth_adoption;
+#[path = "disposable_edges/growth_capacity.rs"]
+mod growth_capacity;
+#[path = "disposable_edges/growth_cli.rs"]
+mod growth_cli;
+#[path = "disposable_edges/growth_failure.rs"]
+mod growth_failure;
+#[path = "disposable_edges/growth_inflight.rs"]
+mod growth_inflight;
+#[path = "disposable_edges/growth_stream.rs"]
+mod growth_stream;
+#[allow(dead_code)]
+#[path = "../examples/prefill-load/oracle.rs"]
+mod placement_oracle;
 #[allow(dead_code, unsafe_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
@@ -19,6 +46,21 @@ mod codec {
 #[allow(dead_code)]
 #[path = "cluster_contract/wire_client.rs"]
 mod wire_client;
+
+#[path = "disposable_edges/hot_owner_loss.rs"]
+mod hot_owner_loss;
+#[path = "disposable_edges/large_actions.rs"]
+mod large_actions;
+#[path = "disposable_edges/large_fixture.rs"]
+mod large_fixture;
+#[path = "disposable_edges/large_no_growth.rs"]
+mod large_no_growth;
+#[path = "disposable_edges/large_presence.rs"]
+mod large_presence;
+#[path = "disposable_edges/large_roles.rs"]
+mod large_roles;
+#[path = "disposable_edges/large_transfer.rs"]
+mod large_transfer;
 
 use prost::Message as _;
 use std::{
@@ -45,6 +87,14 @@ fn command() -> Command {
     command
 }
 
+fn fleet_command(verb: &str, map: &Path, root: &Path) -> Command {
+    let mut cmd = command();
+    cmd.arg(format!("disposable-live-{verb}"))
+        .arg(map)
+        .arg(root);
+    cmd
+}
+
 fn setup(command: &mut Command) -> String {
     let result = process::output(command, START, 4096).expect("bounded setup command");
     assert!(result.status.success(), "{command:?}: {result:?}");
@@ -52,7 +102,10 @@ fn setup(command: &mut Command) -> String {
 }
 
 fn prepare(dir: &Path) -> String {
-    let output = setup(command().arg("prepare-member").arg(dir));
+    prepared_pin(setup(command().arg("prepare-member").arg(dir)))
+}
+
+fn prepared_pin(output: String) -> String {
     let pin = output.strip_suffix('\n').expect("prepared member pin");
     assert_eq!(pin.len(), 64);
     assert!(
@@ -67,12 +120,19 @@ fn member_list(ports: [u16; 2], pins: &[String; 2]) -> String {
 }
 
 fn owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
+    start_owner(root, dir, port, false)
+}
+
+fn start_owner(root: &TestRoot, dir: &Path, port: u16, inventory: bool) -> Service {
     let mut command = root.owner(dir, port);
     command
         .env_clear()
         .env("TOKIO_WORKER_THREADS", "2")
         .env("FORGE_REQUIRE_EXISTING_STORE", "1")
         .env("FORGE_PREFILL_SOURCE", "1");
+    if inventory {
+        command.env("FORGE_INVENTORY_PORT", "0");
+    }
     let service = root.start(command, START).expect("strict CAS owner");
     assert_eq!(service.ready.address.port(), port);
     service

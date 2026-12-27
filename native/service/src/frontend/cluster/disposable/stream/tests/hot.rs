@@ -35,7 +35,11 @@ async fn mapped_owner(
         let map = Mutex::new(Some(map));
         let handler = hyper::service::service_fn(move |request| {
             let map = map.lock().unwrap().take().expect("one upstream read");
-            async move { reply(request, Reply::Exact).await.map(map) }
+            async move {
+                reply(request, Reply::Exact, member_header(&ID))
+                    .await
+                    .map(map)
+            }
         });
         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .serve_connection(TokioIo::new(socket), handler)

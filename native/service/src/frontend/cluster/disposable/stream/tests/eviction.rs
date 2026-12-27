@@ -19,7 +19,7 @@ async fn hot_first_hit_capacity_eviction_keeps_a_held_range_charged() {
                 1 => Reply::Missing,
                 _ => panic!("unexpected owner call"),
             };
-            reply(request, wire)
+            reply(request, wire, member_header(&ID))
         });
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .serve_connection(TokioIo::new(socket), handler)

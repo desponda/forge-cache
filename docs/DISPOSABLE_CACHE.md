@@ -1,6 +1,8 @@
 # Disposable sharded cache
 
-This opt-in profile routes each digest to one standard owner. Use it for
+The standard setup routes each digest to one standard owner. For files
+over 16 MiB, provision a separate [large layout](DISPOSABLE_LARGE.md)
+with dedicated owners and private scratch per edge. Use it for
 trusted, throwaway builds on a local host. It provides no replica-loss
 tolerance, repair queue or backup. Losing an owner store loses the cached
 objects assigned to it. The replicated profiles
@@ -97,10 +99,10 @@ answer or reports a write fence. It cannot reserve quota or guarantee a
 subsequent write. Owners must expose the capacity method through
 `FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
 
-The number of slots, their ordering and ports are fixed. Online expansion
-and retaining volumes are unavailable here. Router-local verified read
-caching is an optional process setting described in the
-[router RAM guide](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+The local authority uses fixed slots and ports. Its standard router can
+[cache verified reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+To add storage online, start with [live edges](DISPOSABLE_GROWTH.md)
+and independent action shards. Live edges do not accept RAM settings.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.
@@ -218,6 +220,12 @@ include other traffic. No measured write-amplification or performance
 claim is established by this guide.
 
 ## Independent action shards
+
+For one online CAS expansion, prepare the map and stores below, then
+start live edges with [one control directory](DISPOSABLE_GROWTH.md) or
+[a fixed fleet of directories](DISPOSABLE_FLEET.md). Every serving edge
+must participate from startup. A plain `disposable-edge` keeps the old
+map and would miss newly placed data.
 
 Use this separate layout to share action results between stateless edges
 without tripling payload storage. It is an opt-in, trusted loopback trial.
