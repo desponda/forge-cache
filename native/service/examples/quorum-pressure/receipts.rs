@@ -49,6 +49,52 @@ pub(super) fn status(value: &Value, count: usize, revision: Option<i64>) -> Resu
     Ok((revision, repairs))
 }
 
+// This workload starts empty and inserts far fewer than 8,192
+// receipts, so no lane can need to borrow capacity.
+pub(super) fn accounting(
+    report: &Value,
+    striped: bool,
+    first: u64,
+    count: usize,
+    origin: i64,
+) -> Result<()> {
+    if !striped {
+        return require(
+            report.get("receipt_lanes").is_none(),
+            "unexpected striped catalog",
+        );
+    }
+    let rows = report["receipt_lanes"]
+        .as_array()
+        .filter(|rows| rows.len() == 8)
+        .ok_or("missing striped accounting")?;
+    let mut expected = [0u64; 8];
+    for offset in 0..count {
+        let id = first.checked_add(offset as u64).ok_or("corpus overflow")?;
+        let key = corpus::digest(&corpus::payload(id));
+        expected[usize::from(key[0] & 7)] += 1;
+    }
+    for (lane, row) in rows.iter().enumerate() {
+        let revision = row["mod_revision"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or("invalid lane revision")?;
+        let used = expected[lane];
+        require(
+            row["lane"] == lane
+                && row["used"] == used
+                && row["limit"] == 8192
+                && (if used == 0 {
+                    revision == origin
+                } else {
+                    revision > origin
+                }),
+            "receipt lane diverges from timed corpus",
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn health(value: &Value, offline: bool, revision: i64, debt: u64) -> Result<()> {
     active(value, Some(revision))?;
     let groups = value["groups"]
