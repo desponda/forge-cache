@@ -126,12 +126,24 @@ still applies.
 Reopen remembers the single largest gap after rounding its start up and
 its end down to 4 KiB boundaries. This reserves every block that contains
 any live data, even when a neighboring extent was removed. Only new
-uploads over 16 MiB and through 128 MiB can use the gap. They try it before
-appending and write only missing chunks. The writes and payload sync
-precede manifest publication. Read leases block retirement and trimming.
-Reopen proved the gap was outside all live manifests before serving reads,
-so new readers can continue during reuse. Reads leave the payload
-allocation unchanged.
+large streamed uploads over 16 MiB and through 128 MiB, and buffered CAS
+objects through the 16 MiB object limit, can use the gap. Buffered
+admission prefers the segment end. Larger staged uploads prefer the gap.
+All unique missing chunks of one object must fit together in one of
+these regions. A manifest may also refer to existing chunks elsewhere.
+A BatchUpdateBlobs request can place one object at the end and another
+in the gap. Both regions must sync before the shared index commit. Gap-backed buffered
+work is limited to 16 MiB of unique missing chunk bytes and the configured
+part limit, capped at 262,144 parts. Existing chunks do not consume gap
+bytes, but each manifest reference still counts against the part limit.
+
+Gap bounds are rounded inward to 4 KiB blocks at reopen. Each successful
+gap commit advances by the rounded-up size of the newly written bytes, so a
+partial final block remains reserved. An 8 KiB object uses two whole blocks
+and incurs no alignment padding. Gap writes and payload sync precede
+manifest publication. Read leases block retirement and trimming. Reopen
+proves the gap is outside all live manifests before serving reads, so new
+readers can continue during reuse. Reads leave payload allocation unchanged.
 
 The sum of free bytes across all gaps cannot determine admission. If the
 eligible gap cannot fit the missing chunks in whole blocks, the upload
@@ -164,4 +176,17 @@ new 16 MiB + 53 byte object without extending the segment. An early trial
 found that an unpublished copy on an unrelated shard could be selected.
 The worker now checks each digest against the current placement. Both
 single and mixed wrong-group selections leave the owner untouched.
-Physical interruption and device write cost still need separate evidence.
+
+In a separate three-voter trial an 8,192-byte object occupied the
+interior of a full 16,384-byte owner segment. After protected withdrawal
+and a stopped sweep, a routed BatchUpdateBlobs call put 8,192 fresh
+bytes in that gap without extending the file or changing the owner pin.
+Both survivors had spare capacity. All three pinned copies returned
+the new bytes. The swept owner returned them again after a second strict
+reopen. The trial took 63.82 seconds including the 60-second grace.
+
+A separate Linux fault test interrupted an end append after the interior
+write had synced. Neither new manifest appeared on strict reopen. The
+original live data survived and a retry used both regions. These trials
+establish reuse and publication order. Device operations, physical block
+release and power loss require separate measurements.

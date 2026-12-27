@@ -108,6 +108,9 @@ mod buffered_gap;
 #[cfg(test)]
 #[path = "store/tests/buffered_gap_fences.rs"]
 mod buffered_gap_fences;
+#[cfg(test)]
+#[path = "store/tests/buffered_gap_mixed.rs"]
+mod buffered_gap_mixed;
 mod chunk_mapping;
 mod chunk_window;
 mod debt;

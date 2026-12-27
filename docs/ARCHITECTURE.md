@@ -4,8 +4,10 @@ A protected shared-large catalog can [sweep one stopped owner](LARGE_VOLUME_REUS
 after receipt retirement. An exclusive audit establishes last references
 under a catalog barrier. The durable index loses those references before
 a suffix can be trimmed. Strict reopen derives one inward-aligned free
-span from authenticated live extents. New large writes can reuse only
-the known-free span and must sync payload before publishing references.
+span from authenticated live extents. Buffered objects use the span when
+the missing chunks will not fit at the end. Larger staged writes prefer
+the span. Each object's missing chunks stay together. A batch using both
+regions syncs both before publishing references in the index.
 Pinned readers never see a formerly referenced extent overwritten.
 
 During final staged admission a dedicated large owner makes a temporary

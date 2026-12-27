@@ -31,7 +31,9 @@ also exercised action and publication fences, rebuild exclusion and
 cancellation. At most 16 receipts can retire per minute before scan time.
 The [stopped-owner sweep](LARGE_VOLUME_REUSE.md) also refilled an
 interior gap on a dedicated v5 large owner without extending its segment.
-The next gates are buffered small refills, faster withdrawal, persistent
+A public 8 KiB buffered refill also reused the full owner's interior
+after withdrawal. An interrupted mixed write preserved the live data.
+The next gates are faster withdrawal, persistent
 storage interruption tests and sustained service during maintenance.
 
 [Exact large repeats](REPEAT_UPLOAD_COST.md) avoided a temporary file
