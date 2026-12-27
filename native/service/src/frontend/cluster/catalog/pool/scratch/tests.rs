@@ -1,5 +1,5 @@
 use super::*;
-use crate::cas_dir::Dir;
+use crate::{cas_dir::Dir, frontend::spool_lease::isolation};
 use std::{
     fs::DirBuilder,
     os::unix::fs::{DirBuilderExt, symlink},
@@ -39,6 +39,14 @@ fn private(path: &Path) {
 
 #[test]
 fn worker_slots_are_exclusive_and_reusable_after_their_lease_releases() {
+    isolation::run(
+        module_path!(),
+        "worker_slots_are_exclusive_and_reusable_after_their_lease_releases",
+        exercise_worker_turnover,
+    );
+}
+
+fn exercise_worker_turnover() {
     let home = Home::new();
     let supervisor = home.open().unwrap();
     assert!(
@@ -86,6 +94,39 @@ fn worker_slots_are_exclusive_and_reusable_after_their_lease_releases() {
     assert!(home.open().is_ok());
     assert!(fs::read_dir(&left).unwrap().next().is_none());
     assert!(fs::read_dir(&right).unwrap().next().is_none());
+}
+
+#[test]
+fn worker_slot_remains_busy_until_an_inherited_descriptor_closes() {
+    use std::process::{Command, Stdio};
+    isolation::run(
+        module_path!(),
+        "worker_slot_remains_busy_until_an_inherited_descriptor_closes",
+        || {
+            let home = Home::new();
+            let supervisor = home.open().unwrap();
+            let (path, pin) = supervisor.handoff(0).unwrap();
+            let lease = worker_lease(&path, &pin).unwrap();
+            // Deliberately retain one descriptor across exec. No bytes are
+            // written. Closing stdin releases the child and its descriptor.
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(lease.clone_directory().unwrap()))
+                .spawn()
+                .unwrap();
+            drop(lease);
+            let blocked = worker_lease(&path, &pin).err();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(
+                blocked
+                    .as_deref()
+                    .and_then(|err| err.downcast_ref::<std::io::Error>())
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::WouldBlock)
+            );
+            worker_lease(&path, &pin).expect("immediate reuse after child exit");
+        },
+    );
 }
 
 #[test]

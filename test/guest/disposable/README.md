@@ -95,3 +95,52 @@ This is a deterministic loss test on one physical computer. Both
 relays explicitly refuse the failed route. It does not measure black
 holes, latency during the interruption, return of the failed shard,
 physical host independence, or performance at production scale.
+
+## Optional seven-guest fleet growth
+
+Use the same offline build and boot inputs from a revision that supports
+fleet growth. In the setup above, replace the final rehearsal and replay
+commands with this rehearsal. Use a new destination.
+
+```sh
+bash "$lab/rehearse.sh" "$work/fleet-trial" "$work/tools" "$work/stock" "$BOOT" "$EMPTY" --fleet
+```
+
+The wrapper runs `./host LAB fresh --fleet` and
+`./host LAB reopen --fleet`. It reuses the seven original image clones
+on reopen. Slot 7 adds one standard CAS owner at `203.0.113.17:19103`
+with 1 vCPU and 640 MiB. Budget 9 guest vCPUs, 5,248 MiB of guest RAM
+plus host overhead, and seven 768 MiB images (5.25 GiB logical) plus
+tools, build output and logs. Actual APFS allocation depends on clone
+writes. The 250-second host deadline per phase and private LAN still apply.
+
+Each edge stores its own `/data/live` root on ext4. The host publishes
+`/host/candidate` before `/host/members` after observing all five store
+pins. The candidate stays outside the immutable base map. The host
+transfers the root IDs through `/host/roots` and waits for matching fleet
+digests and all seven readiness announcements before `/host/go`.
+
+- Fresh boot seeds and audits the four original actions (`fleet-seed`).
+  Slot 1 must refuse duplicate prepared reports and stay prepared before
+  the host releases `/host/prepare-2`. Both prepared reports are saved as
+  `/host/prepared-1` and `/host/prepared-2`.
+- Slot 1 activates first. While slot 2 is still prepared, `fleet-mixed`
+  publishes action 25 through slot 1, verifies it through both edges,
+  and checks all three blobs directly at the new pin on port 19103.
+  Action 25 stays on action shard 0 and covers 192,641 bytes. The host
+  releases `/host/mixed` before slot 2 activates using `/host/active-1`
+  and `/host/prepared-2`.
+- On both boots, the host collects `/host/active-1` and
+  `/host/active-2`. Both edges verify those reports before
+  `/host/all-active`. The `fleet-active` and `fleet-reopen` probes check
+  all five actions through both edges and directly audit their bytes at
+  the original pins and the added pin. Cold reopen requires new boot IDs
+  and uses the saved root IDs and fleet digest without rebinding or reseeding. Both boots require
+  seven clean guest exits after `/host/finish`.
+
+A missing report, wrong pin or fleet digest, failed byte check, or timeout
+prevents acceptance. Keep the failed trial, its boot logs, staged reports
+and manifests. Retry in a new trial directory. This fixture exercises
+staggered activation and cold reopen on independent guest filesystems.
+It keeps both action shards online and provides no evidence about host
+loss, network partitions, or production throughput.

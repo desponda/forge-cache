@@ -119,7 +119,7 @@ fn members(blobs: &str, actions: &str) -> Result<(Vec<Member>, Vec<Member>)> {
     Ok((blobs, actions))
 }
 
-fn parse_members(list: &str) -> Result<Vec<Member>> {
+pub(super) fn parse_members(list: &str) -> Result<Vec<Member>> {
     list.split(',')
         .map(|row| {
             let (raw, pin) = row.split_once('=').ok_or("expected PORT=PIN")?;
