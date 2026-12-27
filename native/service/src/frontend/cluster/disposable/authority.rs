@@ -47,6 +47,20 @@ impl<'a> Authority<'a> {
         Ok(())
     }
 
+    pub(super) fn check_authority(&self) -> Result<()> {
+        use forge_service::store::{STANDARD_INDEX_FILE, STORE_SEGMENT_FILE};
+        self.check_name()?;
+        // An offline hard-linked copy has its own directory lock. A
+        // manifest rename there must never advance the original's receipt.
+        for name in ["placement.v1", STANDARD_INDEX_FILE, STORE_SEGMENT_FILE] {
+            let item = self.root().join(name).symlink_metadata()?;
+            if !item.is_file() || item.nlink() != 1 {
+                return Err("disposable authority requires private regular files".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn store(&self, existing: bool) -> Result<Store> {
         crate::open_local_store_mode(&self.pinned, existing)
     }
@@ -58,6 +72,7 @@ impl<'a> Authority<'a> {
 
     pub(super) fn open(dir: &'a str) -> Result<(Roster, Store, Self)> {
         let locked = Self::lock(Path::new(dir))?;
+        locked.check_authority()?;
         let manifest = super::super::members::lock(locked.root(), true)?;
         let roster = Roster::read(&manifest)?;
         let mut store = locked.store(true)?;
@@ -83,7 +98,7 @@ impl<'a> Authority<'a> {
         // This cannot initialize a missing receipt or adopt an unprepared
         // successor. If the old name survived, retire its pending change.
         store.resume_placement(current.0, current.1)?;
-        locked.check_name()?;
+        locked.check_authority()?;
         Ok((roster, store, locked))
     }
 }

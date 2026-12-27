@@ -134,6 +134,29 @@ impl Fixture {
 }
 
 #[test]
+fn shared_authority_files_refuse_before_recovering_a_prepared_rename() {
+    let old = roster_v1();
+    let next = roster_v2(2, REPLACEMENT, &[(0, ORIGINAL)]);
+    let (current, successor) = (receipt(1, &old), receipt(2, &next));
+    for name in ["index.v1.redb", "payload.v1.seg", "placement.v1"] {
+        let fixture = Fixture::seed(&old, 1);
+        fixture
+            .open_index()
+            .prepare_placement(current, successor)
+            .unwrap();
+        fixture.publish(&next);
+        // An offline copy made with hard links can have a different roster
+        // after its first replacement while sharing the live index.
+        let copy = Dir::new();
+        let link = copy.0.join(name);
+        fs::hard_link(fixture.dir.0.join(name), &link).unwrap();
+        fixture.refuse(&next, current, ORIGINAL_LOG);
+        fs::remove_file(link).unwrap();
+        fixture.reopen(successor, ORIGINAL_LOG);
+    }
+}
+
+#[test]
 fn restart_before_rename_retires_prepare_before_refill() {
     let old = roster_v1();
     let next = roster_v2(2, REPLACEMENT, &[(0, ORIGINAL)]);

@@ -14,6 +14,10 @@ on reboot. A local disk is still only one copy and is not a recovery source.
 Losing the authority directory also loses its placement and action records.
 Keep the authority and owner directories private and separate from any
 existing cache. Do not point initialization at a standard or quorum catalog.
+Never take hard-linked copies or modify files while an authority is in use.
+The router and replacement tool refuse a shared index, payload file or
+placement manifest before recovering a pending replacement. Stop all
+writers before separating a copy. Preserve the matching receipt and roster.
 
 ## Start four shards on one Linux host
 

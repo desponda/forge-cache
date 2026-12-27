@@ -60,12 +60,12 @@ impl Intent {
         let next = self.successor(&current)?;
         let peers = next.connect()?;
         replacement_probe::preflight(&peers, self.slot).await?;
-        authority.check_name()?;
+        authority.check_authority()?;
         let prepared = (next.generation(), next.fingerprint()?);
         store.prepare_placement((self.generation, self.fingerprint), prepared)?;
         super::super::members::publish_disposable(authority.root(), next.encode()?.as_bytes())?;
         store.resume_placement(prepared.0, prepared.1)?;
-        authority.check_name()?;
+        authority.check_authority()?;
         receipt(&next)
     }
 }
