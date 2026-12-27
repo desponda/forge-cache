@@ -77,7 +77,7 @@ impl Catalog {
                 if snapshot.rows.iter().any(Option::is_none) {
                     return Err(Status::not_found("object is not published"));
                 }
-                return Ok(snapshot.receipt_state());
+                return Ok(ReceiptState::at(&snapshot.epoch));
             }
         }
         // A miss, eviction or changed action takes the ordinary paged path.

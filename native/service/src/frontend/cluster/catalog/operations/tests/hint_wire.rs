@@ -125,12 +125,7 @@ async fn maximum_action_and_sixteen_receipts_fit_cold_warm_and_marked_reload() {
     assert!(
         operator
             .client
-            .turnover(
-                (&protected.bytes, protected.revision),
-                marked_bytes.clone(),
-                &cohort,
-                None
-            )
+            .turnover(&protected, marked_bytes.clone(), &cohort, None)
             .await
             .unwrap()
     );
