@@ -23,12 +23,7 @@ async fn mark(catalog: &Catalog, active: &Epoch, cohort: &[Candidate]) -> Arc<Ep
     assert!(
         catalog
             .client
-            .turnover(
-                (&active.bytes, active.revision),
-                next.encode(&catalog.base).unwrap(),
-                cohort,
-                None,
-            )
+            .turnover(active, next.encode(&catalog.base).unwrap(), cohort, None,)
             .await
             .unwrap()
     );

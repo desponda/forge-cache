@@ -260,6 +260,9 @@ pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
     if role == Role::ActionPressure && (!base.members.large || !base.two_copy) {
         return Err("action pressure requires a shared large catalog".into());
     }
+    if role == Role::LargeTurnover && (!base.members.large || !base.two_copy) {
+        return Err("large receipt turnover requires a shared large catalog".into());
+    }
     if base.members.large
         && !matches!(
             role,
@@ -268,6 +271,7 @@ pub(super) async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
                 | Role::AppendWorker
                 | Role::RecoveryWorker
                 | Role::ActionPressure
+                | Role::LargeTurnover
         )
     {
         return Err("large catalogs support append, owner recovery and inspection only".into());

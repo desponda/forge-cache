@@ -56,7 +56,7 @@ async fn lost_degraded_commit_keeps_the_receipt_and_its_only_ticket() {
     }
     let other = Catalog::new(&c.base).unwrap();
     other.ready().await.unwrap();
-    assert!(other.missing(&[FIRST]).await.unwrap().is_empty());
+    assert!(other.missing(&[FIRST]).await.unwrap().missing.is_empty());
     let (s, count) = other.repair_snapshot().await.unwrap();
     assert_eq!((s.usage.blobs, count), (1, 1));
 }
@@ -108,7 +108,13 @@ async fn competing_retirement_cannot_erase_a_newer_obligation() {
         replacement_revision
     );
     assert_eq!(pending(&f), 1);
-    assert!(c.missing(&[FIRST, SECOND]).await.unwrap().is_empty());
+    assert!(
+        c.missing(&[FIRST, SECOND])
+            .await
+            .unwrap()
+            .missing
+            .is_empty()
+    );
 }
 
 #[tokio::test]

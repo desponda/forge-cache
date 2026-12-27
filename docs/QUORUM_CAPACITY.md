@@ -118,6 +118,10 @@ Match the next step to the exhausted dimension. Catalog limits stay fixed as you
   [turnover procedure](QUORUM_TURNOVER.md) only for deliberately disposable
   objects. The plan is read-only and receipt retirement leaves owner
   bytes intact. If turnover's prerequisites fail, stop.
+- For shared-large receipt slots, [protected withdrawal](LARGE_RECEIPT_PRESSURE.md)
+  covers a two-ack catalog after an explicit one-way upgrade. Each cohort
+  waits at least 60 seconds before a full action scan. It returns receipt
+  quota only. The standard owner sweep is unavailable for this format.
 - For action rows or bytes in a **standard catalog**, page
   `quorum-inventory CONFIG actions 64 -` and follow each `next_cursor` until
   the row is visible. [Retire only a known-obsolete action](QUORUM_ACTION_RETIRE.md)

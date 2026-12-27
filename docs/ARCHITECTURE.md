@@ -245,6 +245,16 @@ Streaming action lookups recheck CONFIG after the last owner proof,
 including before activation. This costs a read on the standard two-copy
 path. No hit updates persistent metadata.
 
+[Protected large receipts](LARGE_RECEIPT_PRESSURE.md) use a separate
+v5 CONFIG on shared-large two-acknowledgement catalogs. It preserves
+placement bytes and carries the serial, withdrawal mode and exact marks.
+The catalog fences publication and lookups after owner work, including
+already present buffered writes admitted before protection. Verification
+of the physical data cannot authorize a stale receipt. A new publication
+must satisfy the current placement and mark. Ordinary CAS downloads stay
+eligible during grace. See the [upgrade decision](decisions/0033-large-withdrawal.md).
+Large owners still have no sweep.
+
 During [receipt turnover](decisions/0027-receipt-retirement.md), a sealed
 action payload total of at most 4 MiB allows up to 64 rows per historical
 page. Above it the operator requests eight rows. Both plans validate

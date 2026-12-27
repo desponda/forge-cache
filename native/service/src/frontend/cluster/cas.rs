@@ -692,7 +692,8 @@ impl ContentAddressableStorage for Cluster {
         } else {
             None
         };
-        let (view, _) = self.routed()?;
+        let (view, _, _) = self.admitted_route(unpublished.as_ref())?;
+        let unpublished = unpublished.map(|check| check.missing);
         let route = view.as_ref();
         let mut groups = route.groups();
         let target = route.destination().filter(|_| unpublished.is_none());
@@ -783,7 +784,9 @@ impl ContentAddressableStorage for Cluster {
         } else {
             None
         };
-        let (view, revision) = self.routed()?;
+        let (view, revision, _) =
+            self.admitted_route(publication.as_ref().map(|(_, check)| check))?;
+        let publication = publication.map(|(catalog, check)| (catalog, check.missing));
         let route = view.as_ref();
         let mut groups = route.groups();
         let mut staging = route.destination().map(|target| (target, target.groups()));
@@ -906,12 +909,12 @@ impl ContentAddressableStorage for Cluster {
             (std::borrow::Cow::Borrowed(route), revision)
         };
         if let Some((catalog, pending)) = publication
-            && (!pending.is_empty() || writer.receipt_serial() != 0)
+            && (!pending.is_empty() || writer.receipt_serial() != 0 || catalog.large())
         {
             let mut accepted = successful_items(&responses)?;
-            // Only the original format has permanent receipts. In a catalog
-            // that supports retirement, recheck duplicate writes after I/O.
-            if writer.receipt_serial() == 0 {
+            // Include duplicate writes when shared-large protection could
+            // have activated while this owner wave was in flight.
+            if writer.receipt_serial() == 0 && !catalog.large() {
                 accepted.retain(|key| pending.contains(key));
             }
             if let Err(error) = self
@@ -930,13 +933,16 @@ impl ContentAddressableStorage for Cluster {
                 // router. Report exactly the receipts that are visible,
                 // including any already-committed prefix. Never replay a
                 // mutation to resolve an ambiguous response.
-                let absent = catalog.missing(&accepted).await?;
-                if self.routed()?.0.receipt_serial() != writer.receipt_serial() {
+                let check = catalog.missing(&accepted).await?;
+                if self.admitted_route(Some(&check))?.0.receipt_serial() != writer.receipt_serial()
+                {
                     return Err(error);
                 }
                 for item in &mut responses {
                     if code(item.status.as_ref()) == Code::Ok
-                        && absent.contains(&parse(item.digest.as_ref().ok_or_else(malformed)?)?)
+                        && check
+                            .missing
+                            .contains(&parse(item.digest.as_ref().ok_or_else(malformed)?)?)
                     {
                         item.status = failure(error.code());
                     }
@@ -963,7 +969,8 @@ impl ContentAddressableStorage for Cluster {
         } else {
             None
         };
-        let (view, _) = self.routed()?;
+        let (view, _, _) = self.admitted_route(unpublished.as_ref())?;
+        let unpublished = unpublished.map(|check| check.missing);
         let route = view.as_ref();
         let ram = route.ram.as_deref();
         // Remember the first hit position or the miss for each published key.
