@@ -171,8 +171,10 @@ busy time on edge scratch and owner disks separately. Exercise full
 scratch, slow receivers, cancellation and simultaneous 128 MiB transfers.
 Verify that held files stay charged through outstanding I/O. Include
 short range reads and large action hits in read amplification measurements.
-The fixed large layout requires fresh stores and has no live growth
-or in-place conversion path.
+Large layouts require fresh stores. With live edges, exercise the
+single append with a staged upload, mixed fleet phases, cold restart and
+an unavailable owner. Verify the aggregate spool limit during fallback.
+There is no in-place conversion between storage profiles.
 
 ## Data contract
 

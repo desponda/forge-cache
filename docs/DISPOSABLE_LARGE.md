@@ -1,10 +1,10 @@
-# Fixed-roster disposable cache for large outputs
+# One-copy cache for large outputs
 
 Use this opt-in Linux profile for a trusted loopback cache with one durable
-CAS copy per digest. A fixed map assigns each blob to one CAS owner and each
-action record to one action store. Use fresh stores and a fresh map for
-this profile. Standard layouts and the live growth commands use their own
-profiles.
+CAS destination per write. Start fixed edges for an unchanging layout
+or [live edges](#add-capacity-while-serving) for one future expansion.
+Both use a fixed set of action shards. Use fresh stores and a fresh map.
+A standard CAS owner cannot join a large layout.
 
 ## Provision two CAS owners and two action stores
 
@@ -36,7 +36,9 @@ done
 
 Start each CAS command in its own shell and wait for both listeners.
 Strict open requires the prepared stores. Leave prefill, retention,
-large inventory and local verification unset. The map checks each large
+large inventory and local verification unset for the fixed commands below.
+For complete live capacity reports, enable `FORGE_LARGE_INVENTORY=1`
+on the original owners too. The map checks each large
 owner's typed pin and capability directly. It does not require owner
 inventory or `FORGE_INVENTORY_PORT`.
 
@@ -59,7 +61,9 @@ env -i PATH="$PATH" "$FORGE" disposable-bind "$MAP" 19201 "$ROOT/ac0"
 env -i PATH="$PATH" "$FORGE" disposable-bind "$MAP" 19202 "$ROOT/ac1"
 ```
 
-Start each action store and edge in its own shell. Give each edge a separate,
+Start each action store and edge in its own shell. For live expansion,
+use the first two commands below and start [live edges](#add-capacity-while-serving)
+in place of the final two commands. Give each edge a separate,
 empty private spool at a stable, canonical absolute path. The directory is
 leased exclusively. Keep the action stores and CAS ports private. Clients
 use `grpc://127.0.0.1:19000` or `grpc://127.0.0.1:19001`.
@@ -77,6 +81,61 @@ env -i PATH="$PATH" "$FORGE" disposable-edge "$MAP" 19001 --spool "$ROOT/spool1"
 Directory outputs are disabled by default. If builds publish Tree-backed
 outputs, add `FORGE_DIRECTORY_OUTPUTS=1` to each edge command. Keep the
 setting the same on both edges. Do not set it on the action stores.
+
+## Add capacity while serving
+
+Choose this path before the first public request. Initialize the local
+control directory once, then run each edge in a separate shell. Use
+durable local storage for the control directory. Leave both edges up
+during the addition. Stop if any operator command fails.
+
+```sh
+STATE="$ROOT/growth"
+env -i PATH="$PATH" "$FORGE" disposable-live-init "$MAP" "$STATE"
+env -i PATH="$PATH" "$FORGE" disposable-live-edge "$MAP" "$STATE" 19000 --spool "$ROOT/spool0"
+env -i PATH="$PATH" "$FORGE" disposable-live-edge "$MAP" "$STATE" 19001 --spool "$ROOT/spool1"
+```
+
+For multiple host groups use [fleet enrollment](DISPOSABLE_FLEET.md)
+from the beginning. On each edge place `--fleet FLEET_SHA256` before
+`--spool DIR`. Collect reports from all enrolled roots at each barrier.
+
+Prepare a third large store and leave it running in a separate shell.
+Keep the printed pin. Both preparation and activation check the new
+store's large profile and writable inventory.
+
+```sh
+mkdir "$ROOT/cas2"
+env -i PATH="$PATH" "$FORGE" prepare-member --large "$ROOT/cas2" > "$ROOT/cas2.pin"
+env -i PATH="$PATH" FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=1 \
+    "$FORGE" "$ROOT/cas2" 19103
+```
+
+For the single control directory, run prepare once and inspect
+`stage_sha256` and both owner counts in the result. The new count should
+be three. Supply that digest for activation.
+
+```sh
+ADD="19103=$(cat "$ROOT/cas2.pin")"
+env -i PATH="$PATH" "$FORGE" disposable-live-prepare "$MAP" "$STATE" "$ADD"
+env -i PATH="$PATH" "$FORGE" disposable-live-activate "$MAP" "$STATE" "$STAGE_SHA256"
+env -i PATH="$PATH" "$FORGE" disposable-live-status "$MAP" "$STATE"
+env -i PATH="$PATH" "$FORGE" disposable-live-capacity "$MAP" "$STATE"
+```
+
+Keep every original volume in service. An append moves write
+destinations without copying existing payloads. A key whose destination
+changed may still exist only on the old disk. The edge can check the
+other placement on a clean opening miss. Failed integrity checks and
+interrupted replies stop the request. Each upload uses one destination
+selected after verification. An upload still arriving at activation can
+therefore finish on the new owner. A later upload of the same digest
+can leave a copy on each placement.
+
+Restart with the same control directory, map and edge arguments.
+Follow the [recovery procedure](DISPOSABLE_GROWTH.md) for an interrupted
+transition. Never fall back to a fixed edge or discard the control
+directory after an append.
 
 ## Inspect space on the CAS owners
 
@@ -132,8 +191,8 @@ the stores. Restart the same CAS and action listeners, then the edges with
 the same map and spool paths. Repeat only the listener commands. Keep the
 map, original stores and slot order together. If a store is permanently
 lost, stop the deployment and provision a new layout on fresh stores.
-There is no live expansion, repair copy or replacement enrollment for
-this profile.
+An append keeps the original destinations readable. It cannot retire a
+lost disk, reconstruct its bytes or replace an enrolled identity.
 
 A bound listener is a startup signal. To qualify a deployment, publish a
 large output through one edge, read the action and compare the full output

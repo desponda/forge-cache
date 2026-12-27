@@ -33,12 +33,14 @@ available=$(df -Pk -- "$scratch" | awk 'END {print $4}')
 
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/fixture.sh"
+source "$here/child.sh"
+launcher_pid=$BASHPID
 source "$here/large-growth-build.sh"
 declare -A ports=(
     [edge0]=$base [edge1]=$((base + 1)) [cas0]=$((base + 2)) [cas1]=$((base + 3))
     [ac0]=$((base + 4)) [ac1]=$((base + 5))
 )
-declare -A jobs=() pins=() seen=()
+declare -A jobs=() births=() pins=() seen=()
 actors=(edge0 edge1 ac0 ac1 cas0 cas1)
 run=$(mktemp -d -- "$scratch/forge-large-growth.XXXXXXXX")
 printf 'Evidence directory %s\n' "$run"
@@ -58,20 +60,22 @@ stop_all() {
     local actor pid deadline rc=0
     for actor in "${actors[@]}"; do
         pid=${jobs[$actor]-}
-        if [[ $pid ]]; then kill -TERM "$pid" 2>/dev/null || rc=1; fi
+        if [[ $pid ]] && same_child "$pid" "${births[$actor]-}"; then
+            kill -TERM "$pid" 2>/dev/null || rc=1
+        fi
     done
     deadline=$((SECONDS + 20))
     for actor in "${actors[@]}"; do
         pid=${jobs[$actor]-}
         [[ $pid ]] || continue
-        while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
-        if kill -0 "$pid" 2>/dev/null; then
+        while same_child "$pid" "${births[$actor]-}" && ((SECONDS < deadline)); do sleep .1; done
+        if same_child "$pid" "${births[$actor]-}"; then
             kill -KILL "$pid" 2>/dev/null || :
             rc=1
             local reap_by=$((SECONDS + 2))
-            while kill -0 "$pid" 2>/dev/null && ((SECONDS < reap_by)); do sleep .1; done
-            if kill -0 "$pid" 2>/dev/null; then continue; fi
+            while same_child "$pid" "${births[$actor]-}" && ((SECONDS < reap_by)); do sleep .1; done
         fi
+        if kill -0 "$pid" 2>/dev/null; then rc=1; continue; fi
         wait "$pid" || rc=1
         unset 'jobs[$actor]'
     done
@@ -96,12 +100,15 @@ start() {
     (ulimit -f 262144; exec "${clean[@]}" "$@") >"$log.out" 2>"$log.err" &
     pid=$!
     jobs[$actor]=$pid
+    local child_state child_parent child_birth
+    child_stat "$pid" && [[ $child_parent == "$launcher_pid" ]] || fail "lost $actor during launch"
+    births[$actor]=$child_birth
     deadline=$((SECONDS + 20))
     while ((SECONDS < deadline)); do
-        kill -0 "$pid" 2>/dev/null || fail "$actor exited before readiness"
+        same_child "$pid" "${births[$actor]}" || fail "$actor exited before readiness"
         if [[ -s $log.out ]] && IFS= read -r -n 32 address <"$log.out"; then
             [[ $address == "127.0.0.1:$port" ]] || fail "$actor announced an unexpected listener"
-            if dial "$port" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then return; fi
+            if dial "$port" 2>/dev/null && same_child "$pid" "${births[$actor]}"; then return; fi
         fi
         sleep .1
     done
@@ -142,9 +149,9 @@ start_bound() {
 live_processes() {
     local actor
     for actor in "${actors[@]}"; do
-        kill -0 "${jobs[$actor]}" 2>/dev/null && dial "${ports[$actor]}" 2>/dev/null ||
+        same_child "${jobs[$actor]}" "${births[$actor]}" && dial "${ports[$actor]}" 2>/dev/null ||
             fail "$actor did not stay live"
-        printf '%s\t%s\n' "$actor" "${jobs[$actor]}"
+        printf '%s\t%s\t%s\n' "$actor" "${jobs[$actor]}" "${births[$actor]}"
     done
 }
 placement() {
@@ -217,6 +224,16 @@ build cold-edge0 edge0
 build cold-edge1 edge1
 empty_candidate after-reopen
 cmp -s -- "$run/before-prepare.candidate" "$run/after-reopen.candidate" || fail 'candidate payload file changed identity'
+phase=fresh-target
+add_fresh_target
+sha256sum -- "$run/cas0/payload.v1.seg" >"$run/base-payload.before.sha256"
+build fresh-upload edge0
+verify_fresh_extent "$workspace/bazel-bin/fresh.bin"
+sha256sum --check --status "$run/base-payload.before.sha256" || fail 'fresh upload changed original owner payload'
+sha256sum -- "$run/cas1/payload.v1.seg" >"$run/added-payload.after-upload.sha256"
+build fresh-hit edge1
+sha256sum --check --status "$run/base-payload.before.sha256" "$run/added-payload.after-upload.sha256" ||
+    fail 'read-only hit changed an owner payload'
 sha256sum --check --status "$run/layout.sha256" "$run/executables.sha256" || fail 'trial inputs changed'
 phase=cleanup
 stop_all || fail 'services did not stop cleanly'

@@ -330,12 +330,16 @@ digest has one alternate read destination. Each RPC captures one pinned
 route snapshot in RAM without opening the state directory. Both views
 share admission limits. The action map and its pinned stores stay fixed.
 
-The fixed-roster [large one-copy layout](decisions/0045-disposable-large.md)
-binds its profile into the map and the action shard bindings. Live growth
-commands refuse this profile. Each edge leases a private spool bounded to
-two files and 256 MiB. Each RPC uses one route snapshot with one typed
-owner pin per digest. The edge verifies a ByteStream upload before
-forwarding it and checks the complete owner reply and terminal status
+The [large one-copy layout](decisions/0045-disposable-large.md) binds its
+profile into the map and action shard bindings. A [live append](DISPOSABLE_LARGE.md#add-capacity-while-serving)
+uses the original map digest to select the same profile on every new
+owner. Prepare and activation require each added owner to pass both a
+capability check and a writable inventory check. Each edge leases a private spool bounded to
+two files and 256 MiB. A moved digest has at most two typed owner pins
+in its read snapshot. An opening miss permits one alternate read within
+the same transfer budget and deadline. The edge seals a ByteStream
+upload before choosing its single write destination. It checks the
+complete owner reply and terminal status
 before serving a range. File proofs stream and discard payload bytes.
 Directory proofs keep a bounded Tree to expand the closure. A confirmed
 absence or opening disconnect can yield a miss. Wrong pins, integrity

@@ -173,38 +173,8 @@ impl Stream {
 }
 
 fn start_edge(root: &TestRoot, map: &Path, state: &Path, spool: &Path) -> Service {
-    root.start(
-        {
-            let mut child = fleet_command("edge", map, state);
-            child.args(["0", "--spool"]).arg(spool);
-            child
-        },
-        START,
-    )
-    .expect("large live edge with its own spool")
-}
-
-fn inventory_owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
-    let mut child = command();
-    child
-        .arg(dir)
-        .arg(port.to_string())
-        .env("FORGE_LARGE_BLOBS", "1")
-        .env("FORGE_LARGE_INVENTORY", "1")
-        .env("FORGE_REQUIRE_EXISTING_STORE", "1")
-        .env("FORGE_MAX_BYTES", (129 << 20).to_string());
-    let service = root
-        .start(child, START)
-        .expect("strict inventory-enabled large owner");
-    assert_eq!(service.ready.address.port(), port);
-    service
-}
-
-fn report(cmd: &mut Command) -> Value {
-    let output = setup(cmd);
-    let line = output.strip_suffix('\n').expect("LF-terminated report");
-    assert!(!line.contains('\n'), "{output:?}");
-    serde_json::from_str(line).expect("one placement report")
+    root.start(live_edge(map, state, Some(spool)), START)
+        .expect("large live edge with its own spool")
 }
 
 async fn exercise_large_append() {
@@ -232,10 +202,8 @@ async fn exercise_large_append() {
     );
     let map_bytes = fs::read(&map).unwrap();
 
-    // Regression entry point: the fixed-only service refuses here, even
-    // though setup has already validated a real large owner and its pin.
     setup(&mut fleet_command("init", &map, &state));
-    let initial = report(&mut fleet_command("status", &map, &state));
+    let initial = live_report(&mut fleet_command("status", &map, &state));
     assert_eq!(initial["phase"], "base");
     assert_eq!(initial["original_owners"], 1);
     assert_eq!(initial["base_sha256"], digest(&map_bytes).hash);
@@ -277,8 +245,9 @@ async fn exercise_large_append() {
     let added_port = restart_ports::release(added_socket);
     let added = inventory_owner(&root, &added_dir, added_port);
     let mut target = Stream::new(&added, Some(&added_pin));
-    let prepared =
-        report(fleet_command("prepare", &map, &state).arg(format!("{added_port}={added_pin}")));
+    let prepared = live_report(
+        fleet_command("prepare", &map, &state).arg(format!("{added_port}={added_pin}")),
+    );
     assert_eq!(prepared["phase"], "prepared");
     assert_eq!(prepared["base_sha256"], initial["base_sha256"]);
     assert_eq!(prepared["original_owners"], 1);
@@ -301,11 +270,14 @@ async fn exercise_large_append() {
     right.status(&old, Code::Ok).await;
     assert_eq!(ac_right.action(&old_action_key).await.unwrap(), old_action);
     target.status(&old, Code::NotFound).await;
-    let active = report(fleet_command("activate", &map, &state).arg(stage));
+    let active = live_report(fleet_command("activate", &map, &state).arg(stage));
     let mut expected = prepared;
     expected["phase"] = Value::from("active");
     assert_eq!(active, expected);
-    assert_eq!(report(&mut fleet_command("status", &map, &state)), active);
+    assert_eq!(
+        live_report(&mut fleet_command("status", &map, &state)),
+        active
+    );
 
     left.boundary_range(&old).await;
     right.status(&old, Code::Ok).await;
@@ -340,7 +312,10 @@ async fn exercise_large_append() {
         authority(&root, &map, action_ports[0], &ac_a),
         authority(&root, &map, action_ports[1], &ac_b),
     ];
-    assert_eq!(report(&mut fleet_command("status", &map, &state)), active);
+    assert_eq!(
+        live_report(&mut fleet_command("status", &map, &state)),
+        active
+    );
     let edges = spools
         .each_ref()
         .map(|spool| start_edge(&root, &map, &state, spool));

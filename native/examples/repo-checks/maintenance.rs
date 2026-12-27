@@ -223,9 +223,6 @@ fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
             Some("disposable-live-init-fleet") => {
                 args.len() >= 5 || args.get(3) == Some(&"--fleet")
             }
-            Some("disposable-live-edge-fleet") => {
-                args.len() >= 6 || args.get(4) == Some(&"--fleet")
-            }
             Some("disposable-live-activate-fleet") => args.len() >= 6,
             _ => true,
         };
@@ -294,9 +291,9 @@ impl<'a> Scan<'a> {
         let invalid_option = match (id, count) {
             ("disposable-capacity" | "disposable-edge-capacity", 3)
             | ("disposable-live-capacity", 4) => args.last() != Some(&"--require-writable"),
-            ("disposable-live-init-fleet", 5) | ("disposable-live-edge-fleet", 6) => {
-                args[args.len() - 2] != "--fleet"
-            }
+            ("disposable-live-init-fleet", 5) => args[3] != "--fleet",
+            ("disposable-live-edge", 6) => !matches!(args[4], "--fleet" | "--spool"),
+            ("disposable-live-edge", 8) => args[4] != "--fleet" || args[6] != "--spool",
             ("disposable-edge", 5) => args[3] != "--spool",
             _ => false,
         };
@@ -854,7 +851,6 @@ FORGE=/absolute/path/to/forge-service
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
         for (expected, required, max) in [
             ("disposable-live-init FILE ROOT", 3, 3),
-            ("disposable-live-edge FILE ROOT PORT", 4, 4),
             (
                 "disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...]",
                 4,
@@ -923,6 +919,104 @@ FORGE=/another/path/to/forge-service
     }
 
     #[test]
+    fn disposable_live_edge_checks_spool_and_fleet_options() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing native configuration inventory",
+        )
+        .unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let expected = "disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR]";
+        assert!(usage.split(" | ").any(|command| command == expected));
+        assert!(matches(&config["usageCommands"], expected));
+
+        let forms = list(&data, "forms").unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        let edge = form(forms, &["disposable-live-edge", "FILE", "ROOT", "PORT"]).unwrap();
+        assert_eq!(edge["usage"], expected);
+        scan.guide(doc, DOC);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(scan.documented.contains("disposable-live-edge"));
+
+        for suffix in [
+            "",
+            " --fleet FLEET_SHA256",
+            " --spool DIR",
+            " --fleet FLEET_SHA256 --spool DIR",
+        ] {
+            let fixture = format!(
+                r#"```sh
+FORGE=/absolute/path/to/forge-service
+"$FORGE" disposable-live-edge FILE ROOT PORT{suffix}
+```"#
+            );
+            scan.guide(&fixture, DISPOSABLE_GROWTH_GUIDE);
+            assert!(scan.errors.is_empty(), "{fixture}: {:?}", scan.errors);
+        }
+        for (tail, error) in [
+            (
+                "FILE ROOT",
+                "missing arguments for disposable-live-edge: got 3, need 4",
+            ),
+            (
+                "FILE ROOT PORT --fleet",
+                "unsupported argument count for disposable-live-edge: got 5",
+            ),
+            (
+                "FILE ROOT PORT --spool",
+                "unsupported argument count for disposable-live-edge: got 5",
+            ),
+            (
+                "FILE ROOT PORT --group FLEET_SHA256",
+                "unsupported disposable-live-edge option",
+            ),
+            (
+                "FILE ROOT PORT --fleet FLEET_SHA256 --spool",
+                "unsupported argument count for disposable-live-edge: got 7",
+            ),
+            (
+                "FILE ROOT PORT --spool DIR --fleet FLEET_SHA256",
+                "unsupported disposable-live-edge option",
+            ),
+            (
+                "FILE ROOT PORT --spool DIR --spool OTHER",
+                "unsupported disposable-live-edge option",
+            ),
+            (
+                "FILE ROOT PORT --fleet FLEET_SHA256 --fleet OTHER",
+                "unsupported disposable-live-edge option",
+            ),
+            (
+                "FILE ROOT PORT --fleet FLEET_SHA256 --scratch DIR",
+                "unsupported disposable-live-edge option",
+            ),
+            (
+                "FILE ROOT PORT --fleet FLEET_SHA256 --spool DIR EXTRA",
+                "extra arguments for disposable-live-edge: got 9, max 8",
+            ),
+        ] {
+            scan.shell(
+                &format!("disposable-live-edge {tail}"),
+                DISPOSABLE_GROWTH_GUIDE,
+            );
+            assert_eq!(
+                std::mem::take(&mut scan.errors),
+                [format!("{DISPOSABLE_GROWTH_GUIDE}: {error}")],
+                "{tail}",
+            );
+        }
+    }
+
+    #[test]
     fn disposable_fleet_checks_flags_and_receipt_counts() {
         let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
         let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
@@ -953,10 +1047,6 @@ FORGE=/another/path/to/forge-service
             ),
             ("disposable-live-id", "disposable-live-id FILE ROOT"),
             (
-                "disposable-live-edge-fleet",
-                "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256",
-            ),
-            (
                 "disposable-live-activate-fleet",
                 "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...",
             ),
@@ -980,9 +1070,7 @@ FORGE=/another/path/to/forge-service
              disposable-live-bind FILE ROOT
              disposable-live-bind FILE ROOT ROOT_IDS EXTRA
              disposable-live-id FILE
-             disposable-live-id FILE ROOT EXTRA
-             disposable-live-edge FILE ROOT PORT --fleet
-             disposable-live-edge FILE ROOT PORT --group FLEET_SHA256",
+             disposable-live-id FILE ROOT EXTRA",
             DISPOSABLE_GROWTH_GUIDE,
         );
         assert_eq!(
@@ -994,8 +1082,6 @@ FORGE=/another/path/to/forge-service
                 "extra arguments for disposable-live-bind: got 5, max 4",
                 "missing arguments for disposable-live-id: got 2, need 3",
                 "extra arguments for disposable-live-id: got 4, max 3",
-                "missing arguments for disposable-live-edge-fleet: got 5, need 6",
-                "unsupported disposable-live-edge-fleet option",
             ]
             .map(|error| format!("{DISPOSABLE_GROWTH_GUIDE}: {error}")),
         );

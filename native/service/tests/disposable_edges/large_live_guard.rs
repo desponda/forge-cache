@@ -10,28 +10,6 @@ use wire::google::bytestream::{ReadRequest, byte_stream_client::ByteStreamClient
 const SIZE: u64 = (16 << 20) + 1;
 const TRANSFER: Duration = Duration::from_secs(30);
 
-fn live_edge(map: &Path, state: &Path, spool: Option<&Path>) -> Command {
-    let mut command = fleet_command("edge", map, state);
-    command.arg("0");
-    if let Some(path) = spool {
-        command.arg("--spool").arg(path);
-    }
-    command
-}
-
-fn inventory_owner(root: &TestRoot, dir: &Path, port: u16) -> Service {
-    let mut command = command();
-    command
-        .arg(dir)
-        .arg(port.to_string())
-        .env("FORGE_REQUIRE_EXISTING_STORE", "1")
-        .env("FORGE_LARGE_BLOBS", "1")
-        .env("FORGE_LARGE_INVENTORY", "1");
-    let service = root.start(command, START).expect("strict large owner");
-    assert_eq!(service.ready.address.port(), port);
-    service
-}
-
 fn seed(root: &TestRoot, dir: &Path, last: u8) -> api::Digest {
     let mut hash = Sha256::new();
     for _ in 0..(SIZE >> 16) {

@@ -4,6 +4,11 @@ Add storage once to a running disposable cache. Start with live edges and
 an immutable action-shard layout. Grow from one owner to three, for
 example, without restarting either edge or copying existing blobs.
 
+These examples use standard owners. For outputs above 16 MiB, follow
+[the large layout steps](DISPOSABLE_LARGE.md#add-capacity-while-serving)
+for preparation, inventory and edge scratch. Both profiles use the same
+activation and recovery procedure. Never mix them in one layout.
+
 Choose the control layout **before** starting edges. This guide uses one
 private state directory on one trusted Linux host. For two to eight
 independent directories, use the [fleet procedure](DISPOSABLE_FLEET.md)

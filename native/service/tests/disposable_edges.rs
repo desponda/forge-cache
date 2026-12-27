@@ -53,6 +53,10 @@ mod large_actions;
 mod large_append;
 #[path = "disposable_edges/large_fixture.rs"]
 mod large_fixture;
+#[path = "disposable_edges/large_fleet.rs"]
+mod large_fleet;
+#[path = "disposable_edges/large_held.rs"]
+mod large_held;
 #[path = "disposable_edges/large_live_guard.rs"]
 mod large_live_guard;
 #[path = "disposable_edges/large_presence.rs"]
