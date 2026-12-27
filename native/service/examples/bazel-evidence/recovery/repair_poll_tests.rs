@@ -32,13 +32,43 @@ fn invoke(body: &str) -> (Scratch, Result<()>) {
     (scratch, result)
 }
 
-#[test]
-fn repair_poll_retries_only_the_exact_action_store_busy_diagnostic() {
+fn empty_report() -> String {
     let empty = serde_json::json!({
         "version": 1, "generation": "1", "capacity": 65536, "entries": 0, "logical_bytes": 0,
         "groups": [{"group": 0, "entries": 0, "logical_bytes": 0}]
     });
     assert_eq!(super::checks::debt(&empty.to_string(), 1, 1).unwrap(), 0);
+    empty.to_string()
+}
+
+#[test]
+fn repair_poll_rejects_zero_with_diagnostics_even_on_success() {
+    let empty = empty_report();
+    let body =
+        format!("printf 'call\\n' >> calls\nprintf '%s\\n' '{empty}'\nprintf '%s\\n' '{BUSY}' >&2");
+    let (scratch, result) = invoke(&body);
+    assert!(result.unwrap_err().contains(BUSY));
+    assert_eq!(calls(scratch.path()), 1);
+    scratch.remove().unwrap();
+}
+
+#[test]
+fn repair_poll_deadline_stops_a_blocked_observer() {
+    let (scratch, binary) = fixture("printf 'call\\n' >> calls\nexec sleep 60");
+    let mut fleet = Fleet::new(scratch.path(), &binary);
+    let started = Instant::now();
+    let error = fleet
+        .repair_sample("actions", started + Duration::from_secs(2))
+        .unwrap_err();
+    assert!(error.contains("maintenance timed out"), "{error}");
+    assert_eq!(calls(scratch.path()), 1);
+    drop(fleet);
+    scratch.remove().unwrap();
+}
+
+#[test]
+fn repair_poll_retries_only_the_exact_action_store_busy_diagnostic() {
+    let empty = empty_report();
     let body = format!(
         r#"
 test "$1" = repair-status

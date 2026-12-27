@@ -304,6 +304,9 @@ impl<'a> Fleet<'a> {
                 {
                     return Ok(None);
                 }
+                if status.success() && !read_prefix(&logs.stderr, 1)?.is_empty() {
+                    return Err("repair-status reported diagnostics on success".into());
+                }
                 logs.output(status, 0).map(Some)
             },
         )
