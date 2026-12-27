@@ -17,6 +17,7 @@
 mod process;
 
 pub(super) mod large_trial;
+pub(super) mod repair_trial;
 
 use crate::{
     FILE_SEED, LOG_SEED, Result, command,
