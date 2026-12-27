@@ -1,6 +1,6 @@
 //! One write destination per digest for rebuildable data. Edges check the
-//! full closure on reads. An opt-in growth plan adds a second read location
-//! only for moved keys. It never retries a write on another owner.
+//! full closure on reads. During growth, only moved keys have historical
+//! read locations. Edges never retry a write on another owner.
 mod actions;
 mod authority;
 mod capacity;
@@ -42,6 +42,16 @@ struct Disposable {
 }
 
 impl Disposable {
+    fn admission(&self) -> incoming::AdmissionLayer {
+        // A large edge always owns a spool. Keep its transfer limits and
+        // immediate refusal policy separate from the standard read queues.
+        if self.spool.is_some() {
+            incoming::AdmissionLayer::default()
+        } else {
+            incoming::AdmissionLayer::public_reads()
+        }
+    }
+
     fn routes(&self) -> Routes {
         if let Some(switch) = &self.growth
             && let Some(routes) = switch.routes()
@@ -219,11 +229,7 @@ async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<
     if shutdown.requested().await {
         return Ok(());
     }
-    let admission = if map.large {
-        Default::default()
-    } else {
-        incoming::AdmissionLayer::public_reads()
-    };
+    let admission = service.admission();
     println!("{addr}");
     crate::serve(shutdown, listener, service, admission, None).await
 }
@@ -260,9 +266,10 @@ async fn run(dir: &str, port: u16) -> Result<()> {
         return Ok(());
     }
     authority.check_name()?;
+    let admission = service.admission();
     println!("{address}");
     tokio::select! {
-        result = crate::serve(shutdown, listener, service, incoming::AdmissionLayer::public_reads(), None) => result,
+        result = crate::serve(shutdown, listener, service, admission, None) => result,
         Ok(()) = failed => Err("uncertain disposable action commit, restart required".into()),
     }
 }

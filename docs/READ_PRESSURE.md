@@ -4,7 +4,9 @@ A short burst should use a free slot when an earlier response drains.
 A slow reader must not occupy a second payload buffer while it waits.
 The [admission decision](decisions/0047-public-read-admission.md)
 describes the limits. This comparison covers the standard
-`disposable-router`. A fixed `disposable-edge` uses the same limits.
+`disposable-router`. Standard `disposable-edge` and `disposable-live-edge`
+use the same limits. See the [paired trial](DISPOSABLE_RAM.md) for a
+separate check of both dispatch paths.
 The performance of independent action shards is outside this comparison.
 
 ## Reproduce

@@ -2,11 +2,11 @@
 
 ## Decision
 
-On standard one-copy routers and fixed edges, allow a brief wait for
+On standard one-copy routers, fixed edges and live edges, allow a brief wait for
 ByteStream `Read` and CAS `BatchReadBlobs` before passing a request
 to the decoder. An unqueued request still uses the immediate path.
-Existing storage owners, record shards and protected endpoints retain
-their own admission rules.
+Large edges with private spools, storage owners, record shards and
+protected endpoints retain their own admission rules.
 
 | Request | Active | Waiting | Behavior at the limit |
 |---|---:|---:|---|

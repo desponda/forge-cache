@@ -128,8 +128,8 @@ a shared fetch and retain a response slice after dropping the stream.
 After expansion, fill from the previous owner and repeat after losing it.
 Hold a miss from the original owner across activation. A new read after
 an acknowledged upload must get the added owner's bytes, even while the
-old miss remains pending. Only coalesce requests for the same owner pair
-in the same order. On a large edge, verify a small object and require
+old miss remains pending. Only coalesce requests with the same ordered
+list of eligible owners. On a large edge, verify a small object and require
 a miss on a file larger than 16 MiB even with a 32 MiB RAM budget.
 
 ```sh

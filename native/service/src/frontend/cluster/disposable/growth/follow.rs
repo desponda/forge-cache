@@ -166,9 +166,10 @@ pub(super) async fn serve(
     if shutdown.requested().await {
         return Ok(());
     }
+    let admission = service.admission();
     println!("{addr}");
     tokio::select! {
-        result = crate::serve(shutdown, listener, service, Default::default(), None) => result,
+        result = crate::serve(shutdown, listener, service, admission, None) => result,
         () = follow => unreachable!("the edge watcher never terminates"),
     }
 }

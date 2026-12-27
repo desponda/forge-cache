@@ -7,7 +7,9 @@ from an owner must immediately prevent downloads. The edge still
 requires direct owner evidence for each action hit. On a live edge,
 reads can populate the same cache from the current owner or an
 eligible historical owner, including an intermediate placement. Large layouts retain the 4 MiB per-object RAM limit.
-The paired workload below exercises the standard fixed layout.
+The paired workload covers three standard frontends. The rolling arm binds
+two roots and directs traffic to one live edge. It holds placement constant
+so a change in routing cannot mask the cost of the admission policy.
 
 ## Paired hot-read trial
 
@@ -27,6 +29,7 @@ SERVICE="$PWD/native/service/target/release/forge-service"
 DRIVER="$PWD/native/service/target/release/examples/router-hot"
 bash test/disposable-cache/hot-reads.sh "$SERVICE" "$DRIVER" "$SCRATCH" router
 bash test/disposable-cache/hot-reads.sh "$SERVICE" "$DRIVER" "$SCRATCH" edge
+bash test/disposable-cache/hot-reads.sh "$SERVICE" "$DRIVER" "$SCRATCH" rolling
 ```
 
 The wrapper starts separate RAM-off and RAM-on fixtures and invokes
