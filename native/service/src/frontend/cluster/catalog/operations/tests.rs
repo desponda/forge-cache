@@ -13,6 +13,11 @@ mod group_fences;
 mod group_handoff;
 mod group_quota;
 mod grouped_debt;
+mod hint_cost;
+#[cfg(target_os = "linux")]
+mod hint_large_miss;
+mod hint_race;
+mod hint_wire;
 mod large_actions;
 mod large_grace;
 mod large_proof_race;

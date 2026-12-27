@@ -36,6 +36,9 @@ physical failure domains, concurrent foreground writes through loss and
 rejoin, bounded log and database growth, catalog backup and restore, pressure
 on the shared usage record, and agreement after a topology change. Include
 network, log, database and stranded owner bytes in amplification results.
+The [twelve-guest Bazel test](VERIFICATION.md#bazel-during-live-repair) holds
+the node offline through one hit on one physical machine.
+
 Before enabling [file-only action updates during an outage](LARGE_TEAM.md#opt-in-to-action-publication-with-one-owner-unavailable),
 measure end-to-end build outcomes during a prolonged disconnect. Check
 strict and opted-in endpoints separately, including recovery, ambiguous
@@ -198,9 +201,10 @@ busy time on edge scratch and owner disks separately. Exercise full
 scratch, slow receivers, cancellation and simultaneous 128 MiB transfers.
 Verify that held files stay charged through outstanding I/O. Include
 short range reads and large action hits in read amplification measurements.
-Large layouts require fresh stores. With live edges, exercise the
-single append with a staged upload, mixed fleet phases, cold restart and
-an unavailable owner. Verify the aggregate spool limit during fallback.
+Large layouts require fresh stores. Exercise a live append on ordinary
+roots and repeated additions on rolling roots. Include a staged upload,
+mixed fleet phases, cold restart and an unavailable owner. Verify the
+aggregate spool limit during fallback.
 There is no in-place conversion between storage profiles.
 
 ## Data contract

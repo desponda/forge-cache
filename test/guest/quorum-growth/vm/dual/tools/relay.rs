@@ -882,15 +882,20 @@ mod tests {
         }
     }
 
+    fn bound_peer_io(socket: &TcpStream) {
+        // Darwin can inherit nonblocking mode from the listener at accept.
+        socket.set_nonblocking(false).unwrap();
+        let limit = Some(Duration::from_secs(2));
+        socket.set_read_timeout(limit).unwrap();
+        socket.set_write_timeout(limit).unwrap();
+    }
+
     fn connected(listener: &TcpListener) -> (TcpStream, TcpStream) {
         let client = TcpStream::connect_timeout(&addr(listener).into(), CONNECT_LIMIT).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        client
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        (client, accept_bounded(listener).0)
+        let (server, _) = accept_bounded(listener);
+        bound_peer_io(&client);
+        bound_peer_io(&server);
+        (client, server)
     }
 
     fn exact(socket: &mut TcpStream, bytes: &[u8]) {
@@ -1034,9 +1039,7 @@ mod tests {
         let (mut fresh_client, mut fresh_input) = connected(listener);
         let (mut fresh_output, _) = dial(route).unwrap();
         let (mut fresh_peer, _) = accept_bounded(&owner_upstream);
-        fresh_peer
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        bound_peer_io(&fresh_peer);
         let worker = thread::spawn(move || {
             let _ = pump(&mut fresh_input, &mut fresh_output, until, || false, |_| {});
         });

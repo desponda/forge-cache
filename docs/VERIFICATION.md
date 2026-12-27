@@ -419,8 +419,9 @@ sh test/guest/disposable/tests/verify.sh
 ## One-copy large outputs
 
 Run on Linux as an unprivileged user with standalone Bazel 7.6.1. Use
-an empty scratch directory on ext4 with at least 2 GiB free and six free
-loopback ports starting at 19000. Use absolute executable paths. From
+six free loopback ports starting at 19000. Set `EXT4_ROOT` to the absolute
+path of a writable ext4 directory with at least 2 GiB free for each run.
+Set `BAZEL` to the absolute path of the standalone binary. From
 the checkout root with the default Cargo target directory, run
 
 ```sh
@@ -431,8 +432,9 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges -- --ignored --exact large_transfer::disposable_large_transfer_at_128_mib
 cargo build --locked --offline --release --manifest-path native/service/Cargo.toml --bin forge-service
+scratch=$(mktemp -d "${EXT4_ROOT:?}/forge-large-outputs.XXXXXXXX") &&
 bash test/disposable-cache/large-outputs.sh \
-  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$scratch"
 ```
 
 The ignored test runs the full 128 MiB transfer and recovery case.
@@ -464,8 +466,9 @@ Run the large transfer tests above, then use a second empty ext4
 directory for the [Bazel append drill](../test/disposable-cache/large-growth.sh).
 
 ```sh
+scratch=$(mktemp -d "${EXT4_ROOT:?}/forge-large-growth.XXXXXXXX") &&
 bash test/disposable-cache/large-growth.sh \
-  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$(mktemp -d)"
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$scratch"
 ```
 
 The seed build uploads two outputs. Five fresh output bases must return
@@ -646,6 +649,35 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin fo
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_cli
 ```
 
+## Receipt queries for repeated actions
+
+Run from `native/service` on Linux.
+
+```sh
+cargo test --offline --locked --features guest-lab --bin forge-service -- \
+  catalog::operations::tests::hint catalog::hints action_read_cost \
+  protected_lookup action_lookup_batch
+```
+
+The pinned client talks to fixture voters. Count fresh reads, owner
+proofs and all attempted mutations. A cold miss for an unpublished action
+uses one voter transaction and contacts no owners. For one and sixteen
+outputs, require three transactions on the cold lookup, two on the repeat, no voter
+mutations and a fresh owner proof in each case. The paired action and
+download fixture checks three consecutive hits in each configuration.
+It counts seven voter transactions for the actions alone. Downloads
+have their own work. These counts measure requests. Disk activity and
+latency need separate measurements.
+
+Exercise a maximum-size action with sixteen receipts through cold, warm
+and marked CONFIG reads. Replace an action while the old receipts still
+exist. Test a changed dependency set at the same hinted revision, missing
+and damaged receipts, an unpublished large replacement and a change to
+seventeen outputs. After a protected mark, new hits must stop before
+owner I/O and prior clients must still be able to download. Also change
+placement after the final owner read and require the fence to reject
+the hit.
+
 ## Small action dependency verification
 
 Run the pinned owner and fake-voter fixtures with one offline job.
@@ -704,11 +736,23 @@ Run the [paired Bazel log comparison](CACHE_DIAGNOSIS.md#weight-remote-hits-by-r
 on two completed builds with fresh output bases. Check exact reference
 nanoseconds, coverage when a spawn changes, and full exclusion of
 ambiguous or contradictory records.
+For the [three-log comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference),
+require the same action in both arms before it contributes to the paired
+delta. The fixtures cover changed keys and equal-weight disjoint matches.
 
 For a reproducible Bazel 7.6.1 gate, run the
 [Rust workspace trial and its offline weighted acceptance check](../test/team-workspace/README.md#check-execution-time-weighted-cache-hits).
 It checks the original logs, the edit and repeat, a cold control, and a
 private copy with one hit marker removed.
+
+Run the [paired acceptance check](../test/team-workspace/PAIRED.md)
+against the same four logs. In an ARM64 Linux release replay, 13 eligible
+local actions accounted for 782 ms. Eleven actions matched after the edit,
+covering 779 ms. The independent checks covered nine comparisons. Turning
+one hit into a known miss lowered paired credit by 118 ms. Omitting that
+row instead lowered matched coverage by 118 ms and left a zero delta on
+the smaller cohort. Recompute weights from each capture. Durations vary
+across captures.
 
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service explain
@@ -1436,6 +1480,39 @@ from the declared byte budget. The verifier rejected 32 altered
 transcripts. The held reads prove continuity of public responses.
 A router may already have staged the owner payload before the cut.
 Independent hardware and sustained concurrent builds remain open.
+
+### Bazel during live repair
+
+Run the [offline Bazel procedure](../test/guest/quorum-growth/vm/dual/large/BAZEL_RECOVERY.md).
+Check the stage validator, guest controller and saved report parser separately.
+
+```sh
+dual=test/guest/quorum-growth/vm/dual
+bash "$dual/tests/bazel-stage.sh"
+bash "$dual/tests/bazel-stage-host.sh" "$KIT_BIN"
+bash "$dual/tests/bazel-repair-shell.sh"
+bash "$dual/tests/bazel-repair-transcripts.sh"
+```
+
+A first twelve-guest run completed fresh startup and cold reopen but the
+launcher misread the two spaces before each file name in a checksum
+manifest. It refused to start the third phase. A fresh run after the
+parser fix took 28.264, 15.178 and 35.441 seconds for the three phases
+on one ARM64 Mac. At 19.815 seconds into phase three the host stopped
+guest 5. It waited until 26.422 seconds to restart it. During that gap,
+Bazel 7.6.1 retrieved the expected 16,777,253 bytes from router A in a
+clean output base. It reported one remote hit and no local execution.
+Router B served the same hit before the stop and after repair.
+Uploads were disabled on all three reads. A second run with the shared
+Rust fixture generator and exact native runtime pins passed in 21.956,
+16.421 and 40.373 seconds. The stop and restart were 6.352 seconds apart,
+including the time spent on the outage probes.
+
+The two held client reads finished. A separate upload went to two
+survivors with one outstanding repair. After the original disk returned,
+the catalog showed seven objects, two actions and zero repairs at the
+same generation and placement revision. The Bazel result covers a warmed
+hit during the outage.
 
 ### Recover a large owner volume
 
@@ -2816,6 +2893,17 @@ recovery remain open.
 
 ### Cache migration and rollback
 
+Run `bash test/team-workspace/migration-checks-test.sh` before the
+[partial workspace rehearsal](../test/team-workspace/MIGRATION.md).
+The negative controls reject a missing, duplicate or wrong action identity
+count. On ARM64 Linux with ext4, Bazel 7.6.1 and Rust 1.101.0, the baseline
+hit on all 13 actions. The new cache served the four seeded actions and
+the other nine ran locally. With that listener closed, the build completed
+locally. Routing back to the original store gave 13 hits. All successful
+phases matched the cold action digests, including size and algorithm,
+and the materialized files matched the reference hashes. This exercises
+isolated stores, without concurrent writers or remote execution.
+
 On Linux run the [two-store rehearsal](CACHE_MIGRATION.md#run-the-plain-linux-guest-acceptance)
 and keep all three journals. With Bazel 7.6.1 on ARM64, two actions hit
 the previous cache, executed locally for the destination seed, then hit
@@ -4109,8 +4197,35 @@ The tonic fixture recognizes the HTTP/2 `NO_ERROR` reset through the transport c
 
 The historical Node fixture at `96596a1` recognized only the exact grpc-js diagnostic when the client received an HTTP/2 `NO_ERROR` reset without status trailers.
 
-The Linux job has a 35-minute outer deadline. On `cd0dc476` the 25-minute
-limit interrupted live growth replay before the final rebuild check. The
-Rust service step passed in 20 minutes 48 seconds. A cancelled run leaves
-the release gate open. Per-command deadlines, coverage and the ten-minute
-Windows job limit remain unchanged.
+## Hosted verification
+
+Two serial Linux runs on PR #248 exhausted 35 minutes during Bazel
+replay. The second took 4m52s to compile the default service tests and
+17m35s to run them. Compare hosted wall time from workflow start through
+both required checks, including cold compilation and queueing.
+
+Windows always runs capacity and Bazel HTTP checks. Linux always checks
+native storage, documentation, configuration, launchers, images, charts
+and the CI drivers. For pull requests the [planner](../scripts/verify-plan.sh)
+compares the tested merge to its exact first parent, counting both sides
+of renames. Markdown under docs and the root README need no service
+suites. Scoped fixture changes combine the relevant suites. Shared Rust
+helpers, production code, unknown paths, missing or empty diffs, pushes
+(including tags) and manual dispatch select the complete plan.
+
+The full plan has 18 isolated Linux jobs, including ten
+[default Cargo shards](../test/ci/README.md), plus Windows. Each suite
+has ten minutes with unchanged command deadlines. Linux requires every
+planned completion at the tested SHA and successful planner and matrix
+results. Publishing a tag requires both platform checks.
+
+From the repo root run the offline driver checks and print the full plan.
+
+```sh
+bash test/ci/verify-test.sh
+bash test/ci/service-test.sh
+GITHUB_EVENT_NAME=workflow_dispatch bash scripts/verify-plan.sh
+```
+
+Replay a listed suite with `bash scripts/verify-linux.sh SUITE` in a
+clean Linux checkout with the runner tools and a private `RUNNER_TEMP`.

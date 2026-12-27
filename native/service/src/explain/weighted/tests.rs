@@ -502,3 +502,159 @@ fn repeated_output_claims_count_toward_the_log_budget() {
         Some("execution log exceeds 100000 declared output claims")
     );
 }
+
+#[test]
+fn paired_coverage_uses_only_the_intersection_and_counts_changed_keys() {
+    let reference = sample(&[
+        spawn(1, "local", false, "6s"),
+        spawn(2, "local", false, "3s"),
+        spawn(3, "local", false, "1s"),
+        spawn(4, "local", false, "10s"),
+        spawn(5, "local", false, "2s"),
+        spawn(6, "local", false, "4s"),
+    ]);
+    let baseline = sample(&[
+        spawn(1, "remote cache hit", true, "0s"),
+        spawn(2, "local", false, "99s"),
+        spawn(3, "disk cache hit", true, "0s"),
+        spawn(4, "remote cache hit", true, "0s"),
+        spawn(5, "remote cache hit", true, "0s"),
+        spawn(5, "remote cache hit", true, "0s"),
+        spawn(6, "local", false, "99s"),
+    ]);
+    let mut renamed = spawn(4, "remote cache hit", true, "0s");
+    renamed["listedOutputs"] = json!(["private/new-output"]);
+    let mut changed = spawn(6, "remote cache hit", true, "0s");
+    changed["commandArgs"] = json!(["private changed command"]);
+    let candidate = sample(&[
+        renamed,
+        changed,
+        spawn(5, "remote cache hit", true, "0s"),
+        spawn(3, "remote cache hit", false, "0s"),
+        spawn(2, "remote cache hit", true, "0s"),
+        spawn(1, "remote cache hit", true, "0s"),
+    ]);
+
+    let result = paired::report(&reference, &baseline, &candidate);
+    assert_eq!(result["reference"]["eligible_execution_ns"], "26000000000");
+    assert_eq!(
+        result["baseline"]["matched"]["reference_execution_ns"],
+        "24000000000"
+    );
+    assert_eq!(
+        result["baseline"]["matched"]["remote_hit_reference_execution_ns"],
+        "16000000000"
+    );
+    assert_eq!(
+        result["baseline"]["unmatched_eligible_reference_actions"]["ambiguous_candidate"],
+        1
+    );
+    assert_eq!(
+        result["candidate"]["observations"]["observed_remote_hit_records"],
+        5
+    );
+    assert_eq!(
+        result["candidate"]["matched"],
+        json!({
+            "actions": 3,
+            "remote_hits": 3,
+            "reference_execution_ns": "11000000000",
+            "remote_hit_reference_execution_ns": "11000000000",
+        })
+    );
+    assert_eq!(
+        result["candidate"]["unmatched_eligible_reference_actions"],
+        json!({
+            "no_candidate_key": 1,
+            "ambiguous_candidate": 0,
+            "invalid_candidate_evidence": 0,
+            "changed_action": 1,
+            "unknown_candidate_outcome": 1,
+        })
+    );
+    assert_eq!(
+        result["candidate"]["verified_remote_hit_reference_time_share_ppm"],
+        423_076
+    );
+    assert_eq!(
+        result["candidate"]["matched_weighted_remote_hit_rate_ppm"],
+        1_000_000
+    );
+    assert_eq!(
+        result["paired"],
+        json!({
+            "actions": 2,
+            "reference_execution_ns": "9000000000",
+            "reference_time_coverage_ppm": 346_153,
+            "baseline": {
+                "remote_hits": 1,
+                "remote_hit_reference_execution_ns": "6000000000",
+                "non_remote_hit_reference_execution_ns": "3000000000",
+                "weighted_remote_hit_rate_ppm": 666_666,
+            },
+            "candidate": {
+                "remote_hits": 2,
+                "remote_hit_reference_execution_ns": "9000000000",
+                "non_remote_hit_reference_execution_ns": "0",
+                "weighted_remote_hit_rate_ppm": 1_000_000,
+            },
+            "candidate_minus_baseline_remote_hit_reference_execution_ns": "3000000000",
+        })
+    );
+    let swapped = paired::report(&reference, &candidate, &baseline);
+    assert_eq!(
+        swapped["paired"]["candidate_minus_baseline_remote_hit_reference_execution_ns"],
+        "-3000000000"
+    );
+
+    let text = result.to_string();
+    for private in [
+        "fixture-secrets",
+        "private/",
+        "private command",
+        "private environment",
+    ] {
+        assert!(!text.contains(private));
+    }
+}
+
+#[test]
+fn disjoint_equal_weight_matches_have_no_paired_delta() {
+    let reference = sample(&[
+        spawn(1, "local", false, "1s"),
+        spawn(2, "local", false, "1s"),
+    ]);
+    let baseline = sample(&[spawn(1, "remote cache hit", true, "0s")]);
+    let candidate = sample(&[spawn(2, "disk cache hit", true, "0s")]);
+    let result = paired::report(&reference, &baseline, &candidate);
+    assert_eq!(
+        result["baseline"]["matched_reference_time_coverage_ppm"],
+        500_000
+    );
+    assert_eq!(
+        result["candidate"]["matched_reference_time_coverage_ppm"],
+        500_000
+    );
+    assert_eq!(
+        result["candidate"]["verified_remote_hit_reference_time_share_ppm"],
+        0
+    );
+    assert_eq!(result["paired"]["actions"], 0);
+    assert_eq!(result["paired"]["reference_time_coverage_ppm"], 0);
+    assert!(result["paired"]["candidate"]["weighted_remote_hit_rate_ppm"].is_null());
+    assert!(
+        result["paired"]["candidate_minus_baseline_remote_hit_reference_execution_ns"].is_null()
+    );
+
+    let no_reference_time = paired::report(&sample(&[]), &baseline, &candidate);
+    assert!(no_reference_time["paired"]["reference_time_coverage_ppm"].is_null());
+    assert!(
+        no_reference_time["baseline"]["verified_remote_hit_reference_time_share_ppm"].is_null()
+    );
+
+    let tie = paired::report(&reference, &candidate, &candidate);
+    assert_eq!(
+        tie["paired"]["candidate_minus_baseline_remote_hit_reference_execution_ns"],
+        "0"
+    );
+}

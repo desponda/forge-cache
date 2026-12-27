@@ -140,7 +140,9 @@ In a [separate live repair run](VERIFICATION.md#rejoin-during-an-upload-and-repa
 both router sessions completed held downloads through an owner stop.
 They returned the same action before, during and after the outage.
 The team accepted a new file on two owners, tracked one repair, then
-restored the third copy on the original disk. Exercise prolonged loss
+restored the third copy on the original disk. In the [Bazel variant](VERIFICATION.md#bazel-during-live-repair),
+a fresh client fetched the exact output with its uploads disabled
+before the owner could restart. Exercise prolonged loss
 with continued writes and verify recovery under disk pressure.
 
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
@@ -154,6 +156,11 @@ catalog and real build traffic before sizing a deployment.
 and large shared catalogs with a preferred pin, its loss and fallback.
 Test independent zones under skew and count transferred bytes alongside
 tail latency before recommending an operator policy.
+
+[Repeated file-only action lookups](VERIFICATION.md#receipt-queries-for-repeated-actions)
+needed two voter transactions after a three-transaction cold hit in the
+tested configurations. Every hit still verified the owner. Measure real
+voter CPU, queueing and bytes under churn and many concurrent routers.
 
 The [paired large action replay](../native/service/examples/verify-load/SHARED_LARGE.md#measured-on-one-linux-host)
 on a shared catalog verified the same 16 MiB + 1 B file at an owner on
@@ -220,6 +227,17 @@ while qualifying replaceable data disks with separate voters.
 The [bounded large-owner rebuild copy path](REBUILD_WRITES.md) groups
 verified small survivor copies within fixed item and byte limits. Its
 device-cost effect remains unmeasured.
+
+The [partial workspace canary](../test/team-workspace/MIGRATION.md)
+served four of 13 actions from a newly seeded cache and all 13 after
+routing back to the source. Repeat with active writers and independent
+storage hosts before recommending a rollout.
+
+For a migration, compare [remote reuse on the same measured actions](../test/team-workspace/PAIRED.md)
+alongside [spend per successful build](CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
+Keep log coverage, interrupted attempts and verified downloads visible.
+The local workspace replay covers one edit. Broader cost claims need
+matched production traces and measured spend.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.

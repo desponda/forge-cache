@@ -29,6 +29,9 @@ under an existing parent. The first launch compiles the service with Cargo.
 ./try-forge --new-cache "$HOME/forge-cache-data"
 ```
 
+Keep this directory on persistent local storage if it must survive a host
+reboot. Neither tmpfs nor ephemeral storage guarantees persistence.
+
 Wait for `127.0.0.1:19092 inventory=127.0.0.1:<port>`. Keep the launcher
 running, then [build one target from your Bazel workspace](docs/FIRST_BUILD.md#cache-a-build-from-your-project).
 The check uses Bazel 7.6.1, a fresh output base for each build and uploads
@@ -82,7 +85,9 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
   the action missing an output ran again.
 - **Compare cost per successful build.** Turn two measurement windows
   into a [standalone report](docs/CACHE_COST.md) with measured writes,
-  failed attempts and separate estimates for avoided compute.
+  failed attempts and separate estimates for avoided compute. Check
+  [which expensive actions stayed cached](docs/CACHE_COST.md#read-paired-hit-coverage-alongside-cost)
+  using the same reference build for both endpoints.
 
 ## Choose a deployment
 
@@ -101,6 +106,8 @@ With [three copies](docs/TEAM_CACHE.md#start-from-source), another owner
 can serve the file. The team kit runs two routers at a single address.
 Clients may need to reconnect. Two of the three catalog voters must
 remain available. [Compare storage costs and recovery](docs/CHOOSE_A_CACHE.md).
+For independently managed storage nodes on replaceable disks, see the
+[ephemeral storage guide](docs/EPHEMERAL_STORAGE.md).
 
 ### Before sizing a cache
 
@@ -114,6 +121,10 @@ Choose a [large-file layout](docs/CHOOSE_A_CACHE.md#file-size-and-growth)
 up front for files over 16 MiB and through 128 MiB. Switching layouts
 requires a [fresh destination](docs/CACHE_MIGRATION.md).
 [Multi-host and scale testing](docs/ROADMAP.md) remains open.
+
+For a full catalog or owner volume, start with
+[capacity next steps](docs/QUORUM_CAPACITY.md#choose-a-supported-next-step).
+For local-owner limits and disk accounting, see [owner capacity](docs/CAPACITY.md#when-owner-capacity-is-low).
 
 ## Build and contribute
 

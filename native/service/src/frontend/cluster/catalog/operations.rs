@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use tonic::Status;
 
+mod action_lookup;
+pub(in super::super) use action_lookup::ActionLookup;
 mod debt;
 pub(super) mod gather;
 mod publication;
@@ -97,6 +99,20 @@ impl ReceiptState {
 }
 
 impl Snapshot {
+    fn check_hit(&self, items: &[Blob]) -> Result<(), Status> {
+        if self.epoch.routes.protected_turnover()
+            && self
+                .epoch
+                .routes
+                .marked()
+                .iter()
+                .any(|&(key, size, _)| items.contains(&(key, size)))
+        {
+            return Err(Status::not_found("action output is retiring"));
+        }
+        Ok(())
+    }
+
     fn writable(&self, items: &[Blob]) -> Result<(), Status> {
         for &(key, size, _) in self.epoch.routes.marked() {
             if items.contains(&(key, size)) {
@@ -320,18 +336,8 @@ impl Catalog {
                 Access::Write => snapshot.writable(page)?,
                 // A protected mark closes new action hits while leaving
                 // ordinary reads available to clients with a prior hit.
-                Access::ActionHit
-                    if state.protected
-                        && snapshot
-                            .epoch
-                            .routes
-                            .marked()
-                            .iter()
-                            .any(|&(key, size, _)| page.contains(&(key, size))) =>
-                {
-                    return Err(Status::not_found("action output is retiring"));
-                }
-                _ => {}
+                Access::ActionHit => snapshot.check_hit(page)?,
+                Access::Read => {}
             }
             // Every earlier page's distinct immutable receipts must still
             // be included in the latest linearizable usage count.
@@ -525,20 +531,11 @@ impl Catalog {
         self.action_at(key, size).await.map(|(bytes, _)| bytes)
     }
 
-    pub(in super::super) async fn action_at(
-        &self,
-        key: Key,
-        size: u64,
-    ) -> Result<(Vec<u8>, i64), Status> {
-        let snapshot = self.snapshot(&[record::action_key(key, size)]).await?;
-        let row = snapshot.rows[0]
-            .as_ref()
-            .ok_or_else(|| Status::not_found("missing action"))?;
-        let data = record::open_action(&row.key, &row.value)?;
-        // Apply the same residual quota invariant as an unchanged update.
-        let len = data.len() as u64;
-        snapshot.usage.put_action(Some(len), len)?;
-        Ok((data.to_vec(), snapshot.epoch.revision))
+    #[cfg(test)]
+    async fn action_at(&self, key: Key, size: u64) -> Result<(Vec<u8>, i64), Status> {
+        self.read_action(key, size)
+            .await
+            .map(|(bytes, read)| (bytes, read.epoch))
     }
 
     pub(in super::super) async fn confirm_batch_epoch(&self, expected: i64) -> Result<(), Status> {

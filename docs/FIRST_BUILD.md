@@ -9,7 +9,10 @@ without changing your project, [run the disposable trial](#try-kiln).
 
 Use an unprivileged account on a trusted Linux host with Cargo,
 Rust 1.89 or newer and a native C toolchain. From the repository root,
-choose a new directory on a local filesystem.
+choose a new directory on persistent local storage. Do not use tmpfs or an
+ephemeral mount if the cache must survive a host reboot. For independently
+managed team owners on replaceable disks, see the
+[ephemeral owner-storage guide](EPHEMERAL_STORAGE.md).
 
 ```sh
 ./try-forge --new-cache "$HOME/forge-cache-data"
@@ -308,7 +311,9 @@ component. The owner and scratch filesystems need `O_TMPFILE` and
 read-only reopen through `/proc/self/fd`.
 
 For a disposable first build, set `TEST_VOLUME` to an existing writable
-directory on the intended filesystem. Keep the printed paths for resume.
+directory on the intended filesystem. Use a persistent filesystem if you
+intend to resume after a host reboot; tmpfs and ephemeral mounts are only
+disposable test storage. Keep the printed paths for resume.
 
 ```sh
 umask 077
@@ -351,6 +356,8 @@ for custom quotas.
 
 This setup uses one loopback host and one local action authority. Use the
 [team guide](TEAM_CACHE.md) for the separate shared-catalog profile.
+For independently managed owners on replaceable disks, read the
+[ephemeral owner-storage guide](EPHEMERAL_STORAGE.md) before provisioning.
 Large volumes must retain their profile on reopen. For
 [online growth](LARGE_CLUSTER.md#append-a-triple-while-serving), keep the
 launcher running and start the new large owners separately. Use the

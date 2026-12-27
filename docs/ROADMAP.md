@@ -71,6 +71,8 @@ stop reconstruction mid-copy and resume against the published placement.
    preserved both deferred downloads on one connection after a hit.
    A [second run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial)
    kept two streams open and repaired a new upload after same-disk rejoin.
+   [Fresh Bazel clients](VERIFICATION.md#bazel-during-live-repair) then
+   fetched the exact output before the stop, during it and after repair.
    An [installed Bazel trial](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
    cached an edit with one owner offline, served a hit, repaired that owner
    and read the result back from it alone. The update used the shared large
