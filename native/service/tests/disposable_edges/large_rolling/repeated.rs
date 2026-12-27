@@ -55,7 +55,7 @@ async fn exercise() {
     let relay_ports = [&r0, &r1, &r2, &r3].map(port);
     let action_ports = [&ac0, &ac1].map(port);
     let roster: [String; 4] = std::array::from_fn(|i| format!("{}={}", relay_ports[i], pins[i]));
-    let start_owner = |i: usize, port| {
+    let start_owner = |i: usize, port: u16| {
         let mut cmd = command();
         cmd.arg(&dirs[i])
             .arg(port.to_string())

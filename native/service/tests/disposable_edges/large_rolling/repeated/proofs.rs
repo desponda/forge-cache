@@ -123,7 +123,7 @@ pub(super) fn relay(
                             async move {
                                 let response = channel.oneshot(request.map(Body::new)).await?;
                                 if !fail {
-                                    return Ok(response);
+                                    return Ok::<_, tonic::transport::Error>(response);
                                 }
                                 // Forward the real typed receipt and replace only
                                 // the successful trailers, after the message.
