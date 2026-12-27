@@ -615,6 +615,13 @@ Opening the segment alone cannot detect lost data. Keep the authoritative index 
 
 Run `cargo test --locked` in `native/` for the segment and HTTP fixture. Follow the [Rust service checks](VERIFICATION.md#rust-reapi-service) for redb and gRPC. These tests do not establish power-loss safety.
 
+## Mixed upload commits
+
+A [mixed upload group](MIXED_UPLOADS.md) borrows two to four waiting
+payloads from the queue on a standard owner. Only a read-only decline
+permits ordinary redispatch. Once a write is attempted, the group
+finishes together before any acknowledgement.
+
 ## Owner observation
 
 The inventory captures admission charges and limits at the same revision. Treat sampled file lengths separately from quota and device allocation. The [health command](HEALTH.md) uses committed placement and pinned owner identities independently of the router. It leaves routing and repair state unchanged.

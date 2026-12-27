@@ -87,7 +87,7 @@ Run the [native service checks](../VERIFICATION.md#rust-reapi-service). The wire
 
 ## Upload queue timing
 
-When inventory is enabled, expose six process counters on the owner. All have prefix `forge_cache_upload_` and suffix `_total`. Use deltas between two scrapes within one process. Each scrape copies the six counters under a separate mutex, releases it before formatting, and never needs the store or queue lock. With inventory off the queue skips timing. Each queued call holds at most one timestamp. There are no per-key labels or sample buffers.
+When inventory is enabled, expose six batch process counters on the owner. All have prefix `forge_cache_upload_` and suffix `_total`. Use deltas between two scrapes within one process. Each scrape copies the six counters under a separate mutex, releases it before formatting, and never needs the store or queue lock. With inventory off the queue skips timing. Each queued call holds at most one timestamp. There are no per-key labels or sample buffers.
 
 | Name | Counted work |
 | --- | --- |
@@ -99,3 +99,12 @@ When inventory is enabled, expose six process counters on the owner. All have pr
 | service_nanoseconds | Time in storage admission, once per flush including synchronous replacement |
 
 A flush can perform multiple commits or none. Count participating calls only when the flush finishes. Exclude calls with no eligible items, cancellation observed before dispatch, ByteStream and action writes. A caller disconnected during an operation still contributes. Wait times overlap across calls. Divide total wait by queued plus direct calls for average wait including zero waits, or by queued calls alone for the conditional mean. Divide service time by flushes. Handle zero denominators and process restarts separately. These clocks exclude transport, decoding, time before enqueue, reply delivery and any subsequent lock reacquisition. Neither counter is a lock fairness measure. See [mixed load v1](../VERIFICATION.md#mixed-load-v1).
+
+A [mixed upload](../MIXED_UPLOADS.md) adds two inventory counters,
+`forge_cache_mixed_upload_flushes_total` and
+`forge_cache_mixed_upload_stream_calls_total`. Count the mixed storage
+attempt once and its participating ByteStream calls, including failed
+attempts. A read-only decline contributes neither. The same attempt
+contributes once to the batch flush and service totals, including time
+spent on streams. Only batch calls contribute to batch call counts
+and queue wait. These counts do not establish a device sync.

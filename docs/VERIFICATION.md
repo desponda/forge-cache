@@ -1,5 +1,11 @@
 # Verification and benchmark protocol
 
+## Mixed upload replay
+
+Run the [mixed upload comparison](MIXED_UPLOADS.md) on separate fresh
+volumes. Save the full attempts, per-method tails, guest block counters,
+owner counters and cold reopen audit for both executable hashes.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free
@@ -88,6 +94,17 @@ the exact revision fence, at least 60 seconds of grace, unchanged owner
 data, one fewer receipt, a routed miss and successful republication.
 See [the operator procedure](LARGE_RECEIPT_PRESSURE.md). These runs
 exercise catalog headroom only.
+
+## Storage per copy
+
+The [replica cost trial](REPLICA_COST.md) checks equal, bounded traffic
+against one or three owners and reads every owner after restart. Run the
+calculator and wire checks with locked dependencies cached.
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example capacity --example copy-budget
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example replica-cost --example quorum-load
+```
 
 ## Retire and refill a dedicated large owner
 
