@@ -31,7 +31,7 @@ rolling_upload_warnings() {
 }
 
 rolling_upload_loss() {
-    local retired=$run/${actors[2]} pid=${jobs[2]} lost_exit=0 deadline
+    local retired=$owner_home/${actors[2]} pid=${jobs[2]} lost_exit=0 deadline
     phase=owner-loss
     still_live 0 1 2 3 4 5 6 7
     same_child "$pid" "${births[2]}" || fail 'fixture owner identity changed'
@@ -43,6 +43,7 @@ rolling_upload_loss() {
     unset 'jobs[2]'
     [[ $lost_exit == 137 ]] || fail "expected SIGKILL exit for fixture CAS, received $lost_exit"
     closed "$((base + 2))"
+    rolling_traffic_checkpoint outage
     printf 'slot=0 port=%d exit=137\n' "$((base + 2))" >"$run/loss.exit"
 
     # Keep the retired store intact and outside the new owner's directory.

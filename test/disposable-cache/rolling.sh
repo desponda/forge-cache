@@ -5,17 +5,34 @@ umask 077
 export LC_ALL=C PATH=/usr/bin:/bin
 unset CDPATH
 
-usage() { printf '%s\n' 'Usage: rolling.sh [--with-uploads] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'; }
+usage() {
+    printf '%s\n' \
+        'Usage: rolling.sh [--with-uploads] [--with-traffic ABS_PROBE EMPTY_CANDIDATE_VOLUME] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
+        '       rolling.sh --with-uploads --measure-device DEVICE EMPTY_OWNER_VOLUME ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'
+}
 fail() { printf 'disposable rolling: %s\n' "$*" >&2; exit 1; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-with_uploads=0
+with_uploads=0 traffic_probe= candidate_root=
 if [[ ${1:-} == --with-uploads ]]; then with_uploads=1; shift; fi
+cost_device= cost_volume= cost_window=
+if [[ ${1:-} == --with-traffic ]]; then
+    [[ $# -ge 3 ]] || fail '--with-traffic requires ABS_PROBE and EMPTY_CANDIDATE_VOLUME'
+    traffic_probe=$2 candidate_root=$3
+    [[ $traffic_probe == /* && -f $traffic_probe && -x $traffic_probe ]] || fail 'use an absolute quorum-probe executable'
+    shift 3
+elif [[ ${1:-} == --measure-device ]]; then
+    if (( !with_uploads || $# < 6 )) || [[ -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+    cost_device=$2 cost_volume=$3
+    shift 3
+fi
 if [[ $# != 3 && $# != 4 ]]; then usage >&2; exit 2; fi
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'requires unprivileged Linux'
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/fixture.sh"
 source "$here/child.sh"
 source "$here/rolling-uploads.sh"
+source "$here/rolling-traffic.sh"
+if [[ -n $cost_device ]]; then source "$here/rolling-cost.sh"; fi
 forge=$1 bazel=$2 scratch=$3 base=${4:-19000}
 for bin in "$forge" "$bazel"; do
     [[ $bin == /* && -f $bin && -x $bin ]] || fail 'use absolute executable paths'
@@ -25,12 +42,26 @@ done
 scratch=$(realpath -e -- "$scratch")
 contents=$(find "$scratch" -mindepth 1 -maxdepth 1 -print -quit)
 [[ $scratch != / && -z $contents ]] || fail 'scratch must be empty'
+if [[ $traffic_probe ]]; then
+    [[ -r /proc/$BASHPID/task/$BASHPID/children ]] || fail 'foreground evidence requires procfs child tracking'
+    [[ $candidate_root == /* && -d $candidate_root && ! -L $candidate_root &&
+        -O $candidate_root && -w $candidate_root ]] || fail 'candidate volume must be an owned writable absolute directory'
+    candidate_root=$(realpath -e -- "$candidate_root")
+    contents=$(find "$candidate_root" -mindepth 1 -maxdepth 1 -print -quit)
+    [[ $candidate_root != / && -z $contents &&
+        $(stat -c %d -- "$candidate_root") != "$(stat -c %d -- "$scratch")" ]] ||
+        fail 'candidate volume must be empty and separate from the original stores'
+    candidate_device=$(stat -c '%Hd:%Ld' -- "$candidate_root")
+    [[ -e /sys/dev/block/$candidate_device ]] || fail 'candidate filesystem must be block-backed'
+    candidate_identity=$(stat -c '%d:%i' -- "$candidate_root")
+fi
 [[ $base =~ ^[1-9][0-9]{3,4}$ ]] && ((base >= 1024 && base <= 65527)) ||
     fail 'base port must be in 1024..65527'
 available=$(df -Pk -- "$scratch" | awk 'END {print $4}')
 [[ $available =~ ^[0-9]+$ ]] && ((available >= 1048576)) || fail 'scratch needs 1 GiB free'
 [[ $(od -An -tx1 -N4 -- "$bazel" | tr -d '[:space:]') == 7f454c46 ]] &&
     grep -aFq 'A-server.jar' "$bazel" || fail 'expected a standalone Linux Bazel binary'
+if [[ -n $cost_device ]]; then rolling_cost_init; fi
 
 # Actor index is also its port offset. Index 9 is the bounded foreground
 # command (Bazel or operator), with no listener.
@@ -51,6 +82,8 @@ for ((i = 0; i < ${#actors[@]}; i++)); do closed "$((base + i))"; done
 run=$(mktemp -d -- "$scratch/forge-disposable-rolling.XXXXXXXX")
 printf 'Evidence directory %s\n' "$run"
 workspace=$run/workspace layout=$run/layout phase=setup
+owner_home=$run
+if [[ -n $cost_device ]]; then rolling_cost_open; fi
 roots=("$run/root-a" "$run/root-b")
 mkdir -- "$run"/{home,tmp,workspace}
 clean=(env -i LC_ALL=C PATH=/usr/bin:/bin HOME="$run/home" TMPDIR="$run/tmp" TOKIO_WORKER_THREADS=2)
@@ -70,7 +103,7 @@ stop_jobs() {
         while same_child "$pid" "${births[slot]-}" && ((SECONDS < deadline)); do sleep .1; done
         if same_child "$pid" "${births[slot]-}"; then
             printf 'Trial child %s exceeded its shutdown deadline.\n' "$pid" >&2
-            if ((slot == 9)); then
+            if ((slot >= 9)); then
                 # GNU timeout starts a process group for this foreground command.
                 kill -KILL -- "-$pid" 2>/dev/null || :
             else
@@ -98,11 +131,28 @@ cleanup() {
     local rc=$? failed=0
     trap '' HUP INT TERM
     trap - EXIT
+    stop_jobs 10 11 || failed=1
     stop_jobs 9 || failed=1
+    if [[ -n $cost_window ]]; then
+        # Keep a failed build's delta when both boundaries were captured.
+        # Otherwise the raw files and incomplete TSV remain as evidence.
+        rolling_cost_finish failed || :
+    fi
     stop_jobs 0 1 || failed=1
     stop_jobs 2 3 4 5 6 7 8 || failed=1
     if ((rc == 0)); then rc=$failed; fi
-    if ((rc)); then printf 'Trial failed in %s. Evidence retained at %s\n' "$phase" "$run" >&2; fi
+    if [[ -n $cost_device ]]; then
+        # A complete set of counters is insufficient. Reopen, hashes and
+        # orderly shutdown all have to succeed before publishing a verdict.
+        local outcome=failed
+        if ((rc == 0)) && [[ $phase == cleanup ]]; then outcome=passed; fi
+        printf 'trial\t%s\n' "$outcome" >>"$run/outage.tsv" || rc=1
+    fi
+    if ((rc)); then
+        printf 'Trial failed in %s. Evidence retained at %s\n' "$phase" "$run" >&2
+    elif [[ $phase == cleanup ]]; then
+        printf 'FORGE_DISPOSABLE_ROLLING_PASS %s\n' "$run" || rc=1
+    fi
     exit "$rc"
 }
 interrupted() {
@@ -125,7 +175,7 @@ launch() {
     if child_stat "${jobs[slot]}" && [[ $child_parent == "$launcher_pid" ]]; then
         births[slot]=$child_birth
     elif ((slot != 9)); then
-        fail "cannot establish child identity for ${actors[slot]}"
+        fail "cannot establish child identity for slot $slot"
     fi
     launching=0
     if ((signal_status)); then exit "$signal_status"; fi
@@ -134,8 +184,13 @@ command_to() {
     local label=$1 duration=$2 rc=0
     shift 2
     launch 9 "$run/$label.out" "$run/$label.err" timeout -k 5s "$duration" "${clean[@]}" "$@"
+    rolling_traffic_mark "$label" begin
     wait "${jobs[9]}" || rc=$?
+    rolling_traffic_mark "$label" end
     unset 'jobs[9]'
+    if [[ -n $cost_window && $label == "$phase-bazel" ]]; then
+        rolling_cost_after || fail "$cost_window invalid after sample"
+    fi
     ((rc == 0)) || fail "$label failed with exit $rc"
 }
 operator() {
@@ -177,18 +232,25 @@ hex_line() {
     [[ $value =~ ^[0-9a-f]{64}$ && $value != "$(printf '%064d' 0)" ]] || fail "$1 invalid digest"
     printf '%s\n' "$value"
 }
+actor_dir() {
+    if [[ $1 == 8 && $traffic_probe ]]; then printf '%s/store\n' "$candidate_dir"
+    else printf '%s/%s\n' "$owner_home" "${actors[$1]}"; fi
+}
 prepare() {
-    local slot=$1 label=${actors[$1]} pin previous
-    mkdir -- "$run/$label"
-    operator "pin-$label" prepare-member "$run/$label"
+    local slot=$1 label=${actors[$1]} pin previous dir
+    if [[ -n $cost_device ]]; then rolling_cost_check || fail 'cost volume mount changed'; fi
+    dir=$(actor_dir "$slot")
+    mkdir -- "$dir"
+    operator "pin-$label" prepare-member "$dir"
     pin=$(hex_line "pin-$label")
     for previous in "${pins[@]+"${pins[@]}"}"; do [[ $pin != "$previous" ]] || fail 'repeated owner pin'; done
     pins[slot]=$pin
 }
 member() { printf '%d=%s' "$((base + $1))" "${pins[$1]}"; }
 start_cas() {
+    if [[ -n $cost_device ]]; then rolling_cost_check || fail 'cost volume mount changed'; fi
     start "$1" FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
-        "$forge" "$run/${actors[$1]}" "$((base + $1))"
+        "$forge" "$(actor_dir "$1")" "$((base + $1))"
 }
 start_edges() {
     local slot
@@ -241,6 +303,7 @@ build() {
     local records=${#targets[@]}
     phase=$label
     [[ ! -e $output_base && ! -L $output_base ]] || fail "$label would reuse an output base"
+    if [[ -n $cost_device ]]; then rolling_cost_begin "$label"; fi
     command_to "$label-bazel" 120s "$bazel" --batch --ignore_all_rc_files \
         --host_jvm_args=-Xmx512m --output_user_root="$run/bazel" --output_base="$output_base" \
         build "${targets[@]}" --noenable_bzlmod --repository_disable_download \
@@ -273,13 +336,21 @@ build() {
         grep -Fxq "After outcomes | remote hits: $hits | disk hits: 0 | local executions: $locals | remote executions: 0 | unknown outcomes: 0" "$out" &&
         grep -Fxq "Keys matched: $records | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: $((2 - records)) | after only: 0" "$out" ||
         fail "$label action outcomes or identities differed"
+    if [[ -n $cost_window ]]; then
+        # Derive compute weights outside the measured device window.
+        # A missing duration stays unknown in the weighted report.
+        operator "$cost_window-weighted" explain --weighted "$run/seed.json" "$run/$label.json"
+        rolling_cost_finish verified "$label" || fail "$label cost evidence differs from seed"
+    fi
     printf '%s verified with %d remote hits and %d local executions\n' "$label" "$hits" "$locals"
 }
 
 cd -- "$workspace"
 command_to bazel-version 15s "$bazel" --version
 grep -Fxq 'bazel 7.6.1' "$run/bazel-version.out" || fail 'expected Bazel 7.6.1'
-sha256sum -- "$forge" "$bazel" >"$run/binaries.sha256"
+binaries=("$forge" "$bazel")
+if [[ $traffic_probe ]]; then binaries+=("$traffic_probe"); fi
+sha256sum -- "${binaries[@]}" >"$run/binaries.sha256"
 cp -- "$here/BUILD.bazel" "$workspace/BUILD.bazel"
 write_fixture "$workspace"
 expected_outputs >"$run/expected.tsv"
@@ -290,8 +361,8 @@ operator layout disposable-layout "$layout" "$(member 2),$(member 3),$(member 4)
 sha256sum -- "$layout" >"$run/layout.sha256"
 for i in 2 3 4 5; do start_cas "$i"; done
 for i in 6 7; do
-    operator "bind-${actors[i]}" disposable-bind "$layout" "$((base + i))" "$run/${actors[i]}"
-    start "$i" "$forge" disposable-actions "$layout" "$((base + i))" "$run/${actors[i]}"
+    operator "bind-${actors[i]}" disposable-bind "$layout" "$((base + i))" "$owner_home/${actors[i]}"
+    start "$i" "$forge" disposable-actions "$layout" "$((base + i))" "$owner_home/${actors[i]}"
 done
 for i in 0 1; do
     operator "init-$i" disposable-live-init "$layout" "${roots[i]}" --rolling 2
@@ -315,6 +386,7 @@ observe_active genesis 0 "$genesis"
 
 build seed 0 --remote_upload_local_results 0 2
 build warm 1 --noremote_upload_local_results 2 0
+rolling_traffic_begin
 if ((with_uploads)); then
     rolling_upload_loss
 else
@@ -322,6 +394,7 @@ else
     still_live 0 1 2 3 4 5 6 7
     stop_jobs 2 || fail 'original CAS owner did not stop cleanly'
     closed "$((base + 2))"
+    rolling_traffic_checkpoint outage
     # Only affected-a routes to slot zero. Both actions still have exact output
     # bytes, but one must execute locally while uploads are disabled.
     build loss-healthy 1 --noremote_upload_local_results 1 0 healthy
@@ -329,6 +402,12 @@ else
 fi
 
 phase=replace
+if [[ $traffic_probe ]]; then
+    [[ $(stat -c '%d:%i' -- "$candidate_root") == "$candidate_identity" ]] || fail 'candidate volume changed'
+    candidate_dir=$(mktemp -d -- "$candidate_root/forge-rolling-candidate.XXXXXXXX")
+    [[ $(stat -c '%Hd:%Ld' -- "$candidate_dir") == "$candidate_device" ]] || fail 'candidate volume changed'
+    stat -c '%d:%i %n' -- "$candidate_dir" "$run/cas-0" >"$run/traffic/volumes.tsv"
+fi
 prepare 8
 start_cas 8
 replacement=("$(member 8)" "$run/genesis-0.out" "$run/genesis-1.out")
@@ -337,18 +416,39 @@ head=$(report_head prepared-0 0 prepared 1)
 operator prepared-1 disposable-live-replace "$layout" "${roots[1]}" "$genesis" 0 "${pins[2]}" "${replacement[@]}" \
     "$run/prepared-0.out"
 [[ $head != "$genesis" && $(report_head prepared-1 1 prepared 1) == "$head" ]] || fail 'prepared heads disagree'
+rolling_traffic_checkpoint prepared
 operator active-0 disposable-live-activate "$layout" "${roots[0]}" "$head" "$run/prepared-0.out" "$run/prepared-1.out"
 [[ $(report_head active-0 0 active 1) == "$head" ]] || fail 'first activation reported another head'
+rolling_traffic_checkpoint mixed
 operator active-1 disposable-live-activate "$layout" "${roots[1]}" "$head" "$run/active-0.out" "$run/prepared-1.out"
 [[ $(report_head active-1 1 active 1) == "$head" ]] || fail 'second activation reported another head'
 observe_active replaced 1 "$head"
-build refill 0 --remote_upload_local_results 0 1 affected
-if ((with_uploads)); then rolling_upload_warm; fi
+rolling_traffic_checkpoint promoted
+if [[ -n $cost_device ]]; then
+    # Keep the replacement empty for the first pass, then let the same
+    # two-target workload repopulate it from another fresh Bazel base.
+    build rebuild 0 --noremote_upload_local_results 1 1
+    build refill 0 --remote_upload_local_results 1 1
+else
+    build refill 0 --remote_upload_local_results 0 1 affected
+fi
+if ((with_uploads)); then rolling_upload_warm
+elif [[ $traffic_probe ]]; then build warm-live 1 --noremote_upload_local_results 2 0
+fi
+rolling_traffic_checkpoint refilled
+rolling_traffic_finish
+if [[ $traffic_probe ]]; then
+    [[ $(stat -c '%d:%i' -- "$candidate_root") == "$candidate_identity" ]] || fail 'candidate volume changed'
+fi
 still_live 0 1 3 4 5 6 7 8
 closed "$((base + 2))"
 
 phase=reopen
 stop_jobs 0 1 || fail 'edges did not stop cleanly'
+if [[ -n $cost_device ]]; then
+    stop_jobs 8 || fail 'replacement owner did not stop cleanly'
+    start_cas 8
+fi
 start_edges
 observe_active reopened 1 "$head"
 build reopen-a 0 --noremote_upload_local_results 2 0
@@ -356,6 +456,8 @@ build reopen-b 1 --noremote_upload_local_results 2 0
 still_live 0 1 3 4 5 6 7 8
 closed "$((base + 2))"
 sha256sum -c -- "$run/layout.sha256" "$run/binaries.sha256" >"$run/final.check"
+if [[ -n $cost_device ]]; then
+    [[ $(wc -l <"$run/outage.tsv") -eq 5 ]] || fail 'expected four measured build windows'
+fi
 phase=cleanup
 stop_jobs 0 1 && stop_jobs 3 4 5 6 7 8 || fail 'trial services did not stop cleanly'
-printf 'FORGE_DISPOSABLE_ROLLING_PASS %s\n' "$run"
