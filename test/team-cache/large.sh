@@ -166,6 +166,24 @@ wait_owner() {
     die 'installed owner did not rejoin under its original large pin'
 }
 
+owner_directory_matches() {
+    local process=$1 argument=$2
+    local expected=$root/owner-2 mount=${root%/*} leaf=${root##*/}
+    [[ $argument != "$expected" ]] || return 0
+
+    # The unit keeps the mount on FD 7 across exec. Resolve that descriptor
+    # in the owner process, where /proc/self in its command line refers.
+    local fd=$process/fd/7 pinned mount_id held device owner_device
+    pinned=$fd/$leaf/owner-2
+    [[ $argument == "/proc/self/fd/7/$leaf/owner-2" &&
+       -d $fd && $fd -ef $mount &&
+       -d $expected && ! -L $root && ! -L $expected && $pinned -ef $expected ]] || return 1
+    mount_id=$(timeout -k 1s 3s findmnt --mountpoint "$mount" --submounts --noheadings --raw --output ID) || return 1
+    held=$(awk '$1 == "mnt_id:" { print $2 }' "$process/fdinfo/7") || return 1
+    device=$(stat -Lc '%d' -- "$fd") && owner_device=$(stat -Lc '%d' -- "$pinned") || return 1
+    [[ $mount_id =~ ^[1-9][0-9]*$ && $held == "$mount_id" && $owner_device == "$device" ]]
+}
+
 kill_owner() {
     local pid
     local -a args
@@ -173,8 +191,10 @@ kill_owner() {
     [[ $pid =~ ^[1-9][0-9]*$ && $(readlink "/proc/$pid/exe") == "$service" ]] ||
         die 'could not confirm the disposable owner PID'
     mapfile -d '' -t args <"/proc/$pid/cmdline"
-    [[ ${#args[@]} == 3 && ${args[1]} == "$root/owner-2" && ${args[2]} == 19102 ]] ||
+    [[ ${#args[@]} == 3 && ${args[2]} == 19102 ]] &&
+        owner_directory_matches "/proc/$pid" "${args[1]}" ||
         die 'could not confirm the disposable owner directory and port'
+    [[ $(owner_pid) == "$pid" ]] || die 'disposable owner PID changed while checking its directory'
     kill -KILL "$pid"
     wait_owner crash-rejoin "$pid"
 }

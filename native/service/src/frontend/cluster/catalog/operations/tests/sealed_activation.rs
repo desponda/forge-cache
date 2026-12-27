@@ -21,7 +21,7 @@ use crate::{
 use prost::bytes::Bytes;
 use std::{io::ErrorKind, time::Duration};
 use tokio::{
-    net::TcpStream,
+    net::{TcpSocket, TcpStream},
     sync::oneshot,
     time::{Instant, timeout},
 };
@@ -200,8 +200,27 @@ async fn exercise(fault: FaultAt, activate: bool) {
     });
     let mut ports = [0; 6];
     let mut first = None;
+    // Keep a bound, non-listening socket for the full lifetime of the
+    // disappearing owner. Only its listener shares this reservation. Once
+    // the listener exits, fresh dials get a real refusal with no free-port
+    // interval for a parallel fixture to take over.
+    let reservation = if fault == FaultAt::TcpRefused {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_reuseport(true).unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        Some(socket)
+    } else {
+        None
+    };
     for (slot, state) in states.iter().enumerate() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let listener = if let (0, Some(guard)) = (slot, &reservation) {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_reuseport(true).unwrap();
+            socket.bind(guard.local_addr().unwrap()).unwrap();
+            socket.listen(32).unwrap()
+        } else {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+        };
         ports[slot] = listener.local_addr().unwrap().port();
         let owner = Owner {
             slot,
@@ -292,6 +311,12 @@ async fn exercise(fault: FaultAt, activate: bool) {
             .await
             .unwrap_err();
         assert_eq!(miss.kind(), ErrorKind::ConnectionRefused);
+        // A parallel owner fixture cannot claim this exact address between
+        // the refusal probe and the stale publication attempt.
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, ports[0]))
+            .await
+            .expect_err("stopped owner port was free for a different fixture");
+        assert_eq!(occupied.kind(), ErrorKind::AddrInUse);
     }
 
     let active = writer.installed().unwrap().unwrap();

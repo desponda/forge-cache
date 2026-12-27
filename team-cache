@@ -68,6 +68,9 @@ unit_names=("$backend" "$extra" "$pool" "${backend_roles[@]}" forge-team-owner@{
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 control() { timeout --kill-after=2s 75s systemctl --user "$@"; }
 run_kit() { "$kit" "$root" "$bin" "$@"; }
+volume_configured() {
+    [[ -e $storage_policy || -L $storage_policy || -e $volume_marker || -L $volume_marker ]]
+}
 check_volume() {
     "$source_kit/forge-team-cache" "$root" "$bin" volume-check ||
         die 'required data volume is unavailable; preserve the installation'
@@ -119,11 +122,20 @@ check_unit_paths() {
     done
 }
 
+refuse_missing_state() {
+    # When status cannot reach its usual kit observer, use the same
+    # mount guard to distinguish a missing mount from incomplete state.
+    if [[ $action == status || $action == summary ]] && volume_configured; then
+        check_volume
+    fi
+    die "$1"
+}
+
 check_state() {
     [[ -d $root && ! -L $root && -O $root && $(stat -c %a -- "$root") == 700 ]] &&
         [[ -f $root/bootstrap.complete && ! -L $root/bootstrap.complete && -O $root/bootstrap.complete ]] &&
         [[ -s $root/quorum.conf && -f $root/quorum.conf && ! -L $root/quorum.conf && -O $root/quorum.conf ]] ||
-        die 'team state is missing or incomplete; preserve it and see docs/TEAM_CACHE.md'
+        refuse_missing_state 'team state is missing or incomplete; preserve it and see docs/TEAM_CACHE.md'
     if printf '%s\n' forge-team-cache-v1 | cmp -s -- "$root/bootstrap.complete" -; then
         profile=standard
     elif printf '%s\n' forge-team-cache-large-v1 | cmp -s -- "$root/bootstrap.complete" -; then
@@ -135,8 +147,16 @@ check_state() {
         die 'requested profile does not match the existing installation'
 }
 
+require_uninstalled_root() {
+    # These installer files live outside the state volume. An absent root
+    # after publication is ambiguous with loss of an enrolled cache.
+    [[ ! -e $kit && ! -L $kit && ! -e $units/$pool && ! -L $units/$pool ]] ||
+        die 'installed team state root is missing; restore or diagnose the original state before starting'
+}
+
 # Publish each file in the same directory by a hard link that cannot replace
-# an existing name. An interrupted install before bootstrap is resumable.
+# an existing name. A missing state root after publishing the kit
+# requires diagnosis before another start.
 publish() {
     local mode=$1 from=$2 to=$3 stage
     if [[ -e $to || -L $to ]]; then
@@ -255,7 +275,7 @@ fresh_exit() {
 if [[ $action != start ]]; then
     check_kit_files
     check_unit_paths installed
-    [[ -d $state_parent ]] || die 'no team installation to control'
+    [[ -d $state_parent ]] || refuse_missing_state 'no team installation to control'
     exec 9<"$state_parent"
     flock -n 9 || die 'another team-cache command is running'
     if [[ $action == stop ]]; then
@@ -306,10 +326,11 @@ host=$(printf '%s\n' "$toolchain" | sed -n 's/^host: //p')
     die 'Rust must target the local Linux host'
 
 volume_required=0
-if [[ -e $storage_policy || -L $storage_policy || -e $volume_marker || -L $volume_marker ]]; then
+if volume_configured; then
     volume_required=1
     check_volume
-else
+elif [[ ! -d $state_parent ]]; then
+    require_uninstalled_root
     mkdir -p -- "$state_parent"
 fi
 exec 9<"$state_parent"
@@ -321,6 +342,7 @@ if [[ -e $root || -L $root ]]; then
     [[ -f $forge && ! -L $forge && -O $forge && -x $forge ]] ||
         die "preserve the team state and restore the original matching executable at $forge"
 else
+    require_uninstalled_root
     fresh=1
     need ss
     occupied=$(ss -H -ltn '( sport = :19000 or sport = :19101 or sport = :19102 or sport = :19103 or sport = :2379 or sport = :2380 or sport = :2381 or sport = :2382 or sport = :2383 or sport = :2384 )') ||
@@ -389,10 +411,11 @@ if ((fresh)); then
     trap 'exit 130' INT
     trap 'exit 143' TERM
 fi
-# The owner templates use Type=exec. If enabled, the extra target can
-# complete its start before the pinned large owner listeners are ready.
-wait_extra=0
+# Type=exec only confirms the executable started. On a cold large restart
+# wait for the current owner invocations before starting the pool.
+cold_owners=()
 if [[ $profile == large ]] && ((!fresh)) && ! current_ready "$pool" '127.0.0.1:19000' >/dev/null; then
+    cold_owners=(1 2 3)
     wants=$(control show "$backend" --property=Wants --value) ||
         die 'cannot check cold backend dependencies'
     read -r -a wanted_units <<< "$wants"
@@ -404,15 +427,15 @@ if [[ $profile == large ]] && ((!fresh)) && ! current_ready "$pool" '127.0.0.1:1
                 $(stat -c %h -- "$root/extra.complete") == 1 ]] &&
                 printf '%s\n' forge-team-cache-large-extra-v1 | cmp -s -- "$root/extra.complete" - ||
                 die 'enabled extra target has no complete large owner provision; preserve the volumes'
-            wait_extra=1
+            cold_owners+=(4 5 6)
         fi
     done
 fi
 progress 'Waiting for the team endpoint and health checks.'
 control start "$backend" >&2 || die 'backend start failed; see the team unit journals'
-if ((wait_extra)); then
+if ((${#cold_owners[@]})); then
     deadline=$((SECONDS + 30))
-    for slot in 4 5 6; do
+    for slot in "${cold_owners[@]}"; do
         wait_ready "forge-team-owner@$slot.service" "127.0.0.1:$((19100 + slot))" "$deadline" >/dev/null
     done
 fi
