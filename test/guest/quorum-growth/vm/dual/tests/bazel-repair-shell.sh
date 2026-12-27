@@ -79,8 +79,11 @@ bazel_receipt() {
         seed) endpoint=203.0.113.11:19000 hit=0 ;;
         warm|repaired) endpoint=203.0.113.12:19000 ;;
         outage) endpoint=203.0.113.11:19000
-            [ ! -e "$out/owner4-rejoined" ] && [ ! -e "$out/owner4-repair-complete" ] ||
-                fail 'restart preceded outage hit'
+            repair_marker_seen owner4-cut && repair_marker_seen owner4-routes-closed ||
+                fail 'outage hit preceded the cut'
+            for marker in owner4-rejoined owner4-routes-ready owner4-repair-complete; do
+                ! repair_marker_seen "$marker" || fail "restore marker $marker preceded outage hit"
+            done
             [ "$scenario" != stale-hit ] || ledger_rev=9 ;;
         *) fail 'unknown probe fixture stage' ;;
     esac
@@ -162,7 +165,15 @@ exercise() (
             *) fail 'unknown fixture job' ;;
         esac
     }
-    complete() { [ -s "$out/$1.out" ] || fail 'missing fixture output'; }
+    complete() {
+        [ -s "$out/$1.out" ] || fail 'missing fixture output'
+        if [ "$scenario:$1" = early-restore:bazel-outage ]; then
+            # The hit completed successfully, but readiness appeared before
+            # the controller could authorize rejoin. Keep the ledger fixed
+            # so only the post-probe marker fence can catch the violation.
+            touch "$out/owner4-routes-ready"
+        fi
+    }
     catalog() {
         objects=$seed_objects pending=0
         case "$1" in
@@ -212,6 +223,9 @@ reject() {
     grep -Fq "$2" "$tmp/bad.err"
     ! grep -Fxq "DUAL_REPORT $3" "$tmp/bad.log" || fail "published $3 after $1"
 }
+reject early-restore 'outage changed before rejoin authorization' large-debt-status
+[ "$(grep -c '^DUAL_BAZEL stage=outage ' "$tmp/bad.log")" -eq 1 ] ||
+    fail 'early restore fixture did not emit the successful outage receipt'
 reject stale-hit 'Bazel artifact receipt changed' large-debt-status
 reject second-ticket 'wrong sealed repair count or ticket' large-debt-status
 reject extra-object 'wrong Bazel repair status, catalog counters or placement' large-debt-status
