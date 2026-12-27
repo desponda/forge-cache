@@ -55,6 +55,7 @@ bazel_replay() {
     case $suite in
         bazel-smoke)
             bash test/team-workspace/test-diagnostics.sh
+            bash test/team-workspace/migration-checks-test.sh
             bash scripts/test-linux-smoke.sh
             PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh --http
             PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service

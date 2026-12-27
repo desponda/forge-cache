@@ -110,19 +110,42 @@ procedure](QUORUM_GROWTH.md#recover-an-interrupted-append).
 
 ## Choose a supported next step
 
-For a standard catalog at its action-row or encoded-action-byte limit, use
-the exact-revision [manual retirement procedure](QUORUM_ACTION_RETIRE.md).
-For an active two-ack shared-large catalog, use the separately fenced
-[action-pressure procedure](LARGE_ACTION_PRESSURE.md), one operator at a time.
-It removes action rows only: CAS receipts, owner payloads, and physical disk
-usage are not reclaimed, so it is not a remedy for receipt or volume pressure.
+Match the next step to the exhausted dimension. Catalog limits stay fixed as you add owners.
 
-For shared-large receipt slots, [protected withdrawal](LARGE_RECEIPT_PRESSURE.md)
-covers a two-ack catalog after an explicit one-way upgrade. Each cohort
-waits at least 60 seconds before a full action scan. It returns receipt
-quota only. When a dedicated large owner is also short on space, the
-[large owner sweep](LARGE_VOLUME_REUSE.md) requires stopping that owner.
-A successful interior refill may leave filesystem allocation unchanged.
+- For standard receipt slots, an active two-ack catalog with turnover
+  enabled and no mark can run `quorum-turnover plan CONFIG 16`. Review eligible rows,
+  references and repair exclusions, then use the exact-revision
+  [turnover procedure](QUORUM_TURNOVER.md) only for deliberately disposable
+  objects. The plan is read-only and receipt retirement leaves owner
+  bytes intact. If turnover's prerequisites fail, stop.
+- For action rows or bytes in a **standard catalog**, page
+  `quorum-inventory CONFIG actions 64 -` and follow each `next_cursor` until
+  the row is visible. [Retire only a known-obsolete action](QUORUM_ACTION_RETIRE.md)
+  by its exact row revision.
+- For action rows or bytes in an active two-ack shared-large catalog, use
+  the separately fenced [action-pressure procedure](LARGE_ACTION_PRESSURE.md),
+  one operator at a time. It removes action rows only. CAS receipts, owner
+  payloads, and physical disk usage remain unchanged.
+- For shared-large receipt slots, [protected withdrawal](LARGE_RECEIPT_PRESSURE.md)
+  requires two acknowledgements and an explicit one-way upgrade. Each cohort
+  waits at least 60 seconds before a full action scan and returns receipt
+  quota only.
+- For repair tickets, reduce incoming writes, restore the pinned owner or
+  voter majority, and let a matching router drain verified repairs. Never
+  clear tickets or reset the counter. Growth requires zero repair debt.
+- For an owner quota or full filesystem, pause or reduce writes and inspect
+  the limiting owner. A standard append can add prospective capacity, but
+  leaves existing bytes in place. See [online growth](QUORUM_GROWTH.md).
+  The narrow [sweep](QUORUM_TURNOVER.md#optional-sweep-of-one-stopped-owner)
+  applies only to exact retired receipts on one stopped, pin-checked standard
+  owner. The [large owner sweep](LARGE_VOLUME_REUSE.md) also requires stopping
+  the selected owner. An interior refill can leave filesystem allocation unchanged.
+
+Stop on incomplete samples, an unknown or write-fenced owner, pin mismatch,
+`copying`/`rebuilding` state or an ambiguous mutation. Preserve stores and
+repair tickets. Follow the matching recovery procedure before retrying. A
+refused publish can leave owner bytes without a catalog receipt. Confirm
+visibility through a router.
 
 ## Verification
 

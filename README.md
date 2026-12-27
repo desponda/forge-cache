@@ -85,7 +85,9 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
   the action missing an output ran again.
 - **Compare cost per successful build.** Turn two measurement windows
   into a [standalone report](docs/CACHE_COST.md) with measured writes,
-  failed attempts and separate estimates for avoided compute.
+  failed attempts and separate estimates for avoided compute. Check
+  [which expensive actions stayed cached](docs/CACHE_COST.md#read-paired-hit-coverage-alongside-cost)
+  using the same reference build for both endpoints.
 
 ## Choose a deployment
 
@@ -119,6 +121,10 @@ Choose a [large-file layout](docs/CHOOSE_A_CACHE.md#file-size-and-growth)
 up front for files over 16 MiB and through 128 MiB. Switching layouts
 requires a [fresh destination](docs/CACHE_MIGRATION.md).
 [Multi-host and scale testing](docs/ROADMAP.md) remains open.
+
+For a full catalog or owner volume, start with
+[capacity next steps](docs/QUORUM_CAPACITY.md#choose-a-supported-next-step).
+For local-owner limits and disk accounting, see [owner capacity](docs/CAPACITY.md#when-owner-capacity-is-low).
 
 ## Build and contribute
 

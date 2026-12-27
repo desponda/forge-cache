@@ -112,6 +112,53 @@ strings for its signed numerator and positive denominator, such as
 `{"numerator":"-100000","denominator":"1"}`. A missing actual total or
 zero successful builds in either window yields `null` for the delta.
 
+## Read paired hit coverage alongside cost
+
+1. Choose disjoint, equal-duration baseline and candidate windows with the
+   same workload, client profile, acknowledgement policy and currency.
+   Keep a private roster linking each attempted build to its phase, endpoint
+   and final outcome. Keep receipts for verified outputs. Include failed
+   attempts and retries in window spend. Count every verified successful
+   build in that window, even when its execution log is unavailable.
+2. For the same workload case, collect a separate local-execution reference
+   and a completed execution log from each measured arm. Use fresh output
+   bases. Keep warmup, failed runs and rollback out of the paired log inputs.
+   Record which runs the logs cover. Use a new private directory for the
+   logs, prices and reports.
+
+   ```sh
+   umask 077
+   forge-service explain --weighted-compare reference-log.json baseline-log.json candidate-log.json > paired.json
+   forge-service explain --weighted-compare reference-log.json baseline-log.json candidate-log.json --html > paired.html
+   forge-service economics compare baseline-cost.json candidate-cost.json --json > cost.json
+   ```
+
+3. Read the signed hit-time delta with the paired reference coverage and each
+   arm's exclusions. Open `paired.html` offline for the paired summary.
+   Keep unpaired time unknown. Compare spend per success over each whole
+   window. For cost per GB, divide an actual transfer charge
+   by the matching billed bytes divided by 1,000,000,000. Keep the charge
+   inside the window total and count it once. If the matching charge or bytes
+   are unknown, or bytes are zero, leave the per-GB rate unknown.
+
+**Synthetic example.** The [paired log example](CACHE_DIAGNOSIS.md#worked-example)
+has one hit in each arm. The baseline hit covers 6 s and the candidate hit
+covers 3 s of a shared 9 s. The remaining 1 s of eligible reference time
+has no paired outcome. The paired delta is −3 s at 90% coverage.
+
+| Whole-window measure | Baseline | Candidate |
+| --- | ---: | ---: |
+| Successful builds / failed attempts | 8 / 2 | 8 / 3 |
+| Actual cache plus worker spend | $12.00 | $14.00 |
+| Spend per successful build | $1.50 | $1.75 |
+| Included transfer charge / matching billed GB | $0.40 / 2 GB | $0.30 / 3 GB |
+| Transfer cost per GB | $0.20 | $0.10 |
+
+The candidate pays less per GB and spends $0.25 more per successful build.
+Equal hit counts leave the mix of action durations open. Reported reference
+times can overlap, and the missing second has no paired estimate. Keep the
+observed cost delta separate from the hit-time delta and any modeled price.
+
 ## Compare device work with spend per successful build
 
 Use the [Linux device I/O capture](DEVICE_IO.md) for the same window as the

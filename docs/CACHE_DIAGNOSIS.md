@@ -36,8 +36,8 @@ key and the same recorded action digest in both logs. Each digest must
 have a lowercase SHA-256 hash, the `SHA256` algorithm and a positive
 canonical decimal size. A repeated hash in either log excludes the match
 even if the other row lacks a usable key. Compare the count with the
-expected action roster. Check runner outcomes and materialized output
-bytes separately.
+expected action roster when checking a [partial migration](../test/team-workspace/MIGRATION.md).
+Check runner outcomes and materialized output bytes separately.
 
 The tool reads completed JSON execution logs locally, up to 32 MiB and
 32,768 spawn records per file. It reports only recorded actions and caps
@@ -113,6 +113,60 @@ small share of eligible reference execution time. Summed local execution times c
 overlap. Use separate evidence for build wall time, worker CPU, endpoint
 attribution and spend. The report omits paths, action digests, labels,
 arguments and environment values.
+
+### Compare two logs against one reference
+
+Use one local execution reference and two completed measurement logs from
+the same workload and client settings. Use fresh output bases. Keep any
+warmup, failed run, or rollback log separate from the measured arm.
+
+```sh
+"$service" explain --weighted-compare "$reference" "$baseline" "$candidate"
+```
+
+The JSON report has schema `forge-explain-weighted-comparison-v1`. The
+`baseline` and `candidate` sections report their matches, exclusions and
+verified remote-hit share of eligible reference time. Missing, changed and
+ambiguous actions earn no hit weight. `paired` uses only actions that match
+the reference in both arms. Each arm's paired hit rate divides its matched
+remote-hit time by that same paired reference time. The signed delta is
+the candidate's paired remote-hit reference time minus the baseline's,
+in decimal nanoseconds. Empty denominators and an empty paired delta
+are `null`. Read the paired rate with its coverage of eligible reference
+time. Each log has the existing 32 MiB and 32,768-record limits.
+
+#### Worked example
+
+The offline fixture assigns three actions different local execution times.
+
+| Action | Reference execution | Baseline | Candidate |
+| --- | ---: | --- | --- |
+| Compile | 6 s | Remote hit | Local execution |
+| Link | 3 s | Local execution | Remote hit |
+| Package | 1 s | Disk hit | No record |
+
+Both arms record one remote hit. On the shared 9 s of reference time,
+the baseline covers 6 s and the candidate covers 3 s. Paired coverage is
+900,000 ppm of the 10 s eligible reference. The two paired hit rates are
+666,666 and 333,333 ppm, rounded down. The exact signed delta is
+`"-3000000000"` ns. Swapping the arms leaves coverage unchanged and
+reverses the delta. The unpaired package action contributes no paired
+weight. Across all eligible reference time, verified remote-hit shares
+are 600,000 ppm for baseline and 300,000 ppm for candidate.
+
+```sh
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --test explain_build explain_weighted_compare_uses_one_reference_and_three_logs
+```
+
+Check build exit status and verify outputs separately before interpreting
+a report. An absent candidate row leaves the outcome unknown. Actions
+absent from the reference have no weight. A failed row can
+contain a hit marker, but earns no hit credit. The comparison cannot
+diagnose upload rejection or admission, establish a complete download,
+or show whether a miss was uploaded successfully. Reference action wall
+times can overlap. Build elapsed time, prices and spend require separate
+observations.
 
 ## Explain a known output digest
 

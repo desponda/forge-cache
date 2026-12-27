@@ -68,22 +68,64 @@ checks. Budget temporary storage separately for logs and output trees.
 The version check, each build and each output-path lookup have deadlines
 of 10, 120 and 30 seconds respectively.
 
+Treat `Previous` → `Seed` → `Warm` as the three canary stages: establish
+the source result, seed only the new shadow from the chosen workspace, then
+prove shadow hits with uploads disabled. The runner's fourth `Rollback`
+phase is a route-back check, not a dual-write phase. Dual writes and cache
+merging are unsupported. The source stays running and its URL remains the
+rollback target; the shadow receives only seed writes. Do not copy live
+cache files or point both services at the same stores.
+
 The rollback phase verifies a fresh build against the previous URL.
 After a successful rehearsal, change only the canary's client settings
 to point at the new URL. If a later build fails or serves unexpected
 results, restore the prior URL for that canary. The runner leaves client
 settings alone and disables uploads to the previous endpoint. The
-previous service and its other clients may still change its stores.
+previous service and its other clients may still change its stores. Restoring
+the old URL does not merge shadow-only writes into the source cache. Keep both
+roots intact; a candidate-only result may need local execution after rollback.
 
 On a nonzero exit, read stderr and the last completed phase in the
 optional evidence file. The runner attempts scratch cleanup on failure.
 A failed seed can leave valid entries at the destination. Keep its state
 and rerun with a fresh evidence filename after diagnosing the failure.
 
+## Compare a canary's measured cost
+
+The migration receipt proves selected build outcomes and file bytes; it
+does not contain spend. For matched source and canary windows, record the
+same corpus, client profile, acknowledgement count and currency, and use
+equal-duration windows in two `forge-economics-input-v1` files. Include all
+successful builds and failed attempts, actual cache spend and worker spend
+for each whole window, plus measured device bytes when available. The economics
+command analyzes those inputs; it does not collect billing or infer spend
+from cache hits. See the [input contract and counter meanings](CACHE_COST.md).
+
+```sh
+forge-service economics source-window.json
+forge-service economics canary-window.json
+forge-service economics compare source-window.json canary-window.json --json
+```
+
+Review total actual spend and cost per successful build together; a lower
+per-build value does not mean lower total spend if build volume or failures
+changed. Do not compare unmatched durations, workloads, currencies or
+acknowledgement counts. If actual totals or successful-build counts are
+missing, keep the comparison unknown. The report's compute-avoided estimate
+is separate and does not reduce actual spend.
+
 This exercises the selected target and files. It does not copy cache
 databases or metadata, populate untouched targets, copy new entries
 back to the previous endpoint, or verify every physical replica.
 Different flags or toolchains may generate different cache keys.
+
+For a bounded 13-action workspace rehearsal that seeds only one target and
+checks a closed destination plus route-back, see the
+[partial workspace migration guide](../test/team-workspace/MIGRATION.md).
+A Linux guest recorded 13 source hits, 4 destination hits plus 9 local
+executions, 13 local actions while the listener was down and 13 hits on
+rollback. Each successful phase matched the cold action digests and output
+bytes. The source and destination were disposable, isolated stores.
 For an output mismatch or an unexpected action outcome, use the
 [cache diagnosis guide](CACHE_DIAGNOSIS.md) with locally collected logs.
 

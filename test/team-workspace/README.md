@@ -54,7 +54,9 @@ warning.
 Keep the whole scratch directory, including the sibling `base-cold`,
 `base-warm`, `base-edit`, and `base-repeat` output bases, for offline
 inspection or failure replay. Supply the evidence directory and the same
-trusted Forge executable used for the trial:
+trusted Forge executable used for the trial. The verifier compares plain
+explanation reports byte for byte. To replay a capture made before
+`Action identities matched` was added, keep the original executable.
 
 ```sh
 test/team-workspace/verify.sh \
