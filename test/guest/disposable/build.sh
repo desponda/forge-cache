@@ -12,11 +12,17 @@ if [[ $# != 1 || $1 != /* || -e $1 || -L $1 ]]; then usage >&2; exit 2; fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 entitlements=$here/../quorum-growth/vm/host/virtualization.plist
 swift_sources=("$here"/host/*.swift)
-for source in "$here"/{relay.rs,run.sh,probe.sh} "$entitlements" "${swift_sources[@]}"; do
+scripts=(run.sh probe.sh)
+if [[ -e $here/fleet.sh || -L $here/fleet.sh ]]; then
+    scripts+=(fleet.sh)
+fi
+for source in "$here/relay.rs" "$entitlements" "${swift_sources[@]}"; do
     [[ -f $source ]] || fail "missing input $source"
 done
-sh -n "$here/run.sh"
-sh -n "$here/probe.sh"
+for script in "${scripts[@]}"; do
+    [[ -f $here/$script ]] || fail "missing input $here/$script"
+    sh -n "$here/$script"
+done
 
 mkdir -- "$1"
 out=$(cd -- "$1" && pwd -P)
@@ -30,11 +36,11 @@ xcrun swiftc -j1 -warnings-as-errors -target arm64-apple-macos14.0 \
 codesign --force --sign - --entitlements "$entitlements" "$out/host"
 codesign --verify --strict "$out/host"
 
-for script in run.sh probe.sh; do
+for script in "${scripts[@]}"; do
     install -m 0555 "$here/$script" "$out/$script"
 done
 (
     cd -- "$out"
-    shasum -a 256 host test-relay relay run.sh probe.sh >inputs.sha256.tmp
+    shasum -a 256 host test-relay relay "${scripts[@]}" >inputs.sha256.tmp
     mv -- inputs.sha256.tmp inputs.sha256
 )
