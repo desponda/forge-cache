@@ -13,6 +13,9 @@ Exchange complete reports over a trusted operator channel. Never copy a root,
 restore it from an earlier snapshot or let an unenrolled frontend serve
 the same clients.
 
+[Run the Bazel trial](TRY_ROLLING.md) first to see a healthy hit and a
+local rebuild through replacement. It creates its own disposable setup.
+
 ## Set up the fleet once
 
 Use fresh control roots. For each one run
