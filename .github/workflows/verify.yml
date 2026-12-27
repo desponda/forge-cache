@@ -21,6 +21,9 @@ jobs:
       # linking the service, examples and integration binaries in CI.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # Each runner starts from a clean checkout. Avoid retaining incremental
+      # graphs for hundreds of test and example binaries beside Bazel data.
+      CARGO_INCREMENTAL: "0"
     # Linux compiles both Rust crates and runs the full Bazel replay matrix.
     # A 25-minute limit cancelled the growth replay before the rebuild check.
     timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 35 || 10 }}
@@ -121,6 +124,8 @@ jobs:
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |
+          df -Pk "$RUNNER_TEMP"
+          bash test/team-workspace/test-diagnostics.sh
           bash scripts/test-linux-smoke.sh
           curl -fsSL https://releases.bazel.build/7.6.1/release/bazel-7.6.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
           echo "ac6249d1192aea9feaf49dfee2ab50c38cee2454b00cf29bbec985a11795c025  $RUNNER_TEMP/bazel" | sha256sum -c -

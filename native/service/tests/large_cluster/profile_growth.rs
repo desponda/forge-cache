@@ -1,5 +1,6 @@
 //! A reachable source must prove the inventory profile before live publication.
 use super::*;
+use crate::restart_ports::{release, reserve};
 use std::process::Command;
 use tonic::Response;
 use wire::forge::migration::v1::{ListRequest, ListResponse, migration_client::MigrationClient};
@@ -163,9 +164,11 @@ async fn large_live_growth_refuses_a_reachable_source_without_inventory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_lookup_verifier_is_required_on_responding_members_before_use() {
     let root = TestRoot::new().unwrap();
-    let owner = |name: String, verify: bool| {
-        let dir = root.store(&name).unwrap();
-        let mut command = root.owner(&dir, 0);
+    let [offline_owner, router_listener] =
+        reserve::<2>().expect("reserve the offline owner and restartable router ports");
+    let owner = |name: &str, port: u16, verify: bool| {
+        let dir = root.store(name).unwrap();
+        let mut command = root.owner(&dir, port);
         command
             .env("FORGE_LARGE_BLOBS", "1")
             .env("FORGE_LARGE_INVENTORY", "1")
@@ -173,8 +176,12 @@ async fn large_lookup_verifier_is_required_on_responding_members_before_use() {
         root.start(command, START)
             .expect("start pinned fixture owner")
     };
-    let sources: [Service; 3] = std::array::from_fn(|i| owner(format!("source-{i}"), true));
-    let targets: [Service; 3] = std::array::from_fn(|i| owner(format!("target-{i}"), i != 2));
+    let sources = [
+        owner("source-0", 0, true),
+        owner("source-1", 0, true),
+        owner("source-2", release(offline_owner), true),
+    ];
+    let targets: [Service; 3] = std::array::from_fn(|i| owner(&format!("target-{i}"), 0, i != 2));
     let ports = sources.each_ref().map(|owner| owner.ready.address.port());
     let next = targets.each_ref().map(|owner| owner.ready.address.port());
     let spool = root.store("verify-spool").unwrap().canonicalize().unwrap();
@@ -201,7 +208,10 @@ async fn large_lookup_verifier_is_required_on_responding_members_before_use() {
 
     let authority = root.store("verify-authority").unwrap();
     let cluster = root
-        .start(command(&authority, 0, ports, false), START)
+        .start(
+            command(&authority, release(router_listener), ports, false),
+            START,
+        )
         .unwrap();
     let router_port = cluster.ready.address.port();
     let membership = fs::read(authority.join("members.v1")).unwrap();

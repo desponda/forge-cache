@@ -250,15 +250,10 @@ async fn exercise() {
     let dir = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
     let dirs = ["first", "second", "third"].map(|name| root.store(name).unwrap());
-    let [first, second, third] = std::array::from_fn(|i| {
-        owner(
-            &root,
-            &dirs[i],
-            0,
-            if i == 2 { 64 << 10 } else { QUOTA },
-            false,
-        )
-    });
+    let [lost] = reserve().expect("reserve the quota-limited owner port");
+    let first = owner(&root, &dirs[0], 0, QUOTA, false);
+    let second = owner(&root, &dirs[1], 0, QUOTA, false);
+    let third = owner(&root, &dirs[2], release(lost), 64 << 10, false);
     let ports = [&first, &second, &third].map(|peer| peer.ready.address.port());
     let third_channel = connect(third.ready.address).await;
     let pin = owner_pin(third_channel.clone(), None).await;

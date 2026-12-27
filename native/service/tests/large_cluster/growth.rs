@@ -1,6 +1,7 @@
 //! Exercise live capacity across genuine large owners and the public REAPI.
 
 use super::*;
+use crate::restart_ports::{release, reserve};
 use sha2::{Digest, Sha256};
 use std::{io::Read as _, process::Command};
 
@@ -208,17 +209,22 @@ async fn large_live_append_moves_exact_objects_and_reopens() {
     let root = TestRoot::new().unwrap();
     let dir = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
+    let [router_listener, third_listener] = reserve::<2>().unwrap();
     let dirs = [[0, 1, 2], [3, 4, 5]]
         .map(|group| group.map(|slot| root.store(&format!("owner-{slot}")).unwrap()));
-    let owners = dirs.each_ref().map(|group| {
-        group
-            .each_ref()
-            .map(|dir| start_owner(&root, dir, 0, false))
-    });
+    let original = dirs[0]
+        .each_ref()
+        .map(|dir| start_owner(&root, dir, 0, false));
+    let new_first = start_owner(&root, &dirs[1][0], 0, false);
+    let new_second = start_owner(&root, &dirs[1][1], 0, false);
+    let third_port = release(third_listener);
+    let new_third = start_owner(&root, &dirs[1][2], third_port, false);
+    let owners = [original, [new_first, new_second, new_third]];
     let ports = owners
         .each_ref()
         .map(|group| group.each_ref().map(|owner| owner.ready.address.port()));
-    let authority = start_router(&root, &dir, &spool, 0, &ports[..1], false);
+    let router_port = release(router_listener);
+    let authority = start_router(&root, &dir, &spool, router_port, &ports[..1], false);
     let address = authority.ready.address;
     let channel = connect(address).await;
     let mut actions = Actions::new(channel.clone());
@@ -323,11 +329,11 @@ async fn large_live_append_moves_exact_objects_and_reopens() {
 
     // Reopen the committed generation using both explicit triples with
     // the same target still offline. Reads can survive, strict writes cannot.
-    let authority = start_router(&root, &dir, &spool, address.port(), &ports, true);
+    let authority = start_router(&root, &dir, &spool, router_port, &ports, true);
     let channel = connect(authority.ready.address).await;
     let mut stream = Streams::new(channel.clone()).max_decoding_message_size(READ_FRAME + 16);
     read_exact(&mut stream, None, &moving.blob, 0, 0, moving.size()).await;
-    let new_third = start_owner(&root, &dirs[1][2], lost.port(), true);
+    let new_third = start_owner(&root, &dirs[1][2], third_port, true);
     let recovered = connect(new_third.ready.address).await;
     owner_pin(recovered.clone(), Some(&lost_pin)).await;
     moving.check(recovered, Some(&lost_pin), true).await;

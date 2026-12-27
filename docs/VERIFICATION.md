@@ -1055,6 +1055,20 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   config::fresh_claim_survives_port_conflict_and_never_accepts_an_existing_root
 ```
 
+## Linux restart fixtures
+
+Use an isolated test host with procfs and free loopback ports. Selected
+restart tests in `large_cluster` and `live_growth` reserve ports outside
+the ephemeral range before first launch. Inside each test binary a port
+is issued only once, including intervals when the real service is down.
+Unrelated programs that bind an explicit port can still interfere. The
+tests retain their original time bounds and fail on startup errors.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster --test live_growth
+```
+
 ## Rust workspace with an owner offline
 
 Run [`./try-forge --rust-workspace`](FIRST_BUILD.md#build-three-rust-tools)
@@ -1068,6 +1082,15 @@ directly from the repository root with the standalone Bazel path in
 "$BIN/examples/bazel-evidence" workspace "$BIN/forge-service" "$BAZEL" \
   "$(rustc --print sysroot)/bin/rustc" test/team-workspace/run.sh
 ```
+
+Run `bash test/team-workspace/test-diagnostics.sh` to check the failure
+report with offline doubles. In managed runs the runner reports the
+failed phase, exit status and remaining scratch KiB. It prints at most
+eight recognized fragments from the last 8 KiB of the Bazel log. This
+preserves diagnostic evidence before the managed scratch tree disappears.
+The standalone runner keeps full logs locally. CI also reports free space
+before replay and disables incremental Rust compilation on clean runners.
+Reused targets and all test and replay commands stay enabled.
 
 One ARM64 Linux guest on ext4 ran the example with Bazel 7.6.1 and a
 native Rust compiler. With one owner offline throughout, the four
