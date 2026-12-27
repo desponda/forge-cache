@@ -199,7 +199,10 @@ async fn exercise() {
     let at_limit = declared("04", LIMIT);
     let over_limit = declared("04", LIMIT + 1);
     let keys = [large.clone(), small.clone(), at_limit.clone()];
-    assert_eq!(missing(&mut cas, &keys).await.unwrap(), [at_limit.clone()]);
+    assert_eq!(
+        missing(&mut cas, &keys).await.unwrap(),
+        std::slice::from_ref(&at_limit)
+    );
     assert_eq!(
         missing(&mut cas, &[small.clone(), over_limit.clone()])
             .await

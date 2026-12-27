@@ -78,6 +78,22 @@ Directory outputs are disabled by default. If builds publish Tree-backed
 outputs, add `FORGE_DIRECTORY_OUTPUTS=1` to each edge command. Keep the
 setting the same on both edges. Do not set it on the action stores.
 
+## Inspect space on the CAS owners
+
+The setup above leaves inventory off. To get a complete capacity
+report, start each dedicated CAS owner with the additional setting
+`FORGE_LARGE_INVENTORY=1`. Keep its other flags unchanged. This
+setting is independent of the HTTP dashboard (`FORGE_INVENTORY_PORT`).
+Use the saved map to inspect the CAS owners in slot order.
+
+```sh
+env -i PATH="$PATH" "$FORGE" disposable-edge-capacity "$MAP" --require-writable
+```
+
+Without inventory or while an owner is offline, expect a partial
+report and a failing exit status in this strict mode. The command
+does not check action shard capacity or edge scratch space.
+
 ## Limits and operating cost
 
 Use SHA-256 and the default REAPI instance. The maximum blob is **128 MiB**
