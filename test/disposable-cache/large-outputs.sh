@@ -116,7 +116,8 @@ stop() {
 operator() {
     local tag=$1
     shift
-    (ulimit -f 262144; exec timeout -k 2s 20s "${clean[@]}" "$forge" "$@")         >"$run/$tag.out" 2>"$run/$tag.err" || fail "$tag command failed"
+    (ulimit -f 262144; exec timeout -k 2s 20s "${clean[@]}" "$forge" "$@") \
+        >"$run/$tag.out" 2>"$run/$tag.err" || fail "$tag command failed"
     [[ ! -s $run/$tag.err ]] || fail "$tag emitted diagnostics"
 }
 prepare() {
@@ -131,12 +132,13 @@ prepare() {
     pins[$actor]=$pin
 }
 start_cas() {
-    start "$1" FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=1 FORGE_MAX_BYTES=134217728         "$forge" "$run/$1" "${ports[$1]}"
+    start "$1" FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=1 FORGE_MAX_BYTES=134217728 \
+        "$forge" "$run/$1" "${ports[$1]}"
 }
 volumes() {
     local owner
     for owner in cas0 cas1; do
-        stat -c '%d:%i %n' -- "$run/$owner/"{payload.v1.seg,index.v1.redb}
+        stat -c '%d:%i %n' -- "$run/$owner/"{payload.v1.seg,index.large.v1.redb}
     done
 }
 
