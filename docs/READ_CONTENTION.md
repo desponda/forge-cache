@@ -58,7 +58,8 @@ This gives one ABBA block per mode. Use the same driver binary in every arm.
 Record binary revisions and hashes, kernel and filesystem, device, CPU and
 memory, guest settings if applicable, and the initial cache and writeback
 conditions. Repeat with fresh stores and matched initial conditions per
-invocation. Keep every exit status and report, including failed trials.
+invocation. Keep stdout, stderr and the recorded exit status for every
+attempt. A failed attempt can leave the JSON file empty.
 Steady warm reads and post-reopen verification answer different questions.
 An owner restart can preserve the kernel page cache.
 
@@ -86,7 +87,11 @@ and writer slots at `250 + 1000 × i` ms, with both indices starting at zero.
   limits.
 - **Writer admission.** One upload can be active. A slot expires at the
   earlier of `1250 + 1000 × i` ms and the eight-second window end. Skip
-  expired slots without catch-up. Any started upload failure fails the trial.
+  expired slots without catch-up. A started upload that fails, times out or
+  returns the wrong committed size immediately invalidates the trial. The
+  driver stops the schedule on that error and can exit before writing JSON
+  for the slot dispositions. Keep stderr and the nonzero exit status as
+  evidence of the failure, including when no slot report was emitted.
 - **Duplicate writes.** The producer pauses at the 96 MiB gate, runs
   `syncfs` on the dedicated filesystem, then completes the stream and checks
   the acknowledgement within the 35-second RPC deadline. The pause orders
@@ -106,12 +111,14 @@ Both exclude strict reopen.
 
 ## Read the controls and the paired result
 
-1. Reconcile all scheduled slots. For reads, keep the late, busy, timed-out,
-   failed and verified-success counts alongside the success-only latencies.
-   Credit only complete verified reads. Any failed scheduled read, including
-   a skipped slot or timeout, disqualifies the run as a latency win. Preserve
-   the dispositions and timings for diagnosis. An upload failure, failed
-   reopen or unexplained segment growth invalidates the comparison.
+1. Require exit status zero, a complete JSON report and one disposition
+   for every scheduled slot before claiming a successful run. For reads,
+   keep the late, busy, timed-out, failed and verified-success counts
+   alongside the success-only latencies. Credit only complete verified
+   reads. Any failed scheduled read, including a skipped slot or timeout,
+   disqualifies the run as a latency win. Preserve whatever dispositions and
+   timings were emitted for diagnosis. An upload failure, failed reopen or
+   unexplained segment growth invalidates the comparison.
 2. Compare both mixed modes with `read`. Pair `mixed` with `write` for the
    duplicate-writeback control, and `fresh-mixed` with `fresh` for the ordinary
    durable-write control. Keep those write paths separate in results. Check
