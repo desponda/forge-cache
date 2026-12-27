@@ -1,7 +1,7 @@
 //! Anonymous upload scratch for one standard owner. Create one budget per
 //! owner and move each reservation, writer, or prepared upload into the blocking
 //! job that uses it. Dropping an async waiter cannot release the job's lease.
-use forge_service::store::Store;
+use forge_service::store::{LargeRepeat, Store};
 use rustix::fs::{Mode, OFlags, open, openat};
 use std::{
     fs::File,
@@ -23,6 +23,7 @@ type Key = [u8; 32];
 
 #[derive(Clone)]
 pub(crate) struct Budget {
+    pub(super) views: Arc<super::view::Published>,
     root: Arc<File>,
     slots: Arc<Semaphore>,
     min_free: u64,
@@ -43,6 +44,7 @@ impl Budget {
         read_only(&probe)?;
         Ok(Self {
             root: Arc::new(root),
+            views: Arc::default(),
             slots: Arc::new(Semaphore::new(SLOTS)),
             min_free,
             outstanding: Arc::default(),
@@ -108,6 +110,17 @@ impl Drop for Unwritten {
 }
 
 impl Reservation {
+    /// Use the existing slot for an exact repeat without reserving disk bytes.
+    pub(super) fn repeat(self) -> io::Result<RepeatWriter> {
+        let proof = LargeRepeat::new(self.key, self.size)?;
+        Ok(RepeatWriter {
+            proof,
+            slot: self.slot,
+            size: self.size,
+            written: 0,
+        })
+    }
+
     /// Create the anonymous file on a blocking thread. Failure drops the
     /// reservation together with the job.
     pub(super) fn open(self) -> io::Result<Writer> {
@@ -152,6 +165,47 @@ impl Reservation {
             key: self.key,
             size: self.size,
             written: 0,
+        })
+    }
+}
+
+pub(super) struct RepeatWriter {
+    proof: LargeRepeat,
+    slot: OwnedSemaphorePermit,
+    size: u64,
+    written: u64,
+}
+
+impl RepeatWriter {
+    /// Consume the writer so a failed frame also releases its reservation.
+    pub(super) fn append(mut self, offset: u64, bytes: &[u8]) -> io::Result<Self> {
+        if offset != self.written {
+            return Err(invalid("unexpected staging offset"));
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|&end| end <= self.size)
+            .ok_or_else(|| invalid("staged upload exceeds declared size"))?;
+        self.proof.push(bytes)?;
+        self.written = end;
+        Ok(self)
+    }
+
+    /// Called only after the request has finished and the stream reached EOF.
+    pub(super) fn prepare(self) -> io::Result<Prepared> {
+        if self.written != self.size {
+            return Err(invalid("staged upload is shorter than declared size"));
+        }
+        let Self {
+            proof, slot, size, ..
+        } = self;
+        let admit = proof.prepare()?;
+        Ok(Prepared {
+            size,
+            commit: Box::new(move |store| {
+                let _slot = slot;
+                admit(store)
+            }),
         })
     }
 }
@@ -300,6 +354,129 @@ mod tests {
 
     fn kind<T>(result: io::Result<T>) -> io::ErrorKind {
         result.err().expect("expected staging failure").kind()
+    }
+
+    const REPEAT_BYTES: usize = forge_service::store::OBJECT_LIMIT + 37;
+
+    fn repeat_key() -> Key {
+        let frame = [21; 8192];
+        let mut digest = Sha256::new();
+        for offset in (0..REPEAT_BYTES).step_by(frame.len()) {
+            digest.update(&frame[..frame.len().min(REPEAT_BYTES - offset)]);
+        }
+        digest.finalize().into()
+    }
+
+    fn fill_repeat(mut writer: RepeatWriter, byte: u8) -> RepeatWriter {
+        let frame = [byte; 8192];
+        for offset in (0..REPEAT_BYTES).step_by(frame.len()) {
+            writer = writer
+                .append(
+                    offset as u64,
+                    &frame[..frame.len().min(REPEAT_BYTES - offset)],
+                )
+                .unwrap();
+        }
+        writer
+    }
+
+    #[test]
+    fn repeat_uses_one_slot_and_no_scratch_charge_until_admission() {
+        let scratch = Dir::new();
+        let budget = Budget::open_with_floor(&scratch.0, 1).unwrap();
+        let other = budget
+            .reserve([0; 32], 1024)
+            .unwrap()
+            .open_checked(|_| Ok(1025))
+            .unwrap();
+        let key = repeat_key();
+        let reserve = || budget.reserve(key, REPEAT_BYTES as u64);
+        let writer = reserve().unwrap().repeat().unwrap();
+        assert_eq!(kind(reserve()), io::ErrorKind::WouldBlock);
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 1024);
+        let prepared = fill_repeat(writer, 21).prepare().unwrap();
+        assert_eq!(kind(reserve()), io::ErrorKind::WouldBlock);
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 1024);
+
+        let owner = Dir::new();
+        let mut store = Store::open_large(&owner.0, 24 << 20, 2, 2048, false).unwrap();
+        assert!(
+            prepared.admit(&mut store).is_err(),
+            "a repeat cannot create a missing parent"
+        );
+        assert!(reserve().is_ok());
+        store
+            .put_large(
+                key,
+                REPEAT_BYTES as u64,
+                io::Cursor::new(vec![21; REPEAT_BYTES]),
+            )
+            .unwrap();
+        let prepared = fill_repeat(reserve().unwrap().repeat().unwrap(), 21)
+            .prepare()
+            .unwrap();
+        assert_eq!(kind(reserve()), io::ErrorKind::WouldBlock);
+        assert_eq!(prepared.admit(&mut store).unwrap(), REPEAT_BYTES as u64);
+        assert!(reserve().is_ok());
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 1024);
+        assert!(fs::read_dir(&scratch.0).unwrap().next().is_none());
+        drop(other);
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn repeat_releases_the_slot_on_setup_frame_and_digest_errors() {
+        let dir = Dir::new();
+        let budget = Budget::open_with_floor(&dir.0, u64::MAX).unwrap();
+        let other = budget.reserve([0; 32], 0).unwrap();
+        let key = repeat_key();
+        let reserve = || budget.reserve(key, REPEAT_BYTES as u64);
+        assert_eq!(
+            kind(budget.reserve([0; 32], 1).unwrap().repeat()),
+            io::ErrorKind::InvalidInput
+        );
+        let writer = || reserve().unwrap().repeat().unwrap();
+        assert_eq!(kind(writer().append(1, b"a")), io::ErrorKind::InvalidInput);
+        assert_eq!(kind(writer().prepare()), io::ErrorKind::InvalidInput);
+        let complete = fill_repeat(writer(), 21);
+        assert_eq!(
+            kind(complete.append(REPEAT_BYTES as u64, b"a")),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(fill_repeat(writer(), 22).prepare().is_err());
+        drop(writer());
+        drop(fill_repeat(writer(), 21).prepare().unwrap());
+        assert!(reserve().is_ok());
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 0);
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_repeat_awaiter_keeps_the_prepared_slot_charged() {
+        let dir = Dir::new();
+        let budget = Budget::open(&dir.0).unwrap();
+        let other = budget.reserve([0; 32], 0).unwrap();
+        let reservation = budget.reserve(repeat_key(), REPEAT_BYTES as u64).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let (finished, closed) = tokio::sync::oneshot::channel();
+        let bound = Duration::from_secs(5);
+        let job = tokio::task::spawn_blocking(move || {
+            let prepared = fill_repeat(reservation.repeat().unwrap(), 21)
+                .prepare()
+                .unwrap();
+            started.send(()).unwrap();
+            hold.recv_timeout(bound).unwrap();
+            drop(prepared);
+            finished.send(()).unwrap();
+        });
+        tokio::time::timeout(bound, ready).await.unwrap().unwrap();
+        drop(job);
+        assert_eq!(kind(budget.reserve([0; 32], 0)), io::ErrorKind::WouldBlock);
+        release.send(()).unwrap();
+        tokio::time::timeout(bound, closed).await.unwrap().unwrap();
+        assert!(budget.reserve([0; 32], 0).is_ok());
+        drop(other);
     }
 
     #[test]

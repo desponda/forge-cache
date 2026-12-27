@@ -6,7 +6,11 @@ use super::{
 };
 use forge_storage::segment::Location;
 use redb::{Durability, ReadableTable, ReadableTableMetadata};
-use sha2::{Digest, Sha256};
+mod layout;
+use layout::Layout;
+
+#[cfg(test)]
+mod repeat_tests;
 use std::{
     collections::HashMap,
     io::{self, Error, ErrorKind, Read, Seek, SeekFrom},
@@ -29,6 +33,51 @@ struct Plan {
     missing_bytes: u64,
 }
 
+enum Source<'a, R> {
+    Unverified(&'a mut R),
+    Staged(&'a mut R, Vec<Part>),
+    Repeat(Vec<Part>),
+}
+
+/// Verify a possible duplicate of a large object without retaining its body.
+/// No content can be inserted through this path. A caller that needs to admit
+/// new objects must use a replayable source such as [Store::prepare_large].
+pub struct LargeRepeat {
+    key: Key,
+    size: u64,
+    layout: Layout,
+}
+
+impl LargeRepeat {
+    pub fn new(key: Key, size: u64) -> io::Result<Self> {
+        validate_size(size)?;
+        Ok(Self {
+            key,
+            size,
+            layout: Layout::new(key, size),
+        })
+    }
+
+    /// Supply consecutive bytes in request order. Any error is terminal.
+    pub fn push(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.layout.push(frame)
+    }
+
+    /// After clean EOF, finish the incoming digest and chunk layout. The
+    /// returned operation rechecks the manifest and stored extents against
+    /// that layout under the same admission rules as a staged duplicate.
+    pub fn prepare(self) -> io::Result<impl FnOnce(&mut Store) -> io::Result<()>> {
+        let Self { key, size, layout } = self;
+        let layout = layout.finish()?;
+        Ok(move |store: &mut Store| {
+            store.require_large_append_only()?;
+            store.run_index_mutation(|store| {
+                store.admit_large(key, size, Source::<io::Empty>::Repeat(layout))
+            })
+        })
+    }
+}
+
 impl Store {
     /// Verify and append a sealed scratch object, replaying only missing chunks.
     /// The reader must allow absolute seeks and the input must stay immutable.
@@ -42,7 +91,7 @@ impl Store {
         self.require_large_append_only()?;
         validate_size(size)?;
         self.run_index_mutation(|store| {
-            store.admit_large(key, size, &mut reader, |reader| scan(key, size, reader))
+            store.admit_large(key, size, Source::Unverified(&mut reader))
         })
     }
 
@@ -60,7 +109,7 @@ impl Store {
         Ok(move |store: &mut Self| {
             store.require_large_append_only()?;
             store.run_index_mutation(|store| {
-                store.admit_large(key, size, &mut reader, |_| Ok(layout))
+                store.admit_large(key, size, Source::Staged(&mut reader, layout))
             })
         })
     }
@@ -69,8 +118,7 @@ impl Store {
         &mut self,
         key: Key,
         size: u64,
-        reader: &mut R,
-        layout: impl FnOnce(&mut R) -> io::Result<Vec<Part>>,
+        source: Source<'_, R>,
     ) -> io::Result<()> {
         self.payload.ensure_writable()?;
         let start = self.payload.len();
@@ -89,7 +137,12 @@ impl Store {
                 .ok_or_else(corrupt)?
                 .value();
             self.require_clean_large_tail(committed_end)?;
-            let plan = self.plan_large(layout(reader)?, &chunks, committed_end)?;
+            let (layout, reader) = match source {
+                Source::Unverified(reader) => (scan(key, size, reader)?, Some(reader)),
+                Source::Staged(reader, layout) => (layout, Some(reader)),
+                Source::Repeat(layout) => (layout, None),
+            };
+            let plan = self.plan_large(layout, &chunks, committed_end)?;
             self.check_space(|| (plan.missing_bytes, 0))?;
             if let Some(existing) = objects.get(&key).map_err(Error::other)? {
                 let (len, manifest) = existing.value();
@@ -101,6 +154,9 @@ impl Store {
                 }
                 return Ok(());
             }
+            // No manifest means no acknowledgement for a scratch-free stream.
+            // Even if every extent is resident, only a staged upload can publish.
+            let reader = reader.ok_or_else(corrupt)?;
             if objects.len().map_err(Error::other)? >= self.max_objects.saturating_sub(actions) {
                 return Err(full());
             }
@@ -189,24 +245,14 @@ fn validate_size(size: u64) -> io::Result<()> {
 
 fn scan(key: Key, size: u64, reader: &mut (impl Read + Seek)) -> io::Result<Vec<Part>> {
     seek(reader, 0)?;
-    let mut object = Sha256::new();
-    let mut window = ChunkWindow::new();
+    let mut layout = Layout::new(key, size);
     let mut frame = vec![0; FRAME];
-    let mut layout = Vec::new();
-    let mut offset = 0;
-    let mut record = |bytes: &[u8], hash| {
-        let len = bytes.len();
-        layout.push(Part { hash, offset, len });
-        offset += len as u64;
-        Ok(())
-    };
     let mut remaining = size;
     while remaining != 0 {
         let take = remaining.min(FRAME as u64) as usize;
         let frame = &mut frame[..take];
         reader.read_exact(frame)?;
-        object.update(&*frame);
-        window.push(frame, &mut record)?;
+        layout.push(frame)?;
         remaining -= take as u64;
     }
     loop {
@@ -222,14 +268,7 @@ fn scan(key: Key, size: u64, reader: &mut (impl Read + Seek)) -> io::Result<Vec<
             Err(err) => return Err(err),
         }
     }
-    if Key::from(object.finalize()) != key {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "large object digest mismatch",
-        ));
-    }
-    window.finish(record)?;
-    Ok(layout)
+    layout.finish()
 }
 
 fn seek(reader: &mut impl Seek, offset: u64) -> io::Result<()> {
@@ -277,49 +316,59 @@ fn replay_missing(
     window: &mut forge_storage::segment::AppendWindow<'_>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; (plan.missing_bytes as usize).min(GROUP_BYTES)];
+    let mut lengths = [0; GROUP_CHUNKS];
     let mut pending = plan.missing.as_slice();
     while !pending.is_empty() {
         let mut size = 0;
-        let count = pending
-            .iter()
-            .take(GROUP_CHUNKS)
-            .take_while(|chunk| {
-                if size + chunk.len > GROUP_BYTES {
-                    return false;
-                }
-                size += chunk.len;
-                true
-            })
-            .count();
+        let mut count = 0;
+        for chunk in pending.iter().take(GROUP_CHUNKS) {
+            if chunk.len == 0 {
+                return Err(corrupt());
+            }
+            if chunk.len > GROUP_BYTES - size {
+                break;
+            }
+            lengths[count] = chunk.len;
+            count += 1;
+            size += chunk.len;
+        }
+        if count == 0 {
+            return Err(corrupt());
+        }
         let (group, rest) = pending.split_at(count);
-        let mut staging = &mut buffer[..size];
-        for chunk in group {
-            let (bytes, tail) = staging.split_at_mut(chunk.len);
-            seek(reader, chunk.offset)?;
-            reader.read_exact(bytes)?;
-            if digest(bytes) != chunk.hash {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "large object scratch changed",
-                ));
+        let packed = buffer.get_mut(..size).ok_or_else(corrupt)?;
+        let mut staging = &mut *packed;
+        // Reused and repeated chunks may leave holes in the scratch offsets.
+        // Keep packed output in manifest order and read only contiguous runs.
+        for run in group
+            .chunk_by(|left, right| left.offset.checked_add(left.len as u64) == Some(right.offset))
+        {
+            let run_len = run.iter().map(|chunk| chunk.len).sum();
+            let (run_bytes, tail) = staging.split_at_mut(run_len);
+            seek(reader, run[0].offset)?;
+            reader.read_exact(run_bytes)?;
+
+            let mut verified: &[u8] = run_bytes;
+            for chunk in run {
+                let (part, rest) = verified.split_at(chunk.len);
+                if digest(part) != chunk.hash {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "large object scratch changed",
+                    ));
+                }
+                verified = rest;
             }
             staging = tail;
         }
-        let mut staging = &buffer[..size];
-        let slices: Vec<_> = group
-            .iter()
-            .map(|chunk| {
-                let (bytes, tail) = staging.split_at(chunk.len);
-                staging = tail;
-                bytes
-            })
-            .collect();
-        window.write_group(&slices)?;
+        window.write_packed(packed, &lengths[..count])?;
         pending = rest;
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod packed_replay;
 #[cfg(test)]
 mod prepared_recovery;
 
@@ -328,6 +377,7 @@ mod tests {
     use super::*;
     use crate::store::{cas_dir::Dir, failed_sync::inject_with_cache_size};
     use forge_storage::{segment::Location, split};
+    use sha2::{Digest, Sha256};
     use std::cell::Cell;
     use std::{
         fs::{self, OpenOptions},

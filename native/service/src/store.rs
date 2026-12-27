@@ -15,6 +15,12 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 type Key = [u8; 32];
 
+// The unit test binary launches children while other tests immediately
+// reopen stores. A fork can retain an unrelated lock until exec closes
+// the inherited descriptor. Hold this only through Command::spawn.
+#[cfg(test)]
+static SPAWN_FENCE: Mutex<()> = Mutex::new(());
+
 /// Outcome of a bounded admission attempt. Tail and Gap identify the removed object.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -123,6 +129,9 @@ pub use large_retire::LargeRetirement;
 #[cfg(test)]
 #[path = "store/tests/large_retirement.rs"]
 mod large_retirement;
+#[cfg(test)]
+#[path = "store/tests/large_snapshot.rs"]
+mod large_snapshot;
 mod member;
 mod placement;
 mod presence;
@@ -140,6 +149,7 @@ mod retirement_cuts;
 #[cfg(test)]
 #[path = "store/tests/retirement_model.rs"]
 mod retirement_model;
+mod snapshot;
 #[cfg(test)]
 #[path = "store/tests/sparse_bounds.rs"]
 mod sparse_bounds;
@@ -153,6 +163,7 @@ mod sparse_stream;
 #[path = "store/tests/tree_marker.rs"]
 mod tree_marker;
 pub use debt::{RepairCount, RepairFreeze, RepairReader, RepairSnapshot};
+pub use large_put::LargeRepeat;
 pub use large_read::{LARGE_READ_BUFFER_LIMIT, LargeRead};
 pub use placement::replacement::{
     ReplacementIntent, ReplacementPhase, ReplacementPlan, ReplacementRecord, ReplacementRecovery,
@@ -231,6 +242,14 @@ pub struct Ownership {
     pub exclusive_chunks: u64,
     pub exclusive_bytes: u64,
     pub dependent_actions: Option<u64>,
+}
+
+/// A single committed revision of a dedicated large owner. The file
+/// description pins the owner lease. No caller can publish through it.
+pub struct LargeSnapshot {
+    tx: redb::ReadTransaction,
+    reader: forge_storage::segment::SegmentReader,
+    end: u64,
 }
 
 pub struct Store {
@@ -473,6 +492,24 @@ impl Store {
         }
     }
 
+    /// Capture the index and its corresponding segment high-water mark
+    /// together, before starting a potentially long upload admission.
+    pub fn large_snapshot(&self) -> io::Result<LargeSnapshot> {
+        self.require_large_append_only()?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let end = {
+            let usage = tx.open_table(USAGE).map_err(Error::other)?;
+            let (_, end) = usage
+                .get(0)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value();
+            end
+        };
+        let reader = self.payload.committed_reader(end)?;
+        Ok(LargeSnapshot { tx, reader, end })
+    }
+
     fn require_large_append_only(&self) -> io::Result<()> {
         if self.format != StoreFormat::Large || self.owners.is_some() {
             return Err(Error::new(
@@ -567,6 +604,11 @@ impl Store {
                 if segment_metadata.is_some_and(|metadata| metadata.len() > max_bytes) {
                     return Err(full());
                 }
+                // A fork started before the last close must finish exec first.
+                // Later forks cannot inherit the closed file. Release before
+                // opening so competing stores still exercise the actual lock.
+                #[cfg(test)]
+                drop(SPAWN_FENCE.lock().unwrap());
                 let (mut payload, db) = match &mode {
                     #[cfg(target_os = "linux")]
                     OpenMode::Pinned {

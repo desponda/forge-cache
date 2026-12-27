@@ -243,7 +243,9 @@ async fn exercise(large: bool) {
             None
         };
 
+        let mut action_reads = 0;
         for round in 0..ROUNDS {
+            let before_reads = fixture.ledger().calls.reads;
             let before = snapshot();
             let hit = router
                 .get_action_result(Request::new(request.clone()))
@@ -252,6 +254,13 @@ async fn exercise(large: bool) {
                 .into_inner();
             assert_eq!(hit, result);
             let after_lookup = snapshot();
+            let reads = fixture.ledger().calls.reads - before_reads;
+            assert_eq!(
+                reads,
+                if round == 0 { 3 } else { 2 },
+                "cold receipt query or warmed joint read, then final CONFIG"
+            );
+            action_reads += reads;
             let expected_lookup = if compact {
                 (before.0, before.1, before.2 + 1)
             } else {
@@ -282,9 +291,10 @@ async fn exercise(large: bool) {
         }
 
         assert_eq!(fixture.ledger().calls.writes, [0; 3]);
+        assert_eq!(action_reads, 2 * ROUNDS + 1);
         let final_counts = snapshot();
         eprintln!(
-            "action-read-cost size={size} router_ram={hot} compact={compact} pairs={ROUNDS} owner_origins={} owner_payload_bytes={} owner_verify_rpcs={} client_payload_bytes={}",
+            "action-read-cost size={size} router_ram={hot} compact={compact} pairs={ROUNDS} owner_origins={} owner_payload_bytes={} owner_verify_rpcs={} client_payload_bytes={} action_voter_reads={action_reads}",
             final_counts.0 - initial.0,
             final_counts.1 - initial.1,
             final_counts.2 - initial.2,

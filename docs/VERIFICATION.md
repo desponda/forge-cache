@@ -552,6 +552,35 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin fo
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_cli
 ```
 
+## Receipt queries for repeated actions
+
+Run from `native/service` on Linux.
+
+```sh
+cargo test --offline --locked --features guest-lab --bin forge-service -- \
+  catalog::operations::tests::hint catalog::hints action_read_cost \
+  protected_lookup action_lookup_batch
+```
+
+The pinned client talks to fixture voters. Count fresh reads, owner
+proofs and all attempted mutations. A cold miss for an unpublished action
+uses one voter transaction and contacts no owners. For one and sixteen
+outputs, require three transactions on the cold lookup, two on the repeat, no voter
+mutations and a fresh owner proof in each case. The paired action and
+download fixture checks three consecutive hits in each configuration.
+It counts seven voter transactions for the actions alone. Downloads
+have their own work. These counts measure requests. Disk activity and
+latency need separate measurements.
+
+Exercise a maximum-size action with sixteen receipts through cold, warm
+and marked CONFIG reads. Replace an action while the old receipts still
+exist. Test a changed dependency set at the same hinted revision, missing
+and damaged receipts, an unpublished large replacement and a change to
+seventeen outputs. After a protected mark, new hits must stop before
+owner I/O and prior clients must still be able to download. Also change
+placement after the final owner read and require the fence to reject
+the hit.
+
 ## Small action dependency verification
 
 Run the pinned owner and fake-voter fixtures with one offline job.
@@ -1096,6 +1125,56 @@ Verify exactly one receipt, 64 actions, 64 MiB charged and the same bytes
 through both routers and all three owners. This exercises the application
 quota with larger test voter backends. It gives no evidence of reclaiming
 etcd file space or payload bytes.
+
+## Packed upload replay
+
+Run from the repository root on Linux.
+
+```sh
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --lib -- packed_tests
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib -- packed_replay
+```
+
+Check the 64-chunk and 4 MiB limits, short scratch reads, repeated
+chunks, altered bytes, length mismatch, transaction failure and adjacent
+live data. Use the [paired trial](PACKED_UPLOADS.md#reproduce) for owner
+call counts, device writes, skipped reads and strict reopen. Preserve
+failed arrivals when comparing mixed-load latency.
+
+## Committed reads during admission
+
+From `native/service` on Linux, run the storage, RPC and trial fixtures.
+
+```sh
+cargo test --offline --locked --lib -- store::large_snapshot:: store::snapshot:: store::large_read::
+cargo test --offline --locked --bin forge-service -- bytestream::view bytestream::batch_view_tests local_verify::
+cargo test --offline --locked --example streamed-owner-cost -- contention::
+```
+
+Hold admission after the inner commit, with the exclusive backend lock
+still held. Require a read of the prior object and a miss for the new one.
+Verify whole batches, presence, write status, member identity and the
+first read after release. Cover two queued writers, commit failure,
+unwind, cancellation, wrong identity, extent bounds and corruption outside
+a requested range. Reproduce [the mixed trial](READ_CONTENTION.md) with
+pinned service binaries. Include every skipped slot in the outcomes.
+
+## Repeated large uploads
+
+From `native/service` on Linux with anonymous scratch support, run
+
+```sh
+cargo test --locked --offline --test large_boundaries --bin forge-service --example streamed-owner-cost -- repeat_ repeat:: writeback:: pause::
+```
+
+Hold two repeats open and check the owner has no scratch files for those
+requests. Check the third upload is refused, cancellation restores both
+slots, and both a wrong request and damaged resident bytes fail. Keep the
+strict restart checks. The writeback harness must exit its runtime even
+if the kernel still has the flush in progress. Follow the
+[ordinary and paused trials](REPEAT_UPLOAD_COST.md#reproduce-on-disposable-volumes)
+on fresh guest filesystems. Keep every pair, including unchanged write
+counts, and reject incomplete runs.
 
 ## Persistent large files
 

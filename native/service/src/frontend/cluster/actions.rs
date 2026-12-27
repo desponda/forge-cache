@@ -1,5 +1,6 @@
 use super::{
     Authority, Cluster,
+    catalog::ActionLookup,
     live::{ReplacementWrite, Router},
     stream::DependencyCheck,
 };
@@ -45,7 +46,7 @@ impl Cluster {
         &self,
         result: &ActionResult,
         publish: bool,
-        action_epoch: Option<i64>,
+        lookup: Option<&ActionLookup>,
     ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let profile = self.action_output_profile();
         if let Some(catalog) = self.catalog()
@@ -62,7 +63,7 @@ impl Cluster {
             }
             OutputProfile::Standard => None,
         };
-        let call = self.check_outputs(result, publish, profile, deadline, action_epoch);
+        let call = self.check_outputs(result, publish, profile, deadline, lookup);
         // A full proof includes the streaming and growth state machines.
         // Pass only a pinned reference through the timer, so its construction
         // and polling do not move another copy of the proof on the stack.
@@ -113,8 +114,9 @@ impl Cluster {
         publish: bool,
         profile: OutputProfile,
         deadline: Option<Instant>,
-        action_epoch: Option<i64>,
+        lookup: Option<&ActionLookup>,
     ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
+        let action_epoch = lookup.map(|r| r.epoch);
         let mut pending = Vec::new();
         let mut outputs = Closure::with_profile(result, profile)?;
         let descriptors = outputs.descriptors();
@@ -122,9 +124,12 @@ impl Cluster {
         // For file-only actions preserve the single receipt query.
         let receipts = if let Some(catalog) = self.catalog() {
             if descriptors.is_empty() {
-                catalog
-                    .require_outputs(&outputs.payloads().collect::<Vec<_>>(), publish)
-                    .await?
+                let files = outputs.payloads().collect::<Vec<_>>();
+                if let Some(read) = lookup {
+                    catalog.file_receipts(read, &files).await?
+                } else {
+                    catalog.require_outputs(&files, publish).await?
+                }
             } else {
                 catalog.require_outputs(&descriptors, publish).await?
             }
@@ -306,9 +311,9 @@ impl ActionCache for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
-        let (bytes, action_epoch) = if let Some(catalog) = self.catalog() {
-            let (bytes, revision) = catalog.action_at(key, size).await?;
-            (bytes, Some(revision))
+        let (bytes, lookup) = if let Some(catalog) = self.catalog() {
+            let (bytes, read) = catalog.read_action(key, size).await?;
+            (bytes, Some(read))
         } else {
             let bytes = self
                 .local_actions()?
@@ -326,16 +331,21 @@ impl ActionCache for Cluster {
         };
         let stored = Stored::decode(&bytes)?;
         let (revision, verified, _) = self
-            .verify_outputs_at(&stored.result, false, action_epoch)
+            .verify_outputs_at(&stored.result, false, lookup.as_ref())
             .await?;
         if self
             .catalog()
             .is_some_and(|catalog| catalog.fence_action_hits())
-            && action_epoch.is_some_and(|epoch| epoch != revision)
+            && lookup.as_ref().is_some_and(|read| read.epoch != revision)
         {
             return Err(Status::aborted("placement changed during action lookup"));
         }
         verified.check(stored.edges.as_deref())?;
+        if stored.result.output_directories.is_empty()
+            && let (Some(catalog), Some(read)) = (self.catalog(), lookup.as_ref())
+        {
+            catalog.remember_files(read, verified.payloads());
+        }
         Ok(Response::new(stored.result))
     }
 

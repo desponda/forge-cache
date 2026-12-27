@@ -9,10 +9,12 @@ mod client;
 mod config;
 mod credits;
 pub(super) mod growth;
+mod hints;
 mod large;
 mod ledger;
 mod nearby;
 mod operations;
+pub(super) use operations::ActionLookup;
 mod pressure;
 pub(crate) use pressure::run as quorum_action_pressure;
 mod turnover;
@@ -67,6 +69,7 @@ pub(super) struct Catalog {
     client: Client,
     // Process-local, never carries payloads or durable metadata across revisions.
     publications: operations::gather::Gather,
+    hints: hints::Hints,
     // Admit a bounded number of complete batch write sequences per router.
     // Every outbound body still reserves its own transport permit.
     pub(super) batch_writers: Arc<tokio::sync::Semaphore>,
@@ -130,6 +133,7 @@ impl Catalog {
             publications: operations::gather::Gather::new(base.striped),
             batch_writers: Arc::new(tokio::sync::Semaphore::new(3)),
             singletons: Default::default(),
+            hints: Default::default(),
             config,
             fingerprint,
             base,
