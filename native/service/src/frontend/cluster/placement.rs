@@ -44,24 +44,79 @@ impl Placement {
                 "expected at most 8 groups with weights 1..=256",
             ));
         }
-        let mut weights = self.weights.clone();
-        weights.push(weight);
+        let groups = self.weights.len();
+        let weights: Vec<_> = self.weights.iter().copied().chain([weight]).collect();
         let target = quotas(&weights);
+        let current = quotas(&self.weights);
         let mut buckets = self.buckets.clone();
-        let mut ids = Vec::with_capacity(BUCKETS);
-        for (group, &keep) in target[..self.weights.len()].iter().enumerate() {
-            ids.clear();
-            ids.extend((0..=u16::MAX).filter(|&i| self.buckets[usize::from(i)] == group as u8));
-            if keep < ids.len() {
-                // Keep the lowest ranks in each old group. Ranks are unique,
-                // so selection order and the library's pivot choice do not matter.
-                ids.select_nth_unstable_by_key(keep, |&i| rank(weights.len(), i));
-                for &i in &ids[keep..] {
-                    buckets[usize::from(i)] = self.weights.len() as u8;
+
+        // Each old group occupies one contiguous slice of scratch. Its exact
+        // length follows from the previous placement's D'Hondt allocation.
+        let mut ends = [0; MAX_GROUPS];
+        let mut start = 0;
+        for (end, &count) in ends.iter_mut().zip(&current[..groups]) {
+            *end = start;
+            start += count;
+        }
+        let mut ids: Vec<u16> = if groups == 1 {
+            ends[0] = BUCKETS;
+            (0..=u16::MAX).collect()
+        } else if let Some(dense) = current.iter().position(|&count| count >= BUCKETS * 7 / 8) {
+            // Pack the sparse groups into the prefix. A swap only touches
+            // IDs we have already visited, so no second dense pass is needed.
+            let mut ids: Vec<_> = (0..=u16::MAX).collect();
+            let mut next = 0;
+            for (id, &group) in self.buckets.iter().enumerate() {
+                if usize::from(group) != dense {
+                    ids.swap(next, id);
+                    next += 1;
                 }
             }
+            let (prefix, suffix) = ids.split_at_mut(next);
+            if groups > 2 {
+                prefix.sort_unstable_by_key(|&id| self.buckets[usize::from(id)]);
+            }
+            move_buckets(suffix, target[dense], groups, &mut buckets);
+            let mut start = 0;
+            for (group, &count) in current[..groups].iter().enumerate() {
+                if group != dense {
+                    move_buckets(
+                        &mut prefix[start..start + count],
+                        target[group],
+                        groups,
+                        &mut buckets,
+                    );
+                    start += count;
+                }
+            }
+            return Ok(Self { weights, buckets });
+        } else {
+            let mut ids = vec![0; BUCKETS];
+            for (id, &group) in self.buckets.iter().enumerate() {
+                let end = &mut ends[usize::from(group)];
+                ids[*end] = id as u16;
+                *end += 1;
+            }
+            ids
+        };
+
+        let mut start = 0;
+        for (&end, &keep) in ends[..groups].iter().zip(&target) {
+            move_buckets(&mut ids[start..end], keep, groups, &mut buckets);
+            start = end;
         }
         Ok(Self { weights, buckets })
+    }
+}
+
+fn move_buckets(ids: &mut [u16], keep: usize, groups: usize, buckets: &mut [u8]) {
+    if keep < ids.len() {
+        // Keep the lowest ranks in each old group. Ranks are unique,
+        // so selection order and the library's pivot choice do not matter.
+        ids.select_nth_unstable_by_key(keep, |&i| rank(groups + 1, i));
+        for &id in &ids[keep..] {
+            buckets[usize::from(id)] = groups as u8;
+        }
     }
 }
 
@@ -69,12 +124,12 @@ impl Placement {
 // Ties favor earlier groups. A new sequence can only displace old winners.
 // All priorities >= total / BUCKETS fit, so start at proportional floors
 // and award fewer than eight leftovers by exact integer comparisons.
-fn quotas(weights: &[u16]) -> Vec<usize> {
+fn quotas(weights: &[u16]) -> [usize; MAX_GROUPS] {
     let total: usize = weights.iter().copied().map(usize::from).sum();
-    let mut counts: Vec<_> = weights
-        .iter()
-        .map(|&w| BUCKETS * usize::from(w) / total)
-        .collect();
+    let mut counts = [0; MAX_GROUPS];
+    for (count, &weight) in counts.iter_mut().zip(weights) {
+        *count = BUCKETS * usize::from(weight) / total;
+    }
     for _ in counts.iter().sum::<usize>()..BUCKETS {
         let mut best = 0;
         for i in 1..weights.len() {
@@ -140,7 +195,7 @@ mod tests {
                     assert!(a == b || usize::from(b) == p.weights().len());
                     counts[usize::from(b)] += 1;
                 }
-                assert_eq!(counts, quotas(next.weights()));
+                assert_eq!(counts, quotas(next.weights())[..counts.len()]);
                 p = next;
             }
             let replay = sequence
@@ -148,6 +203,59 @@ mod tests {
                 .try_fold(Placement::initial(2).unwrap(), |p, w| p.append(w))
                 .unwrap();
             assert_eq!(p.buckets(), replay.buckets());
+        }
+    }
+
+    #[test]
+    fn append_matches_full_priority_and_rank_order() {
+        let histories: &[(usize, &[u16])] = &[
+            (1, &[1; 7]),
+            (1, &[256, 1, 255, 1, 256, 1, 1]),
+            (1, &[1, 256, 1, 1, 1, 1, 1]),
+            (1, &[7, 1, 255, 255, 2, 1, 1]),
+            (1, &[8, 1, 1, 16, 2, 127, 3]),
+            (2, &[1; 6]),
+            (2, &[256, 255, 1, 2, 128, 1]),
+            (4, &[256, 1, 256, 1]),
+        ];
+        for &(initial, history) in histories {
+            let mut actual = Placement::initial(initial).unwrap();
+            let mut expected = actual.buckets().to_vec();
+            let mut weights: Vec<usize> = vec![1; initial];
+            for &weight in history {
+                weights.push(usize::from(weight));
+                let mut seats = vec![0; weights.len()];
+                // Award each seat separately, including exact ties.
+                for _ in 0..BUCKETS {
+                    let winner = (0..weights.len())
+                        .reduce(|a, b| {
+                            if weights[b] * (seats[a] + 1) > weights[a] * (seats[b] + 1) {
+                                b
+                            } else {
+                                a
+                            }
+                        })
+                        .unwrap();
+                    seats[winner] += 1;
+                }
+
+                let new_group = weights.len() - 1;
+                for (group, &keep) in seats[..new_group].iter().enumerate() {
+                    let mut ids: Vec<_> = (0..=u16::MAX)
+                        .filter(|&id| usize::from(expected[usize::from(id)]) == group)
+                        .collect();
+                    ids.sort_unstable_by_key(|&id| rank(weights.len(), id));
+                    for &id in &ids[keep..] {
+                        expected[usize::from(id)] = new_group as u8;
+                    }
+                }
+                actual = actual.append(weight).unwrap();
+                assert_eq!(
+                    actual.buckets(),
+                    expected,
+                    "initial={initial} weights={weights:?}"
+                );
+            }
         }
     }
 
