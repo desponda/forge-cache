@@ -212,6 +212,25 @@ cargo run --locked --manifest-path native/Cargo.toml --no-default-features \
 
 At a 128 KiB mean chunk size this yields 7,629,394,532 chunks. Assuming a 64-byte index entry, the index alone consumes about 488 GB per copy. The resulting 126 hosts are a lower bound for this example. Actual chunk distribution, manifest references, journal space, replication skew, failure reserves, network and IOPS constraints require separate sizing. The calculator models capacity using these assumptions.
 
+For a payload-only comparison at fixed unique bytes, use the same calculator.
+
+```sh
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example capacity -- --compare 1000000000000000
+```
+
+Append a saved [quorum capacity report](QUORUM_CAPACITY.md) from an active
+placement to include measured indexed chunk bytes and payload and index
+file allocation. Append `--json` for exact decimal strings. The report shows
+write acknowledgements separately from the three-copy placement target.
+For each measured field, a missing owner or missing field yields an
+unknown total. Keep an owner's indexed chunk bytes separate from allocation.
+The model excludes indexes and other overhead, and the observations may
+include retained copies. They exclude voter storage and device writes.
+The input unique byte count is supplied separately. Use a complete receipt
+inventory from the same quiet deployment when comparing it with owner
+observations.
+
 ## Decisions to compare with current primary sources
 
 - Compare SIEVE with a simple baseline on build traces. [The NSDI paper](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo) studies web caches. Shared chunk ownership changes the cost of eviction here.

@@ -1,6 +1,9 @@
 //! Integer capacity planning. PB and TB are decimal, and KiB is binary.
 #![forbid(unsafe_code)]
 
+#[path = "capacity/replication.rs"]
+mod replication;
+
 use std::{
     env,
     io::{self, Write},
@@ -155,7 +158,12 @@ fn main() -> io::Result<()> {
                 .ok_or_else(|| invalid("expected decimal arguments"))
         })
         .collect::<io::Result<_>>()?;
-    table(&args, io::stdout().lock())
+    let output = io::stdout().lock();
+    if let ["--compare", rest @ ..] = args.as_slice() {
+        replication::run(rest, output)
+    } else {
+        table(&args, output)
+    }
 }
 
 #[cfg(test)]
