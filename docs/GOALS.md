@@ -8,6 +8,13 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+Make [local and cluster](../README.md#choose-a-deployment) the two ways
+to start. Keep the same client address as a cluster grows. The
+[rolling trial](TRY_ROLLING.md) checks a rebuild on disk loss and reuse
+after a replacement. Next prove successive online additions, mixed file
+sizes and bounded storage turnover together. A single append or a larger
+catalog limit alone cannot establish scalability.
+
 The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an
 unavailable owner forced one of two actions to run locally. The second
@@ -15,8 +22,12 @@ remained a remote hit, including with uploads enabled. Both hit again
 after the original store returned. A [stopped owner change](DISPOSABLE_CACHE.md#replace-a-lost-owner)
 keeps the other shards and the action index. In a four-owner Bazel
 trial the first combined build with an empty replacement reused one
-action and rebuilt one. Both actions hit after cold reopen. An outage
-between a hit and its download remains a client-visible risk.
+action and rebuilt one. Both actions hit after cold reopen.
+
+The [optional download window](VERIFICATION.md#download-after-a-hit)
+keeps small verified outputs in one frontend for five seconds from
+publication. Measure the effect of reservation misses on completed
+builds. A late read or change of frontend can still lose the output.
 
 In a [four-boot Bazel trial](BAZEL_BUILD_COST.md#four-fresh-boots-with-version-2),
 each cold plus edited build pair averaged 2,173.5 guest device writes
