@@ -119,6 +119,7 @@ pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> 
         actions,
         growth: Some(switch.clone()),
         local_verify,
+        spool: None,
     };
     unchanged(path, &map)?;
     let mut edge = Edge {

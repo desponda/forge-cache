@@ -1,6 +1,8 @@
 # Disposable sharded cache
 
-This opt-in profile routes each digest to one standard owner. Use it for
+The standard setup routes each digest to one standard owner. For files
+over 16 MiB, provision a separate [large layout](DISPOSABLE_LARGE.md)
+with dedicated owners and private scratch per edge. Use it for
 trusted, throwaway builds on a local host. It provides no replica-loss
 tolerance, repair queue or backup. Losing an owner store loses the cached
 objects assigned to it. The replicated profiles
@@ -193,7 +195,8 @@ describes the 256-change limit and recovery boundaries.
 By default, the router streams each dependency before returning an action.
 Downloading the result later can send those bytes through the router a
 second time. To check file contents at the storage process, start **every**
-pinned standard owner with `FORGE_LOCAL_VERIFY=1`. Then set the same flag
+pinned CAS owner with `FORGE_LOCAL_VERIFY=1`. This includes dedicated
+large owners for [large layouts](DISPOSABLE_LARGE.md). Use the same flag
 on `disposable-router`, `disposable-edge` or `disposable-live-edge`.
 For live growth, also enable it on every new owner before preparation.
 On a miss the other eligible placement shares the original deadline.
