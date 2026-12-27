@@ -58,6 +58,12 @@ impl Blob {
         }
     }
 
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.size];
+        fill(self.size, self.variant, 0, &mut bytes);
+        bytes
+    }
+
     pub fn range(&self) -> Range<usize> {
         let start = self.size / 2 - 31;
         start..start + RANGE_BYTES

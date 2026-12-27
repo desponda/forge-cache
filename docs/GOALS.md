@@ -431,6 +431,11 @@ completions for one copy and 573 for three in both orders. Include loss
 and rebuild cost in the next comparison. The four guests measured a
 small CAS-only workload.
 
+The [mixed upload trial](MIXED_UPLOADS.md) measures how often both upload
+methods share an immediate commit, including the single-client control.
+Repeat on independent storage hosts under turnover and check the effect
+on whole builds, failure isolation and disk queueing.
+
 ## Engineering targets
 
 These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them.
