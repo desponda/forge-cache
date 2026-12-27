@@ -58,6 +58,25 @@ successful reply observed before its own encoded request ends. This
 checks the local sender. The recovery audit independently checks what
 the owner stored.
 
+### Check a saved pair
+
+Use the latest driver in this change, which adds a read-only comparison
+after the trial. Supply one JSON report per file, each at most 512 KiB.
+Take the binary hashes from the build manifest for the two owner
+executables and identify the pair in your run log.
+
+```sh
+"$DRIVER" cache-device-cost control.json "$CONTROL_SHA256" \
+  candidate.json "$CANDIDATE_SHA256" four-lanes-first-pair
+```
+
+Use distinct expected owner hashes. The tool reconciles the workload,
+acknowledgements, reopen evidence, timing, block counters and available
+owner counters. The pair label is caller supplied. Preserve the original
+manifests, guest device configuration, report hashes and exit status
+separately. Arithmetic checks cannot establish which disks backed two
+guests or when counters were captured.
+
 ## What happened on one host
 
 Each run used Linux 7.3.9-0-virt and a fresh 768 MiB ext4 image mounted
