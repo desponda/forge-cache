@@ -136,6 +136,11 @@ and large shared catalogs with a preferred pin, its loss and fallback.
 Test independent zones under skew and count transferred bytes alongside
 tail latency before recommending an operator policy.
 
+[Repeated file-only action lookups](VERIFICATION.md#receipt-queries-for-repeated-actions)
+needed two voter transactions after a three-transaction cold hit in the
+tested configurations. Every hit still verified the owner. Measure real
+voter CPU, queueing and bytes under churn and many concurrent routers.
+
 The [paired large action replay](../native/service/examples/verify-load/SHARED_LARGE.md#measured-on-one-linux-host)
 on a shared catalog verified the same 16 MiB + 1 B file at an owner on
 every hit. The median combined lookup and download time fell by 18.8%
