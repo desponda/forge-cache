@@ -28,6 +28,7 @@ const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(50);
 struct ReadBacklog {
     stream: Arc<Semaphore>,
     batch: Arc<Semaphore>,
+    batch_active: Arc<Semaphore>,
 }
 
 impl ReadBacklog {
@@ -64,9 +65,14 @@ impl Default for AdmissionLayer {
 impl AdmissionLayer {
     pub(crate) fn public_reads() -> Self {
         Self {
+            // Limit active batches to three so that reads alone cannot
+            // claim all four outbound unary slots. Other calls can borrow
+            // unused batch slots, up to the original eight active responses.
+            unary: Arc::new(Semaphore::new(5)),
             backlog: Some(ReadBacklog {
                 stream: Arc::new(Semaphore::new(8)),
-                batch: Arc::new(Semaphore::new(8)),
+                batch: Arc::new(Semaphore::new(13)),
+                batch_active: Arc::new(Semaphore::new(3)),
             }),
             ..Self::default()
         }
@@ -183,17 +189,24 @@ where
         if let Some(peer) = &peer {
             request.extensions_mut().insert(peer.address.clone());
         }
-        let pool = match request.uri().path() {
+        let (pool, spare) = match (request.uri().path(), &self.limits.backlog) {
             // Streaming uploads acquire transfer capacity before polling messages.
             // Keep both transfer holders and queued uploads out of the
             // unary pool so ordinary lookups can still be admitted.
-            "/google.bytestream.ByteStream/Write" | REGISTER => {
+            ("/google.bytestream.ByteStream/Write" | REGISTER, _) => {
                 return Box::pin(self.inner.call(request));
             }
-            STREAM_READ => &self.limits.reads,
-            _ => &self.limits.unary,
+            (STREAM_READ, _) => (&self.limits.reads, None),
+            (BATCH_READ, Some(queue)) => (&queue.batch_active, None),
+            (_, Some(queue)) => (&self.limits.unary, Some(&queue.batch_active)),
+            (_, None) => (&self.limits.unary, None),
         };
-        let Ok(permit) = pool.clone().try_acquire_owned() else {
+        let permit = pool
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .or_else(|| spare?.clone().try_acquire_owned().ok());
+        let Some(permit) = permit else {
             let Some(waiter) = self
                 .limits
                 .backlog

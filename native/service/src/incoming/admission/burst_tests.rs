@@ -14,7 +14,7 @@ const READ: &str = "/google.bytestream.ByteStream/Read";
 const BATCH_READ: &str =
     "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs";
 const ACTIVE: u32 = 8;
-const WAITERS: usize = 8;
+const ACTIVE_BATCH: u32 = 3;
 const WATCHDOG: Duration = Duration::from_secs(1);
 
 struct RequestBody {
@@ -72,21 +72,21 @@ fn refused(result: Poll<Result<Response<Body>, Infallible>>) {
 
 #[tokio::test]
 async fn public_reads_bound_pending_work_and_reuse_cancelled_slots() {
-    for path in [READ, BATCH_READ] {
+    for (path, active, waiters) in [(READ, ACTIVE, 8), (BATCH_READ, ACTIVE_BATCH, 13)] {
         let layer = AdmissionLayer::public_reads();
         let pool = if path == READ {
             &layer.reads
         } else {
-            &layer.unary
+            &layer.backlog.as_ref().unwrap().batch_active
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let polls = Arc::new(AtomicUsize::new(0));
         let mut service = layer.layer(probe(calls.clone()));
-        let _rest = pool.clone().try_acquire_many_owned(ACTIVE - 1).unwrap();
+        let _rest = pool.clone().try_acquire_many_owned(active - 1).unwrap();
         let last = pool.clone().try_acquire_owned().unwrap();
         let mut cx = Context::from_waker(Waker::noop());
 
-        let mut queued: Vec<_> = (0..WAITERS)
+        let mut queued: Vec<_> = (0..waiters)
             .map(|_| service.call(request(path, &polls)))
             .collect();
         for waiter in &mut queued {
@@ -122,14 +122,21 @@ async fn public_reads_bound_pending_work_and_reuse_cancelled_slots() {
 async fn public_read_wait_times_out_without_dispatching_or_decoding() {
     let layer = AdmissionLayer::public_reads();
     let _reads = layer.reads.clone().try_acquire_many_owned(ACTIVE).unwrap();
-    let _unary = layer.unary.clone().try_acquire_many_owned(ACTIVE).unwrap();
+    let _batch = layer
+        .backlog
+        .as_ref()
+        .unwrap()
+        .batch_active
+        .clone()
+        .try_acquire_many_owned(ACTIVE_BATCH)
+        .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let polls = Arc::new(AtomicUsize::new(0));
     let mut service = layer.layer(probe(calls.clone()));
     let mut cx = Context::from_waker(Waker::noop());
     let mut queued = Vec::new();
-    for _ in 0..WAITERS {
-        for path in [READ, BATCH_READ] {
+    for (path, waiters) in [(READ, 8), (BATCH_READ, 13)] {
+        for _ in 0..waiters {
             let mut waiter = service.call(request(path, &polls));
             assert!(waiter.as_mut().poll(&mut cx).is_pending(), "{path}");
             queued.push(waiter);
@@ -151,7 +158,15 @@ async fn public_read_wait_times_out_without_dispatching_or_decoding() {
 async fn unrelated_methods_and_standard_layers_keep_their_admission() {
     let layer = AdmissionLayer::public_reads();
     let _reads = layer.reads.clone().try_acquire_many_owned(ACTIVE).unwrap();
-    let _unary = layer.unary.clone().try_acquire_many_owned(ACTIVE).unwrap();
+    let _unary = layer.unary.clone().try_acquire_many_owned(5).unwrap();
+    let _batch = layer
+        .backlog
+        .as_ref()
+        .unwrap()
+        .batch_active
+        .clone()
+        .try_acquire_many_owned(ACTIVE_BATCH)
+        .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let polls = Arc::new(AtomicUsize::new(0));
     let mut service = layer.layer(probe(calls.clone()));
@@ -160,8 +175,8 @@ async fn unrelated_methods_and_standard_layers_keep_their_admission() {
         GET_ACTION,
         UPDATE_ACTION,
         "/google.bytestream.ByteStream/QueryWriteStatus",
-        "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
-        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+        FIND,
+        UPDATE,
     ] {
         refused(service.call(request(path, &polls)).as_mut().poll(&mut cx));
     }
@@ -187,4 +202,70 @@ async fn unrelated_methods_and_standard_layers_keep_their_admission() {
         assert!(!response.headers().contains_key("grpc-status"), "{path}");
     }
     assert_eq!(calls.load(Relaxed), 2);
+}
+
+const UPDATE: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs";
+const FIND: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs";
+
+fn accepted(result: Poll<Result<Response<Body>, Infallible>>, method: &str) -> Response<Body> {
+    let Poll::Ready(Ok(response)) = result else {
+        panic!("expected immediate dispatch for {method}");
+    };
+    assert!(!response.headers().contains_key("grpc-status"), "{method}");
+    response
+}
+
+#[tokio::test]
+async fn full_batch_backlog_does_not_consume_progress_for_writes_or_lookups() {
+    let layer = AdmissionLayer::public_reads();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut service = layer.layer(probe(calls.clone()));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut active = Vec::new();
+    let mut pending = std::collections::VecDeque::new();
+    for _ in 0..16 {
+        let mut call = service.call(request(BATCH_READ, &polls));
+        match call.as_mut().poll(&mut cx) {
+            Poll::Pending => pending.push_back(call),
+            result => active.push(accepted(result, BATCH_READ)),
+        }
+    }
+    assert!(!active.is_empty() && !pending.is_empty());
+    for _ in 0..16 {
+        // Exercise semaphore handoff on every turn with the queue replenished.
+        drop(active.pop().unwrap());
+        let mut next = pending.pop_front().unwrap();
+        active.push(accepted(next.as_mut().poll(&mut cx), BATCH_READ));
+        let mut replacement = service.call(request(BATCH_READ, &polls));
+        assert!(replacement.as_mut().poll(&mut cx).is_pending());
+        pending.push_back(replacement);
+        refused(
+            service
+                .call(request(BATCH_READ, &polls))
+                .as_mut()
+                .poll(&mut cx),
+        );
+
+        let _mixed = [UPDATE, FIND, GET_ACTION, UPDATE_ACTION, FIND].map(|path| {
+            accepted(
+                service.call(request(path, &polls)).as_mut().poll(&mut cx),
+                path,
+            )
+        });
+        refused(service.call(request(UPDATE, &polls)).as_mut().poll(&mut cx));
+    }
+    assert_eq!(active.len(), 3);
+    assert_eq!(pending.len(), 13);
+    assert_eq!(calls.load(Relaxed), 3 + 16 * 6);
+
+    drop(active);
+    drop(pending);
+    let _all = std::array::from_fn::<_, 8, _>(|_| {
+        accepted(
+            service.call(request(UPDATE, &polls)).as_mut().poll(&mut cx),
+            UPDATE,
+        )
+    });
+    refused(service.call(request(UPDATE, &polls)).as_mut().poll(&mut cx));
 }

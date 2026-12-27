@@ -22,7 +22,6 @@ const BATCH: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/
 const WAIT: Duration = Duration::from_millis(50);
 const WATCHDOG: Duration = Duration::from_secs(2);
 const ACTIVE: u32 = 8;
-const QUEUED: usize = 8;
 
 #[derive(Clone, Default)]
 struct Probe(Arc<AtomicUsize>);
@@ -61,12 +60,13 @@ fn request(path: &str) -> Request<Body> {
 }
 
 fn hold(layer: &AdmissionLayer, path: &str) -> OwnedSemaphorePermit {
-    let pool = match path {
-        READ => &layer.reads,
-        BATCH => &layer.unary,
+    let (pool, active) = match (path, &layer.backlog) {
+        (READ, _) => (&layer.reads, ACTIVE),
+        (BATCH, Some(queue)) => (&queue.batch_active, 3),
+        (BATCH, None) => (&layer.unary, ACTIVE),
         _ => panic!("unknown fixture pool"),
     };
-    pool.clone().try_acquire_many_owned(ACTIVE).unwrap()
+    pool.clone().try_acquire_many_owned(active).unwrap()
 }
 
 fn poll<F: Future + ?Sized>(call: Pin<&mut F>) -> Poll<F::Output> {
@@ -89,14 +89,14 @@ where
 }
 
 #[tokio::test]
-async fn public_reads_queue_eight_per_pool_and_return_cancelled_slots() {
+async fn public_read_backlogs_are_independent() {
     let layer = AdmissionLayer::public_reads();
     let reads = hold(&layer, READ);
     let _unary = hold(&layer, BATCH);
     let (mut service, probe) = fixture(&layer);
-    let mut queued: [_; 2] = std::array::from_fn(|_| Vec::with_capacity(QUEUED));
+    let mut queued: [_; 2] = std::array::from_fn(|_| Vec::new());
     for (path, queue) in [READ, BATCH].into_iter().zip(&mut queued) {
-        for _ in 0..QUEUED {
+        for _ in 0..if path == READ { 8 } else { 13 } {
             let mut call = service.call(request(path));
             assert!(poll(call.as_mut()).is_pending(), "{path}");
             queue.push(call);
@@ -183,7 +183,8 @@ async fn default_reads_and_unrelated_public_calls_keep_existing_admission() {
 
     let public = AdmissionLayer::public_reads();
     let _public_read = hold(&public, READ);
-    let _public_unary = hold(&public, BATCH);
+    let _public_batch = hold(&public, BATCH);
+    let _public_unary = public.unary.clone().try_acquire_many_owned(5).unwrap();
     let (mut service, probe) = fixture(&public);
     for path in [
         "/google.bytestream.ByteStream/QueryWriteStatus",
