@@ -2,6 +2,28 @@
 
 These commands target the Rust service binary built from `native/service/`. Use trusted local paths and stop the relevant owners and router before offline store maintenance or weighted growth. Live operations contact enrolled owners over loopback. See [repair status](REPAIR_STATUS.md) and [live estimates](ESTIMATE.md).
 
+## Spread receipt writes across eight counters
+
+For an isolated standard-owner trial with fresh voters, use a distinct
+bootstrap file. Start the [three voters and storage owners](QUORUM.md#start-a-disposable-cluster)
+first. Choose one initializer. The commands below assume that the
+initial placement has one owner group.
+
+```sh
+service=native/service/target/release/forge-service
+CONFIG=/srv/forge/catalog-striped
+"$service" quorum-init-striped "$CONFIG" 2379,2381,2383 19101,19102,19103
+"$service" quorum-status "$CONFIG"
+"$service" quorum-router "$CONFIG" 19000
+```
+
+Require eight entries in `receipt_lanes` and zero objects before the
+first upload. Each starts with a limit of 8,192 receipts. This changes
+metadata contention and retains the existing storage layout. It leaves
+the default three copies and the aggregate 65,536 receipt limit intact.
+See [striped accounting](decisions/0036-striped-receipts.md) for
+acknowledgements, compatibility and rollback.
+
 ## Shared catalogs for large files
 
 The large quorum profile is a separate immutable bootstrap format for one or

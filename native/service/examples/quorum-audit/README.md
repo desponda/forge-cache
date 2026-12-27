@@ -23,6 +23,20 @@ usage with the byte lengths of the selected results.
 
 The executable consumes at most 128 KiB of JSON and a 4 KiB configuration file. It waits for stdin EOF and makes no requests or writes. Use the command deadline on the producer and require both processes to exit successfully. Its result describes a single catalog revision. The drill's separate replica and REAPI probes check stored payloads and availability.
 
+## Striped fixed-corpus audit
+
+For a fresh standard catalog created by `quorum-init-striped`, use the
+same command with `--limit=332` on the etcd read. This covers both the
+initial corpus and `--post-race`, including at most one outstanding
+repair ticket per receipt in the two-ack profile. The audit requires the
+original generation-one placement of three pinned owners and refuses a
+catalog whose configuration has changed.
+
+Striped reports add `receipt_lanes` and `repair_tickets`. The audit
+recounts each lane from the exact receipt keys, checks the shared slot
+quota and the separate action usage, and matches each pending repair
+ticket to an authenticated receipt at the same snapshot. The 128 KiB
+input limit still applies. Use replica probes to verify payload bytes.
 
 ## Shared large-cache fixture
 
