@@ -227,12 +227,20 @@ async fn sixty_fifth_lookup_checks_a_wrong_size_independently_of_repeated_hits()
     let existing = items[0];
     let wrong_size = (existing.0, existing.1 + 1);
     items.extend([existing, existing]);
-    assert!(fixture.catalog.missing(&items).await.unwrap().is_empty());
+    assert!(
+        fixture
+            .catalog
+            .missing(&items)
+            .await
+            .unwrap()
+            .missing
+            .is_empty()
+    );
     assert_eq!(fixture.ledger().calls.reads, 3);
 
     items.extend([wrong_size, existing, wrong_size]);
     assert_eq!(
-        fixture.catalog.missing(&items).await.unwrap(),
+        fixture.catalog.missing(&items).await.unwrap().missing,
         HashSet::from([wrong_size])
     );
     let ledger = fixture.ledger();

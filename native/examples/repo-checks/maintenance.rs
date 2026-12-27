@@ -8,6 +8,8 @@ use std::{
 };
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const ACTION_PRESSURE_GUIDE: &str = "docs/LARGE_ACTION_PRESSURE.md";
+const RECEIPT_PRESSURE_GUIDE: &str = "docs/LARGE_RECEIPT_PRESSURE.md";
 const GUIDES: &[&str] = &[
     "README.md",
     "docs/HEALTH.md",
@@ -18,8 +20,10 @@ const GUIDES: &[&str] = &[
     "docs/QUORUM_RECLAIM.md",
     "docs/TEAM_RESTORE.md",
     "docs/QUORUM_TURNOVER.md",
+    RECEIPT_PRESSURE_GUIDE,
     "docs/QUORUM_INVENTORY.md",
     "docs/QUORUM_ACTION_RETIRE.md",
+    ACTION_PRESSURE_GUIDE,
     "docs/OPERATIONS.md",
     "docs/RECLAIM.md",
     "docs/RECLAIM_BATCH.md",
@@ -62,9 +66,11 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-reclaim",
     "team-copy",
     "quorum-turnover",
+    "quorum-large-turnover",
     "quorum-sweep",
     "quorum-inventory",
     "quorum-retire-action",
+    "quorum-action-pressure",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
@@ -346,6 +352,12 @@ impl<'a> Scan<'a> {
 
     fn shell(&mut self, source: &str, file: &str) {
         let mut aliases = BTreeMap::new();
+        // These procedures take the service path from their setup.
+        match file {
+            ACTION_PRESSURE_GUIDE => aliases.insert("FORGE", "forge-service"),
+            RECEIPT_PRESSURE_GUIDE => aliases.insert("service", "forge-service"),
+            _ => None,
+        };
         let mut joined: Vec<String> = Vec::new();
         for line in source
             .lines()
@@ -730,6 +742,72 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
     }
 
     #[test]
+    fn action_pressure_checks_all_modes_usage_arity_and_guide() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let command = "quorum-action-pressure";
+        let expected =
+            "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION";
+        assert!(usage.split(" | ").any(|form| form == expected));
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing configuration inventory",
+        )
+        .unwrap();
+        assert!(matches(&config["usageCommands"], expected));
+        assert_eq!(forms.iter().filter(|form| named(form, command)).count(), 3);
+        assert!(GUIDES.contains(&ACTION_PRESSURE_GUIDE));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut scan = Scan {
+            root,
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            include_str!("../../../docs/LARGE_ACTION_PRESSURE.md"),
+            ACTION_PRESSURE_GUIDE,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for mode in ["preview", "once", "watch"] {
+            let id = format!("{command}-{mode}");
+            let entry = form(forms, &[command, mode]).unwrap();
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["prefix"], json!([command, mode]));
+            assert_eq!(entry["usage"], expected);
+            assert_eq!(
+                (entry["minArgs"].as_u64(), entry["maxArgs"].as_u64()),
+                (Some(5), Some(5))
+            );
+            assert!(scan.documented.contains(id.as_str()));
+            scan.shell(
+                &format!("{command} {mode} CONFIG 1\n{command} {mode} CONFIG 1 15 EXTRA"),
+                ACTION_PRESSURE_GUIDE,
+            );
+            assert_eq!(
+                std::mem::take(&mut scan.errors),
+                [
+                    format!("{ACTION_PRESSURE_GUIDE}: missing arguments for {id}: got 4, need 5"),
+                    format!("{ACTION_PRESSURE_GUIDE}: extra arguments for {id}: got 6, max 5"),
+                ],
+            );
+        }
+        scan.shell(
+            r#"env -i FORGE_MIRROR_ACKS=2 "$FORGE" quorum-action-pressure CONFIG watch 1 15"#,
+            ACTION_PRESSURE_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            ["docs/LARGE_ACTION_PRESSURE.md: stale quorum-action-pressure subcommand CONFIG"],
+        );
+    }
+
+    #[test]
     fn quorum_replacement_checks_both_operator_forms() {
         let (data, _) = inventory(
             include_str!("../../../docs/MAINTENANCE_COMMANDS.md"),
@@ -945,6 +1023,106 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-turnover",
                 "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-sweep",
             ],
+        );
+    }
+
+    #[test]
+    fn large_turnover_checks_the_receipt_guide_and_rejects_stale_syntax() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let command = "quorum-large-turnover";
+        let preview = "quorum-large-turnover candidates/plan CONFIG LIMIT";
+        let mutation = "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]";
+        for expected in [preview, mutation] {
+            assert!(usage.split(" | ").any(|form| form == expected));
+        }
+
+        let guide = RECEIPT_PRESSURE_GUIDE;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut scan = Scan {
+            root,
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        assert!(GUIDES.contains(&guide));
+        scan.guide(&read(&root.join(guide)).unwrap(), guide);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(forms.iter().filter(|form| named(form, command)).count(), 6);
+        for (mode, usage, min, max, group) in [
+            ("protect", mutation, 5, 5, None),
+            ("candidates", preview, 4, 4, None),
+            ("plan", preview, 4, 4, None),
+            ("mark", mutation, 8, 53, Some(3)),
+            ("retire", mutation, 5, 5, None),
+            ("cancel", mutation, 5, 5, None),
+        ] {
+            let id = format!("{command}-{mode}");
+            let entry = form(forms, &[command, mode]).unwrap();
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["prefix"], json!([command, mode]));
+            assert_eq!(entry["usage"], usage);
+            assert_eq!(entry["minArgs"].as_u64(), Some(min));
+            assert_eq!(entry["maxArgs"].as_u64(), Some(max));
+            assert_eq!(entry["argGroupSize"].as_u64(), group);
+            assert!(scan.documented.contains(id.as_str()), "{id}");
+        }
+        for count in 1..=16 {
+            scan.shell(
+                &format!(
+                    "{command} mark CONFIG 1 15{}",
+                    " HASH SIZE CREATED".repeat(count)
+                ),
+                guide,
+            );
+        }
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+
+        scan.shell(
+            r#""$service" quorum-large-turnover enable CONFIG 1 15
+               "$service" quorum-large-turnover sweep CONFIG 1 15
+               "$service" quorum-large-turnover protect CONFIG 1 15 60
+               "$service" quorum-large-turnover candidates CONFIG
+               "$service" quorum-large-turnover plan CONFIG 16 EXTRA
+               "$service" quorum-large-turnover mark CONFIG 1 15
+               "$service" quorum-large-turnover mark CONFIG 1 15 H1 N1 C1 H2 N2
+               "$service" quorum-large-turnover retire CONFIG 1 15 HASH SIZE CREATED
+               "$service" quorum-large-turnover cancel CONFIG 1"#,
+            guide,
+        );
+        scan.shell(
+            &format!(
+                "{command} mark CONFIG 1 15{}",
+                " HASH SIZE CREATED".repeat(17)
+            ),
+            guide,
+        );
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [
+                "stale quorum-large-turnover subcommand enable",
+                "stale quorum-large-turnover subcommand sweep",
+                "extra arguments for quorum-large-turnover-protect: got 6, max 5",
+                "missing arguments for quorum-large-turnover-candidates: got 3, need 4",
+                "extra arguments for quorum-large-turnover-plan: got 5, max 4",
+                "missing arguments for quorum-large-turnover-mark: got 5, need 8",
+                "incomplete group of 3 arguments for quorum-large-turnover-mark",
+                "extra arguments for quorum-large-turnover-retire: got 8, max 5",
+                "missing arguments for quorum-large-turnover-cancel: got 4, need 5",
+                "extra arguments for quorum-large-turnover-mark: got 56, max 53",
+            ]
+            .map(|error| format!("{guide}: {error}"))
+        );
+
+        scan.forms = &[];
+        scan.usage = "";
+        scan.shell("quorum-large-turnover protect CONFIG 1 15", guide);
+        assert_eq!(
+            scan.errors,
+            [format!("{guide}: unknown forge-service command {command}")]
         );
     }
 

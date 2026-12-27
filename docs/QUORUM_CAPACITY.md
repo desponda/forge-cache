@@ -108,6 +108,20 @@ See [owner quota and disk accounting](CAPACITY.md#committed-local-cluster),
 [quorum health](QUORUM_HEALTH.md), and the [interrupted expansion
 procedure](QUORUM_GROWTH.md#recover-an-interrupted-append).
 
+## Choose a supported next step
+
+For a standard catalog at its action-row or encoded-action-byte limit, use
+the exact-revision [manual retirement procedure](QUORUM_ACTION_RETIRE.md).
+For an active two-ack shared-large catalog, use the separately fenced
+[action-pressure procedure](LARGE_ACTION_PRESSURE.md), one operator at a time.
+It removes action rows only: CAS receipts, owner payloads, and physical disk
+usage are not reclaimed, so it is not a remedy for receipt or volume pressure.
+
+For shared-large receipt slots, [protected withdrawal](LARGE_RECEIPT_PRESSURE.md)
+covers a two-ack catalog after an explicit one-way upgrade. Each cohort
+waits at least 60 seconds before a full action scan. It returns receipt
+quota only. The standard owner sweep is unavailable for this format.
+
 ## Verification
 
 Run the report fixtures on Linux using the locked dependencies.

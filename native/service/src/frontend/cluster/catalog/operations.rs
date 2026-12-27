@@ -59,14 +59,33 @@ pub(in super::super) struct ReceiptState {
     pub(in super::super) protected: bool,
 }
 
-impl Snapshot {
-    fn receipt_state(&self) -> ReceiptState {
-        ReceiptState {
-            serial: self.epoch.routes.serial(),
-            protected: self.epoch.routes.protected_turnover(),
+// Keep the placement captured by the final receipt page until the caller
+// selects peers. A concurrent CONFIG refresh must not pair an old receipt
+// with a later set of peers, even when the pins happen to be identical.
+pub(in super::super) struct Admission {
+    pub(in super::super) missing: HashSet<Blob>,
+    pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("Admission")
+            .field("missing", &self.missing.len())
+            .field("revision", &self.epoch.revision)
+            .finish()
+    }
+}
+
+impl ReceiptState {
+    fn at(epoch: &super::routing::Epoch) -> Self {
+        Self {
+            serial: epoch.routes.serial(),
+            protected: epoch.routes.protected_turnover(),
         }
     }
+}
 
+impl Snapshot {
     fn writable(&self, items: &[Blob]) -> Result<(), Status> {
         for &(key, size, _) in self.epoch.routes.marked() {
             if items.contains(&(key, size)) {
@@ -237,13 +256,9 @@ impl Catalog {
         Ok(())
     }
 
-    async fn inspect(
-        &self,
-        items: &[Blob],
-        access: Access,
-    ) -> Result<(HashSet<Blob>, Usage, ReceiptState), Status> {
+    async fn inspect(&self, items: &[Blob], access: Access) -> Result<(Admission, Usage), Status> {
         let mut missing = HashSet::new();
-        let mut usage = None;
+        let mut last: Option<(Usage, std::sync::Arc<super::routing::Epoch>)> = None;
         let mut observed = 0u64;
         for page in distinct(items).chunks(LIMIT) {
             let keys: Vec<_> = page
@@ -251,8 +266,11 @@ impl Catalog {
                 .map(|&(k, n)| record::object_key(k, n))
                 .collect();
             let snapshot = self.blobs(&keys).await?;
-            let state = snapshot.receipt_state();
-            if usage.is_some_and(|(_, prior)| prior != state) {
+            let state = ReceiptState::at(&snapshot.epoch);
+            if last
+                .as_ref()
+                .is_some_and(|(_, prior)| ReceiptState::at(prior) != state)
+            {
                 return Err(Status::aborted("receipt lifecycle changed across pages"));
             }
             match access {
@@ -278,7 +296,7 @@ impl Catalog {
             if observed > snapshot.usage.blobs {
                 return Err(invalid());
             }
-            usage = Some((snapshot.usage, state));
+            last = Some((snapshot.usage, snapshot.epoch));
             for (blob, row) in page.iter().zip(snapshot.rows) {
                 if row.is_none() {
                     missing.insert(*blob);
@@ -287,20 +305,20 @@ impl Catalog {
         }
         // An implicit empty blob has no receipt, but the following owner
         // operation still needs the latest placement, even on an idle router.
-        let (usage, state) = match usage {
+        let (usage, epoch) = match last {
             Some(pair) => pair,
             None => {
                 let snapshot = self.snapshot(&[]).await?;
-                (snapshot.usage, snapshot.receipt_state())
+                (snapshot.usage, snapshot.epoch)
             }
         };
-        Ok((missing, usage, state))
+        Ok((Admission { missing, epoch }, usage))
     }
 
-    pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<HashSet<Blob>, Status> {
+    pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<Admission, Status> {
         self.inspect(items, Access::Read)
             .await
-            .map(|(missing, _, _)| missing)
+            .map(|(check, _)| check)
     }
 
     /// Check the entire validated request before allowing any owner I/O.
@@ -309,10 +327,7 @@ impl Catalog {
     /// each commit still checks the latest counters and their revision.
     /// Return only keys whose receipts may still need publication. Always
     /// resend the payload to the owners, even for an immutable receipt.
-    pub(in super::super) async fn preflight(
-        &self,
-        items: &[Blob],
-    ) -> Result<HashSet<Blob>, Status> {
+    pub(in super::super) async fn preflight(&self, items: &[Blob]) -> Result<Admission, Status> {
         if items.len() > crate::ITEMS {
             return Err(Status::resource_exhausted("too many entries"));
         }
@@ -326,9 +341,9 @@ impl Catalog {
             }
         }
         drop(sizes);
-        let (missing, usage, _) = self.inspect(items, Access::Write).await?;
-        usage.add_blobs(missing.len() as u64)?;
-        Ok(missing)
+        let (check, usage) = self.inspect(items, Access::Write).await?;
+        usage.add_blobs(check.missing.len() as u64)?;
+        Ok(check)
     }
 
     /// A receipt predating the prepare was committed only on the active
@@ -368,9 +383,9 @@ impl Catalog {
     }
 
     async fn require_access(&self, items: &[Blob], access: Access) -> Result<ReceiptState, Status> {
-        let (missing, _, state) = self.inspect(items, access).await?;
-        if missing.is_empty() {
-            Ok(state)
+        let (check, _) = self.inspect(items, access).await?;
+        if check.missing.is_empty() {
+            Ok(ReceiptState::at(&check.epoch))
         } else {
             Err(Status::not_found("object is not published"))
         }
