@@ -48,7 +48,9 @@ FORGE_FRONTEND_RAM_COALESCE=0 \
 Each edge starts cold with its own budget. RAM adds no owner copy or repair
 path. Fully verified resident bytes can still serve
 eligible CAS reads after their sole owner goes offline. Cold or nonresident
-reads keep the profile's existing miss and outage behavior.
+reads keep the profile's existing miss and outage behavior. The
+[paired hot-read trial](DISPOSABLE_RAM.md) checks which calls reached
+the owner before and during the timed workload.
 
 ## What may be served
 

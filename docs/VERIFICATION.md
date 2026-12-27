@@ -54,6 +54,10 @@ and replacement across hosts remain unqualified.
 
 ## One-copy RAM reads
 
+Run the [fixed router and edge comparison](DISPOSABLE_RAM.md#paired-hot-read-trial)
+with two independent stores. Retain all cells and verify owner counters
+separately during warm-up and measurement.
+
 Exercise verified full, range and batch reads before and after stopping
 the owner. Check that the other edge starts cold, a digest at the wrong
 size misses, duplicate batch positions count once for second-hit admission,
