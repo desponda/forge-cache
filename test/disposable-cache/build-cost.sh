@@ -114,9 +114,11 @@ logged() {
 start() {
     local tag=$1 port=$2 pid line deadline
     shift 2
+    # Copy short pipe reads immediately. A buffered reader can withhold
+    # the only readiness line until after the service exits.
     "${clean[@]}" "$@" \
-        > >(head -c "$((log_limit + 1))" >"$scratch/$tag.stdout") \
-        2> >(head -c "$((log_limit + 1))" >"$scratch/$tag.stderr") &
+        > >(dd bs=4096 iflag=count_bytes count="$((log_limit + 1))" status=none >"$scratch/$tag.stdout") \
+        2> >(dd bs=4096 iflag=count_bytes count="$((log_limit + 1))" status=none >"$scratch/$tag.stderr") &
     pid=$!
     pids+=("$pid")
     deadline=$((SECONDS + 20))
@@ -124,7 +126,8 @@ start() {
         kill -0 "$pid" 2>/dev/null || fail "$tag exited during startup"
         if [[ -s $scratch/$tag.stdout ]] && IFS= read -r line <"$scratch/$tag.stdout"; then
             [[ $line == "127.0.0.1:$port" ]] || fail "$tag announced an unexpected listener"
-            return
+            if timeout -k 1s 2s bash -c ': >/dev/tcp/127.0.0.1/"$1"' bash "$port" 2>/dev/null &&
+                kill -0 "$pid" 2>/dev/null; then return; fi
         fi
         sleep .1
     done
