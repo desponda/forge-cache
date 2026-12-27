@@ -1,35 +1,9 @@
 //! Real-voter proof that striped receipt charges and repair tickets are separate.
-//! Run with trusted absolute FORGE_TEST_ETCD and FORGE_TEST_ETCDCTL paths.
-#![cfg(target_os = "linux")]
-#![deny(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "quorum_pool/child.rs"]
-mod child;
-#[allow(dead_code)]
-#[path = "../examples/quorum-audit/format.rs"]
-mod format;
-#[allow(dead_code, unsafe_code)]
-#[path = "../examples/forge-verify/process.rs"]
-mod process;
-#[allow(dead_code)]
-mod support;
-#[allow(dead_code)]
-#[path = "quorum_large_loss/voters.rs"]
-mod voters;
-#[allow(dead_code)]
-#[path = "cluster_contract/wire_client.rs"]
-mod wire_client;
-
-mod codec {
-    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
-}
-
-#[allow(dead_code, clippy::doc_lazy_continuation)]
-mod wire {
-    tonic::include_proto!("api");
-}
-
+use super::{
+    CAPTURE, CONFIG, DEBT, MAX_CONFIG, Result, START, USAGE, format, process, service, stop,
+    support, triple, voters, wire_client,
+};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -42,30 +16,13 @@ use tonic::Code;
 use voters::Voters;
 use wire_client::{Blob, Client};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const START: Duration = Duration::from_secs(15);
-const RPC: Duration = Duration::from_secs(8);
-const CAPTURE: usize = 16 << 10;
-const MAX_CONFIG: usize = 4096;
 const ROW_LIMIT: usize = 24;
-const CONFIG: &[u8] = b"/forge/v1/config";
-const USAGE: &[u8] = b"/forge/v1/usage";
-const DEBT: &[u8] = b"/forge/v1/debt";
 const RECEIPT: &[u8] = b"/forge/v1/b/";
 const TICKET: &[u8] = b"/forge/v1/d/";
 
-fn triple(ports: [u16; 3]) -> String {
-    ports.map(|port| port.to_string()).join(",")
-}
-
 fn command(verb: &str, config: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
-    command
-        .env_clear()
-        .env("TOKIO_WORKER_THREADS", "2")
-        .env("FORGE_MIRROR_ACKS", "2")
-        .arg(verb)
-        .arg(config);
+    let mut command = service(verb, "2");
+    command.arg(config);
     command
 }
 
@@ -91,12 +48,6 @@ fn router(root: &TestRoot, config: &Path) -> Result<Service> {
     let mut command = command("quorum-router", config);
     command.arg("0");
     Ok(root.start(command, START)?)
-}
-
-fn stop(mut service: Service) -> Result<()> {
-    let exit = service.terminate(START)?;
-    assert!(exit.status.success(), "{exit:?}");
-    Ok(())
 }
 
 fn slot_blob(lane: u8, label: &str) -> Blob {
@@ -198,6 +149,7 @@ fn charges(rows: &Rows, expected: [u64; 8]) -> Result<[u64; 8]> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires trusted local etcd and etcdctl binaries on Linux"]
 async fn striped_degraded_batch_renews_tickets_without_charging_receipts_twice() -> Result<()> {
+    let _case = super::CASE.lock().await;
     timeout(Duration::from_secs(100), exercise()).await?
 }
 

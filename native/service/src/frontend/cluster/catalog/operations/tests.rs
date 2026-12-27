@@ -1476,6 +1476,7 @@ mod repair_pin_fairness;
 mod scan;
 mod status;
 mod striped_commits;
+mod striped_pressure;
 mod worker;
 
 #[tokio::test]

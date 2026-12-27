@@ -1,27 +1,9 @@
-//! Linux with trusted absolute FORGE_TEST_ETCD and FORGE_TEST_ETCDCTL paths.
-//! cargo test --offline --locked --manifest-path native/service/Cargo.toml
-//!   --test striped_profile_guard -- --ignored --exact striped_bootstrap_refuses_foreign_slot_origin
-#![cfg(target_os = "linux")]
-#![deny(unsafe_code)]
+//! Real-voter bootstrap profile and accounting origin checks.
 
-#[allow(dead_code)]
-#[path = "quorum_pool/child.rs"]
-mod child;
-#[allow(dead_code)]
-#[path = "../src/frontend/cluster/catalog/wire.rs"]
-mod etcd;
-#[allow(dead_code)]
-#[path = "../examples/quorum-audit/format.rs"]
-mod format;
-#[allow(dead_code, unsafe_code)] // Reuse the existing bounded subprocess watchdog.
-#[path = "../examples/forge-verify/process.rs"]
-mod process;
-#[allow(dead_code)]
-mod support;
-#[allow(dead_code)]
-#[path = "quorum_large_loss/voters.rs"]
-mod voters;
-
+use super::{
+    CAPTURE, CONFIG, MAX_CONFIG, Result, START, etcd, format, positive, process, service, support,
+    triple, voters,
+};
 use etcd::{Compare, Op, ResponseOp, Txn, TxnReply};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path, process::Command, time::Duration};
@@ -29,27 +11,8 @@ use support::TestRoot;
 use tonic::{Request, client::Grpc, codegen::http::uri::PathAndQuery, transport::Endpoint};
 use voters::Voters;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const START: Duration = Duration::from_secs(15);
 const RPC: Duration = Duration::from_secs(4);
-const CAPTURE: usize = 16 << 10;
-const MAX_CONFIG: usize = 4096;
-const CONFIG: &[u8] = b"/forge/v1/config";
 const SLOT: &[u8] = b"/forge/v1/slots/7";
-
-fn triple(ports: [u16; 3]) -> String {
-    ports.map(|port| port.to_string()).join(",")
-}
-
-fn service(verb: &str, acks: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
-    command
-        .env_clear()
-        .env("TOKIO_WORKER_THREADS", "2")
-        .env("FORGE_MIRROR_ACKS", acks)
-        .arg(verb);
-    command
-}
 
 fn init(verb: &str, file: &Path, voters: &Voters, owners: &str) -> Command {
     let mut command = service(verb, "2");
@@ -87,13 +50,6 @@ struct Row {
 struct Cut {
     revision: i64,
     rows: BTreeMap<Vec<u8>, Row>,
-}
-
-fn positive(value: &Value) -> i64 {
-    value
-        .as_i64()
-        .filter(|&n| n > 0)
-        .expect("positive MVCC field")
 }
 
 fn cut(voters: &Voters) -> Result<Cut> {
@@ -160,6 +116,7 @@ async fn fault(voters: &Voters, compare: Compare, op: Op) -> Result<(i64, Respon
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires three real local voters and three standard owners"]
 async fn striped_bootstrap_refuses_foreign_slot_origin() -> Result<()> {
+    let _case = super::CASE.lock().await;
     tokio::time::timeout(Duration::from_secs(120), exercise()).await?
 }
 

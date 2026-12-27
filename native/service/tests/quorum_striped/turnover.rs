@@ -1,28 +1,13 @@
 //! Two-ack striped receipt retirement against real Linux voters.
-#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "quorum_pool/child.rs"]
-mod child;
-#[allow(dead_code)]
-#[path = "../examples/forge-verify/process.rs"]
-mod process;
-#[allow(dead_code)]
-mod support;
-#[path = "quorum_large/voters.rs"]
-mod voters;
-#[allow(dead_code, clippy::doc_lazy_continuation)]
-mod wire {
-    tonic::include_proto!("api");
-}
-mod codec {
-    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
-}
-#[allow(dead_code)]
-#[path = "cluster_contract/wire_client.rs"]
-mod wire_client;
+use super::{
+    CONFIG, DEBT, START, USAGE, child, process, service, support, triple as ports, wire_client,
+};
 
+// Retain this case's original voter setup and capture limit.
+#[path = "../quorum_large/voters.rs"]
+mod voters;
 use prost::Message as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -31,31 +16,17 @@ use support::{Service, TestRoot};
 use tonic::Code;
 use wire_client::{Blob, Client, action_result, digest};
 
-const START: Duration = Duration::from_secs(15);
-const RPC: Duration = Duration::from_secs(8);
 const CAPTURE: usize = 8192;
-const CONFIG: &[u8] = b"/forge/v1/config";
-const USAGE: &[u8] = b"/forge/v1/usage";
-const DEBT: &[u8] = b"/forge/v1/debt";
 const LANE_LIMIT: u64 = 8192;
 
 fn command(verb: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge-service"));
-    cmd.env_clear()
-        .env("TOKIO_WORKER_THREADS", "2")
-        .env("FORGE_MIRROR_ACKS", "2")
-        .arg(verb);
-    cmd
+    service(verb, "2")
 }
 
 fn success(cmd: &mut Command) -> Vec<u8> {
     let output = process::output(cmd, START, CAPTURE).expect("bounded CLI");
     assert!(output.status.success(), "{cmd:?}: {output:?}");
     output.stdout
-}
-
-fn ports(value: [u16; 3]) -> String {
-    value.map(|port| port.to_string()).join(",")
 }
 
 fn turnover(operation: &str, config: &Path, revision: i64) -> Command {
@@ -265,6 +236,7 @@ fn entry(blob: &Blob, birth: i64) -> (String, (String, i64)) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires trusted local FORGE_TEST_ETCD and FORGE_TEST_ETCDCTL binaries"]
 async fn striped_turnover_refunds_exact_lanes_and_rejects_a_stale_receipt_birth() {
+    let _case = super::CASE.lock().await;
     let root = TestRoot::new().unwrap();
     let voters = voters::Voters::start(&root).await;
     let port = voters.ports[0];

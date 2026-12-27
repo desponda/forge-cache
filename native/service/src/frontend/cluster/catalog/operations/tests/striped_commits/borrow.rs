@@ -14,14 +14,22 @@ fn borrower() -> Vec<Blob> {
     (0..50).map(|index| blob(3, index)).collect()
 }
 
-fn batches() -> [Vec<Blob>; 3] {
+const FUNDED: usize = 4;
+
+fn batches() -> [Vec<Blob>; 5] {
+    // Gather caps the sum of caller lengths, not the distinct key count.
+    // Each caller below can join the same 54-item flight.
     [
-        (0..50)
+        (0..16).map(|index| blob(1, index)).collect(),
+        (16..32).map(|index| blob(1, index)).collect(),
+        (32..46).map(|index| blob(1, index)).collect(),
+        // This mixed batch needs five credits. Its one local slot must
+        // remain unspent when the other four cannot borrow on retry.
+        (46..50)
             .map(|index| blob(1, index))
             .chain([blob(2, 0)])
             .collect(),
         (1..4).map(|index| blob(2, index)).collect(),
-        vec![blob(2, 1)],
     ]
 }
 
@@ -104,7 +112,7 @@ impl UnaryService<Txn> for BorrowVoter {
             match receipts {
                 54 => {
                     let group = batches();
-                    let all: Vec<_> = group[..2].iter().flatten().copied().collect();
+                    let all: Vec<_> = group.iter().flatten().copied().collect();
                     assert_mutation(
                         &txn,
                         &voter.ledger.lock().unwrap(),
@@ -127,7 +135,7 @@ impl UnaryService<Txn> for BorrowVoter {
                 3 => assert_mutation(
                     &txn,
                     &voter.ledger.lock().unwrap(),
-                    &batches()[1],
+                    &batches()[FUNDED],
                     &[(2, SLOTS - 1, SLOTS)],
                 ),
                 0 => {
@@ -147,7 +155,7 @@ impl UnaryService<Txn> for BorrowVoter {
                 for lane in 0..SLOT_LANES {
                     assert!(keys.contains(slot_key(lane).as_slice()));
                 }
-                for &item in batches()[..2].iter().flatten() {
+                for &item in batches().iter().flatten() {
                     assert!(keys.contains(object(item).as_slice()));
                 }
             }
@@ -190,7 +198,7 @@ impl Service<http::Request<Body>> for BorrowVoter {
 }
 
 #[tokio::test]
-async fn final_donor_lost_after_group_planning_only_refuses_the_unfunded_batch() {
+async fn final_donor_lost_after_group_planning_only_refuses_unfunded_batches() {
     let mut listeners = Vec::new();
     for _ in 0..3 {
         listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
@@ -246,20 +254,37 @@ async fn final_donor_lost_after_group_planning_only_refuses_the_unfunded_batch()
 
     let staged = batches();
     let competing_keys = borrower();
+    assert_eq!(staged.iter().map(Vec::len).sum::<usize>(), 54);
+    assert!(staged.iter().all(|batch| (1..=16).contains(&batch.len())));
+    assert!(staged.iter().flatten().all(|item| item.1 > 0));
+    assert_eq!(staged.iter().flatten().collect::<BTreeSet<_>>().len(), 54);
     let (outcomes, ()) = timeout(Duration::from_secs(10), async {
         tokio::join!(group.publish_group(1, &staged), async {
             gate.proposed.notified().await;
-            competing.publish(&competing_keys).await.unwrap();
+            // A 50-item full-ack call bypasses Gather and fits one striped
+            // direct publication page.
+            assert!(
+                competing
+                    .publish_batch_at(&competing_keys, 1)
+                    .await
+                    .unwrap()
+            );
             gate.borrowed.notify_one();
         })
     })
     .await
     .expect("group compare and competing borrower must finish");
     let outcomes = outcomes.unwrap();
-    let [Err(rejected), Ok(true), Ok(true)] = outcomes.as_slice() else {
-        panic!("the retry must refuse only the first batch: {outcomes:?}");
+    let [Err(a), Err(b), Err(c), Err(mixed), Ok(true)] = outcomes.as_slice() else {
+        panic!("the retry must refuse the four unfunded batches: {outcomes:?}");
     };
-    assert_eq!(rejected.code(), Code::ResourceExhausted);
+    for rejected in [a, b, c, mixed] {
+        assert_eq!(rejected.code(), Code::ResourceExhausted);
+    }
+
+    // Keep the grouped flight at 54 raw entries. A later caller repeating
+    // a winning key must still succeed without claiming the returned credit.
+    assert!(group.publish_batch_at(&[blob(2, 1)], 1).await.unwrap());
 
     let ledger = ledger.lock().unwrap();
     assert_eq!(ledger.calls.committed, 2);
@@ -273,10 +298,10 @@ async fn final_donor_lost_after_group_planning_only_refuses_the_unfunded_batch()
         (1, &usage)
     );
     assert_eq!(ledger.rows[CONFIG].revision, 1);
-    for &item in &staged[0] {
+    for &item in staged[..FUNDED].iter().flatten() {
         assert!(!ledger.rows.contains_key(&object(item)));
     }
-    for (items, lane) in [(&competing_keys, 3), (&staged[1], 2), (&staged[2], 2)] {
+    for (items, lane) in [(&competing_keys, 3), (&staged[FUNDED], 2)] {
         for &item in items {
             let row = &ledger.rows[&object(item)];
             assert_eq!(row.version, 1);

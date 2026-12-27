@@ -1,41 +1,9 @@
 //! Real-voter append across striped receipt and action revision boundaries.
-//! Requires trusted local FORGE_TEST_ETCD and FORGE_TEST_ETCDCTL on Linux.
-#![cfg(target_os = "linux")]
-#![deny(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "quorum_pool/child.rs"]
-mod child;
-#[allow(dead_code)]
-#[path = "../examples/quorum-audit/format.rs"]
-mod format;
-#[allow(dead_code)]
-#[path = "live_growth/gate.rs"]
-mod gate;
-#[allow(dead_code, unsafe_code)] // Reuse the bounded subprocess watchdog.
-#[path = "../examples/forge-verify/process.rs"]
-mod process;
-#[allow(dead_code)]
-#[path = "../examples/prefill-load/oracle.rs"]
-mod reference;
-#[allow(dead_code)]
-#[path = "../examples/forge-verify/operator/rpc.rs"]
-mod rpc;
-#[allow(dead_code)]
-mod support;
-#[allow(dead_code)]
-#[path = "quorum_large_loss/voters.rs"]
-mod voters;
-
-mod codec {
-    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
-}
-
-#[allow(dead_code, clippy::doc_lazy_continuation)]
-mod wire {
-    tonic::include_proto!("api");
-}
-
+use super::{
+    CAPTURE, CONFIG, MAX_CONFIG, Result, START, USAGE, format, gate, process, reference, rpc,
+    service, support, triple, voters, wire,
+};
 use rpc::{Blob, Client};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,25 +13,9 @@ use tokio::time::timeout;
 use voters::Voters;
 use wire::build::bazel::remote::execution::v2 as api;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const START: Duration = Duration::from_secs(15);
-const CAPTURE: usize = 16 << 10;
-const MAX_CONFIG: usize = 4096; // Used by the shared independent wire decoder.
-const CONFIG: &[u8] = b"/forge/v1/config";
-const USAGE: &[u8] = b"/forge/v1/usage";
-
-fn triple(ports: [u16; 3]) -> String {
-    ports.map(|port| port.to_string()).join(",")
-}
-
 fn command(verb: &str, config: &Path, acks: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
-    command
-        .env_clear()
-        .env("TOKIO_WORKER_THREADS", "2")
-        .env("FORGE_MIRROR_ACKS", acks)
-        .arg(verb)
-        .arg(config);
+    let mut command = service(verb, acks);
+    command.arg(config);
     command
 }
 
@@ -221,6 +173,7 @@ fn start_router(root: &TestRoot, config: &Path, acks: &str) -> Result<Service> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires three real Linux voters and disposable storage"]
 async fn striped_append_covers_receipts_newer_than_action_usage() -> Result<()> {
+    let _case = super::CASE.lock().await;
     timeout(Duration::from_secs(100), async {
         for acks in ["3", "2"] {
             exercise(acks).await?;

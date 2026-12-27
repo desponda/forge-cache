@@ -181,6 +181,18 @@ have no effect. Update the list and restart that router to change the
 preference. Unset the variable and restart to restore ordinary rotation.
 Neither operation changes the bootstrap or the catalog.
 
+## Independently committed receipt counters
+
+[Striped initialization](CLI.md#spread-receipt-writes-across-eight-counters)
+is an opt-in fresh format for standard owners. It preserves the owner
+triples, voting quorum, acknowledgement policy, action limit and total
+receipt capacity. A router still checks all eight counters in one
+linearizable snapshot. Separate writes conflict only where the
+transaction predicates overlap. One hot lane can still be a bottleneck.
+Use the [accounting decision](decisions/0036-striped-receipts.md)
+for the smaller transaction pages and upgrade boundaries. The original
+single-counter page sizes below apply to `quorum-init`.
+
 ## Publication and limits
 
 The limits and acknowledgement exceptions below describe the standard
