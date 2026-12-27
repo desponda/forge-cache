@@ -117,6 +117,9 @@ pub use large_retire::LargeRetirement;
 #[cfg(test)]
 #[path = "store/tests/large_retirement.rs"]
 mod large_retirement;
+#[cfg(test)]
+#[path = "store/tests/large_snapshot.rs"]
+mod large_snapshot;
 mod member;
 mod placement;
 mod presence;
@@ -128,6 +131,7 @@ mod register_mapping;
 mod repair_presence;
 mod retention;
 mod retention_metrics;
+mod snapshot;
 #[cfg(test)]
 #[path = "store/tests/retirement_cuts.rs"]
 mod retirement_cuts;
@@ -226,6 +230,14 @@ pub struct Ownership {
     pub exclusive_chunks: u64,
     pub exclusive_bytes: u64,
     pub dependent_actions: Option<u64>,
+}
+
+/// A single committed revision of a dedicated large owner. The file
+/// description pins the owner lease. No caller can publish through it.
+pub struct LargeSnapshot {
+    tx: redb::ReadTransaction,
+    reader: forge_storage::segment::SegmentReader,
+    end: u64,
 }
 
 pub struct Store {
@@ -466,6 +478,24 @@ impl Store {
             StoreFormat::Standard | StoreFormat::Mapping => OBJECT_LIMIT,
             StoreFormat::Large => LARGE_OBJECT_LIMIT,
         }
+    }
+
+    /// Capture the index and its corresponding segment high-water mark
+    /// together, before starting a potentially long upload admission.
+    pub fn large_snapshot(&self) -> io::Result<LargeSnapshot> {
+        self.require_large_append_only()?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let end = {
+            let usage = tx.open_table(USAGE).map_err(Error::other)?;
+            let (_, end) = usage
+                .get(0)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value();
+            end
+        };
+        let reader = self.payload.committed_reader(end)?;
+        Ok(LargeSnapshot { tx, reader, end })
     }
 
     fn require_large_append_only(&self) -> io::Result<()> {

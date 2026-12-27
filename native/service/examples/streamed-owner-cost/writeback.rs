@@ -44,7 +44,7 @@ fn executable_arg(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf> {
     Ok(PathBuf::from(binary))
 }
 
-fn volume_path(block: Option<OsString>, tmpdir: Option<OsString>) -> Result<PathBuf> {
+pub(super) fn volume_path(block: Option<OsString>, tmpdir: Option<OsString>) -> Result<PathBuf> {
     if block.as_deref() != Some(OsStr::new("1")) {
         return Err("writeback requires FORGE_COST_BLOCK_STAT=1".into());
     }
@@ -55,7 +55,7 @@ fn volume_path(block: Option<OsString>, tmpdir: Option<OsString>) -> Result<Path
     Ok(path)
 }
 
-fn check_mount(path: &Path, volume: &File) -> Result<()> {
+pub(super) fn check_mount(path: &Path, volume: &File) -> Result<()> {
     let parent = path.parent().ok_or("TMPDIR mount has no parent")?;
     let pinned = volume.metadata()?;
     let current = fs::symlink_metadata(path)?;
@@ -68,7 +68,7 @@ fn check_mount(path: &Path, volume: &File) -> Result<()> {
     Ok(())
 }
 
-fn open_volume(path: &Path) -> Result<File> {
+pub(super) fn open_volume(path: &Path) -> Result<File> {
     if path.canonicalize()?.as_os_str() != path.as_os_str() {
         return Err("TMPDIR must be a canonical, nonsymlink mountpoint".into());
     }
@@ -81,7 +81,7 @@ fn open_volume(path: &Path) -> Result<File> {
     Ok(volume)
 }
 
-fn service_sha256(path: &Path) -> Result<String> {
+pub(super) fn service_sha256(path: &Path) -> Result<String> {
     let executable = File::from(open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -107,7 +107,7 @@ fn ns(started: Instant) -> u64 {
     started.elapsed().as_nanos() as u64
 }
 
-async fn sync_volume(path: &Path, volume: &File, root: &Arc<TrialDir>) -> Result<u64> {
+pub(super) async fn sync_volume(path: &Path, volume: &File, root: &Arc<TrialDir>) -> Result<u64> {
     check_mount(path, volume)?;
     let fd = volume.try_clone()?;
     let root = root.clone();
@@ -137,7 +137,7 @@ async fn flush(job: impl FnOnce() -> io::Result<()> + Send + 'static) -> Result<
     Ok(())
 }
 
-fn require_segment(sample: &Sample, expected: u64) -> Result<()> {
+pub(super) fn require_segment(sample: &Sample, expected: u64) -> Result<()> {
     if sample.segment != expected {
         return Err(format!(
             "owner segment is {} bytes, expected {expected}",
@@ -148,7 +148,7 @@ fn require_segment(sample: &Sample, expected: u64) -> Result<()> {
     Ok(())
 }
 
-fn owner_delta(before: &Sample, after: &Sample) -> Result<Value> {
+pub(super) fn owner_delta(before: &Sample, after: &Sample) -> Result<Value> {
     let delta = after.since(before)?;
     if delta["proc_io_delta"].is_null() {
         return Err("owner process I/O counters are unavailable".into());
