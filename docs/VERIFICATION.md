@@ -1136,6 +1136,13 @@ fresh output bases recorded 0, 13, 11 and 13 remote hits out of 13.
 The original owner reopened at the pinned identity, 45 repairs drained
 and 39 direct reads verified the final outputs. The repair count depends
 on toolchain and output contents. Require nonzero debt followed by zero.
+During the 20-second drain check, a busy read-only sample can leave
+one interval unobserved. Only exit 1 with empty standard output and
+the exact action-store busy message qualifies. Retain the failed
+sample's logs and wait at least 1.1 seconds before sampling again.
+A busy reply never proves zero debt. Malformed responses, additional
+diagnostics and cleanup failures fail the drill. The repair and build
+commands are never replayed by this check.
 This is a local action store with two required writes to a three-owner
 group. The [team fixture](../test/team-workspace/README.md) can instead
 use a running, disposable shared endpoint. It retains the output bases
