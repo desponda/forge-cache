@@ -138,6 +138,13 @@ serving routers expose a bounded counter bank for the locally observed
 committed groups. Scraping never calls owners or voters. Consult
 `quorum-status` for authoritative outstanding debt.
 
+[Preferred reads](QUORUM.md#prefer-reads-near-a-router) project an
+operator-supplied list of nearby identities onto each pinned catalog
+view. A three-bit mask per group breaks ties after transport health.
+The router rebuilds masks for appended and replaced volumes. Ordinary
+reads retain their fallback set. Mutations still use the same required
+owner set. No shared metadata or background probes are added.
+
 Shared large routers can [verify action outputs at the owner](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers).
 The setting stays local to serving processes. A hit still needs published
 receipts, complete verified file proofs and a final placement revision

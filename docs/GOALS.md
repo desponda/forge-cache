@@ -28,6 +28,11 @@ affected objects on the returned volume after every repair. The
 runs slowed down. Repeat against independent disks with a growing
 catalog and real build traffic before sizing a deployment.
 
+[Nearby reads](VERIFICATION.md#nearby-owner-reads) exercised standard
+and large shared catalogs with a preferred pin, its loss and fallback.
+Test independent zones under skew and count transferred bytes alongside
+tail latency before recommending an operator policy.
+
 The [paired large action replay](../native/service/examples/verify-load/SHARED_LARGE.md#measured-on-one-linux-host)
 on a shared catalog verified the same 16 MiB + 1 B file at an owner on
 every hit. The median combined lookup and download time fell by 18.8%

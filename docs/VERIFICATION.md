@@ -448,6 +448,28 @@ the file through the router and the companion at each original owner.
 Check [the limits and downgrade procedure](decisions/0028-large-action-files.md)
 before enabling large actions. None of these trials used independent hosts.
 
+## Nearby owner reads
+
+From `native/service` on Linux, set `FORGE_TEST_ETCD` and
+`FORGE_TEST_ETCDCTL` to absolute paths for etcd and etcdctl 3.7.5.
+Use a fresh disposable `TMPDIR` with anonymous temporary file support
+and at least 2 GiB free.
+
+```sh
+cargo test --offline --locked --bin forge-service -- nearby rotation:: catalog::routing
+cargo test --offline --locked --test quorum_pool -- nearby_roles
+cargo test --offline --locked --test quorum_pool -- --ignored --test-threads=1 nearby
+```
+
+The first checks exercise rotation across 216 health and preference
+combinations, malformed settings and pinned route changes. In the live
+trials, check per-owner counters for a plain router, a preferred router
+and pool, verify exact reads after an owner stops and require a new
+identity at the same address to lose the old preference. Both profiles
+passed on ARM64 Linux with three local voters. These runs exercise
+routing within one guest. Repeat on independent hosts before attributing
+savings to inter-zone traffic.
+
 ## Shared fixed-roster large catalog
 
 For opt-in [owner verification](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers)

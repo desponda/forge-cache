@@ -66,6 +66,10 @@ impl Settings {
                 Some("FORGE_MIRROR_ACKS") => {
                     return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
                 }
+                // Validate the list here as well as in each worker's policy.
+                Some("FORGE_NEAR_OWNER_IDS") => {
+                    super::nearby::Owners::parse(Some(&value))?;
+                }
                 Some("FORGE_LOCAL_VERIFY") if value == "0" || value == "1" => {}
                 Some("FORGE_LOCAL_VERIFY") => {
                     return Err("FORGE_LOCAL_VERIFY must be 0 or 1".into());
