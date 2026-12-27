@@ -60,6 +60,10 @@ const COMMIT: &str = "/forge.actions.v1.ActionRecords/Commit";
 enum Reply {
     #[default]
     Exact,
+    BadHttp,
+    WrongType,
+    MissingType,
+    DuplicateType,
     WrongMember,
     WrongKey,
     WrongSize,
@@ -94,9 +98,18 @@ fn checksum(record: &Record, data: &[u8]) -> Vec<u8> {
 }
 
 fn response(mode: Reply, record: &Record) -> Response<Body> {
-    let builder = Response::builder()
-        .header("content-type", "application/grpc")
-        .header(PIN, "11".repeat(32));
+    let builder = Response::builder();
+    let builder = match mode {
+        Reply::BadHttp => builder
+            .status(503)
+            .header("content-type", "application/grpc"),
+        Reply::WrongType => builder.header("content-type", "text/plain"),
+        Reply::MissingType => builder,
+        Reply::DuplicateType => builder
+            .header("content-type", "application/grpc")
+            .header("content-type", "application/grpc+proto"),
+        _ => builder.header("content-type", "application/grpc"),
+    };
     if matches!(mode, Reply::OpeningUnavailable) {
         return builder
             .header("grpc-status", "14")
@@ -262,12 +275,27 @@ async fn check_replies(client: &Client, action: &Digest, shard: &Mutex<Shard>) {
         code(client.action(action).await, Reply::Exact),
         Code::NotFound
     );
+    let malformed = [
+        Reply::BadHttp,
+        Reply::WrongType,
+        Reply::MissingType,
+        Reply::DuplicateType,
+    ];
+    for mode in malformed {
+        shard.lock().unwrap().mode = mode;
+        assert_eq!(
+            code(client.action(action).await, mode),
+            Code::DataLoss,
+            "{mode:?} concealed absence"
+        );
+    }
+    shard.lock().unwrap().mode = Reply::Exact;
     assert_eq!(
         client.update(action, &action_result()).await.unwrap(),
         action_result()
     );
     assert_eq!(client.action(action).await.unwrap(), action_result());
-    let mut fetches = 2;
+    let mut fetches = 2 + malformed.len();
     let mut commits = 1;
 
     for mode in [
@@ -280,7 +308,10 @@ async fn check_replies(client: &Client, action: &Digest, shard: &Mutex<Shard>) {
         Reply::MissingStatus,
         Reply::LateMissing,
         Reply::LateUnavailable,
-    ] {
+    ]
+    .into_iter()
+    .chain(malformed)
+    {
         shard.lock().unwrap().mode = mode;
         let status = code(client.action(action).await, mode);
         assert_ne!(status, Code::NotFound, "{mode:?} was reported as a miss");

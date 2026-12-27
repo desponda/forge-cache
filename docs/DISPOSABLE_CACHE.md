@@ -139,9 +139,9 @@ do
     mkdir "$ROOT/$store"
     "$FORGE" prepare-member "$ROOT/$store" > "$ROOT/$store.pin"
 done
-"$FORGE" disposable-layout "$MAP" \
-    "19101=$(cat "$ROOT/cas0.pin"),19102=$(cat "$ROOT/cas1.pin")" \
-    "19201=$(cat "$ROOT/ac0.pin"),19202=$(cat "$ROOT/ac1.pin")"
+CAS_MEMBERS="19101=$(cat "$ROOT/cas0.pin"),19102=$(cat "$ROOT/cas1.pin")"
+ACTION_MEMBERS="19201=$(cat "$ROOT/ac0.pin"),19202=$(cat "$ROOT/ac1.pin")"
+"$FORGE" disposable-layout "$MAP" "$CAS_MEMBERS" "$ACTION_MEMBERS"
 "$FORGE" disposable-bind "$MAP" 19201 "$ROOT/ac0"
 "$FORGE" disposable-bind "$MAP" 19202 "$ROOT/ac1"
 ```

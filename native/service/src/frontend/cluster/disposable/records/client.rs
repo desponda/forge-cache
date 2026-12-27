@@ -123,7 +123,12 @@ fn fetched(
 }
 
 async fn call(peer: &Peer, method: Method, query: Record) -> Result<Record, Status> {
-    let mut client = Grpc::new(peer.frontend.unary_channel()?)
+    use tower::ServiceExt as _;
+    let channel = peer
+        .frontend
+        .unary_channel()?
+        .map_response(completion::receipt);
+    let mut client = Grpc::new(channel)
         .max_encoding_message_size(MAX_WIRE)
         .max_decoding_message_size(MAX_WIRE);
     let until = Instant::now() + Duration::from_secs(5);
