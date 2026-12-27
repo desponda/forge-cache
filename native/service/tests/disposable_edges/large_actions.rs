@@ -167,8 +167,28 @@ async fn exercise_large_action_closure() {
     assert!(a.update(&oversized_key, &oversized).await.is_err());
     miss(&b, &oversized_key).await;
 
-    lose(cas_zero).await;
     drop((a, b, cas_zero_client, cas_one_client));
+    stop(left);
+    stop(right);
+    stop(cas_zero);
+
+    // Reopen the same pinned data without its verifier. Fresh edges dial
+    // the restarted owner, so the refusal cannot come from a stale channel.
+    let cas_zero = configured_owner(&root, &cas_dirs[0], cas_ports[0], false);
+    let left = large_edge(&root, &layout, &spool_dirs[0], false);
+    let right = large_edge(&root, &layout, &spool_dirs[1], true);
+    let streaming = Client::new(&left);
+    let proof = Client::new(&right);
+    assert_eq!(streaming.action(&large_key).await.unwrap(), large_result);
+    assert_eq!(
+        proof.action(&large_key).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+    proof.stream(&large, 0, 0, Code::Ok).await;
+    assert_eq!(proof.action(&small_key).await.unwrap(), small_result);
+
+    lose(cas_zero).await;
+    drop((streaming, proof));
     stop(left);
     stop(right);
     let offline_left = large_edge(&root, &layout, &spool_dirs[0], false);
