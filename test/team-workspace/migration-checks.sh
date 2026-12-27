@@ -7,6 +7,25 @@ bounded() {
         [[ $sized -le $2 ]] || fail "missing, linked, unreadable, or oversized ${1##*/}"
 }
 
+workspace_inputs() (
+    local path
+    local -a inputs=(
+        WORKSPACE BUILD.bazel onboard.bzl capacity.rs cutover_oracle.rs disk-deltas.rs
+        run-id toolchain.receipt fixtures/before.stat fixtures/after.stat
+    )
+    [[ -d $1 && ! -L $1 ]] && cd -- "$1" || fail 'missing or linked staged workspace'
+    [[ -d fixtures && ! -L fixtures ]] || fail 'missing or linked fixture directory'
+    for path in "${inputs[@]}"; do
+        bounded "$path" $((1024 * 1024))
+    done
+    sha256sum -- "${inputs[@]}"
+)
+
+check_workspace_inputs() {
+    bounded "$2" 4096
+    workspace_inputs "$1" | cmp -s - "$2" || fail 'staged workspace inputs differ from the reference'
+}
+
 outputs() (
     local name=$1 bin path hash
     shift

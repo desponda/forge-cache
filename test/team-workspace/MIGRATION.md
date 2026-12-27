@@ -36,7 +36,9 @@ bounded phase deadlines.
 
 The reference fixture first checks its 13-action cold, warm, edit, and repeat
 builds and saves the exact input and output evidence. The migration runner
-then restores that fixture's original input for the four migration phases.
+then restores the edited snapshot. It checks the staged build definitions,
+sources, snapshots, run ID, and toolchain receipt against the pre-build
+input manifest before and after each migration build.
 
 | Phase | Cache route and expected action outcomes |
 | --- | --- |

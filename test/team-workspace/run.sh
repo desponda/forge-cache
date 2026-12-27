@@ -25,6 +25,7 @@ available=$(df -Pk -- "$scratch" | awk 'NR == 2 { print $4 }')
 [[ $available =~ ^[0-9]+$ && $available -ge $((1024 * 1024)) ]] || fail "scratch needs at least 1 GiB free"
 
 fixture=$(cd -- "$(dirname -- "$0")" && pwd -P)
+source "$fixture/migration-checks.sh"
 repo=$(cd -- "$fixture/../.." && pwd -P)
 run=$(mktemp -d -- "$scratch/forge-team-workspace.XXXXXXXX")
 mkdir -- "$run/"{home,tmp,workspace,evidence}
@@ -78,10 +79,10 @@ cat /proc/sys/kernel/random/uuid > run-id
     cat "$evidence/rustc-version"
     sha256sum -- "$rustc"
 } > toolchain.receipt
-sha256sum -- ./*.rs run-id toolchain.receipt > "$evidence/inputs.sha256"
 mkdir fixtures
 printf '%s\n' '1 0 100 20 2 0 200 30 3 40 50 4 5 6 7 8 9' > fixtures/before.stat
 printf '%s\n' '2 0 103 24 4 0 210 35 0 44 60 4 5 6 7 10 11' > fixtures/after.stat
+workspace_inputs "$run/workspace" > "$evidence/inputs.sha256"
 
 previous=
 for phase in cold warm edit repeat; do

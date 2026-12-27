@@ -97,6 +97,33 @@ cp -- "$warm/capacity.bin" "$bin/capacity.bin"
 outputs canary capacity.bin >"$scratch/hash"
 head -n 1 "$evidence/warm.hashes" | cmp -s - "$scratch/hash"
 
+# A build definition can change without changing any comparable action.
+# Keep the staged inputs tied to a receipt taken before the reference build.
+inputs="$scratch/input workspace"
+mkdir -p -- "$inputs/fixtures"
+for path in WORKSPACE BUILD.bazel onboard.bzl capacity.rs cutover_oracle.rs disk-deltas.rs \
+    run-id toolchain.receipt fixtures/before.stat fixtures/after.stat; do
+    printf '%s\n' "$path" >"$inputs/$path"
+done
+manifest="$scratch/inputs.sha256"
+workspace_inputs "$inputs" >"$manifest"
+check_workspace_inputs "$inputs" "$manifest"
+sed '$d' "$manifest" >"$scratch/incomplete.sha256"
+reject 'staged workspace inputs differ' check_workspace_inputs "$inputs" "$scratch/incomplete.sha256"
+cp -- "$inputs/BUILD.bazel" "$scratch/BUILD.bazel"
+printf '# comment added after the build\n' >>"$inputs/BUILD.bazel"
+reject 'staged workspace inputs differ' check_workspace_inputs "$inputs" "$manifest"
+cp -- "$scratch/BUILD.bazel" "$inputs/BUILD.bazel"
+mv -- "$inputs/fixtures" "$scratch/fixtures"
+ln -s -- "$scratch/fixtures" "$inputs/fixtures"
+reject 'missing or linked fixture directory' check_workspace_inputs "$inputs" "$manifest"
+rm -- "$inputs/fixtures"
+mv -- "$scratch/fixtures" "$inputs/fixtures"
+rm -- "$inputs/onboard.bzl"
+printf 'onboard.bzl\n' >"$scratch/onboard.bzl"
+ln -s -- "$scratch/onboard.bzl" "$inputs/onboard.bzl"
+reject 'missing, linked, unreadable, or oversized onboard.bzl' check_workspace_inputs "$inputs" "$manifest"
+
 # Use a tiny cap to exercise the exact limit and the one-byte overflow.
 printf '1234' >"$scratch/log"
 bounded "$scratch/log" 4

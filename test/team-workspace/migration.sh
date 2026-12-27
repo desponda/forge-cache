@@ -126,7 +126,8 @@ prior_runs=("$run"/forge-team-workspace.*)
 [[ ${#prior_runs[@]} == 1 ]] || fail 'expected one reference workspace'
 work=${prior_runs[0]}
 evidence=$work/evidence
-for staged in "$work" "$evidence" "$work/workspace" "$work/home" "$work/tmp" "$work/bazel"; do
+for staged in "$work" "$evidence" "$work/workspace" "$work/workspace/fixtures" \
+    "$work/home" "$work/tmp" "$work/bazel"; do
     [[ -d $staged && ! -L $staged ]] || fail "reference workspace is missing or linked: ${staged##*/}"
 done
 bounded "$work/workspace/fixtures/after.stat" 256
@@ -141,6 +142,7 @@ cmp -s "$work/workspace/fixtures/after.stat" \
     <(printf '%s\n' '2 0 103 24 4 0 214 35 0 44 60 4 5 6 7 10 11') ||
     fail 'reference edit differs from the staged fixture'
 printf '%s\n' '2 0 103 24 4 0 210 35 0 44 60 4 5 6 7 10 11' >"$work/workspace/fixtures/after.stat"
+check_workspace_inputs "$work/workspace" "$evidence/inputs.sha256"
 store_fingerprint existing >"$run/existing.before"
 build_env=(env -i HOME="$work/home" TMPDIR="$work/tmp" PATH=/usr/bin:/bin LC_ALL=C)
 all_outputs=(
@@ -168,6 +170,7 @@ build() {
     local name=$1 started=$SECONDS
     phase=$name
     [[ ! -e $work/base-$name && ! -L $work/base-$name ]] || fail "$name: output base already exists"
+    check_workspace_inputs "$work/workspace" "$evidence/inputs.sha256"
     run_stage capture_build build_stage "$@" >"$run/$name.log" 2>&1
     build_exit=$stage_exit
     bounded "$run/$name.log" $((1024 * 1024))
@@ -176,6 +179,7 @@ build() {
     fi
     printf '%s\n' "$build_exit" >"$run/$name.exit"
     printf '%s\n' "$((SECONDS - started))" >"$run/$name.seconds"
+    check_workspace_inputs "$work/workspace" "$evidence/inputs.sha256"
 }
 
 explain() {
