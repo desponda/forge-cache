@@ -473,10 +473,10 @@ async fn exercise(size: usize, tail: u8) {
     stop(spare);
     let spare = large_owner(&root, &spare_dir, spare_port);
     refused(&mut activate()); // Activation must recheck inventory.
-    for i in 0..2 {
+    for (i, path) in replacement.paths.iter().enumerate() {
         assert_eq!(
             setup(&mut fleet.command(i, "status")),
-            fs::read_to_string(&replacement.paths[i]).unwrap()
+            fs::read_to_string(path).unwrap()
         );
     }
     stop(spare);
