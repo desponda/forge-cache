@@ -72,13 +72,19 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
   share unchanged regions across outputs, even when their offsets move.
   Ordinary reads leave stored bytes in place.
   [Storage write accounting](docs/MEASURING_WRITES.md)
-- **Canary and measure a migration.** Keep the source live and follow the
-  [one-target canary and rollback](docs/CACHE_MIGRATION.md#qualify-a-canary-and-rehearse-rollback)
-  with a separate shadow. Before switching clients, check
-  [catalog and owner capacity](docs/QUORUM_CAPACITY.md#choose-a-supported-next-step),
-  compare [whole-window spend](docs/CACHE_MIGRATION.md#compare-a-canarys-measured-cost)
-  and [paired hit coverage](docs/CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
-  These are separate measurements; dual writes and cache merging are unsupported.
+- **Try a migration on one target.** [Rehearse a rollback](docs/CACHE_MIGRATION.md)
+  between two local cache endpoints. Verify the same Bazel actions and
+  output bytes with fresh clients before switching a team.
+- **Replace a disk without restarting the cache.** With
+  [rolling one-copy storage](docs/OWNER_ROTATION.md), keep both frontends
+  serving while replacing a lost disk. In a
+  [Bazel trial](docs/VERIFICATION.md#replace-a-live-one-copy-slot) only
+  the action missing an output ran again.
+- **Compare cost per successful build.** Turn two measurement windows
+  into a [standalone report](docs/CACHE_COST.md) with measured writes,
+  failed attempts and separate estimates for avoided compute. Check
+  [which expensive actions stayed cached](docs/CACHE_COST.md#read-paired-hit-coverage-alongside-cost)
+  using the same reference build for both endpoints.
 
 ## Choose a deployment
 

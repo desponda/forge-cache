@@ -167,3 +167,30 @@ fn different_fleets_with_the_same_owner_map_cannot_exchange_stages() {
     assert_eq!(first.phase(&map).unwrap(), Phase::Base);
     assert_eq!(other.phase(&map).unwrap(), Phase::Base);
 }
+
+#[test]
+fn rolling_bind_resumes_an_interrupted_membership_write() {
+    let scratch = Dir::new();
+    let root = scratch.0.join("rolling");
+    let map = map();
+    let roster = format!("{},{}", "11".repeat(32), "22".repeat(32));
+    let other = format!("{},{}", "11".repeat(32), "33".repeat(32));
+    State::create_rolling(&map, &root, &member(0x11)).unwrap();
+    let digest = State::bind(&map, &root, &roster).unwrap();
+    let genesis = fs::read(root.join("head")).unwrap();
+    let members = fs::read(root.join(MEMBERS)).unwrap();
+    for pending in [b"".as_slice(), &members[..10], &members] {
+        fs::rename(root.join(MEMBERS), root.join(".members.pending")).unwrap();
+        fs::write(root.join(".members.pending"), pending).unwrap();
+        assert!(State::open(&map, &root).is_err());
+        assert!(State::bind(&map, &root, &other).is_err());
+        assert_eq!(fs::read(root.join(".members.pending")).unwrap(), pending);
+        assert_eq!(State::bind(&map, &root, &roster).unwrap(), digest);
+        assert_eq!(fs::read(root.join(MEMBERS)).unwrap(), members);
+        assert_eq!(fs::read(root.join("head")).unwrap(), genesis);
+        assert_eq!(
+            State::open(&map, &root).unwrap().current(&map).unwrap().0,
+            super::super::rolling::Epoch::initial(&map)
+        );
+    }
+}

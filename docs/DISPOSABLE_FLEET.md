@@ -17,6 +17,10 @@ on every frontend host. Keep the action roster and map unchanged for the fleet.
 Choose a private, durable local control path on each root. Keep transferred
 receipts outside these paths.
 
+This profile adds capacity once. To also replace individual CAS disks,
+choose [rolling roots](OWNER_ROTATION.md) before enrollment. The
+profiles use distinct root formats and reports.
+
 ## Initialize and bind every root
 
 Run the initializer once on each root with the same fleet count. Use a new
