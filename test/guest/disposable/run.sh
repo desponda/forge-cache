@@ -2,7 +2,7 @@
 set -eu
 umask 077
 export LC_ALL=C PATH=/bin:/sbin:/usr/bin:/usr/sbin TMPDIR=/run
-slot= phase= boot=
+slot= phase= boot= fleet=
 fail() { printf 'disposable lab slot=%s phase=%s: %s\n' "$slot" "$phase" "$*" >&2; exit 1; }
 emit() { printf 'DLAB_%s slot=%s boot=%s phase=%s%s\n' "$1" "$slot" "$boot" "$phase" "${2-}"; }
 
@@ -10,13 +10,15 @@ IFS= read -r cmdline </proc/cmdline
 set -f
 for word in $cmdline; do
     case "$word" in
-        forgeid=[1-6]) [ -z "$slot" ] || fail 'duplicate slot'; slot=${word#*=} ;;
+        forgeid=[1-7]) [ -z "$slot" ] || fail 'duplicate slot'; slot=${word#*=} ;;
         forgephase=fresh|forgephase=reopen) [ -z "$phase" ] || fail 'duplicate phase'; phase=${word#*=} ;;
-        forgeid=*|forgephase=*) fail 'invalid boot selector' ;;
+        forgefleet=1) [ -z "$fleet" ] || fail 'duplicate fleet selector'; fleet=1 ;;
+        forgeid=*|forgephase=*|forgefleet=*) fail 'invalid boot selector' ;;
     esac
 done
 set +f
 [ -n "$slot" ] && [ -n "$phase" ] || fail 'missing boot selector'
+[ "$slot" != 7 ] || [ "$fleet" = 1 ] || fail 'slot 7 requires fleet mode'
 IFS= read -r boot </proc/sys/kernel/random/boot_id
 printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ||
     fail 'invalid kernel boot ID'
@@ -34,6 +36,12 @@ done
 for marker in go ac0-cut routes-closed finish; do
     [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] || fail "stale marker $marker"
 done
+if [ "$fleet" = 1 ]; then
+    [ -f /host/fleet.sh ] && [ ! -L /host/fleet.sh ] || fail 'missing staged fleet script'
+    for marker in candidate roots prepare-2 prepared-1 prepared-2 mixed active-1 active-2 all-active; do
+        [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] || fail "stale fleet marker $marker"
+    done
+fi
 
 seconds() (
     IFS=' ' read -r uptime unused </proc/uptime
@@ -101,6 +109,11 @@ on_exit() {
             tail -c 2048 "$out/$log.err" >&2
             printf '\n' >&2
         done
+        if [ "$fleet" = 1 ] && [ -n "${fleet_log:-}" ] && [ -f "$out/$fleet_log.err" ]; then
+            printf '%s stderr:\n' "$fleet_log" >&2
+            tail -c 2048 "$out/$fleet_log.err" >&2
+            printf '\n' >&2
+        fi
     fi
     exit "$rc"
 }
@@ -133,6 +146,7 @@ case "$slot" in
     1|2) role=edge; port=19000 ;;
     3|4) role=cas; port=$((19098 + slot)) ;;
     5|6) role=action; port=$((19196 + slot)) ;;
+    7) role=cas; port=19103 ;;
 esac
 store=/data/store
 pin_file=/data/member.pin
@@ -168,7 +182,7 @@ wait_marker() (
     alive
     [ "$(seconds)" -lt "$boot_deadline" ] || fail "deadline waiting for $name"
     [ -f "/host/$name" ] && [ ! -L "/host/$name" ] || fail "invalid marker $name"
-    [ "$name" = members ] || [ ! -s "/host/$name" ] || fail "nonempty marker $name"
+    [ "$name" = members ] || [ "${2-}" = data ] || [ ! -s "/host/$name" ] || fail "nonempty marker $name"
 )
 
 wait_line() (
@@ -191,11 +205,16 @@ printf '%s\n' "$cas_members" | grep -Eq '^19101=[0-9a-f]{64},19102=[0-9a-f]{64}$
     fail 'invalid CAS roster'
 printf '%s\n' "$action_members" | grep -Eq '^19201=[0-9a-f]{64},19202=[0-9a-f]{64}$' ||
     fail 'invalid action roster'
+if [ "$fleet" = 1 ]; then
+    . /host/fleet.sh
+    fleet_candidate
+fi
 case "$slot" in
     3) expected=${cas_members%%,*} ;;
     4) expected=${cas_members#*,} ;;
     5) expected=${action_members%%,*} ;;
     6) expected=${action_members#*,} ;;
+    7) expected=$candidate ;;
     *) expected= ;;
 esac
 if [ "$role" != edge ]; then
@@ -211,12 +230,27 @@ if [ "$role" = action ] && [ "$phase" = fresh ]; then
     timeout -k 1 15 env -i PATH="$PATH" LC_ALL=C TMPDIR=/run "$forge" disposable-bind "$layout" "$port" "$store" >"$out/bind.out" 2>"$out/bind.err"
 fi
 
-/host/relay "$slot" >"$out/relay.out" 2>"$out/relay.err" &
+if [ "$fleet" = 1 ]; then
+    /host/relay "$slot" --fleet >"$out/relay.out" 2>"$out/relay.err" &
+else
+    /host/relay "$slot" >"$out/relay.out" 2>"$out/relay.err" &
+fi
 relay_pid=$!
 wait_line "$out/relay.out" "RELAY_READY slot=$slot"
 case "$role" in
-    edge) set -- "$forge" disposable-edge "$layout" "$port" ;;
-    cas) set -- FORGE_REQUIRE_EXISTING_STORE=1 "$forge" "$store" "$port" ;;
+    edge)
+        if [ "$fleet" = 1 ]; then
+            fleet_setup_edge
+            set -- "$forge" disposable-live-edge "$layout" "$fleet_root" "$port" --fleet "$fleet_sha"
+        else
+            set -- "$forge" disposable-edge "$layout" "$port"
+        fi
+        ;;
+    cas)
+        set -- FORGE_REQUIRE_EXISTING_STORE=1 "$forge" "$store" "$port"
+        # Fleet growth probes writable capacity on the pinned CAS service.
+        if [ "$fleet" = 1 ]; then set -- FORGE_PREFILL_SOURCE=1 "$@"; fi
+        ;;
     action) set -- "$forge" disposable-actions "$layout" "$port" "$store" ;;
 esac
 env -i PATH="$PATH" LC_ALL=C TMPDIR=/run "$@" >"$out/service.out" 2>"$out/service.err" &
@@ -233,11 +267,13 @@ run_probe() (
 )
 
 wait_marker go
-if [ "$slot" = 1 ]; then
+if [ "$fleet" = 1 ]; then
+    if [ "$role" = edge ]; then fleet_run; fi
+elif [ "$slot" = 1 ]; then
     run_probe "$phase"
     emit CHECKED
 fi
-if [ "$phase" = reopen ] && [ "$role" = edge ]; then
+if [ -z "$fleet" ] && [ "$phase" = reopen ] && [ "$role" = edge ]; then
     wait_marker ac0-cut
     wait_line "$out/relay.out" "RELAY_CLOSED slot=$slot"
     emit CLOSED

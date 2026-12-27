@@ -92,9 +92,11 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-edge",
     "disposable-edge-capacity",
     "disposable-live-init",
+    "disposable-live-bind",
     "disposable-live-edge",
     "disposable-live-prepare",
     "disposable-live-activate",
+    "disposable-live-verify",
     "disposable-live-status",
     "disposable-live-capacity",
     "grow",
@@ -211,6 +213,21 @@ fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
     let second = args.get(1).copied().unwrap_or("(missing)");
     let mut stale = None;
     for form in forms.iter().filter(|form| named(form, first)) {
+        // Fleet variants precede their local forms in the inventory. Preserve
+        // local arity checks when an invocation does not select a variant.
+        let fleet = match form["id"].as_str() {
+            Some("disposable-live-init-fleet") => {
+                args.len() >= 5 || args.get(3) == Some(&"--fleet")
+            }
+            Some("disposable-live-edge-fleet") => {
+                args.len() >= 6 || args.get(4) == Some(&"--fleet")
+            }
+            Some("disposable-live-activate-fleet") => args.len() >= 6,
+            _ => true,
+        };
+        if !fleet {
+            continue;
+        }
         let prefix = list(form, "prefix")?;
         if args.len() < prefix.len()
             || prefix
@@ -270,6 +287,14 @@ impl<'a> Scan<'a> {
         let count = args.len() as u64;
         let min = form["minArgs"].as_u64();
         let max = form["maxArgs"].as_u64();
+        let invalid_option = match (id, count) {
+            ("disposable-capacity" | "disposable-edge-capacity", 3)
+            | ("disposable-live-capacity", 4) => args.last() != Some(&"--require-writable"),
+            ("disposable-live-init-fleet", 5) | ("disposable-live-edge-fleet", 6) => {
+                args[args.len() - 2] != "--fleet"
+            }
+            _ => false,
+        };
         if let Some(min) = min.filter(|&min| count < min) {
             self.issue(
                 file,
@@ -280,10 +305,7 @@ impl<'a> Scan<'a> {
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
-        } else if (matches!(id, "disposable-capacity" | "disposable-edge-capacity") && count == 3
-            || id == "disposable-live-capacity" && count == 4)
-            && args.last() != Some(&"--require-writable")
-        {
+        } else if invalid_option {
             self.issue(file, &format!("unsupported {id} option"));
         } else if let Some(counts) = form["argCounts"].as_array()
             && !counts.iter().any(|allowed| allowed.as_u64() == Some(count))
@@ -854,6 +876,96 @@ FORGE=/another/path/to/forge-service
                 "{DISPOSABLE_GROWTH_GUIDE}: unsupported disposable-live-capacity option"
             )],
         );
+    }
+
+    #[test]
+    fn disposable_fleet_checks_flags_and_receipt_counts() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing native configuration inventory",
+        )
+        .unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms,
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(doc, DOC);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for (id, usage) in [
+            (
+                "disposable-live-init-fleet",
+                "disposable-live-init FILE ROOT --fleet COUNT",
+            ),
+            (
+                "disposable-live-bind",
+                "disposable-live-bind FILE ROOT ROOT_IDS",
+            ),
+            (
+                "disposable-live-edge-fleet",
+                "disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256",
+            ),
+            (
+                "disposable-live-activate-fleet",
+                "disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT...",
+            ),
+            (
+                "disposable-live-verify",
+                "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...",
+            ),
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+            assert!(matches(&config["usageCommands"], usage), "{usage}");
+            assert!(
+                forms
+                    .iter()
+                    .any(|form| form["id"] == id && form["usage"] == usage)
+            );
+        }
+
+        scan.shell(
+            "disposable-live-init FILE ROOT --fleet
+             disposable-live-init FILE ROOT --group 2
+             disposable-live-bind FILE ROOT
+             disposable-live-bind FILE ROOT ROOT_IDS EXTRA
+             disposable-live-edge FILE ROOT PORT --fleet
+             disposable-live-edge FILE ROOT PORT --group FLEET_SHA256",
+            DISPOSABLE_GROWTH_GUIDE,
+        );
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [
+                "missing arguments for disposable-live-init-fleet: got 4, need 5",
+                "unsupported disposable-live-init-fleet option",
+                "missing arguments for disposable-live-bind: got 3, need 4",
+                "extra arguments for disposable-live-bind: got 5, max 4",
+                "missing arguments for disposable-live-edge-fleet: got 5, need 6",
+                "unsupported disposable-live-edge-fleet option",
+            ]
+            .map(|error| format!("{DISPOSABLE_GROWTH_GUIDE}: {error}")),
+        );
+        for verb in ["disposable-live-activate", "disposable-live-verify"] {
+            for receipts in 0..=9 {
+                let command = format!(
+                    "{verb} FILE ROOT STAGE_SHA256{}",
+                    " RECEIPT".repeat(receipts)
+                );
+                scan.shell(&command, DISPOSABLE_GROWTH_GUIDE);
+                let valid = (2..=8).contains(&receipts)
+                    || (verb == "disposable-live-activate" && receipts == 0);
+                assert_eq!(
+                    std::mem::take(&mut scan.errors).len(),
+                    usize::from(!valid),
+                    "{command}",
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Durable, append-only control state for one disposable CAS expansion.
 
-use super::{Layout, Phase, Result, decode, parse_seal, seal};
+mod enrollment;
+
+use super::manifest::parse_seal;
+use super::{Fleet, Layout, Phase, Result, decode, receipts, seal};
 use rustix::{
     fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, open, openat, statat},
     io::Errno,
@@ -14,6 +17,7 @@ use std::{
 };
 
 const IDENTITY: &str = "identity";
+const MEMBERS: &str = "members";
 const STAGE: &str = "stage";
 const ACTIVE: &str = "active";
 const MAX_RECORD: usize = 2048;
@@ -26,10 +30,15 @@ pub(super) struct State {
     path: PathBuf,
     directory: File,
     base: [u8; 32],
+    fleet: Option<Fleet>,
 }
 
 impl State {
     pub(super) fn create(map: &Layout, root: &Path) -> Result<()> {
+        Self::create_record(map, root, &seal(map.digest, None))
+    }
+
+    fn create_record(map: &Layout, root: &Path, identity: &[u8]) -> Result<()> {
         let (parent, name) = parent(root)?;
         mkdirat(&parent, name, Mode::from_raw_mode(0o700))?;
         let directory = File::from(openat(&parent, name, DIR, Mode::empty())?);
@@ -37,30 +46,33 @@ impl State {
             path: std::path::absolute(root)?,
             directory,
             base: map.digest,
+            fleet: None,
         };
         state.check()?;
-        state.publish(IDENTITY, ".identity.pending", &seal(map.digest, None))?;
+        state.publish(IDENTITY, ".identity.pending", identity)?;
         parent.sync_all()?;
         state.check()
     }
 
     pub(super) fn open(map: &Layout, root: &Path) -> Result<Self> {
+        let mut state = Self::directory(map, root)?;
+        state.fleet = state.membership()?;
+        state.directory.sync_all()?;
+        state.check()?;
+        Ok(state)
+    }
+
+    // Only enrollment may use a root without a complete membership.
+    fn directory(map: &Layout, root: &Path) -> Result<Self> {
         let (parent, name) = parent(root)?;
         let state = Self {
             path: std::path::absolute(root)?,
             directory: File::from(openat(&parent, name, DIR, Mode::empty())?),
             base: map.digest,
+            fleet: None,
         };
         state.check()?;
         state.check_entries()?;
-        let (identity, file) = state.read(IDENTITY)?.ok_or("missing growth identity")?;
-        if parse_seal(map.digest, &identity)?.is_some() {
-            return Err("growth root is bound to a different layout".into());
-        }
-        // Adopt a complete identity even if its publisher stopped before
-        // syncing the directory entry or the new root's parent.
-        file.sync_all()?;
-        state.directory.sync_all()?;
         parent.sync_all()?;
         state.check()?;
         Ok(state)
@@ -91,6 +103,9 @@ impl State {
         if map.digest != self.base {
             return Err("growth root is bound to a different layout".into());
         }
+        if self.fleet.is_some() && self.membership()? != self.fleet {
+            return Err("live fleet membership changed".into());
+        }
         // Read activation first. If it exists, the immutable stage must
         // already exist. Otherwise a concurrent activation may be observed
         // on the next sample, but can never appear without a complete stage.
@@ -99,10 +114,10 @@ impl State {
             (None, None) => Phase::Base,
             (None, Some(_)) => return Err("growth activation without a stage".into()),
             (Some((bytes, file)), active) => {
-                let stage = decode(map, &bytes)?;
+                let stage = self.decode_stage(map, &bytes)?;
                 file.sync_all()?;
                 let phase = if let Some((bytes, activation)) = active {
-                    if parse_seal(map.digest, &bytes)? != Some(stage.id) {
+                    if self.activation(stage.id) != bytes {
                         return Err("growth activation identifies a different stage".into());
                     }
                     activation.sync_all()?;
@@ -125,11 +140,16 @@ impl State {
         if stage_bytes.len() > MAX_RECORD {
             return Err("growth stage exceeds the record limit".into());
         }
-        decode(map, stage_bytes)?;
+        self.decode_stage(map, stage_bytes)?;
         self.publish(STAGE, ".stage.pending", stage_bytes)
     }
 
-    pub(super) fn activate(&self, map: &Layout, expected: [u8; 32]) -> Result<()> {
+    pub(super) fn activate(
+        &self,
+        map: &Layout,
+        expected: [u8; 32],
+        reports: &[String],
+    ) -> Result<()> {
         let guard = self.lock_file()?;
         guard.try_lock()?;
         let Phase::Prepared(stage) = self.phase(map)? else {
@@ -138,7 +158,12 @@ impl State {
         if stage.id != expected {
             return Err("growth activation requires the exact stage ID".into());
         }
-        self.publish(ACTIVE, ".active.pending", &seal(map.digest, Some(expected)))
+        if let Some(fleet) = &self.fleet {
+            receipts::require(map, &stage, fleet, reports, false)?;
+        } else if !reports.is_empty() {
+            return Err("unexpected fleet receipts on a local root".into());
+        }
+        self.publish(ACTIVE, ".active.pending", &self.activation(expected))
     }
 
     pub(super) fn share(&self) -> Result<File> {
@@ -171,7 +196,7 @@ impl State {
         for entry in Dir::read_from(&self.directory)? {
             match entry?.file_name().to_bytes() {
                 b"." | b".." | b"identity" | b"stage" | b"active" | b".identity.pending"
-                | b".stage.pending" | b".active.pending" => {}
+                | b"members" | b".members.pending" | b".stage.pending" | b".active.pending" => {}
                 _ => return Err("unexpected entry in disposable growth root".into()),
             }
         }

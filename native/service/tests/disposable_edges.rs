@@ -2,6 +2,14 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
+#[path = "disposable_edges/fleet_adoption.rs"]
+mod fleet_adoption;
+#[path = "disposable_edges/fleet_partitions.rs"]
+mod fleet_partitions;
+#[path = "disposable_edges/fleet_refusals.rs"]
+mod fleet_refusals;
+#[path = "disposable_edges/fleet_reopen.rs"]
+mod fleet_reopen;
 #[path = "disposable_edges/growth.rs"]
 mod growth;
 #[path = "disposable_edges/growth_adoption.rs"]
@@ -16,6 +24,9 @@ mod growth_failure;
 mod growth_inflight;
 #[path = "disposable_edges/growth_stream.rs"]
 mod growth_stream;
+#[allow(dead_code)]
+#[path = "../examples/prefill-load/oracle.rs"]
+mod placement_oracle;
 #[allow(dead_code, unsafe_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
@@ -57,6 +68,14 @@ fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
     command.env_clear().env("TOKIO_WORKER_THREADS", "2");
     command
+}
+
+fn fleet_command(verb: &str, map: &Path, root: &Path) -> Command {
+    let mut cmd = command();
+    cmd.arg(format!("disposable-live-{verb}"))
+        .arg(map)
+        .arg(root);
+    cmd
 }
 
 fn setup(command: &mut Command) -> String {

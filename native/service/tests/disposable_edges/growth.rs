@@ -4,10 +4,6 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tonic::transport::Endpoint;
 
-#[allow(dead_code)]
-#[path = "../../examples/prefill-load/oracle.rs"]
-mod placement_oracle;
-
 use placement_oracle::Placement;
 use wire::build::bazel::remote::execution::v2::{
     GetCapabilitiesRequest, capabilities_client::CapabilitiesClient,

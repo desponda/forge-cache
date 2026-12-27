@@ -28,7 +28,7 @@ func nicPair() throws -> (guest: FileHandle, bridge: FileHandle) {
 final class LAN {
     private let queue = DispatchQueue(label: "disposable-private-lan")
     private let ends: [FileHandle]
-    private let macs = (1...6).map(guestMAC)
+    private let macs: [[UInt8]]
     private var sources: [DispatchSourceRead] = []
     private var excluded = Set<Int>()
     private var sent = 0
@@ -37,6 +37,7 @@ final class LAN {
 
     init(_ ends: [FileHandle]) {
         self.ends = ends
+        macs = ends.indices.map { guestMAC($0 + 1) }
         for (index, end) in ends.enumerated() {
             let descriptor = end.fileDescriptor
             let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)

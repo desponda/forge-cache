@@ -1,13 +1,16 @@
-//! One online capacity addition shared by cooperative, local Linux edges.
+//! One online capacity addition across cooperative Linux edge processes.
 //! The original layout continues to identify the same action shards. Only
 //! CAS route selection changes. Both generations stay readable thereafter.
+mod fleet;
 mod follow;
 mod manifest;
+mod receipts;
 mod state;
 mod switch;
 
 use super::{Placement, Result, Roster, capacity, layout::Layout};
-use manifest::{decode, encode, parse_seal, seal};
+use fleet::{Fleet, Identity};
+use manifest::{decode, encode, seal};
 use serde_json::{Value, json};
 use sha2::{Sha256, digest::Output};
 use state::State;
@@ -111,7 +114,7 @@ async fn report(state: &State, path: &Path, map: &Layout, expected: &Phase) -> R
     if state.phase(map)? != *expected {
         return Err("growth changed during observation, check disposable-live-status".into());
     }
-    println!("{}", expected.report(map)?);
+    println!("{}", receipts::report(map, expected, state.fleet())?);
     Ok(())
 }
 
@@ -125,18 +128,42 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
     let path = Path::new(file);
     let root = Path::new(root);
     let map = Layout::load(path)?;
-    if name == "disposable-live-init" && options.is_empty() {
-        State::create(&map, root)?;
-        return unchanged(path, &map);
+    match (name, options) {
+        ("disposable-live-init", []) => {
+            State::create(&map, root)?;
+            return unchanged(path, &map);
+        }
+        ("disposable-live-init", [flag, count]) if flag == "--fleet" => {
+            let member = Identity::new(count)?;
+            State::create_member(&map, root, &member)?;
+            unchanged(path, &map)?;
+            println!("{:x}", Output::<Sha256>::from(member.local));
+            return Ok(());
+        }
+        ("disposable-live-bind", [members]) => {
+            let digest = State::bind(&map, root, members)?;
+            unchanged(path, &map)?;
+            println!("{:x}", Output::<Sha256>::from(digest));
+            return Ok(());
+        }
+        _ => {}
     }
     let state = State::open(&map, root)?;
     match (name, options) {
-        ("disposable-live-edge", [port]) => {
+        ("disposable-live-edge", [port, pins @ ..]) => {
+            match (state.fleet(), pins) {
+                (None, []) => {}
+                (Some(fleet), [flag, expected])
+                    if flag == "--fleet" && crate::parse_hash(expected)? == fleet.digest => {}
+                _ => {
+                    return Err("live edge requires the exact enrolled fleet, if configured".into());
+                }
+            }
             follow::serve(map, path, state, super::parse_port(port)?).await
         }
         ("disposable-live-prepare", [entries]) => {
-            let bytes = encode(&map, entries)?;
-            let stage = decode(&map, &bytes)?;
+            let bytes = state.plan(&map, entries)?;
+            let stage = state.decode_stage(&map, &bytes)?;
             if state.phase(&map)? != Phase::Base {
                 return Err("growth requires the original placement".into());
             }
@@ -145,7 +172,20 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
             state.prepare(&map, &bytes)?;
             report(&state, path, &map, &Phase::Prepared(stage)).await
         }
-        ("disposable-live-activate", [hash]) => {
+        ("disposable-live-verify", [hash, reports @ ..]) => {
+            let fleet = state
+                .fleet()
+                .ok_or("verification requires an enrolled fleet")?;
+            let Phase::Active(stage) = state.phase(&map)? else {
+                return Err("verification requires an active placement".into());
+            };
+            if crate::parse_hash(hash)? != stage.id {
+                return Err("expected the exact active stage digest".into());
+            }
+            receipts::require(&map, &stage, fleet, reports, true)?;
+            report(&state, path, &map, &Phase::Active(stage)).await
+        }
+        ("disposable-live-activate", [hash, reports @ ..]) => {
             let id = crate::parse_hash(hash)?;
             let Phase::Prepared(stage) = state.phase(&map)? else {
                 return Err("expected a prepared growth plan".into());
@@ -155,7 +195,7 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
             }
             candidates(&stage).await?;
             unchanged(path, &map)?;
-            state.activate(&map, id)?;
+            state.activate(&map, id, reports)?;
             report(&state, path, &map, &Phase::Active(stage)).await
         }
         ("disposable-live-status", []) => {
@@ -178,7 +218,7 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
             }
             println!(
                 "{}",
-                json!({"placement":phase.report(&map)?, "write_owners":sample.json})
+                json!({"placement":receipts::report(&map, &phase, state.fleet())?, "write_owners":sample.json})
             );
             sample.check(!flags.is_empty())?;
             Ok(())

@@ -81,7 +81,7 @@ fn additions(map: &Layout, entries: &str) -> Result<Vec<(u16, [u8; 32])>> {
     Ok(added)
 }
 
-fn finish(mut body: String) -> Vec<u8> {
+pub(super) fn finish(mut body: String) -> Vec<u8> {
     let checksum = Sha256::digest(body.as_bytes());
     writeln!(body, "sha256 {checksum:x}").expect("writing to String");
     body.into_bytes()
@@ -89,7 +89,7 @@ fn finish(mut body: String) -> Vec<u8> {
 
 // Return the domain and optional third line. Match LF framing exactly and
 // check the complete body before passing its fields to any caller.
-fn fields(base: [u8; 32], bytes: &[u8]) -> Result<(&str, Option<&str>)> {
+pub(super) fn fields(base: [u8; 32], bytes: &[u8]) -> Result<(&str, Option<&str>)> {
     if bytes.len() > MAX_BYTES {
         return Err("disposable live record exceeds 2 KiB".into());
     }
