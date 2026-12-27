@@ -360,7 +360,7 @@ mod tests {
         let mut item = api::batch_read_blobs_response::Response {
             digest: Some(blob.digest.clone()),
             status: Some(Default::default()),
-            data: blob.bytes.clone(),
+            data: blob.bytes.clone().into(),
             ..Default::default()
         };
         let check = |item| {
@@ -372,9 +372,11 @@ mod tests {
             )
         };
         assert!(check(item.clone()).is_ok());
-        item.data[0] ^= 1;
+        let mut corrupted = blob.bytes.clone();
+        corrupted[0] ^= 1;
+        item.data = corrupted.into();
         assert!(check(item.clone()).is_err());
-        item.data[0] ^= 1;
+        item.data = blob.bytes.clone().into();
         item.status = None;
         assert!(check(item.clone()).is_ok());
         item.status.get_or_insert_default().code = Code::Unavailable as i32;
@@ -383,6 +385,7 @@ mod tests {
         item.digest = None;
         assert!(check(item).is_err());
     }
+
     #[test]
     fn write_checks_every_confirmation() {
         let blobs = corpus();
