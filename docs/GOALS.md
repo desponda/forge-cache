@@ -19,7 +19,7 @@ action and rebuilt one. Both actions hit after cold reopen. Measure
 device I/O and cost per completed build under repeated loss. An outage between a hit and its
 download remains a client-visible risk.
 
-A one-copy router or fixed edge can [retain repeated CAS reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
+A one-copy router or edge can [retain repeated CAS reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
 In a local [owner outage test](VERIFICATION.md#one-copy-ram-reads) the
 warm edge served resident bytes. The cold edge missed. Action hits still
 required direct evidence. In a [1 MiB hot-set replay](DISPOSABLE_RAM.md#results),

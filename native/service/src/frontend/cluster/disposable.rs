@@ -90,8 +90,7 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
             && !(matches!(
                 name,
                 "disposable-router" | "disposable-edge" | "disposable-live-edge"
-            ) && setting == "FORGE_DIRECTORY_OUTPUTS")
-            && !(matches!(name, "disposable-router" | "disposable-edge") && ram_setting(&setting))
+            ) && (setting == "FORGE_DIRECTORY_OUTPUTS" || ram_setting(&setting)))
         {
             return Err(format!("{} is unsupported for {name}", setting.to_string_lossy()).into());
         }
@@ -164,9 +163,6 @@ fn parse_port(value: &str) -> Result<u16> {
 // shards reachable. Never rebuild the route from that subset.
 async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<()> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
-    if map.large && std::env::vars_os().any(|(setting, _)| ram_setting(&setting)) {
-        return Err("large disposable edges do not support frontend RAM".into());
-    }
     let ram = crate::frontend::ram::Cache::from_env(false)?;
     let spool = large::scratch(map.large, scratch)?;
     let actions = records::Records::remote(&map)?;

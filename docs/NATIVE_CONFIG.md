@@ -56,8 +56,9 @@ a CAS owner cannot be sampled or is write-fenced.
 For [one live CAS expansion](DISPOSABLE_GROWTH.md) on a standard layout,
 use a private local Linux state directory shared by every edge in the
 group. Live commands use the same immutable map and action shards and
-refuse large layouts. Leave `FORGE_*` settings unset except for
-`FORGE_DIRECTORY_OUTPUTS=0` or `1` on `disposable-live-edge`. Start each
+refuse large layouts. Only `disposable-live-edge` accepts the three RAM
+settings and `FORGE_DIRECTORY_OUTPUTS=0` or `1`. Keep `FORGE_*` unset
+for the live control commands. Start each
 added CAS owner with `FORGE_PREFILL_SOURCE=1` for the pinned capacity
 check at prepare and activation.
 

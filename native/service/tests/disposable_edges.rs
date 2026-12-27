@@ -47,8 +47,14 @@ mod codec {
 #[path = "cluster_contract/wire_client.rs"]
 mod wire_client;
 
+#[path = "disposable_edges/hot_growth.rs"]
+mod hot_growth;
+#[path = "disposable_edges/hot_large.rs"]
+mod hot_large;
 #[path = "disposable_edges/hot_owner_loss.rs"]
 mod hot_owner_loss;
+#[path = "disposable_edges/hot_reads.rs"]
+mod hot_reads;
 #[path = "disposable_edges/large_actions.rs"]
 mod large_actions;
 #[path = "disposable_edges/large_fixture.rs"]
@@ -528,6 +534,3 @@ async fn disposable_edges_missing_tree_preserves_saved_leaf_integrity_error() {
     .await
     .expect("missing Tree fixture deadline");
 }
-
-#[path = "disposable_edges/hot_reads.rs"]
-mod hot_reads;

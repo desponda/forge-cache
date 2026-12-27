@@ -1,10 +1,13 @@
 # Hot reads with a single payload copy
 
-A fixed edge or router can serve repeated downloads without another
+A fixed edge, live edge or router can serve repeated downloads without another
 owner request. Follow the [operator guide](ROUTER_RAM.md#disposable-one-copy-router-and-edge)
 to set the per-process budget. Leave RAM off if removing an object
 from an owner must immediately prevent downloads. The edge still
-requires direct owner evidence for each action hit.
+requires direct owner evidence for each action hit. On a live edge,
+reads can populate the same cache from either the current owner or
+the previous one. Large layouts retain the 4 MiB per-object RAM limit.
+The paired workload below exercises the standard fixed layout.
 
 ## Paired hot-read trial
 

@@ -101,6 +101,7 @@ impl Control {
 }
 
 pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> Result<()> {
+    let ram = crate::frontend::ram::Cache::from_env(false)?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let guard = state.share()?;
     let phase = state.phase(&map)?;
@@ -118,7 +119,7 @@ pub(super) async fn serve(map: Layout, path: &Path, state: State, port: u16) -> 
         actions,
         growth: Some(switch.clone()),
         spool: None,
-        ram: None,
+        ram,
     };
     unchanged(path, &map)?;
     let mut edge = Edge {

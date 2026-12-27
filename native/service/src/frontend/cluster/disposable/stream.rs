@@ -130,7 +130,7 @@ fn response_frames(
 // and upload status still need direct confirmation from the pinned owner.
 async fn read_resident(
     cache: &Arc<ram::Cache>,
-    peer: &Frontend,
+    routes: &super::Routes,
     range: &ReadRange,
     deadline: Instant,
 ) -> Result<Option<Bytes>, Status> {
@@ -142,31 +142,34 @@ async fn read_resident(
     }
 
     let bytes = if cache.coalesces() {
-        let peer = peer.clone();
+        let routes = routes.clone();
         let shared = cache.clone();
         cache
             .coalesce(range, deadline, move |range| async move {
-                let plan = Plan::whole(range.key, range.size);
-                shared
-                    .fill_verified(
-                        &range,
-                        deadline,
-                        read_verified_pair(&peer, None, &plan, deadline),
-                    )
-                    .await
+                fill_resident(&shared, &routes, &range, deadline).await
             })
             .await?
     } else {
-        let plan = Plan::whole(range.key, range.size);
-        cache
-            .fill_verified(
-                range,
-                deadline,
-                read_verified_pair(peer, None, &plan, deadline),
-            )
-            .await?
+        fill_resident(cache, routes, range, deadline).await?
     };
     Ok(Some(bytes))
+}
+
+// A shared fill must use both placements from the initiating read's view.
+async fn fill_resident(
+    cache: &ram::Cache,
+    routes: &super::Routes,
+    range: &ReadRange,
+    deadline: Instant,
+) -> Result<Bytes, Status> {
+    let plan = Plan::whole(range.key, range.size);
+    let proof = read_verified_pair(
+        routes.primary(&range.key),
+        routes.secondary(&range.key),
+        &plan,
+        deadline,
+    );
+    cache.fill_verified(range, deadline, proof).await
 }
 
 impl Disposable {
@@ -208,8 +211,7 @@ impl ByteStream for Disposable {
             return large::read(routes.primary(&range.key), range, permit, lease, deadline).await;
         }
         if let Some(cache) = &self.ram
-            && let Some(bytes) =
-                read_resident(cache, routes.primary(&range.key), &range, deadline).await?
+            && let Some(bytes) = read_resident(cache, &routes, &range, deadline).await?
         {
             return Ok(Response::new(response_frames(bytes, permit, deadline)));
         }

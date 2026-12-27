@@ -99,10 +99,11 @@ answer or reports a write fence. It cannot reserve quota or guarantee a
 subsequent write. Owners must expose the capacity method through
 `FORGE_PREFILL_SOURCE=1`. This option applies to the owners only.
 
-The local authority uses fixed slots and ports. Its standard router can
+The local authority uses fixed slots and ports. To add storage online,
+start with [live edges](DISPOSABLE_GROWTH.md) and independent action
+shards. The router, fixed edges and live edges can each
 [cache verified reads in RAM](ROUTER_RAM.md#disposable-one-copy-router-and-edge).
-To add storage online, start with [live edges](DISPOSABLE_GROWTH.md)
-and independent action shards. Live edges do not accept RAM settings.
+Reserve a separate budget for each serving process.
 
 Keep the router and owner ports private to the trusted local build
 environment. This profile has a local authority and no failover router.

@@ -45,6 +45,12 @@ FORGE_FRONTEND_RAM_COALESCE=0 \
 "$FORGE" disposable-edge "$MAP" "$PORT"
 ```
 
+Use the same settings on `disposable-live-edge`. A live edge can fill
+from the previous placement after a clean miss on the new owner.
+Activation preserves the RAM contents. A large edge uses the same
+4 MiB admission limit as a standard edge. Keep its `--spool` directory
+for large transfers.
+
 Each edge starts cold with its own budget. RAM adds no owner copy or repair
 path. Fully verified resident bytes can still serve
 eligible CAS reads after their sole owner goes offline. Cold or nonresident

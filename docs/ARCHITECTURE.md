@@ -304,7 +304,7 @@ transfer slots with ordinary ByteStream calls and streams verified leaf
 data without retaining it. A cold range request verifies the full object
 and retains the requested slice. The permit follows the returned bytes.
 
-A one-copy router or fixed edge can share one [RAM budget](ROUTER_RAM.md#disposable-one-copy-router-and-edge)
+A one-copy router or edge can share one [RAM budget](ROUTER_RAM.md#disposable-one-copy-router-and-edge)
 across its CAS owners. Only successful public reads of verified whole
 objects can populate it. A cached range keeps its transfer permit through
 the last returned frame. Batch hits copy the item once per distinct key
