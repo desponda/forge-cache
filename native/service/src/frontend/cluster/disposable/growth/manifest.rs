@@ -132,6 +132,7 @@ mod tests {
 
     fn map() -> Layout {
         Layout {
+            large: false,
             digest: BASE,
             blobs: vec![(19101, [1; 32])],
             actions: vec![(19081, [2; 32]), (19082, [3; 32])],

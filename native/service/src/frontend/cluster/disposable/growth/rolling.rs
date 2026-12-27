@@ -143,7 +143,7 @@ impl Control<'_> {
 
 async fn verify_destinations(members: &[epoch::Member], require_empty: bool) -> Result<()> {
     let candidates = switch::connect_members(members, None)?;
-    for reading in capacity::probe(&candidates).await? {
+    for reading in capacity::probe(&candidates, crate::migration::Profile::Standard).await? {
         let sample = reading.map_err(|_| "could not confirm pinned CAS candidate")?;
         if !sample.segment_writable {
             return Err("CAS candidate is not writable".into());

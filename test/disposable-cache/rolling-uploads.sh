@@ -34,6 +34,7 @@ rolling_upload_loss() {
     local retired=$run/${actors[2]} pid=${jobs[2]} lost_exit=0 deadline
     phase=owner-loss
     still_live 0 1 2 3 4 5 6 7
+    same_child "$pid" "${births[2]}" || fail 'fixture owner identity changed'
     kill -KILL "$pid" || fail 'could not kill the fixture CAS owner'
     deadline=$((SECONDS + 12))
     while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done

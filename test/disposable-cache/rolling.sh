@@ -14,6 +14,7 @@ if [[ $# != 3 && $# != 4 ]]; then usage >&2; exit 2; fi
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'requires unprivileged Linux'
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source "$here/fixture.sh"
+source "$here/child.sh"
 source "$here/rolling-uploads.sh"
 forge=$1 bazel=$2 scratch=$3 base=${4:-19000}
 for bin in "$forge" "$bazel"; do
@@ -34,7 +35,8 @@ available=$(df -Pk -- "$scratch" | awk 'END {print $4}')
 # Actor index is also its port offset. Index 9 is the bounded foreground
 # command (Bazel or operator), with no listener.
 actors=(edge-a edge-b cas-0 cas-1 cas-2 cas-3 action-a action-b candidate)
-jobs=() pins=()
+jobs=() pins=() births=()
+launcher_pid=$BASHPID
 launching=0 signal_status=0
 dial() {
     timeout -k 1s 1s env -i LC_ALL=C PATH=/usr/bin:/bin /bin/bash -c ': >/dev/tcp/127.0.0.1/"$1"' bash "$1"
@@ -57,17 +59,23 @@ stop_jobs() {
     local slot pid deadline failed=0
     for slot; do
         pid=${jobs[slot]-}
-        [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || :
+        if [[ -n $pid ]] && same_child "$pid" "${births[slot]-}"; then
+            kill -TERM "$pid" 2>/dev/null || :
+        fi
     done
     deadline=$((SECONDS + 12))
     for slot; do
         pid=${jobs[slot]-}
         [[ -n $pid ]] || continue
-        while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
-        if kill -0 "$pid" 2>/dev/null; then
+        while same_child "$pid" "${births[slot]-}" && ((SECONDS < deadline)); do sleep .1; done
+        if same_child "$pid" "${births[slot]-}"; then
             printf 'Trial child %s exceeded its shutdown deadline.\n' "$pid" >&2
-            if ((slot == 9)); then kill -KILL -- "-$pid" 2>/dev/null || :; fi
-            kill -KILL "$pid" 2>/dev/null || :
+            if ((slot == 9)); then
+                # GNU timeout starts a process group for this foreground command.
+                kill -KILL -- "-$pid" 2>/dev/null || :
+            else
+                kill -KILL "$pid" 2>/dev/null || :
+            fi
             failed=1
         fi
     done
@@ -75,7 +83,7 @@ stop_jobs() {
     for slot; do
         pid=${jobs[slot]-}
         [[ -n $pid ]] || continue
-        while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do sleep .1; done
+        while same_child "$pid" "${births[slot]-}" && ((SECONDS < deadline)); do sleep .1; done
         if kill -0 "$pid" 2>/dev/null; then
             printf 'Trial child %s survived forced shutdown.\n' "$pid" >&2
             failed=1
@@ -112,6 +120,13 @@ launch() {
     launching=1
     "$@" >"$out" 2>"$err" &
     jobs[slot]=$!
+    local child_state child_parent child_birth
+    births[slot]=
+    if child_stat "${jobs[slot]}" && [[ $child_parent == "$launcher_pid" ]]; then
+        births[slot]=$child_birth
+    elif ((slot != 9)); then
+        fail "cannot establish child identity for ${actors[slot]}"
+    fi
     launching=0
     if ((signal_status)); then exit "$signal_status"; fi
 }
@@ -136,7 +151,7 @@ start() {
     launch "$slot" "$run/$label.out" "$run/$label.err" "${clean[@]}" "$@"
     deadline=$((SECONDS + 20))
     while ((SECONDS < deadline)); do
-        kill -0 "${jobs[slot]}" 2>/dev/null || fail "$label exited before readiness"
+        same_child "${jobs[slot]}" "${births[slot]}" || fail "$label exited before readiness"
         if [[ -s $run/$label.out ]] && IFS= read -r -n 32 addr <"$run/$label.out"; then
             [[ $addr == "127.0.0.1:$port" ]] || fail "$label announced an unexpected listener"
             if dial "$port" 2>/dev/null; then
@@ -151,7 +166,7 @@ start() {
 still_live() {
     local slot
     for slot; do
-        kill -0 "${jobs[slot]}" 2>/dev/null && dial "$((base + slot))" 2>/dev/null ||
+        same_child "${jobs[slot]}" "${births[slot]}" && dial "$((base + slot))" 2>/dev/null ||
             fail "${actors[slot]} did not stay up"
     done
 }

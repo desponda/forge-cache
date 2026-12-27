@@ -13,6 +13,7 @@ share a physical failure domain.
 | Cache large files locally | Run [`./try-forge --new-large-cache DIR SPOOL`](FIRST_BUILD.md#cache-a-project-with-large-file-outputs). | Files through 128 MiB, a local action authority and a separate scratch directory. |
 | Share a standard cache | Run [`./team-cache start`](TEAM_CACHE.md#start-from-source). | Files through 16 MiB. The systemd user kit starts two workers, three etcd voters and three storage owners. |
 | Share large files | Start a fresh [large team](TEAM_CACHE.md#install-the-large-profile) with `FORGE_TEAM_PROFILE=large ./team-cache start`. | Files through 128 MiB. Use dedicated large owners and worker scratch. Both team profiles can append a second storage triple. |
+| Store large, rebuildable outputs once | Use [one-copy large edges](DISPOSABLE_LARGE.md). | Files through 128 MiB. Each edge needs private scratch. Loss of the only copy can interrupt a download. |
 | Trade extra copies for occasional rebuilds | Try a [disposable cache](DISPOSABLE_CACHE.md). | One local action authority and 1, 2, 4 or 8 storage processes. Each digest has one owner. A disk loss can force a rebuild or interrupt a download. |
 | Use a single storage process | Start a [single store](README.md#rust-service). | The cache becomes unavailable when that store goes offline. |
 

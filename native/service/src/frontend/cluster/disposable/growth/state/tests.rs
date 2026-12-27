@@ -7,6 +7,7 @@ const ADDED: &str = "19102=05050505050505050505050505050505050505050505050505050
 
 fn map() -> Layout {
     Layout {
+        large: false,
         digest: [1; 32],
         blobs: vec![(19101, [2; 32])],
         actions: vec![(19201, [3; 32]), (19202, [4; 32])],
