@@ -11,9 +11,10 @@ record what individual configurations have demonstrated.
 Make [local and cluster](../README.md#choose-a-deployment) the two ways
 to start. Keep the same client address as a cluster grows. The
 [rolling trial](TRY_ROLLING.md) checks a rebuild on disk loss and reuse
-after a replacement. Next prove successive online additions, mixed file
-sizes and bounded storage turnover together. A single append or a larger
-catalog limit alone cannot establish scalability.
+after a replacement. It adds storage twice and checks outputs written
+between additions after a full restart. Next combine mixed file sizes
+with storage turnover near capacity. Compare reads per miss, spool use
+and builds completed per second as disks fill.
 
 The [one-copy trial](VERIFICATION.md#one-copy-outage) lets a local
 cache spend one payload copy per digest. In an isolated Linux guest an

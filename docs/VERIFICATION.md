@@ -152,6 +152,15 @@ requests. It did not measure throughput or loss of a control disk.
 
 ## Successive online additions
 
+The [rolling trial](TRY_ROLLING.md) ran 15 Bazel 7.6.1 builds on one
+ARM64 Linux guest. It replaced the lost slot and added two stores in
+separate activations. Both frontends served the original actions after
+each addition. A new action first cached at three stores hit through the
+opposite frontend. With four stores, all owners and both frontends were
+restarted. Each frontend returned three remote hits in two builds with
+uploads off. The trial checks file bytes and execution counts. It does
+not measure request latency during adoption or prove multi-host recovery.
+
 From the checkout on Linux, run the independent protocol and allocation
 checks using the standard service toolchain.
 
