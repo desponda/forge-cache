@@ -75,7 +75,9 @@ all 61,440 timed RAM-on calls verified with zero owner reads. With RAM
 off and 16 clients, the edge refused one of 24,576 calls with bounded
 waiting and 20,318 with immediate admission. Successful batch p99 rose
 from 6.26 to 10.68 ms. Qualify mixed traffic, eviction and independent
-hardware before estimating production savings.
+hardware before estimating production savings. Reuse the same workload
+to check whether deferring [owner dispatch allocation](DISPOSABLE_BATCH_GROUPING.md)
+affects warm batch tail latency.
 
 [Independent action shards](VERIFICATION.md#one-copy-action-shards)
 separate public edges from fixed one-copy metadata and payload stores.

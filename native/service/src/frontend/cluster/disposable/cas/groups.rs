@@ -34,13 +34,29 @@ impl Groups {
         slot: impl Fn(&[u8; 32]) -> usize,
         mut entries: impl Iterator<Item = (usize, [u8; 32])>,
     ) -> Self {
+        if owners <= SMALL_ROSTER {
+            // A fully resident read consumes the input without yielding a miss.
+            // Defer the dense allocation until there is an owner to contact.
+            let Some((position, key)) = entries.next() else {
+                return Self::One {
+                    owners,
+                    slot: 0,
+                    positions: Vec::new(),
+                };
+            };
+            let mut dense = vec![Vec::new(); owners];
+            dense[slot(&key)].push(position);
+            for (position, key) in entries {
+                dense[slot(&key)].push(position);
+            }
+            return Self::Dense(dense);
+        }
+
         let mut groups = Self::new(owners);
-        if owners > SMALL_ROSTER {
-            for (position, key) in entries.by_ref() {
-                groups.push(slot(&key), position);
-                if matches!(groups, Self::Dense(_)) {
-                    break;
-                }
+        for (position, key) in entries.by_ref() {
+            groups.push(slot(&key), position);
+            if matches!(groups, Self::Dense(_)) {
+                break;
             }
         }
         if let Self::Dense(dense) = &mut groups {
@@ -112,6 +128,21 @@ impl Groups {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fully_resident_batch_consumes_every_position_without_owner_groups() {
+        for owners in [1, 8] {
+            let mut lookups = Vec::new();
+            let entries = (0..4).filter_map(|position| {
+                lookups.push(position);
+                None
+            });
+            let groups = Groups::assign(owners, |_| panic!("resolved position routed"), entries);
+            assert_eq!(lookups, [0, 1, 2, 3]);
+            assert!(matches!(&groups, Groups::One { positions, .. } if positions.capacity() == 0));
+            assert_eq!(groups.ordered().next(), None);
+        }
+    }
 
     #[test]
     fn dense_dispatch_requires_observed_distinct_slots() {

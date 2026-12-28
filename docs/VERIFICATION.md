@@ -341,7 +341,11 @@ and replacement across hosts remain unqualified.
 
 Run the [fixed router and edge comparison](DISPOSABLE_RAM.md#paired-hot-read-trial)
 with two independent stores. Retain all cells and verify owner counters
-separately during warm-up and measurement.
+separately during warm-up and measurement. For a dispatch-only change,
+compare the RAM-on cells of both revisions with an identical driver,
+fixture and release toolchain. Alternate revision order and retain RAM-off
+cells as a miss-path control. Compare corresponding per-cell p99,
+verified bytes and refusals, with zero timed owner calls on the RAM-on cells.
 
 Exercise verified full, range and batch reads before and after stopping
 the owner. Check that the other edge starts cold, a digest at the wrong
