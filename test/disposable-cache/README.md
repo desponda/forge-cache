@@ -114,3 +114,34 @@ Bazel boundaries, volume identities and summaries. A failed probe retains its
 receipt and error. The trial demonstrates sampled service for the surviving
 record and verifies the affected Bazel outputs after replacement. The
 intentional edge restart runs after the foreground readers stop.
+
+### Pod-bound cycle owner loss with real Bazel
+
+On unprivileged Linux, use the existing standalone Bazel 7.6.1 binary, a
+cycle-capable service built from this tree and an existing empty scratch
+directory with at least 1 GiB free. Reserve nine consecutive loopback ports
+starting at the supplied base port.
+
+```sh
+timeout -k 75s 300s bash test/disposable-cache/rolling.sh --with-pod-cycle \
+    "$FORGE" "$BAZEL" "$SCRATCH" "$BASE_PORT"
+```
+
+The replay uses four initial CAS slots so that the existing independent
+digest witnesses still identify the exact affected and surviving outputs.
+It requires eight fresh Bazel output bases, checks execution-log action
+identity and outcome for each build, and verifies exact output sizes and
+digests. It checks same UID reopen, rejects wrong identities before
+readiness, kills one owner, proves a surviving hit and an affected local
+build, then enrolls a fresh owner and checks refill after cold edge reopen.
+The lost store is retained and its binding, index and segment are checked
+for changes after the crash. The success marker follows service teardown.
+
+The Bazel JVM heap is 384 MiB with one action job, a 128 MiB per-file
+limit and a 90-second per-build deadline. Each cycle owner has sealed
+limits of 1 MiB, 128 objects and 256 parts. The replay samples allocated
+scratch after each build and refuses a checkpoint above 512 MiB. That is
+a checkpoint limit, with no claim about transient peak usage. Use dedicated
+bounded scratch if a hard aggregate limit is needed. Synthetic UIDs and
+local processes exercise the startup and client paths. Kubernetes
+scheduling, volume loss and the Service network require a separate trial.
