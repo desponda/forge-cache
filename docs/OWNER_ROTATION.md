@@ -484,3 +484,29 @@ the outage. Repeat with `--with-uploads` immediately after `rolling.sh`
 and a new empty directory. That run kills the owner, checks the exact
 affected upload warning, and verifies a warm read on the other edge before
 restarting either. See [the observed outcomes](VERIFICATION.md#replace-a-live-one-copy-slot).
+
+## Count verified owners after growth
+
+Run this read-only survey from a trusted Linux admin host with access to
+all enrolled control roots. Use the exact active head from matching status
+receipts and the same service binary and sealed map used for the fleet.
+
+```sh
+"$EXPAND" owner-count "$FORGE" "$MAP" "$ACTIVE_HEAD" "$ROOT_A" "$ROOT_B"
+```
+
+Supply every enrolled root. The command verifies the active roster before
+and after reading sequential eight-slot capacity pages. It emits one JSON
+line. `observed_slots` counts distinct slots observed under the expected pin
+at any root. `observed_on_all_roots` and `writable_on_all_roots` count the
+respective intersections. `failed_slots` lists slots lacking a verified
+observation at one or more roots. An observed write fence still counts as
+an observation and never as writable. An owner timeout or identity refusal
+can yield a partial report with `complete: false` and `all_writable: false`.
+An invalid page, changed root, command error or whole-survey timeout
+fails without a report.
+
+The survey uses at most 128 page commands under one 120-second deadline.
+Counts reflect sequential probes at one durable head. They do not attest
+simultaneous capacity, live edge adoption, a client request, Kubernetes
+readiness or safe scale-down.

@@ -1194,6 +1194,34 @@ async fn converge_wide(interrupt: bool) {
         assert_eq!(client.action(&action_key).await.unwrap(), action);
         stop(edge);
     }
+    if !interrupt {
+        let head = done["head_sha256"].as_str().unwrap();
+        let owner_count = [
+            "owner-count".into(),
+            env!("CARGO_BIN_EXE_forge-service").into(),
+            path(&map),
+            head.into(),
+            path(&fleet.roots[0]),
+            path(&fleet.roots[1]),
+        ];
+        let healthy = invoke(&owner_count).unwrap();
+        assert_eq!(healthy["enrolled_slots"], 19);
+        assert_eq!(healthy["observed_slots"], 19);
+        assert_eq!(healthy["observed_on_all_roots"], 19);
+        assert_eq!(healthy["writable_on_all_roots"], 19);
+        assert_eq!(healthy["all_writable"], true);
+        assert_eq!(healthy["edge_adoption"], "unobserved");
+        stop(owners.pop().unwrap());
+        let partial = invoke(&owner_count).unwrap();
+        assert_eq!(partial["head_sha256"], head);
+        assert_eq!(partial["enrolled_slots"], 19);
+        assert_eq!(partial["observed_slots"], 18);
+        assert_eq!(partial["observed_on_all_roots"], 18);
+        assert_eq!(partial["writable_on_all_roots"], 18);
+        assert_eq!(partial["failed_slots"], serde_json::json!([18]));
+        assert_eq!(partial["all_writable"], false);
+        assert_eq!(partial["complete"], false);
+    }
     for node in actions.into_iter().chain(owners) {
         stop(node);
     }
