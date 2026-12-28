@@ -2,7 +2,7 @@
 use super::*;
 
 const WIDTH: usize = 8;
-const PAGE_LIMIT: usize = 128;
+const PAGE_LIMIT: usize = MAX_ROOTS * MAX_STORES.div_ceil(WIDTH);
 const PAGE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,64 @@ enum Reading {
     Writable,
     Fenced,
     Failed,
+}
+
+fn work(count: usize, roots: usize) -> Result<usize> {
+    if !(1..=MAX_STORES).contains(&count) || !(2..=MAX_ROOTS).contains(&roots) {
+        return Err("invalid capacity survey owner or root count".into());
+    }
+    let pages = roots * count.div_ceil(WIDTH);
+    if pages > PAGE_LIMIT {
+        return Err("capacity survey exceeds its page work limit".into());
+    }
+    Ok(pages)
+}
+
+fn decimal(value: &Value) -> Option<u64> {
+    let text = value.as_str()?;
+    let number: u64 = text.parse().ok()?;
+    (number.to_string() == text).then_some(number)
+}
+
+fn quota(value: &Value) -> Option<u64> {
+    let fields = value.as_object()?;
+    let used = decimal(&value["used"])?;
+    let limit = decimal(&value["limit"])?;
+    let remaining = decimal(&value["remaining"])?;
+    (fields.len() == 3 && limit.checked_sub(used) == Some(remaining)).then_some(used)
+}
+
+fn writable(capacity: &Value) -> Option<bool> {
+    // Match the page's rendered owner_capacity and the service's quota
+    // consistency checks. Missing allocation evidence is valid as null.
+    let fields = capacity.as_object()?;
+    let end = decimal(&capacity["committed_end_bytes"])?;
+    let bytes = end
+        .checked_add(decimal(&capacity["reserved_tail_bytes"])?)?
+        .checked_add(decimal(&capacity["action_result_bytes"])?)?;
+    if fields.len() != 14
+        || quota(&capacity["bytes"])? != bytes
+        || quota(&capacity["objects"])? > quota(&capacity["parts"])?
+    {
+        return None;
+    }
+    for name in [
+        "indexed_chunk_bytes",
+        "payload_file_bytes",
+        "payload_allocated_bytes",
+        "index_file_bytes",
+        "index_allocated_bytes",
+        "payload_filesystem_available_bytes",
+        "index_filesystem_available_bytes",
+    ] {
+        let value = fields.get(name)?;
+        if !value.is_null()
+            && decimal(value).is_none_or(|n| name == "indexed_chunk_bytes" && n > end)
+        {
+            return None;
+        }
+    }
+    capacity["segment_writable"].as_bool()
 }
 
 fn page(raw: &[u8], root: &Receipt, start: usize) -> Result<Vec<Reading>> {
@@ -50,8 +108,8 @@ fn page(raw: &[u8], root: &Receipt, start: usize) -> Result<Vec<Reading>> {
                 return Err("unexpected ordered capacity slot".into());
             }
             match row["status"].as_str() {
-                Some("ok") if row["capacity"]["segment_writable"] == true => Ok(Reading::Writable),
-                Some("write_fenced") if row["capacity"]["segment_writable"] == false => {
+                Some("ok") if writable(&row["capacity"]) == Some(true) => Ok(Reading::Writable),
+                Some("write_fenced") if writable(&row["capacity"]) == Some(false) => {
                     Ok(Reading::Fenced)
                 }
                 Some(
@@ -113,9 +171,7 @@ pub(super) fn run(service: &Service, args: &[String]) -> Result<String> {
     let (roots, before) = ordered_statuses(service, &forge, &map, roots)?;
     check_predecessor(&map, &roots, &before, head)?;
     let count = before[0].count;
-    if roots.len() * count.div_ceil(WIDTH) > PAGE_LIMIT {
-        return Err("capacity survey exceeds its 128-page work limit".into());
-    }
+    work(count, roots.len())?;
     let mut slots = (0..count).map(|_| Slot::default()).collect::<Vec<_>>();
     for (root_path, receipt) in roots.iter().zip(&before) {
         for start in (0..count).step_by(WIDTH) {
@@ -144,7 +200,11 @@ pub(super) fn run(service: &Service, args: &[String]) -> Result<String> {
     report["roots"] = json!(roots.len());
     report["enrolled_slots"] = json!(count);
     report["edge_adoption"] = json!("unobserved");
-    Ok(report.to_string())
+    let report = report.to_string();
+    if Instant::now() >= service.deadline {
+        return Err("whole operation deadline expired".into());
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -166,14 +226,35 @@ mod tests {
         }
     }
 
+    fn capacity(writable: bool) -> Value {
+        let quota = json!({"used":"0", "limit":"1", "remaining":"1"});
+        json!({
+            "bytes": quota, "objects": quota, "parts": quota,
+            "committed_end_bytes":"0", "reserved_tail_bytes":"0", "action_result_bytes":"0",
+            "segment_writable":writable, "indexed_chunk_bytes":null, "payload_file_bytes":null,
+            "payload_allocated_bytes":null, "index_file_bytes":null, "index_allocated_bytes":null,
+            "payload_filesystem_available_bytes":null, "index_filesystem_available_bytes":null
+        })
+    }
+
+    #[test]
+    fn owner_count_work_accepts_authoritative_limits() {
+        assert_eq!(work(1024, 8).unwrap(), 1024);
+        assert_eq!(work(1024, 2).unwrap(), 256);
+        assert_eq!(work(19, 2).unwrap(), 6);
+        for (owners, roots) in [(0, 2), (1025, 2), (19, 1), (19, 9)] {
+            assert!(work(owners, roots).is_err());
+        }
+    }
+
     fn last_page(root: &Receipt) -> Value {
         json!({
             "schema": "forge-disposable-capacity-page-v1", "base_sha256": root.info["base_sha256"],
             "fleet_sha256": root.fleet, "root_id": root.root, "generation": 2, "phase": "active",
             "head_sha256": root.head, "edge_adoption": "unobserved", "owner_count": 19,
             "start_slot": 16, "end_slot": 19, "owners": [
-                {"slot":16, "port":19017, "status":"ok", "capacity":{"segment_writable":true}},
-                {"slot":17, "port":19018, "status":"write_fenced", "capacity":{"segment_writable":false}},
+                {"slot":16, "port":19017, "status":"ok", "capacity":capacity(true)},
+                {"slot":17, "port":19018, "status":"write_fenced", "capacity":capacity(false)},
                 {"slot":18, "port":19019, "status":"identity_mismatch", "capacity":null}
             ]
         })
@@ -188,6 +269,17 @@ mod tests {
             parse(&valid).unwrap(),
             [Reading::Writable, Reading::Fenced, Reading::Failed]
         );
+        for invalid in [json!({"segment_writable":true}), json!(null)] {
+            let mut bad = valid.clone();
+            bad["owners"][0]["capacity"] = invalid;
+            assert!(parse(&bad).is_err());
+        }
+        let mut bad = valid.clone();
+        bad["owners"][0]["capacity"]["bytes"]["remaining"] = json!("01");
+        assert!(parse(&bad).is_err());
+        let mut bad = valid.clone();
+        bad["owners"][0]["capacity"]["indexed_chunk_bytes"] = json!("1");
+        assert!(parse(&bad).is_err());
         let mut timeout = valid.clone();
         timeout["owners"][2]["status"] = json!("timeout");
         assert_eq!(parse(&timeout).unwrap()[2], Reading::Failed);

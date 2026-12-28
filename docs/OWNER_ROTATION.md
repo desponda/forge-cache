@@ -507,7 +507,10 @@ can yield a partial report with `complete: false` and `all_writable: false`.
 An invalid page, changed root, command error or whole-survey timeout
 fails without a report.
 
-The survey uses at most 128 page commands under one 120-second deadline.
+The survey supports up to 1,024 enrolled owners and eight roots. That
+bounds it to 1,024 sequential page calls and two status passes under one
+120-second deadline. Pages cover at most eight slots and use at most 16 KiB
+per reply. Large or slow surveys may expire before all pages are read.
 Counts reflect sequential probes at one durable head. They do not attest
 simultaneous capacity, live edge adoption, a client request, Kubernetes
 readiness or safe scale-down.
