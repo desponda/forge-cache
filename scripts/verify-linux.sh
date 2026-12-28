@@ -95,6 +95,7 @@ guest_tools() {
     test_examples -- "${guest_quorum_examples[@]}"
     sh ../../test/guest/quorum/test-restart.sh
     sh ../../test/guest/quorum/test-voter.sh
+    sh ../../test/replicated/test-preflight.sh
     for fixture in ../../test/guest/quorum-growth/*.sh ../../test/guest/quorum-growth/vm/*.sh; do
       sh -n "$fixture"
     done

@@ -1,0 +1,10 @@
+standard acks=3 quorum=2
+client 10.0.1.10:19000
+router node-a rack-a 10.0.1.11:19000
+router node-b rack-b 10.0.1.12:19000
+owner node-a rack-a 10.0.2.11:19101 durable data-a
+owner node-b rack-b 10.0.2.12:19102 durable data-b
+owner node-c rack-c 10.0.2.13:19103 durable data-c
+voter node-a rack-a 10.0.2.11:19201 19301 durable log-a
+voter node-b rack-b 10.0.2.12:19202 19302 durable log-b
+voter node-c rack-c 10.0.2.13:19203 19303 durable log-c

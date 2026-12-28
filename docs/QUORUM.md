@@ -18,6 +18,10 @@ This opt-in profile tests router and metadata recovery and online placement
 appends in an isolated Linux lab. The normal build connects to loopback services only. Do not
 expose the experimental catalog or issue writes directly to its members.
 
+For the three-acknowledgement release target, run the [offline host
+preflight](VERIFICATION.md#independent-host-preflight). It checks the proposed
+failure domains and shows which routes the current service cannot select.
+
 For a persistent local installation, follow the [team service kit](TEAM_CACHE.md).
 The kit configures [a supervised pair of routers](QUORUM_POOL.md) and
 bounded RAM per worker. Use the manual instructions below for separately

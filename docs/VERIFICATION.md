@@ -2355,6 +2355,105 @@ device-level performance. The three guest runs invoked the role commands
 directly. Keep those results separate from the installed service test. Consult the
 [production gates](PRODUCTION.md#evidence-required-before-release) before rollout.
 
+## Independent host preflight
+
+Start with the [three-host proposal](../test/replicated/three-host.plan).
+This example assumes one **standard** triple, two standalone routers and three
+etcd voters. The first address is a stable client endpoint. Each router
+has a different client-facing address. Each storage host has a separate
+backend address for its owner and voter, with a private volume for each.
+Losing host A would leave one router, two voters and two owners. The
+proposal assumes the client endpoint survives. No failover was measured.
+A single machine with several addresses and invented labels can pass the
+plan check. Verify the physical inventory separately before allocating hosts.
+
+Run from the repository root with Rust 1.89 or later. These commands read
+the proposal and exercise the guest module’s address selection functions
+offline. They never open a listener, start the service or inspect a disk.
+
+```sh
+sh test/replicated/test-preflight.sh
+work=$(mktemp -d)
+rustc --edition 2024 -D warnings test/replicated/preflight.rs -o "$work/preflight"
+plan=test/replicated/three-host.plan
+"$work/preflight" --plan-only <"$plan"
+"$work/preflight" --runtime <"$plan"
+```
+
+Of the two modes only `--plan-only` should exit 0. **Expect exit 1** from `--runtime` and
+two refusals. Ordinary commands select loopback. Even with matching guest
+ports, all six member addresses differ. An invalid plan, usage error or
+unexpected resolver behavior exits 2. The [fixtures](../test/replicated/test-preflight.sh)
+check exit codes and diagnostics, including a second plan with team ports.
+The Linux `guest-tools` job runs this check on a full verification.
+
+Keep the exact ten rows and field order, single spaces, final LF and
+4,096-byte limit. The header fixes three payload acknowledgements and a
+two-voter majority. Give each router, owner and voter its physical host ID,
+failure domain and private IPv4 socket. Voters add a peer port on the same
+IP. Owners and voters end with `durable` and a unique volume ID. Use short
+lowercase labels starting with a letter, then letters, digits or hyphens,
+up to 63 characters. The checker allows colocation across roles. It rejects
+repeated hosts or failure domains within a role, conflicting identities,
+shared volumes and overlapping client and storage addresses. Owner and
+voter client ports must be globally distinct and disjoint from both router
+ports because the bootstrap identifies locations by port alone.
+
+### Software blockers
+
+| Boundary | What the checkout supports |
+| --- | --- |
+| Client to router | [Standalone](../native/service/src/frontend/cluster/catalog.rs) and [pooled](../native/service/src/frontend/cluster/catalog/pool.rs) listeners bind IPv4 loopback. [Admission](../native/service/src/incoming.rs) checks the peer too. The [dual guest relay](../test/guest/quorum-growth/vm/dual/tools/relay.rs) puts the client and backend paths through one control guest. |
+| Router to owner and voter | The [bootstrap](../native/service/src/frontend/cluster/catalog/config.rs) stores ports and identities. [Owner calls](../native/service/src/frontend/owner.rs) and [etcd calls](../native/service/src/frontend/cluster/catalog/client.rs) normally dial loopback. The [guest resolver](../native/service/src/guest.rs) fixes one adjacent peer per owner and a separate three-voter network. |
+| Strict recovery | Standard standalone routers support three acknowledgements. Verify the [pool startup policy](../native/service/src/frontend/cluster/catalog/pool.rs) against the enrolled policy before using a local pool. The [installed team kit](../deploy/team/forge-team-cache), shared large profile and [permanent replacement](../native/service/src/frontend/cluster/catalog/growth/recovery.rs) require two. A two-ack receipt with durable repair debt cannot satisfy the [first replicated contract](PRODUCTION.md#data-contract). The enrolled policy is immutable. |
+
+The standard [reclaim](../native/service/src/frontend/cluster/catalog/reclaim.rs)
+and [sweep](../native/service/src/frontend/cluster/catalog/turnover.rs) commands
+also check surviving owners through a separate path. Inspect this path directly.
+The preflight exercises only the guest resolver.
+
+```sh
+catalog=native/service/src/frontend/cluster/catalog
+grep -nF 'health::endpoint(Ipv4Addr::LOCALHOST, port)' "$catalog/reclaim.rs"
+grep -nF 'source.survivors().await?' "$catalog/reclaim.rs" "$catalog/turnover.rs"
+```
+
+The probe uses the current owner pin but dials the operator's loopback
+address. A change to the serving resolver alone would leave this probe
+local. Keep remote reclaim and sweep disabled until both use authenticated
+routes bound to the selected catalog epoch.
+
+Keep listeners local. Before a remote trial, bind authenticated routes to
+the enrolled identities and deployment failure domains, including probes
+and maintenance. Test peer rejection, permission boundaries and stale
+routes. Provide independent client failover and fenced replacement that
+preserves three acknowledgements. Reopening the original pinned disk
+covers a different failure from replacing it with an empty disk.
+
+### Evidence on owner-supplied hosts
+
+Check the declared host, power or rack boundaries and durable volume
+identities independently. Enroll against all three matching voters.
+Preserve the bootstrap, owner pins and voter data. Keep an independent log
+of attempts and acknowledgements outside the failure under test.
+
+* Require three payload commits on distinct hosts before quorum publication.
+  On one host loss, check existing hits and deferred downloads through the
+  same client address with cold RAM. Refuse fresh writes to the affected
+  triple with a retryable error. With no voter majority, refuse publication.
+  Resolve ambiguous replies by readback. Bytes on two owners alone cannot
+  establish publication.
+* Adapt the [read-only and direct owner probes](../native/service/examples/quorum-probe/README.md)
+  and [catalog audit](../native/service/examples/quorum-audit/README.md) to the
+  authenticated paths. Verify each copy before repair and after cold reopen.
+  Repeat during append with a second triple, require unaffected progress,
+  interrupt replacement, restore from backup and reconcile every receipt.
+* Set budgets first. Preserve failed RPCs, retries, fallbacks, refused
+  writes and failed builds. Measure foreground p99, queues, RAM, space,
+  physical device and network counters, time to restore redundancy and
+  [cost per successful build](CACHE_COST.md) under equal durability.
+  The [release gates](PRODUCTION.md#evidence-required-before-release) stay open.
+
 ## Shared metadata
 
 For the opt-in owner check, [run the five paired trials](VERIFY_LOAD.md#shared-catalog)
