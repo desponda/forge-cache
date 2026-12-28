@@ -76,6 +76,17 @@ bazel_replay() {
             cut -f1,4 "$scratch"/forge-disposable-rolling.*/pressure-builds.tsv
             cat "$scratch"/forge-disposable-rolling.*/{metadata,payload}-wave/overlap
             cat "$scratch"/forge-disposable-rolling.*/pressure-usage.tsv
+            bash test/disposable-cache/test-pod-cycle-file-limit.sh
+            local pod_scratch
+            local -a pod_runs
+            pod_scratch=$(mktemp -d "$RUNNER_TEMP/pod-cycle-bazel.XXXXXXXX")
+            timeout -k 75s 300s bash test/disposable-cache/rolling.sh --with-pod-cycle \
+                "$PWD/native/service/target/debug/forge-service" "$RUNNER_TEMP/bazel" "$pod_scratch" 19140 |
+                tee "$pod_scratch.log"
+            pod_runs=("$pod_scratch"/forge-disposable-rolling.*)
+            [[ ${#pod_runs[@]} == 1 && -d ${pod_runs[0]} ]]
+            [[ $(grep -c '^FORGE_DISPOSABLE_POD_CYCLE_BAZEL_PASS ' "$pod_scratch.log") == 1 ]]
+            grep -Fxq "FORGE_DISPOSABLE_POD_CYCLE_BAZEL_PASS ${pod_runs[0]}" "$pod_scratch.log"
             ;;
         bazel-recovery)
             "${replay[@]}" --live-growth

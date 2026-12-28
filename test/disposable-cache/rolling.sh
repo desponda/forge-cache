@@ -9,11 +9,14 @@ usage() {
     printf '%s\n' \
         'Usage: rolling.sh [--with-uploads] [--with-traffic ABS_PROBE EMPTY_CANDIDATE_VOLUME] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
         '       rolling.sh --with-pressure [--measure-device DEVICE EMPTY_OWNER_VOLUME] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
+        '       rolling.sh --with-pod-cycle ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
         '       rolling.sh --with-growth ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
         '       rolling.sh --with-uploads --measure-device DEVICE EMPTY_OWNER_VOLUME ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'
 }
 fail() { printf 'disposable rolling: %s\n' "$*" >&2; exit 1; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+with_pod_cycle=0
+if [[ ${1:-} == --with-pod-cycle ]]; then with_pod_cycle=1; shift; fi
 with_uploads=0 with_growth=0 with_pressure=0 traffic_probe= candidate_root=
 if [[ ${1:-} == --with-pressure ]]; then
     with_pressure=1; shift
@@ -33,6 +36,9 @@ elif [[ ${1:-} == --measure-device ]]; then
     cost_device=$2 cost_volume=$3
     shift 3
 fi
+if ((with_pod_cycle && (with_growth || with_pressure || with_uploads || ${#traffic_probe} || ${#cost_device}))); then
+    fail '--with-pod-cycle uses a separate lifecycle replay'
+fi
 if ((with_growth)) && ((with_uploads || ${#traffic_probe} || ${#cost_device})); then
     fail '--with-growth uses a separate two-owner workload'
 fi
@@ -46,6 +52,7 @@ source "$here/fixture.sh"
 source "$here/child.sh"
 source "$here/rolling-uploads.sh"
 source "$here/rolling-traffic.sh"
+if ((with_pod_cycle)); then source "$here/rolling-pod-cycle.sh"; fi
 if [[ -n $cost_device ]]; then source "$here/rolling-cost.sh"; fi
 if ((with_growth)); then source "$here/rolling-growth.sh"; fi
 if ((with_pressure)); then source "$here/rolling-pressure.sh"; fi
@@ -168,7 +175,11 @@ cleanup() {
     if ((rc)); then
         printf 'Trial failed in %s. Evidence retained at %s\n' "$phase" "$run" >&2
     elif [[ $phase == cleanup ]]; then
-        printf 'FORGE_DISPOSABLE_ROLLING_PASS %s\n' "$run" || rc=1
+        if ((with_pod_cycle)); then
+            printf 'FORGE_DISPOSABLE_POD_CYCLE_BAZEL_PASS %s\n' "$run" || rc=1
+        else
+            printf 'FORGE_DISPOSABLE_ROLLING_PASS %s\n' "$run" || rc=1
+        fi
     fi
     exit "$rc"
 }
@@ -258,7 +269,10 @@ prepare() {
     if [[ -n $cost_device ]]; then rolling_cost_check || fail 'cost volume mount changed'; fi
     dir=$(actor_dir "$slot")
     mkdir -- "$dir"
-    if ((with_pressure && slot >= 2 && slot <= 5)); then
+    if ((with_pod_cycle && ((slot >= 2 && slot <= 5) || slot == 8))); then
+        command_to "pin-$label" 20s "${pod_limits[@]}" "$forge" pod-cycle-init "$dir" "$(pod_uid "$slot")"
+        [[ ! -s $run/pin-$label.err ]] || fail "$label initialization emitted diagnostics"
+    elif ((with_pressure && slot >= 2 && slot <= 5)); then
         operator "pin-$label" prepare-member --disposable "$dir"
     else
         operator "pin-$label" prepare-member "$dir"
@@ -270,7 +284,10 @@ prepare() {
 member() { printf '%d=%s' "$((base + $1))" "${pins[$1]}"; }
 start_cas() {
     if [[ -n $cost_device ]]; then rolling_cost_check || fail 'cost volume mount changed'; fi
-    if ((with_pressure)); then
+    if ((with_pod_cycle)); then
+        start "$1" "${pod_limits[@]}" "$forge" pod-cycle-owner "$(actor_dir "$1")" \
+            "$(pod_uid "$1")" "${pins[$1]}" "$((base + $1))"
+    elif ((with_pressure)); then
         start "$1" "$forge" disposable-owner "$(actor_dir "$1")" "$((base + $1))" 8191 16 16
     else
         start "$1" FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
@@ -280,7 +297,12 @@ start_cas() {
 start_edges() {
     local slot
     for slot in 0 1; do
-        start "$slot" "$forge" disposable-live-edge "$layout" "${roots[slot]}" "$((base + slot))" --fleet "$fleet"
+        local -a opts=()
+        if ((with_pod_cycle)); then
+            mkdir -p -- "$run/spool-$slot"
+            opts=(--spool "$run/spool-$slot")
+        fi
+        start "$slot" "$forge" disposable-live-edge "$layout" "${roots[slot]}" "$((base + slot))" --fleet "$fleet" "${opts[@]}"
     done
 }
 
@@ -334,10 +356,16 @@ build() {
     phase=$label
     [[ ! -e $output_base && ! -L $output_base ]] || fail "$label would reuse an output base"
     if [[ -n $cost_device ]]; then rolling_cost_begin "$label"; fi
-    command_to "$label-bazel" 120s "$bazel" --batch --ignore_all_rc_files \
-        --host_jvm_args=-Xmx512m --output_user_root="$run/bazel" --output_base="$output_base" \
+    local heap=512m lanes=2 seconds=120s
+    local -a launcher=("$bazel")
+    if ((with_pod_cycle)); then
+        heap=384m lanes=1 seconds=90s
+        launcher=(/bin/bash "$here/pod-cycle-file-limit.sh" "$bazel")
+    fi
+    command_to "$label-bazel" "$seconds" "${launcher[@]}" --batch --ignore_all_rc_files \
+        --host_jvm_args="-Xmx$heap" --output_user_root="$run/bazel" --output_base="$output_base" \
         build "${targets[@]}" --noenable_bzlmod --repository_disable_download \
-        --jobs=2 --color=no --curses=no --noshow_progress --spawn_strategy=local \
+        --jobs="$lanes" --color=no --curses=no --noshow_progress --spawn_strategy=local \
         --action_env=PATH=/usr/bin:/bin --action_env=LC_ALL=C \
         --remote_cache="grpc://127.0.0.1:$((base + edge))" --remote_accept_cached \
         --noremote_local_fallback --remote_retries=0 "$upload" --noexperimental_remote_cache_async \
@@ -372,6 +400,7 @@ build() {
         operator "$cost_window-weighted" explain --weighted "$run/seed.json" "$run/$label.json"
         rolling_cost_finish verified "$label" || fail "$label cost evidence differs from seed"
     fi
+    if ((with_pod_cycle)); then pod_cycle_scratch; fi
     printf '%s verified with %d remote hits and %d local executions\n' "$label" "$hits" "$locals"
 }
 
@@ -394,13 +423,16 @@ fi
 for i in "${base_cas[@]}" 6 7; do prepare "$i"; done
 cas_members=$(member "${base_cas[0]}")
 for i in "${base_cas[@]:1}"; do cas_members+=",$(member "$i")"; done
-if ((with_pressure)); then
+if ((with_pod_cycle)); then
+    for i in "${base_cas[@]}"; do start_cas "$i"; done
+    operator layout disposable-turnover-layout "$layout" "$cas_members" "$(member 6),$(member 7)"
+elif ((with_pressure)); then
     pressure_start_layout || fail 'typed rolling layout setup failed'
 else
     operator layout disposable-layout "$layout" "$cas_members" "$(member 6),$(member 7)"
 fi
 sha256sum -- "$layout" >"$run/layout.sha256"
-if ((!with_pressure)); then
+if ((!with_pressure && !with_pod_cycle)); then
     for i in "${base_cas[@]}"; do start_cas "$i"; done
 fi
 start_action() {
@@ -439,13 +471,18 @@ fi
 
 build seed 0 --remote_upload_local_results 0 2
 build warm 1 --noremote_upload_local_results 2 0
+if ((with_pod_cycle)); then pod_cycle_reopen; fi
 rolling_traffic_begin
 if ((with_uploads)); then
     rolling_upload_loss
 else
     phase=owner-loss
     still_live 0 1 "${base_cas[@]}" 6 7
-    stop_jobs 2 || fail 'original CAS owner did not stop cleanly'
+    if ((with_pod_cycle)); then
+        pod_cycle_crash
+    else
+        stop_jobs 2 || fail 'original CAS owner did not stop cleanly'
+    fi
     closed "$((base + 2))"
     rolling_traffic_checkpoint outage
     # Only affected-a routes to slot zero. Both actions still have exact output
@@ -462,6 +499,7 @@ if [[ $traffic_probe ]]; then
     stat -c '%d:%i %n' -- "$candidate_dir" "$run/cas-0" >"$run/traffic/volumes.tsv"
 fi
 prepare 8
+if ((with_pod_cycle)); then pod_cycle_replacement_fences; fi
 start_cas 8
 replacement=("$(member 8)" "$run/genesis-0.out" "$run/genesis-1.out")
 operator prepared-0 disposable-live-replace "$layout" "${roots[0]}" "$genesis" 0 "${pins[2]}" "${replacement[@]}"
@@ -500,7 +538,7 @@ if ((with_growth)); then
 else
     phase=reopen
     stop_jobs 0 1 || fail 'edges did not stop cleanly'
-    if [[ -n $cost_device ]]; then
+    if [[ -n $cost_device ]] || ((with_pod_cycle)); then
         stop_jobs 8 || fail 'replacement owner did not stop cleanly'
         start_cas 8
     fi
@@ -514,6 +552,10 @@ fi
 sha256sum -c -- "$run/layout.sha256" "$run/binaries.sha256" >"$run/final.check"
 if [[ -n $cost_device ]]; then
     [[ $(wc -l <"$run/outage.tsv") -eq 5 ]] || fail 'expected four measured build windows'
+fi
+if ((with_pod_cycle)); then
+    sha256sum -c -- "$run/lost-owner.sha256" >"$run/lost-owner.check"
+    pod_cycle_scratch
 fi
 phase=cleanup
 stop_jobs 0 1 && stop_jobs 3 4 5 6 7 8 || fail 'trial services did not stop cleanly'
