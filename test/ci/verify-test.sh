@@ -105,6 +105,14 @@ for path in native/tests/support/cas_dir.rs native/service/tests/support/mod.rs 
     expect "${full[@]}"
     rm "$path"
 done
+# Pressure scripts and owner changes must both exercise the real Bazel trial.
+mkdir -p test/disposable-cache native/service/src/store
+for path in test/disposable-cache/rolling-pressure.sh native/service/src/store/retention.rs; do
+    touch "$path"
+    merge
+    expect "${full[@]}"
+    rm "$path"
+done
 mkdir -p test/try-forge/large-team
 touch test/try-forge/large-team/run.sh
 merge
