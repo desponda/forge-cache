@@ -905,7 +905,23 @@ async fn converge_wide(interrupt: bool) {
                 .contains("two to eight roots")
         );
         assert!(!op.exists());
-        let mut writer = controller.take().unwrap();
+        // The fixture observation still names the intended nineteenth
+        // incarnation while a different pinned store answers at its alias.
+        let last = owners.pop().unwrap();
+        let port = last.ready.address.port();
+        stop(last);
+        let foreign = root.store("enrollment-tail-impostor").unwrap();
+        assert_ne!(prepare(&foreign), members[18].split_once('=').unwrap().1);
+        let wrong = owner(&root, &foreign, port);
+        let mut writer = controller.take().unwrap().refuses_unverified_tail(&fleet);
+        for client in &clients {
+            client.read(&[&old], &[Code::Ok]).await;
+            assert_eq!(client.action(&action_key).await.unwrap(), action);
+        }
+        stop(wrong);
+        owners.push(owner(&root, &root.path().join("cas-18"), port));
+
+        // Keep the exact same observation after restoring the intended route.
         writer.interrupt(
             |verb, index| {
                 assert_eq!((verb, index), ("prepare", 0));

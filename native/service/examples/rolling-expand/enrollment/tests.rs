@@ -32,6 +32,8 @@ struct Fake {
     desired: usize,
     pods: Vec<Pod>,
     plans: Vec<Plan>,
+    preflights: Vec<Plan>,
+    reject_preflight: bool,
     progress: u8,
 }
 impl Fake {
@@ -42,6 +44,8 @@ impl Fake {
             desired: 8,
             pods: vec![],
             plans: vec![],
+            preflights: vec![],
+            reject_preflight: false,
             progress: 0,
         };
         fake.scale(8);
@@ -91,6 +95,13 @@ impl Guard for &mut Fake {
     }
     fn active(&mut self) -> Result<[Receipt; 2], Error> {
         Ok(self.receipts(&self.state.enrolled, self.state.epoch))
+    }
+    fn preflight(&mut self, plan: &Plan) -> Result<[Receipt; 2], Error> {
+        self.preflights.push(plan.clone());
+        if self.reject_preflight {
+            return Err(Error::Rolling("destination preflight refused".into()));
+        }
+        self.active()
     }
     fn progress(&mut self, plan: &Plan) -> Result<Progress, Error> {
         assert!(self.plans.iter().all(|p| p == plan));
@@ -350,3 +361,40 @@ pub(in super::super) fn model_writer(root: &Path, mapping: Mapping) -> (Executor
 
 #[path = "adoption_tests.rs"]
 mod adoption_tests;
+
+#[test]
+fn fresh_preflight_refusal_keeps_state_and_retry_does_not_reprobe_pending_intent() {
+    let scratch = directory();
+    let root = &scratch.0;
+    let mut fake = Fake::new();
+    let mut writer = Executor::initialize(root, mapping(), &mut fake).unwrap();
+    let base = fs::read(root.join("state")).unwrap();
+    fake.scale(19);
+    fake.reject_preflight = true;
+
+    assert!(matches!(writer.tick(&mut fake), Err(Error::Rolling(_))));
+    assert_eq!(fs::read(root.join("state")).unwrap(), base);
+    assert!(!root.join("stage").exists());
+    assert!(writer.pending.is_none());
+    assert!(!writer.poisoned);
+    assert!(fake.plans.is_empty());
+    let refused = fake.preflights[0].clone();
+    assert_eq!(refused.target.last(), Some(&owner(19)));
+
+    // A determinate refusal did not consume this observation. Allow the
+    // exact same plan to reach an uncertain submit, then reopen.
+    fake.reject_preflight = false;
+    assert!(matches!(writer.tick(&mut fake), Err(Error::Unknown)));
+    assert_eq!(fake.plans, [refused.clone()]);
+    assert_eq!(fake.preflights, [refused.clone(), refused.clone()]);
+    let pending = fs::read(root.join("state")).unwrap();
+    drop(writer);
+
+    let mut writer = Executor::open(root).unwrap();
+    fake.reject_preflight = true;
+    fake.progress = 1;
+    assert!(matches!(writer.tick(&mut fake), Ok(Step::Submitted(_))));
+    assert_eq!(fake.plans, [refused.clone(), refused]);
+    assert_eq!(fake.preflights.len(), 2);
+    assert_eq!(fs::read(root.join("state")).unwrap(), pending);
+}
