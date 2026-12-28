@@ -432,6 +432,7 @@ Use `--check-tail` when a fresh convergence should check the entire
 new-owner tail before publishing its intent.
 
 ```sh
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
 "$EXPAND" converge --check-tail "$FORGE" "$MAP" "$ORIGINAL_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
 ```
 
@@ -446,7 +447,9 @@ checks still run. A candidate can disappear or change after the sweep.
 An existing matching operation skips this fresh-only check even if the
 flag is repeated. Preserve the saved operation and original arguments
 on retry. The check writes no admission receipt and supplies no
-enrollment or availability guarantee.
+enrollment or availability guarantee. The companion invokes
+`disposable-live-check-destinations FILE ROOT HEAD ADDITIONS` once
+per batch.
 
 ### Inspect convergence progress
 

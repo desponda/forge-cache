@@ -111,6 +111,7 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-live-verify",
     "disposable-live-status",
     "disposable-live-forecast",
+    "disposable-live-check-destinations",
     "disposable-live-capacity",
     "grow",
     "finish-growth",
@@ -182,6 +183,11 @@ fn executable<'a>(word: &'a str, aliases: &BTreeMap<&str, &'a str>) -> &'a str {
 }
 
 fn binary_argument(prefix: &[&str], aliases: &BTreeMap<&str, &str>) -> bool {
+    if let [.., companion, "converge", "--check-tail"] = prefix
+        && executable(companion, aliases) == "rolling-expand"
+    {
+        return true;
+    }
     if let [.., replay, mode] = prefix
         && matches!(
             (executable(replay, aliases), *mode),
@@ -333,6 +339,9 @@ impl<'a> Scan<'a> {
             ("disposable-capacity" | "disposable-edge-capacity", 3)
             | ("disposable-live-capacity", 4) => args.last() != Some(&"--require-writable"),
             ("disposable-live-status", 4) => args[3] != "--roster",
+            ("disposable-live-check-destinations", 5) => {
+                args[1..].iter().any(|arg| arg.starts_with("--"))
+            }
             ("disposable-live-init-fleet", 5) => args[3] != "--fleet",
             ("disposable-live-edge", 6) => !matches!(args[4], "--fleet" | "--spool"),
             ("disposable-live-edge", 8) => args[4] != "--fleet" || args[6] != "--spool",
@@ -1191,6 +1200,10 @@ FORGE=/absolute/path/to/forge-service
                 "disposable-live-forecast FILE HEAD WIDTHS ROOT ROOT [ROOT ...]",
             ),
             (
+                "disposable-live-check-destinations",
+                "disposable-live-check-destinations FILE ROOT HEAD ADDITIONS",
+            ),
+            (
                 "disposable-live-init-rolling",
                 "disposable-live-init FILE ROOT --rolling COUNT",
             ),
@@ -1228,7 +1241,24 @@ FORGE=/absolute/path/to/forge-service
                 "{DISPOSABLE_ROLLING_GUIDE}: unsupported disposable-live-status option"
             )]
         );
+        scan.shell(
+            r#"EXPAND=./rolling-expand
+"$EXPAND" converge --check-tail "$FORGE" MAP HEAD DESIRED OP A B; "$FORGE" disposable-live-check-destinations MAP ROOT HEAD
+disposable-live-check-destinations MAP ROOT HEAD ADDITIONS"#,
+            DISPOSABLE_ROLLING_GUIDE,
+        );
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [format!(
+                "{DISPOSABLE_ROLLING_GUIDE}: missing arguments for disposable-live-check-destinations: got 4, need 5"
+            )]
+        );
         for invalid in [
+            "rolling-expand converge-status --check-tail forge-service MAP HEAD DESIRED OP A B",
+            "rolling-expand --check-tail converge forge-service MAP HEAD DESIRED OP A B",
+            "rolling-expand converge --check-tail --check-tail forge-service MAP HEAD DESIRED OP A B",
+            "disposable-live-check-destinations MAP ROOT HEAD ADDITIONS --finish-fenced",
+            "disposable-live-check-destinations MAP ROOT HEAD --check-tail",
             "disposable-live-forecast MAP HEAD 16,19 A",
             "disposable-live-forecast MAP HEAD 16,19 A B C D E F G H I",
             "disposable-live-init MAP ROOT --rolling",
