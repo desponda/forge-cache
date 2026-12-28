@@ -51,7 +51,13 @@ FILTER_RESULT='test tests::verify_owner_is_unavailable_without_guest_lab ... ok'
     FILTER_RESULT="$success"$'\n'"$success" dispatch 1 tests-3
     FILTER_RESULT="$success" FILTER_STATUS=1 dispatch 1 tests-3
     FILTER_RESULT="$success" dispatch 0 tests-3
+    printf '%s\n' 'touch voter-controls-ran' >test/ci/voter-loss-test.sh
+    printf '%s\n' 'test -f voter-controls-ran && touch voter-drills-ran' >test/ci/voter-loss.sh
+    test ! -e voter-controls-ran && test ! -e voter-drills-ran
     FILTER_RESULT='running 0 tests' dispatch 0 tests-4
+    test -f voter-controls-ran && test -f voter-drills-ran
+    printf '%s\n' 'exit 37' >test/ci/voter-loss.sh
+    FILTER_RESULT='running 0 tests' dispatch 37 tests-4
 ) >/dev/null
 
 cd "$tmp"

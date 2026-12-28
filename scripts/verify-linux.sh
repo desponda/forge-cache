@@ -168,6 +168,10 @@ case $1 in
                 awk -v name="$maximum" '{print} $0 == "test " name " ... ok" {seen++}
                     END {exit seen != 1}'
         fi
+        if [[ $1 == tests-4 ]]; then
+            bash test/ci/voter-loss-test.sh
+            bash test/ci/voter-loss.sh
+        fi
         ;;
     guest-unit)
         cd native/service

@@ -32,7 +32,7 @@ fn request<T>(body: T) -> Request<T> {
     request
 }
 
-async fn pin(owner: &Service) -> Result<String> {
+pub(super) async fn pin(owner: &Service) -> Result<String> {
     let channel = connect(owner.ready.address).await?;
     let reply = rpc::rpc_deadline(
         CALL,
@@ -53,7 +53,7 @@ async fn pin(owner: &Service) -> Result<String> {
     Ok(pin.to_owned())
 }
 
-async fn reopen(
+pub(super) async fn reopen(
     root: &TestRoot,
     owner: &mut Service,
     slot: usize,
@@ -211,7 +211,7 @@ async fn pool_channels(
     panic!("both workers did not serve a lookup within 16 connections");
 }
 
-fn action(blob: &Digest) -> ActionResult {
+pub(super) fn action(blob: &Digest) -> ActionResult {
     ActionResult {
         output_files: vec![api::OutputFile {
             path: "result.bin".into(),
@@ -237,7 +237,7 @@ async fn get(channel: &Channel, key: &Digest) -> std::result::Result<ActionResul
     .into_inner())
 }
 
-async fn update(
+pub(super) async fn update(
     channel: &Channel,
     key: &Digest,
     result: &ActionResult,

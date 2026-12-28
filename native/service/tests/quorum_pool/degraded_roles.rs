@@ -73,6 +73,51 @@ fn refuses_malformed_ack_values_before_catalog_io() {
 }
 
 #[test]
+fn strict_pool_checks_enrollment_before_binding_or_contacting_voters() {
+    let root = TestRoot::new().unwrap();
+    let config = root.path().join("catalog.conf");
+    let sockets = listeners::<7>();
+    let [a, b, c, d, e, f, port] = sockets.each_ref().map(|s| s.local_addr().unwrap().port());
+    let mut bytes = catalog_wire::configuration([a, b, c], [d, e, f], [[1; 32], [2; 32], [3; 32]]);
+    fs::write(&config, &bytes).unwrap();
+    let pool = || serving("quorum-pool", &config, port);
+    let acks = "FORGE_MIRROR_ACKS";
+    let mismatch = "FORGE_MIRROR_ACKS must match the immutable catalog configuration";
+    reject(
+        &root,
+        pool().env_remove(acks),
+        "quorum-pool requires explicit FORGE_MIRROR_ACKS",
+    );
+    reject(&root, &mut pool(), mismatch);
+    reject(&root, pool().env(acks, "3").env(SETTING, "2"), PROFILE);
+    reject(
+        &root,
+        pool()
+            .env(acks, "3")
+            .env("FORGE_CLUSTER_SPOOL_DIR", root.path()),
+        "standard quorum-pool cannot use a scratch directory",
+    );
+    // The valid v1 policy reaches the deliberately occupied listener.
+    let busy = rustix::io::Errno::ADDRINUSE.raw_os_error();
+    reject(&root, pool().env(acks, "3"), &format!("(os error {busy})"));
+    for (magic, reason) in [
+        (b"forge-catalog-config-2a\0", mismatch),
+        (b"forge-catalog-config-2L\0", mismatch),
+        (
+            b"forge-catalog-config-1S\0",
+            "FORGE_MIRROR_ACKS=3 requires a standard local quorum-pool",
+        ),
+    ] {
+        bytes.truncate(bytes.len() - 32);
+        bytes[..magic.len()].copy_from_slice(magic);
+        bytes.extend(Sha256::digest(&bytes));
+        fs::write(&config, &bytes).unwrap();
+        reject(&root, pool().env(acks, "3"), reason);
+    }
+    assert_no_contacts(&sockets);
+}
+
+#[test]
 fn checks_the_catalog_profile_before_voter_io() {
     let root = TestRoot::new().unwrap();
     let listeners = listeners::<7>();

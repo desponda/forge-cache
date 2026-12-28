@@ -47,6 +47,14 @@ any pending announcement before selecting which slot to restart. The
 [pool](QUORUM_POOL.md) does not retry ambiguous writes. A supervisor or
 host failure still requires separate recovery.
 
+The supervisor and each worker require an explicit match to the catalog's
+immutable acknowledgement policy. The [standard three-ack pool](QUORUM_POOL.md#require-three-payload-copies)
+uses the same receipt path as a strict standalone router. A new nonempty
+blob needs three pinned owner acknowledgements before the metadata quorum
+can publish its receipt. One unavailable owner can leave private copies
+on the other two. A routed read still requires a receipt and verified bytes.
+This mode starts no degraded-write repair task.
+
 Bazel may accept a cached action result long before it downloads the
 outputs. A missing dependency detected at lookup can prevent a hit.
 After a hit, a later missing blob can fail the build. A router therefore
