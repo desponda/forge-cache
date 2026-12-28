@@ -347,6 +347,7 @@ all roster mutations for the fleet through one operator. The exclusive
 lock covers this operation directory and its steps.
 
 ```sh
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
 "$EXPAND" converge "$FORGE" "$MAP" "$CURRENT_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
 ```
 
@@ -361,11 +362,24 @@ correct the reported prerequisite and repeat the exact `converge`
 command, including the original head and desired roster. The command
 validates saved receipt links and recovers the first incomplete step
 before further changes. A completed retry rechecks the current roots.
-Leave any hidden staging directories for inspection. A separate
-operation or legacy `resume` against a child can interfere with
-recovery. The service-call limits are 12 seconds per subprocess, 120
-seconds per step and 240 seconds per invocation. Append-only progress
-already verified on the roots remains active across retries.
+A separate operation or legacy `resume` against a child can interfere
+with recovery. The service-call limits are 12 seconds per subprocess,
+120 seconds per step and 240 seconds per invocation. They do not bound
+local I/O, directory sync or replay bookkeeping. Progress already
+verified on the roots remains active across retries.
+
+A plan needs at most 128 published children. The journal separately
+allows 129 abandoned staging directories. At that limit the command
+can recover an existing child or verify a completed plan. To create a
+new child, stop every writer and inspect the hidden
+`.rolling-expand-*` directories inside the operation directory.
+Move confirmed unpublished stages to a private durable archive outside
+the operation directory, preserving their contents and avoiding
+overwrites. Leave the parent intent and every published `step-*`
+directory in place. Then retry with the original arguments. An initial
+parent create interruption can leave hidden stages alongside the
+operation directory. Those siblings are outside this scan and must
+also be retained for inspection.
 
 Convergence consumes a roster of provisioned, pinned owners. Discovery,
 Pod admission, endpoint binding and replacement after storage loss are

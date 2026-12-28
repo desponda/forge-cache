@@ -5,6 +5,7 @@ const PLAN_SCHEMA: &str = "forge-rolling-converge-v1";
 const CONVERGE_LIMIT: Duration = Duration::from_secs(240);
 const STEP_LIMIT: Duration = Duration::from_secs(120);
 const MAX_STEPS: usize = (MAX_STORES - 1).div_ceil(MAX_ADDITIONS);
+const MAX_STAGES: usize = MAX_STEPS + 1;
 
 struct Plan {
     forge: PathBuf,
@@ -95,17 +96,31 @@ fn step_path(parent: &Journal, step: usize) -> PathBuf {
 
 // Only the sealed intent, deterministic children and any interrupted
 // Journal::create staging directories may exist at the operation root.
-fn saved_steps(parent: &Journal, steps: usize) -> Result<usize> {
+fn saved_steps(parent: &Journal, steps: usize) -> Result<(usize, usize)> {
     parent.check()?;
     let mut count = 0;
     let mut end = 0;
-    for (index, entry) in fs::read_dir(&parent.path)?.enumerate() {
-        if index > 2 * MAX_STEPS {
-            return Err("too many convergence journal entries".into());
-        }
-        let name = entry?.file_name();
+    let mut stages = 0;
+    for entry in fs::read_dir(&parent.path)? {
+        let entry = entry?;
+        let name = entry.file_name();
         let name = name.to_str().ok_or("invalid convergence journal entry")?;
-        if name == "intent" || name.starts_with(".rolling-expand-") {
+        if name == "intent" {
+            continue;
+        }
+        if let Some(nonce) = name.strip_prefix(".rolling-expand-") {
+            if nonce.len() != 16
+                || !nonce
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                || !entry.file_type()?.is_dir()
+            {
+                return Err("invalid convergence staging entry".into());
+            }
+            stages += 1;
+            if stages > MAX_STAGES {
+                return Err("too many convergence staging entries".into());
+            }
             continue;
         }
         let step = name
@@ -119,7 +134,7 @@ fn saved_steps(parent: &Journal, steps: usize) -> Result<usize> {
     if count != end {
         return Err("missing predecessor for a follow-on convergence step".into());
     }
-    Ok(end)
+    Ok((end, stages))
 }
 
 // The checkpoint binds the verified receipts and immutable child intent.
@@ -155,7 +170,7 @@ fn finish_steps(
     after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<String> {
     let steps = (plan.desired.len() - progress.count).div_ceil(MAX_ADDITIONS);
-    let existing_steps = saved_steps(parent, steps)?;
+    let (existing_steps, stages) = saved_steps(parent, steps)?;
     for step in 0..steps {
         parent.check()?;
         let end = (progress.count + MAX_ADDITIONS).min(plan.desired.len());
@@ -191,6 +206,11 @@ fn finish_steps(
         let child = if let Some(child) = existing {
             child
         } else {
+            // A failed create can leave one stage behind. A successful
+            // create renames it, so it does not consume future stage space.
+            if stages == MAX_STAGES {
+                return Err("convergence staging limit reached; archive unpublished stages before creating a new step".into());
+            }
             let (roots, before, layout) = plan.active(&service, &progress.head)?;
             plan.check_active(&before[0], &progress, fleet)?;
             let additions = plan.desired[progress.count..end].join(",");
