@@ -37,6 +37,15 @@ pub(super) struct Journal {
     lock: File,
 }
 
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A concurrently forked child can still hold this open file
+        // description until exec, despite CLOEXEC. Release the lock when
+        // the journal ends instead of waiting for the last descriptor.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl Journal {
     pub(super) fn open(path: PathBuf) -> Result<Self> {
         let lock = File::from(open(
@@ -151,5 +160,51 @@ pub(super) fn require_absent(path: &Path) -> Result<()> {
         Ok(_) => {
             Err("operation directory already exists; use resume for its approved intent".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TemporaryDirectory(PathBuf);
+
+    impl Drop for TemporaryDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn rolling_expand_cli_releases_journal_with_a_live_descriptor_copy() {
+        let path =
+            std::env::temp_dir().join(format!("rolling-journal-lock-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = TemporaryDirectory(path);
+        let journal = Journal::open(dir.0.clone()).unwrap();
+        // A descriptor copied at fork shares the same lock, even when the
+        // descriptor will close at exec. Keep a duplicate alive to hold
+        // that interval open without relying on process scheduling.
+        let inherited = journal.lock.try_clone().unwrap();
+        assert!(
+            Journal::open(dir.0.clone())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("operation directory unavailable")
+        );
+
+        drop(journal);
+        let resumed = Journal::open(dir.0.clone()).expect("resume must acquire the released lock");
+        drop(inherited);
+        assert!(
+            Journal::open(dir.0.clone())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("operation directory unavailable")
+        );
+        drop(resumed);
+        assert!(Journal::open(dir.0.clone()).is_ok());
     }
 }

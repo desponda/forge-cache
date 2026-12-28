@@ -36,6 +36,7 @@ mod retire_action;
 mod sealed_activation;
 #[cfg(target_os = "linux")]
 mod shared_large_read;
+mod strict_batch;
 mod turnover_race;
 
 use super::*;
