@@ -5,6 +5,25 @@ fn settings(vars: &[(&str, &str)]) -> Result<Settings> {
 }
 
 #[test]
+fn pool_forwards_exactly_one_explicit_ack_policy() {
+    let key = "FORGE_MIRROR_ACKS";
+    for value in ["3", "2"] {
+        let parsed = settings(&[(key, value)]).unwrap();
+        assert_eq!(
+            parsed.env,
+            vec![(OsString::from(key), OsString::from(value))]
+        );
+        for duplicate in ["2", "3"] {
+            assert!(settings(&[(key, value), (key, duplicate)]).is_err());
+        }
+    }
+    assert!(settings(&[]).is_err());
+    for value in ["", "1", "4", "03", "+3", "3 ", " 2"] {
+        assert!(settings(&[(key, value)]).is_err(), "{value:?}");
+    }
+}
+
+#[test]
 fn only_supported_pool_settings_reach_workers() {
     let accepted = settings(&[
         ("FORGE_MIRROR_ACKS", "2"),
@@ -19,7 +38,6 @@ fn only_supported_pool_settings_reach_workers() {
     assert_eq!(accepted.env.len(), 5);
     assert!(!settings(&[("FORGE_MIRROR_ACKS", "2")]).unwrap().inventory);
     for unsupported in [
-        ("FORGE_MIRROR_ACKS", "3"),
         ("FORGE_INVENTORY_PORT", "19001"),
         ("FORGE_FRONTEND_METRICS_PORT", "0"),
         ("FORGE_REQUIRE_EXISTING_STORE", "1"),
@@ -27,7 +45,6 @@ fn only_supported_pool_settings_reach_workers() {
     ] {
         assert!(settings(&[("FORGE_MIRROR_ACKS", "2"), unsupported]).is_err());
     }
-    assert!(settings(&[]).is_err());
     for invalid in ["0", "65536", "-1", ""] {
         assert!(address(invalid).is_err());
     }
