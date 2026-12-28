@@ -298,10 +298,8 @@ fn bridge_refuses_foreign_writer_and_layout_drift() -> super::super::Result<()> 
 
     let mut stale = snapshot.clone();
     stale.scope.deployment[0] ^= 1;
-    assert!(matches!(
-        link.initialize(mapping.clone(), &stale),
-        Err(Error::Stale)
-    ));
+    let refusal = link.initialize(mapping.clone(), &stale).err();
+    assert!(matches!(refusal, Some(Error::Stale)), "{refusal:?}");
     assert!(!state.join("state").exists());
     let (writer, _) = core::tests::model_writer(&state, mapping);
     drop(writer);
