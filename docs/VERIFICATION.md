@@ -714,6 +714,16 @@ Measure the extra probes under mixed load before extrapolating.
 
 ## Replace a live one-copy slot
 
+For the [fenced local replacement companion](OWNER_ROTATION.md#replace-one-fenced-owner-from-one-admin-host),
+run the Linux example tests with
+`cargo test --locked --offline --manifest-path native/service/Cargo.toml --example rolling-expand rotate::tests`.
+These cases check full-width roster preservation, conflicting identities,
+and recovery classification after lost prepare or activation replies.
+The separate Linux process fixture exercises the stopped owner, unaltered
+action results on the surviving slot, a miss on the lost slot, and
+strict cold reopen and journal replay after replacement. Run
+`cargo test --locked --offline --manifest-path native/service/Cargo.toml --test disposable_edges rolling_loss::`.
+
 Use [the one-command trial](TRY_ROLLING.md) to exercise the replacement
 from Bazel. To check live reads, use the [traffic fixture](../test/disposable-cache/README.md#rolling-replacement-with-foreground-traffic).
 Two ARM64 guest runs, one with uploads enabled and one with uploads

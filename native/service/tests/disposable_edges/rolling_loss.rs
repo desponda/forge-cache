@@ -10,7 +10,7 @@ fn refuses(cmd: &mut Command) {
     assert!(!result.stderr.is_empty(), "{cmd:?}: {result:?}");
 }
 
-async fn exercise() {
+async fn exercise(companion: bool) {
     let Shards {
         root,
         layout,
@@ -117,11 +117,183 @@ async fn exercise() {
             .args(&genesis_files);
         cmd
     };
-    refuses(&mut replace(0, &cas_pins[0]));
-    assert_eq!(
-        checked(0, &setup(&mut cli(0, "status")), "active", 0),
-        genesis[0]
-    );
+    let root_bytes = || {
+        fleet.roots.each_ref().map(|dir| {
+            ["identity", "members", "head"].map(|name| match fs::read(dir.join(name)) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if name == "head" && error.kind() == std::io::ErrorKind::NotFound => {
+                    None
+                }
+                Err(error) => panic!("read {name}: {error}"),
+            })
+        })
+    };
+    if companion {
+        use super::expandcli::expand;
+        let op = root.path().join("rotate");
+        let mut args = [
+            "rotate".into(),
+            env!("CARGO_BIN_EXE_forge-service").into(),
+            layout.to_str().unwrap().into(),
+            genesis_head.into(),
+            "1".into(),
+            cas_pins[1].clone(),
+            candidate.clone(),
+            "--old-owner-fenced".into(),
+            op.to_str().unwrap().into(),
+            fleet.roots[1].to_str().unwrap().into(),
+            fleet.roots[0].to_str().unwrap().into(),
+        ];
+        let before = root_bytes();
+        let refuse = |args: &[String]| {
+            assert!(expand::run(args, |verb, index| panic!("unexpected {verb} {index}")).is_err());
+            assert_eq!(root_bytes(), before);
+            assert!(!op.exists());
+        };
+        let mut missing_fence = args.to_vec();
+        missing_fence.remove(7);
+        refuse(&missing_fence);
+        for (index, invalid) in [
+            (3, "aa".repeat(32)),
+            (4, "2".into()),
+            (5, cas_pins[0].clone()),
+        ] {
+            let original = std::mem::replace(&mut args[index], invalid);
+            refuse(&args);
+            args[index] = original;
+        }
+        let resume = ["rotate-resume".into(), op.to_str().unwrap().into()];
+        let interrupted = |args: &[String], cut: &str| {
+            let mut reached = false;
+            let result = expand::run(args, |verb, index| {
+                if (verb, index) == (cut, 0) {
+                    assert!(!reached);
+                    reached = true;
+                    return Err("fixture dropped root reply".into());
+                }
+                Ok(())
+            });
+            assert!(reached, "{cut}: {result:?}");
+            assert!(result.is_err());
+        };
+        let status = |i| report(&setup(&mut cli(i, "status")));
+        interrupted(&args, "prepare");
+        let prepared = status(0);
+        let head = fleet.check(0, &prepared, "prepared", 1);
+        assert_eq!(prepared["parent_sha256"], genesis_head);
+        assert_eq!(status(1), genesis[1]);
+        assert!(!op.join("prepared-0.json").exists());
+
+        interrupted(&resume, "activate");
+        assert_eq!(fleet.check(0, &status(0), "active", 1), head);
+        assert_eq!(fleet.check(1, &status(1), "prepared", 1), head);
+        assert!(!op.join("active-0.json").exists());
+        for client in [&a, &b] {
+            client
+                .read(&[&kept, &removed], &[Code::Ok, Code::NotFound])
+                .await;
+            assert_eq!(client.action(&kept_key).await.unwrap(), kept_result);
+            miss(client, &lost_key).await;
+        }
+
+        expand::run(&resume, |_, _| Ok(())).unwrap();
+        for i in [0, 1] {
+            let active = status(i);
+            assert_eq!(fleet.check(i, &active, "active", 1), head);
+            assert_eq!(active["cas"][0], genesis[0]["cas"][0]);
+            assert_eq!(active["cas"][1], candidate.as_str());
+            assert_eq!(active["cas"].as_array().unwrap().len(), 2);
+            assert_eq!(active["parent_sha256"], genesis_head);
+            for phase in ["active", "verified"] {
+                let saved = fs::read_to_string(op.join(format!("{phase}-{i}.json"))).unwrap();
+                assert_eq!(saved, format!("{active}\n"));
+            }
+        }
+        let complete = root_bytes();
+        expand::run(&resume, |verb, index| {
+            panic!("completed replay attempted {verb} {index}")
+        })
+        .unwrap();
+        assert_eq!(root_bytes(), complete);
+        let stale = root.path().join("stale-rotate");
+        args[8] = stale.to_str().unwrap().into();
+        assert!(
+            expand::run(&args, |verb, index| panic!(
+                "stale head attempted {verb} {index}"
+            ))
+            .is_err()
+        );
+        assert!(!stale.exists());
+        assert_eq!(root_bytes(), complete);
+
+        b.put(&[&removed]).await;
+        Client::new(&replacement)
+            .read(&[&kept, &removed], &[Code::NotFound, Code::Ok])
+            .await;
+        Client::new(&survivor)
+            .read(&[&kept, &removed], &[Code::Ok, Code::NotFound])
+            .await;
+        drop((a, b));
+        stop(left);
+        stop(right);
+        let reopened = [start(0), start(1)];
+        let replay = expand::run(&resume, |verb, index| {
+            panic!("cold replay attempted {verb} {index}")
+        })
+        .unwrap();
+        let verified: serde_json::Value = serde_json::from_str(&replay).unwrap();
+        assert_eq!(verified["phase"], "verified");
+        assert_eq!(verified["head_sha256"], head);
+        assert_eq!(verified["parent_sha256"], genesis_head);
+        assert_eq!(verified["replaced_slot"], 1);
+        assert_eq!(root_bytes(), complete);
+        for edge in reopened {
+            let client = Client::new(&edge);
+            assert_eq!(client.action(&kept_key).await.unwrap(), kept_result);
+            assert_eq!(client.action(&lost_key).await.unwrap(), lost_result);
+            client.read(&[&kept, &removed], &[Code::Ok; 2]).await;
+            drop(client);
+            stop(edge);
+        }
+        assert_eq!(fs::read(&layout).unwrap(), original_layout);
+        for service in actions.into_iter().chain([survivor, replacement]) {
+            stop(service);
+        }
+        return;
+    }
+    let before = root_bytes();
+    let wrong_head = "a5".repeat(32);
+    assert_ne!(wrong_head, genesis_head);
+    let wrong_candidate_pin = if candidate_pin == wrong_head {
+        "5a".repeat(32)
+    } else {
+        wrong_head.clone()
+    };
+    let wrong_pin = format!("{candidate_port}={wrong_candidate_pin}");
+    for (head, slot, old, next) in [
+        (
+            wrong_head.as_str(),
+            "1",
+            cas_pins[1].as_str(),
+            candidate.as_str(),
+        ),
+        (genesis_head, "2", cas_pins[1].as_str(), candidate.as_str()),
+        (genesis_head, "1", cas_pins[0].as_str(), candidate.as_str()),
+        (genesis_head, "1", cas_pins[1].as_str(), wrong_pin.as_str()),
+    ] {
+        refuses(
+            cli(0, "replace")
+                .args([head, slot, old, next])
+                .args(&genesis_files),
+        );
+        assert_eq!(root_bytes(), before);
+        for i in [0, 1] {
+            assert_eq!(
+                checked(i, &setup(&mut cli(i, "status")), "active", 0),
+                genesis[i]
+            );
+        }
+    }
     let prepared_files = paths("prepared");
     let prepared = [0, 1].map(|i| {
         let mut proposal = replace(i, &cas_pins[1]);
@@ -178,6 +350,23 @@ async fn exercise() {
     assert_eq!(b.action(&kept_key).await.unwrap(), kept_result);
     miss(&b, &lost_key).await;
 
+    // Reopen the follower while it is still prepared and its peer is active.
+    drop(b);
+    stop(right);
+    let right = start(1);
+    let b = Client::new(&right);
+    assert_eq!(
+        checked(1, &setup(&mut cli(1, "status")), "prepared", 1),
+        prepared[1]
+    );
+    b.read(
+        &[&kept, &fresh, &removed],
+        &[Code::Ok, Code::Ok, Code::NotFound],
+    )
+    .await;
+    assert_eq!(b.action(&kept_key).await.unwrap(), kept_result);
+    miss(&b, &lost_key).await;
+
     let right_text = setup(activate(1).args([&active_files[0], &prepared_files[1]]));
     fs::write(&active_files[1], &right_text).unwrap();
     assert_eq!(checked(1, &right_text, "active", 1)["head_sha256"], head);
@@ -225,7 +414,14 @@ async fn exercise() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rolling_fleet_replaces_one_lost_cas_owner_and_reopens() {
-    timeout(Duration::from_secs(120), exercise())
+    timeout(Duration::from_secs(120), exercise(false))
         .await
         .expect("rolling CAS replacement deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rolling_expand_rotates_and_resumes_fenced_cas_owner() {
+    timeout(Duration::from_secs(120), exercise(true))
+        .await
+        .expect("rolling-expand CAS rotation deadline");
 }

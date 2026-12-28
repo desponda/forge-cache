@@ -241,6 +241,51 @@ cold miss. For example, growing from two to four to eight stores allows
 at most three possible homes per key. Adding one store at a time from
 one to eight allows up to eight. [See the placement costs](decisions/0052-repeated-growth.md#cost-and-alternatives).
 
+## Replace one fenced owner from one admin host
+
+The Linux `rolling-expand` companion can replace one CAS slot while the
+edges keep serving. Build it as shown [below](#add-capacity-from-one-admin-host).
+On the trusted admin host, keep exclusive control over fleet changes and
+make all original control roots accessible. Keep the old disk and its
+writers fenced through completion and across retries. Start a fresh,
+empty, writable candidate of the same layout profile as described above.
+Use its new port and pin. The flag records the operator’s affirmative
+fence assertion. An unreachable address alone does not establish fencing.
+
+Run `rolling-expand rotate FORGE MAP OLD_HEAD SLOT OLD_PIN PORT=PIN --old-owner-fenced OP_DIR ROOT ROOT [ROOT ...]`.
+Use the absolute path of the trusted service executable for `FORGE`, the
+exact current active head and the zero-based slot with its current pin.
+Supply all two to eight enrolled roots in any order. Choose a new
+operation directory on a durable local filesystem with Linux
+`O_TMPFILE` and `/proc/self/fd` support, outside the control roots.
+Keep that directory, the layout, the executable and the original roots
+available throughout the operation.
+
+The companion saves all prior active receipts before the lowest-ID root
+prepares. Each follower needs the same prior reports and that exact
+prepared proposal. Activation requires evidence from every root. Success
+prints one `forge-rolling-rotate-v1` JSON report with phase `verified`,
+the parent and successor heads, generation, replaced slot, root count
+and ordered CAS roster. The count and the other slots remain unchanged.
+The service verifies the active head on every root. This report does not
+establish recovery of files whose only copy was on the lost disk.
+
+If an invocation fails or its reply is lost after the operation directory
+appears, run `rolling-expand rotate-resume OP_DIR` with the fence still in
+effect. It reads the original roots and advances only the recorded
+replacement. A conflicting head or receipt stops recovery. Keep the
+evidence. A completed replay verifies the same head without a new
+transition. If the original operation directory never appeared, inspect
+all roots before starting again. Each service call has a 12-second limit
+within a 120-second service-call budget per invocation.
+
+Restore stalled prerequisites before resuming. If the candidate is lost
+after prepare, use [the manual procedure](#if-the-selected-candidate-is-lost)
+with the original proposal and fence the candidate separately. The
+companion requires the candidate during prepare and activation. This
+workflow covers a single trusted local fleet and leaves Kubernetes
+admission, scaling and fencing to separate controls.
+
 ## Add capacity from one admin host
 
 If every enrolled root is directly accessible on one Linux admin host,

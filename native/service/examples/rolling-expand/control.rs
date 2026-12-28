@@ -12,6 +12,8 @@ mod owner_count;
 mod process;
 #[path = "receipt.rs"]
 mod receipt;
+#[path = "rotate.rs"]
+mod rotate;
 
 use durable::{Journal, RECEIPT_LIMIT};
 use receipt::{
@@ -121,6 +123,7 @@ struct Intent {
     before: Vec<Receipt>,
     roster: Vec<String>,
     desired_sha256: Option<String>,
+    replacement: Option<rotate::Slot>,
 }
 
 impl Intent {
@@ -163,6 +166,7 @@ impl Intent {
             before,
             roster,
             desired_sha256: None,
+            replacement: None,
         })
     }
 
@@ -172,6 +176,14 @@ impl Intent {
             "additions": self.additions, "head": self.before[0].head, "roots": self.roots,
             "before": self.before.iter().map(|r| &r.info).collect::<Vec<_>>(),
         });
+        if let Some(slot) = &self.replacement {
+            value["schema"] = json!(rotate::SCHEMA);
+            value["replacement"] = json!({
+                "slot": slot.index, "old_pin": slot.old_pin,
+                "candidate": self.additions, "old_owner_fenced": true,
+            });
+            value.as_object_mut().unwrap().remove("additions");
+        }
         if self.before[0].compact() {
             // One complete list, separate from the exact status receipts.
             value["before_roster"] = json!(self.before[0].roster);
@@ -183,7 +195,14 @@ impl Intent {
     }
 
     fn decode(raw: &[u8]) -> Result<Self> {
+        Self::decode_operation(raw, false)
+    }
+
+    fn decode_operation(raw: &[u8], replacement: bool) -> Result<Self> {
         let value: Value = serde_json::from_slice(raw)?;
+        if value["schema"] != if replacement { rotate::SCHEMA } else { SCHEMA } {
+            return Err("unexpected operation journal schema".into());
+        }
         let roots = value["roots"]
             .as_array()
             .filter(|roots| (2..=MAX_ROOTS).contains(&roots.len()))
@@ -207,17 +226,39 @@ impl Intent {
                 row.roster.clone_from(&members);
             }
         }
-        let mut intent = Self::checked(
-            canonical(string(&value["forge"])?, false)?,
-            canonical(string(&value["map"])?, false)?,
-            string(&value["additions"])?.into(),
-            roots,
-            before,
-            string(&value["head"])?,
-        )?;
+        let forge = canonical(string(&value["forge"])?, false)?;
+        let map = canonical(string(&value["map"])?, false)?;
+        let head = string(&value["head"])?;
+        let mut intent = if replacement {
+            let spec = &value["replacement"];
+            if spec["old_owner_fenced"] != true {
+                return Err("missing old-owner fence assertion".into());
+            }
+            let slot = spec["slot"]
+                .as_u64()
+                .ok_or("invalid saved replacement slot")?;
+            rotate::intent(
+                forge,
+                map,
+                roots,
+                before,
+                head,
+                rotate::Slot::parse(&slot.to_string(), string(&spec["old_pin"])?)?,
+                string(&spec["candidate"])?.into(),
+            )?
+        } else {
+            Self::checked(
+                forge,
+                map,
+                string(&value["additions"])?.into(),
+                roots,
+                before,
+                head,
+            )?
+        };
         if let Some(field) = value.get("desired_sha256") {
             let hash = string(field)?;
-            if !digest(hash) {
+            if replacement || !digest(hash) {
                 return Err("invalid desired roster digest".into());
             }
             intent.desired_sha256 = Some(hash.into());
@@ -233,11 +274,18 @@ impl Intent {
         if row.raw == old.raw && row.roster == old.roster {
             return Ok(Phase::Before);
         }
-        if row.root == old.root
+        let correct_change = match &self.replacement {
+            Some(slot) => {
+                row.info["change"] == "replace"
+                    && row.info["replaced_slot"].as_u64() == Some(slot.index as u64)
+            }
+            None => row.info["change"] == "append",
+        };
+        if correct_change
+            && row.root == old.root
             && row.fleet == old.fleet
             && row.info["base_sha256"] == old.info["base_sha256"]
             && row.info["proposal_root"] == old.info["proposal_root"]
-            && row.info["change"] == "append"
             && row.generation == old.generation + 1
             && row.info["parent_sha256"] == old.head
             && row.roster == self.roster
@@ -464,7 +512,7 @@ fn classify_reconciliation(
             if target.get_or_insert_with(|| row.head.clone()) != &row.head
                 || phases[0] == Phase::Before
             {
-                return Err("roots disagree on the selected append".into());
+                return Err("roots disagree on the selected transition".into());
             }
         }
         for (label, expected_phase) in [
@@ -490,7 +538,7 @@ fn classify_reconciliation(
         }
     }
     if phases.contains(&Phase::Before) && phases.contains(&Phase::Active) {
-        return Err("an active append coexists with an unprepared predecessor".into());
+        return Err("an active successor coexists with an unprepared predecessor".into());
     }
     Ok((phases, target))
 }
@@ -527,19 +575,37 @@ fn apply(
                 arguments.push(reports[0].clone());
             }
             journal.check()?;
-            let new = service.call(
-                &intent.forge,
-                &intent.map,
-                &intent.roots[i],
-                "prepare",
-                &[&intent.before[0].head, &intent.additions],
-                &arguments,
-            )?;
+            let root = &intent.roots[i];
+            let head = &intent.before[0].head;
+            let new = if let Some(slot) = &intent.replacement {
+                service.call(
+                    &intent.forge,
+                    &intent.map,
+                    root,
+                    "replace",
+                    &[
+                        head,
+                        &slot.index.to_string(),
+                        &slot.old_pin,
+                        &intent.additions,
+                    ],
+                    &arguments,
+                )?
+            } else {
+                service.call(
+                    &intent.forge,
+                    &intent.map,
+                    root,
+                    "prepare",
+                    &[head, &intent.additions],
+                    &arguments,
+                )?
+            };
             after_commit("prepare", i)?;
             if intent.classify(i, &new)? != Phase::Prepared
                 || &new.head != target.get_or_insert_with(|| new.head.clone())
             {
-                return Err("prepare reported an unexpected append".into());
+                return Err("prepare reported an unexpected transition".into());
             }
             rows[i] = new;
             phases[i] = Phase::Prepared;
@@ -565,7 +631,7 @@ fn apply(
             )?;
             after_commit("activate", i)?;
             if intent.classify(i, &row)? != Phase::Active || row.head != target {
-                return Err("activate reported an unexpected append".into());
+                return Err("activate reported an unexpected transition".into());
             }
             reports[i] = keep(journal, "active", i, &row)?;
             rows[i] = row;
@@ -586,10 +652,14 @@ fn apply(
         }
         keep(journal, "verified", i, &row)?;
     }
-    Ok(
-        json!({"schema":SCHEMA, "phase":"verified", "head_sha256":target,
-        "generation":rows[0].generation, "roots":rows.len(), "cas":intent.roster}),
-    )
+    let mut report = json!({"schema":SCHEMA, "phase":"verified", "head_sha256":target,
+        "generation":rows[0].generation, "roots":rows.len(), "cas":intent.roster});
+    if let Some(slot) = &intent.replacement {
+        report["schema"] = json!(rotate::SCHEMA);
+        report["parent_sha256"] = json!(intent.before[0].head);
+        report["replaced_slot"] = json!(slot.index);
+    }
+    Ok(report)
 }
 
 fn apply_with_resume(
@@ -692,6 +762,9 @@ pub(super) fn run(
         deadline: Instant::now() + Duration::from_secs(120),
     };
     let (journal, intent) = match args {
+        [mode, rest @ ..] if matches!(mode.as_str(), "rotate" | "rotate-resume") => {
+            return rotate::run(&service, mode, rest, &mut after_commit);
+        }
         [mode, rest @ ..] if mode == "owner-count" => return owner_count::run(&service, rest),
         [mode, rest @ ..] if mode == "reconcile" => {
             return reconcile_step(&service, rest, &mut after_commit);

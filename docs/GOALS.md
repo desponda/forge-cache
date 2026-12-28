@@ -37,6 +37,12 @@ Next qualify the fenced outcome after physical ENOSPC and run the mixed
 workload on independent hosts. Compare reads per miss, spool use
 and cost per successful build as disks fill.
 
+The [fenced replacement companion](OWNER_ROTATION.md#replace-one-fenced-owner-from-one-admin-host)
+records and resumes one fixed-width replacement from a trusted Linux
+admin host. Qualify lost prepare and activation replies with real owners,
+exact surviving bytes and action misses, then confirm cold rejoin through
+the original roots. Kubernetes fencing and replacement remain separate.
+
 The [desired roster command](OWNER_ROTATION.md#reconcile-to-a-desired-roster)
 plans one bounded append from a complete, trusted CAS roster. Qualify
 direct growth from eight to nineteen owners under load and repeated journal
