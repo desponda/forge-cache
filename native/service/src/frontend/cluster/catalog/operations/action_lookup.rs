@@ -119,42 +119,76 @@ fn decode_action<T>(
 mod tests {
     use super::*;
     use crate::{
+        action_record,
         actions::Stored,
-        api::{ActionResult, ExecutedActionMetadata},
+        api::{ActionResult, Digest, ExecutedActionMetadata, OutputDirectory},
     };
     use prost::Message;
 
+    fn usage_for(payload: &[u8]) -> record::Usage {
+        record::Usage {
+            actions: 1,
+            action_bytes: payload.len() as u64,
+            ..Default::default()
+        }
+    }
+
+    fn assert_decoded_payload(payload: &[u8], expected: &ActionResult) -> Stored {
+        let key = record::action_key([7; 32], 1);
+        let row = record::seal_action(&key, payload).unwrap();
+        let stored = decode_action(&key, &row, usage_for(payload), |input| {
+            assert_eq!(input, payload);
+            if !input.is_empty() {
+                assert_eq!(input.as_ptr(), row[record::HEADER_LEN..].as_ptr());
+            }
+            Stored::decode(input)
+        })
+        .unwrap();
+        assert_eq!(&stored.result, expected);
+        stored
+    }
+
     #[test]
     fn action_decoder_borrows_the_validated_catalog_payload() {
-        let key = record::action_key([7; 32], 1);
+        assert_decoded_payload(&[], &ActionResult::default());
+        let legacy = ActionResult {
+            exit_code: 7,
+            ..Default::default()
+        };
+        assert_decoded_payload(&legacy.encode_to_vec(), &legacy);
+
         // At the cap the worker and metadata lengths each use three bytes,
         // plus a one-byte tag each.
-        for worker_len in [0, record::MAX_PAYLOAD - 8] {
-            let result = ActionResult {
-                execution_metadata: Some(ExecutedActionMetadata {
-                    worker: "w".repeat(worker_len),
-                    ..Default::default()
+        let maximum = ActionResult {
+            execution_metadata: Some(ExecutedActionMetadata {
+                worker: "w".repeat(record::MAX_PAYLOAD - 8),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let payload = maximum.encode_to_vec();
+        assert_eq!(payload.len(), record::MAX_PAYLOAD);
+        assert_decoded_payload(&payload, &maximum);
+    }
+
+    #[test]
+    fn tree_action_decoder_borrows_the_payload_and_owns_its_edges() {
+        let edge = ([7; 32], 1);
+        let result = ActionResult {
+            output_directories: vec![OutputDirectory {
+                path: "out".into(),
+                tree_digest: Some(Digest {
+                    hash: "07".repeat(32),
+                    size_bytes: 1,
                 }),
                 ..Default::default()
-            };
-            let payload = result.encode_to_vec();
-            if worker_len != 0 {
-                assert_eq!(payload.len(), record::MAX_PAYLOAD);
-            }
-            let row = record::seal_action(&key, &payload).unwrap();
-            let usage = record::Usage {
-                actions: 1,
-                action_bytes: payload.len() as u64,
-                ..Default::default()
-            };
-            let stored = decode_action(&key, &row, usage, |input| {
-                assert_eq!(input, payload.as_slice());
-                assert_eq!(input.as_ptr(), row[record::HEADER_LEN..].as_ptr());
-                Stored::decode(input)
-            })
-            .unwrap();
-            assert_eq!(stored.result, result);
-        }
+            }],
+            ..Default::default()
+        };
+        let payload = action_record::encode_tree(&result.encode_to_vec(), &[edge]).unwrap();
+        let stored = assert_decoded_payload(&payload, &result);
+        drop(payload);
+        assert_eq!(stored.edges.as_deref(), Some([edge].as_slice()));
     }
 
     #[test]
@@ -162,20 +196,24 @@ mod tests {
         let key = record::action_key([7; 32], 1);
         let payload = b"\x20\x07"; // ActionResult.exit_code = 7.
         let row = record::seal_action(&key, payload).unwrap();
-        let usage = record::Usage {
-            actions: 1,
-            action_bytes: payload.len() as u64,
-            ..Default::default()
-        };
+        let usage = usage_for(payload);
 
         let mut corrupt = row.clone();
         corrupt[record::HEADER_LEN] ^= 1;
-        for (bad_row, usage) in [
-            (corrupt.as_slice(), usage),
-            (&row[..row.len() - 1], usage),
-            (row.as_slice(), record::Usage::default()),
+        let oversize = vec![0; record::HEADER_LEN + record::MAX_PAYLOAD + 1];
+        let wrong_key = record::action_key([8; 32], 1);
+        // Seal Tree payload bytes in a valid legacy envelope.
+        let tree = action_record::encode_tree(payload, &[([7; 32], 1)]).unwrap();
+        let wrong_format = record::seal(&key, &tree);
+        for (row_key, bad_row, usage) in [
+            (&key, corrupt.as_slice(), usage),
+            (&key, &row[..row.len() - 1], usage),
+            (&key, oversize.as_slice(), usage),
+            (&wrong_key, row.as_slice(), usage),
+            (&key, wrong_format.as_slice(), usage_for(&tree)),
+            (&key, row.as_slice(), record::Usage::default()),
         ] {
-            let error = decode_action::<()>(&key, bad_row, usage, |_| {
+            let error = decode_action::<()>(row_key, bad_row, usage, |_| {
                 panic!("invalid catalog data reached the decoder")
             })
             .unwrap_err();
