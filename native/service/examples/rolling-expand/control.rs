@@ -438,11 +438,11 @@ fn keep(journal: &Journal, phase: &str, i: usize, receipt: &Receipt) -> Result<P
     journal.keep(&evidence(phase, i), &receipt.raw, RECEIPT_LIMIT)
 }
 
-fn reconcile(
+fn classify_reconciliation(
     intent: &Intent,
     journal: &Journal,
     rows: &[Receipt],
-) -> Result<(Vec<Phase>, Vec<PathBuf>, Option<String>)> {
+) -> Result<(Vec<Phase>, Option<String>)> {
     let phases = rows
         .iter()
         .enumerate()
@@ -482,6 +482,15 @@ fn reconcile(
     if phases.contains(&Phase::Before) && phases.contains(&Phase::Active) {
         return Err("an active append coexists with an unprepared predecessor".into());
     }
+    Ok((phases, target))
+}
+
+fn reconcile(
+    intent: &Intent,
+    journal: &Journal,
+    rows: &[Receipt],
+) -> Result<(Vec<Phase>, Vec<PathBuf>, Option<String>)> {
+    let (phases, target) = classify_reconciliation(intent, journal, rows)?;
     let before = intent
         .before
         .iter()
@@ -663,6 +672,11 @@ pub(super) fn run(
         && mode == "converge"
     {
         return converge::run(args, &mut after_commit);
+    }
+    if let [mode, args @ ..] = args
+        && mode == "converge-status"
+    {
+        return converge::observe(args);
     }
     let service = Service {
         deadline: Instant::now() + Duration::from_secs(120),

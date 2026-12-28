@@ -542,6 +542,16 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
   --example repo-checks
 ```
 
+The same fixture exercises `converge-status` before the journal exists,
+after an interrupted prepare, with all sixteen active before the first
+checkpoint with partial and full saved verification, at the staging
+cap, during split activation, and at nineteen. It also checks an
+unchanged roster without a journal.
+It compares journal and control-root paths and bytes around each
+successful query and checks refusal for stale heads, missing roots in
+the invocation, damaged checkpoints and conflicting saved predecessor
+receipts.
+
 Require a direct 8 → 16 → 19 append chain and a second run with a
 lost leader prepare reply, an interruption before the first checkpoint
 and a lost activation reply on the final step. Check refusal of a

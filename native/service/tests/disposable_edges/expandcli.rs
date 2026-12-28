@@ -716,6 +716,66 @@ async fn rolling_expand_cli_converges_eight_to_nineteen_with_retry() {
     }
 }
 
+fn progress(
+    args: &[String],
+    fleet: &Fleet<'_>,
+    (phase, reason): (&str, &str),
+    (desired, enrolled): (u64, u64),
+    receipt: &serde_json::Value,
+) {
+    fn records(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+        if !dir.exists() {
+            return Default::default();
+        }
+        let mut result = std::collections::BTreeMap::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(path) = dirs.pop() {
+            result.insert(path.clone(), None);
+            for entry in fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let ty = entry.file_type().unwrap();
+                if ty.is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    assert!(ty.is_file());
+                    result.insert(entry.path(), Some(fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        result
+    }
+    let mut request = args.to_vec();
+    request[0] = "converge-status".into();
+    let op = Path::new(&args[5]);
+    let before = [
+        records(op),
+        records(&fleet.roots[0]),
+        records(&fleet.roots[1]),
+    ];
+    let text = expand::run(&request, |verb, index| {
+        panic!("status attempted {verb} {index}")
+    })
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["schema"], "forge-rolling-converge-status-v1");
+    assert_eq!(report["phase"], phase);
+    assert_eq!(report["reason"], reason);
+    assert_eq!(report["desired_count"], desired);
+    assert_eq!(report["enrolled_count"], enrolled);
+    assert_eq!(report["remaining"], desired - enrolled);
+    assert_eq!(report["head_sha256"], receipt["head_sha256"]);
+    assert_eq!(report["generation"], receipt["generation"]);
+    assert!(report.get("cas").is_none());
+    assert_eq!(
+        before,
+        [
+            records(op),
+            records(&fleet.roots[0]),
+            records(&fleet.roots[1])
+        ]
+    );
+}
+
 async fn converge_wide(interrupt: bool) {
     let root = TestRoot::new().unwrap();
     let map = root.path().join("layout");
@@ -782,6 +842,25 @@ async fn converge_wide(interrupt: bool) {
         path(&fleet.roots[0]),
     ];
     if interrupt {
+        progress(
+            &args,
+            &fleet,
+            ("pending", "no_journal"),
+            (19, 8),
+            &genesis[0],
+        );
+        let mut status = args.clone();
+        status[0] = "converge-status".into();
+        status[3] = "a".repeat(64);
+        assert!(
+            invoke(&status)
+                .unwrap_err()
+                .contains("expected the exact active predecessor")
+        );
+        status[3].clone_from(&args[3]);
+        status.pop();
+        assert!(invoke(&status).unwrap_err().contains("two to eight roots"));
+        assert!(!op.exists());
         let error = expand::run(&args, |verb, index| {
             assert_eq!((verb, index), ("prepare", 0));
             Err("lost first convergence prepare reply".into())
@@ -794,6 +873,13 @@ async fn converge_wide(interrupt: bool) {
         );
         assert!(!op.join("step-000/prepared-0.json").exists());
         assert!(!op.join("step-001").exists());
+        progress(
+            &args,
+            &fleet,
+            ("recovery", "append_incomplete"),
+            (19, 8),
+            &genesis[0],
+        );
         let prepared = rows(&fleet);
         assert_eq!(
             prepared
@@ -802,6 +888,32 @@ async fn converge_wide(interrupt: bool) {
                 .count(),
             1
         );
+
+        let child = op.join("step-000");
+        let before_file = child.join("before-0.json");
+        let before = fs::read(&before_file).unwrap();
+        fs::write(&before_file, b"conflicting saved predecessor\n").unwrap();
+        let damaged_child = step_evidence(&child);
+        let held_roots = root_records(&fleet);
+        let mut status = args.clone();
+        status[0] = "converge-status".into();
+        assert_eq!(
+            invoke(&status).unwrap_err(),
+            "saved evidence differs: before-0.json"
+        );
+        let error = expand::run(&args, |verb, root| {
+            panic!("conflict attempted {verb} {root}")
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            "saved evidence differs: before-0.json; preserve the convergence journal and repeat the exact converge command"
+        );
+        assert_eq!(root_records(&fleet), held_roots);
+        assert_eq!(step_evidence(&child), damaged_child);
+        assert!(!op.join("step-001").exists());
+        fs::write(&before_file, before).unwrap();
 
         let error = expand::run(&args, |verb, step| {
             if (verb, step) == ("checkpoint", 0) {
@@ -830,6 +942,35 @@ async fn converge_wide(interrupt: bool) {
         assert!(!op.join("step-001").exists());
         clients[1].read(&[&old], &[Code::Ok]).await;
         assert_eq!(clients[1].action(&action_key).await.unwrap(), action);
+        // All roots are active, but one saved VERIFY reply is absent.
+        // No checkpoint or stronger enrollment count may be inferred.
+        let verified = child.join("verified-1.json");
+        let saved = op.with_extension("held-verified");
+        fs::rename(&verified, &saved).unwrap();
+        progress(
+            &args,
+            &fleet,
+            ("recovery", "verification_incomplete"),
+            (19, 8),
+            &genesis[0],
+        );
+        fs::rename(saved, verified).unwrap();
+        progress(
+            &args,
+            &fleet,
+            ("recovery", "checkpoint_missing"),
+            (19, 16),
+            &cut[0],
+        );
+        let mut status = args.clone();
+        status[0] = "converge-status".into();
+        status[3] = cut[0]["head_sha256"].as_str().unwrap().into();
+        assert!(
+            invoke(&status)
+                .unwrap_err()
+                .contains("saved convergence intent differs")
+        );
+        assert!(!op.join("step-000/checkpoint").exists());
         let mut changed = args.clone();
         changed[4] = members[..18].join(",");
         let error = invoke(&changed).unwrap_err();
@@ -866,6 +1007,13 @@ async fn converge_wide(interrupt: bool) {
         let first_step = op.join("step-000");
         let first_evidence = step_evidence(&first_step);
         assert!(first_step.join("checkpoint").exists());
+        progress(
+            &args,
+            &fleet,
+            ("blocked", "staging_limit"),
+            (19, 16),
+            &cut[0],
+        );
         assert!(!premature.exists());
         assert_eq!(rows(&fleet), cut);
 
@@ -884,6 +1032,16 @@ async fn converge_wide(interrupt: bool) {
                 damaged["seal"] = serde_json::json!("0".repeat(64));
                 fs::write(&original, damaged.to_string()).unwrap();
             }
+            let mut status = args.clone();
+            status[0] = "converge-status".into();
+            let want = if name == "checkpoint" {
+                "noncanonical convergence checkpoint"
+            } else {
+                "missing child verification receipt"
+            };
+            assert!(invoke(&status).unwrap_err().contains(want));
+            assert_eq!(rows(&fleet), cut);
+            assert!(!premature.exists());
             let error = expand::run(&args, |verb, index| {
                 panic!("damaged evidence attempted {verb} {index}")
             })
@@ -955,6 +1113,13 @@ async fn converge_wide(interrupt: bool) {
         assert_eq!(partial[0]["parent_sha256"], cut[0]["head_sha256"]);
         assert!(!premature.join("active-0.json").exists());
         assert_eq!(step_evidence(&first_step), first_evidence);
+        progress(
+            &args,
+            &fleet,
+            ("recovery", "append_incomplete"),
+            (19, 16),
+            &cut[0],
+        );
     }
     let first_step = op.join("step-000");
     let first_before_retry = interrupt.then(|| step_evidence(&first_step));
@@ -966,6 +1131,9 @@ async fn converge_wide(interrupt: bool) {
     assert_eq!(done["remaining"], 0);
     assert_eq!(done["generation"], 2);
     assert_eq!(done["cas"], serde_json::json!(members));
+    if interrupt {
+        progress(&args, &fleet, ("active", "verified"), (19, 19), &done);
+    }
     let complete_roots = root_records(&fleet);
     let complete_evidence = [0, 1].map(|step| step_evidence(&op.join(format!("step-{step:03}"))));
     // Ignore the prior returned result as a recovery input. A repeated
@@ -1001,6 +1169,9 @@ async fn converge_wide(interrupt: bool) {
     let unused = root.path().join("no-change");
     equal[5] = path(&unused);
     assert_eq!(invoke(&equal).unwrap()["phase"], "unchanged");
+    if interrupt {
+        progress(&equal, &fleet, ("active", "unchanged"), (19, 19), &done);
+    }
     assert!(!unused.exists());
     assert_eq!(edges.each_ref().map(|edge| edge.ready.address), endpoints);
     for client in clients {

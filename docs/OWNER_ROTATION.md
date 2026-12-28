@@ -348,7 +348,7 @@ lock covers this operation directory and its steps.
 
 ```sh
 EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
-"$EXPAND" converge "$FORGE" "$MAP" "$CURRENT_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
+"$EXPAND" converge "$FORGE" "$MAP" "$ORIGINAL_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
 ```
 
 The command attempts successive appends of at most eight owners, so
@@ -380,6 +380,45 @@ directory in place. Then retry with the original arguments. An initial
 parent create interruption can leave hidden stages alongside the
 operation directory. Those siblings are outside this scan and must
 also be retained for inspection.
+
+### Inspect convergence progress
+
+Use the same exact arguments to inspect the operation without resuming
+it. `ORIGINAL_HEAD` is the predecessor passed to the first `converge`
+invocation. Keep that value on retries and queries, even when the
+observation reports a later head. For a fresh operation directory,
+supply the expected current active head.
+
+```sh
+"$EXPAND" converge-status "$FORGE" "$MAP" "$ORIGINAL_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
+```
+
+The single JSON observation gives `desired_count`, `enrolled_count`,
+`remaining`, and the head and generation underlying the enrolled count.
+`pending` means no journal exists and all roots report the exact
+predecessor. `active` means the requested roster is active and the journal,
+if present, has a complete verification chain. `recovery` describes an
+interrupted operation. A partial successor keeps the previous verified
+count, even if all roots show the successor but saved verification is
+incomplete. A successor may be counted before its checkpoint exists only
+when all roots are active and its full saved verification evidence
+agrees. `blocked` identifies the staging limit when a new child is
+needed. Other ambiguity, including a busy journal, missing root, stale
+head or conflicting predecessor evidence used by resume, fails with no
+report. For a checkpointed child the query validates its sealed intent,
+verified receipts, and checkpoint. Earlier intermediate reply files
+are outside that historical check.
+
+This query uses the existing status and roster commands with their
+normal durability syncs. It reads the bounded operation journal without
+syncing it, writing evidence, creating directories or advancing
+placement. The query rechecks the root readings before reporting. Its
+output is a conservative observation. It does not establish a new
+durability guarantee, owner readiness, usable storage, or mutation
+authority and cannot be used as an adoption receipt. Keep the original
+operation arguments and journal for recovery. Status has a 120-second
+service-call budget with at most two passes over the roots. Local
+filesystem latency is outside that budget.
 
 Convergence consumes a roster of provisioned, pinned owners. Discovery,
 Pod admission, endpoint binding and replacement after storage loss are

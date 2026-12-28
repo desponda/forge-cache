@@ -189,7 +189,7 @@ fn binary_argument(prefix: &[&str], aliases: &BTreeMap<&str, &str>) -> bool {
                 | ("forge-verify", "native-health" | "native-inventory-pins")
                 | (
                     "rolling-expand",
-                    "preview" | "apply" | "reconcile" | "converge"
+                    "preview" | "apply" | "reconcile" | "converge" | "converge-status"
                 )
         )
     {

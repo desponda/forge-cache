@@ -92,7 +92,7 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn intent(&self) -> Result<Vec<u8>> {
+    pub(super) fn read_intent(&self) -> Result<Vec<u8>> {
         self.check()?;
         let raw = read(&self.path.join("intent"), INTENT_LIMIT)?
             .ok_or("no published intent; preserve this directory and inspect live status")?;
@@ -105,6 +105,11 @@ impl Journal {
         if seal != sha(body).as_bytes() {
             return Err("intent checksum mismatch".into());
         }
+        Ok(body.to_vec())
+    }
+
+    pub(super) fn intent(&self) -> Result<Vec<u8>> {
+        let body = self.read_intent()?;
         self.lock.sync_all()?;
         File::open(
             self.path
@@ -112,7 +117,7 @@ impl Journal {
                 .ok_or("missing operation directory parent")?,
         )?
         .sync_all()?;
-        Ok(body.to_vec())
+        Ok(body)
     }
 
     pub(super) fn saved(&self, name: &str) -> Result<Option<Vec<u8>>> {
@@ -120,14 +125,20 @@ impl Journal {
         read(&self.path.join(name), RECEIPT_LIMIT)
     }
 
-    pub(super) fn keep(&self, name: &str, bytes: &[u8], limit: usize) -> Result<PathBuf> {
+    // Missing evidence is resumable, but an existing record must match the
+    // exact canonical bytes. Observation does not sync or fill missing files.
+    pub(super) fn matches_saved(&self, name: &str, bytes: &[u8], limit: usize) -> Result<bool> {
         self.check()?;
+        match read(&self.path.join(name), limit)? {
+            Some(prior) if prior == bytes => Ok(true),
+            Some(_) => Err(format!("saved evidence differs: {name}").into()),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn keep(&self, name: &str, bytes: &[u8], limit: usize) -> Result<PathBuf> {
         let path = self.path.join(name);
-        if let Some(prior) = read(&path, limit)? {
-            if prior != bytes {
-                return Err(format!("saved evidence differs: {name}").into());
-            }
-        } else {
+        if !self.matches_saved(name, bytes, limit)? {
             if bytes.len() > limit {
                 return Err("evidence exceeds its byte limit".into());
             }
@@ -173,6 +184,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn saved_comparison_is_bounded_and_never_fills_missing_evidence() {
+        let path =
+            std::env::temp_dir().join(format!("rolling-journal-compare-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = TemporaryDirectory(path);
+        let journal = Journal::open(dir.0.clone()).unwrap();
+        let name = "before-0.json";
+        let file = dir.0.join(name);
+        let expected = b"predecessor";
+        assert!(!journal.matches_saved(name, expected, 32).unwrap());
+        assert!(!file.exists());
+        fs::write(&file, expected).unwrap();
+        assert!(journal.matches_saved(name, expected, 32).unwrap());
+        assert_eq!(
+            journal
+                .matches_saved(name, b"other", 32)
+                .unwrap_err()
+                .to_string(),
+            "saved evidence differs: before-0.json"
+        );
+        assert_eq!(
+            journal
+                .matches_saved(name, expected, 1)
+                .unwrap_err()
+                .to_string(),
+            "operation input exceeds its byte limit"
+        );
+        assert_eq!(fs::read(&file).unwrap(), expected);
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

@@ -2,6 +2,10 @@
 use super::*;
 use std::ffi::OsString;
 
+#[path = "converge/status.rs"]
+mod status;
+pub(super) use status::observe;
+
 const PLAN_SCHEMA: &str = "forge-rolling-converge-v1";
 const CONVERGE_LIMIT: Duration = Duration::from_secs(240);
 const STEP_LIMIT: Duration = Duration::from_secs(120);
@@ -39,12 +43,11 @@ impl Plan {
 
     fn child_intent(
         &self,
-        child: &Journal,
         before: &Progress,
         end: usize,
         fleet: &str,
+        raw: Vec<u8>,
     ) -> Result<(Intent, Vec<u8>)> {
-        let raw = child.intent()?;
         let intent = Intent::decode(&raw)?;
         let prior = &intent.before[0];
         let mut roots = intent.roots.clone();
@@ -204,7 +207,7 @@ fn finish_steps(
         if let Some(child) = &existing
             && let Some(saved) = child.saved("checkpoint")?
         {
-            let (intent, raw) = plan.child_intent(child, &progress, end, fleet)?;
+            let (intent, raw) = plan.child_intent(&progress, end, fleet, child.intent()?)?;
             let value: Value = serde_json::from_slice(&saved)?;
             let head = string(&value["head"])?;
             let verified = checkpoint(child, &intent, &raw, head)?;
@@ -241,7 +244,7 @@ fn finish_steps(
             intent.desired_sha256 = Some(plan.desired_hash.clone());
             Journal::create(path, &intent.encode())?
         };
-        let (intent, raw) = plan.child_intent(&child, &progress, end, fleet)?;
+        let (intent, raw) = plan.child_intent(&progress, end, fleet, child.intent()?)?;
         parent.check()?;
         let report = apply(&service, &intent, &child, after_commit)?;
         let head = string(&report["head_sha256"])?;
@@ -261,10 +264,7 @@ fn finish_steps(
     Ok(plan.report(&progress, "verified"))
 }
 
-pub(super) fn run(
-    args: &[String],
-    after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
-) -> Result<String> {
+fn request(args: &[String]) -> Result<(Plan, PathBuf, Value)> {
     let [forge, map, head, requested, op, roots @ ..] = args else {
         return Err(super::super::USAGE.into());
     };
@@ -273,7 +273,6 @@ pub(super) fn run(
             "need an absolute service path, a canonical active head and two to eight roots".into(),
         );
     }
-    let deadline = Instant::now() + CONVERGE_LIMIT;
     let path = destination(op)?;
     // Bound child paths before any parent or child intent becomes durable.
     path_text(&path.join(format!("step-{MAX_STEPS:03}")))?;
@@ -295,6 +294,16 @@ pub(super) fn run(
     };
     let binding = json!({"schema": PLAN_SCHEMA, "forge":plan.forge, "map":plan.map,
         "base":plan.base, "roots":plan.roots, "desired_sha256":plan.desired_hash, "head":head});
+    Ok((plan, path, binding))
+}
+
+pub(super) fn run(
+    args: &[String],
+    after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
+) -> Result<String> {
+    let deadline = Instant::now() + CONVERGE_LIMIT;
+    let (plan, path, binding) = request(args)?;
+    let head = string(&binding["head"])?.to_owned();
     let (parent, start) = if exists(&path)? {
         let parent = Journal::open(path)?;
         let saved: Value = serde_json::from_slice(&parent.intent()?)?;
@@ -306,7 +315,7 @@ pub(super) fn run(
         let service = Service {
             deadline: deadline.min(Instant::now() + STEP_LIMIT),
         };
-        let (_, rows, layout) = plan.active(&service, head)?;
+        let (_, rows, layout) = plan.active(&service, &head)?;
         let active = &rows[0];
         let tail = desired_tail(&active.roster, &plan.desired)?;
         if tail.is_empty() {
@@ -327,6 +336,18 @@ pub(super) fn run(
         let parent = Journal::create(path, &serde_json::to_vec(&start)?)?;
         (parent, start)
     };
+    let (progress, fleet) = initial_progress(&plan, &start, head)?;
+    finish_steps(&plan, &parent, progress, fleet, deadline, after_commit).map_err(|error| {
+        format!("{error}; preserve the convergence journal and repeat the exact converge command")
+            .into()
+    })
+}
+
+fn initial_progress<'a>(
+    plan: &Plan,
+    start: &'a Value,
+    head: String,
+) -> Result<(Progress, &'a str)> {
     let fleet = string(&start["fleet"])?;
     let count = start["count"]
         .as_u64()
@@ -346,10 +367,7 @@ pub(super) fn run(
         count,
         generation,
     };
-    finish_steps(&plan, &parent, progress, fleet, deadline, after_commit).map_err(|error| {
-        format!("{error}; preserve the convergence journal and repeat the exact converge command")
-            .into()
-    })
+    Ok((progress, fleet))
 }
 
 #[cfg(test)]
