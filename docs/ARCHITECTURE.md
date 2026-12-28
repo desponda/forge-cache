@@ -469,6 +469,10 @@ can continue to earlier homes under the original deadline. A root can
 also replace one fenced slot at a time. Each group keeps one
 bounded roster with its parent digest and phase. The lowest enrolled
 root selects the next roster. The
+[fenced replacement companion](OWNER_ROTATION.md#replace-one-fenced-owner-from-one-admin-host)
+seals the full predecessor and one slot substitution before the first
+mutation. It continues a partial cut from the original roots’ receipts.
+The operator supplies the external fence and keeps it in place. The
 [convergence companion](OWNER_ROTATION.md#converge-in-one-invocation)
 uses one durable operation directory to chain verified append
 receipts while the operator serializes fleet mutations. Its
