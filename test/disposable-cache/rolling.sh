@@ -360,7 +360,7 @@ build() {
     local -a launcher=("$bazel")
     if ((with_pod_cycle)); then
         heap=384m lanes=1 seconds=90s
-        launcher=(/bin/bash -c 'ulimit -f 262144; exec "$@"' bash "$bazel")
+        launcher=(/bin/bash "$here/pod-cycle-file-limit.sh" "$bazel")
     fi
     command_to "$label-bazel" "$seconds" "${launcher[@]}" --batch --ignore_all_rc_files \
         --host_jvm_args="-Xmx$heap" --output_user_root="$run/bazel" --output_base="$output_base" \
@@ -538,7 +538,7 @@ if ((with_growth)); then
 else
     phase=reopen
     stop_jobs 0 1 || fail 'edges did not stop cleanly'
-    if [[ -n $cost_device ]]; then
+    if [[ -n $cost_device ]] || ((with_pod_cycle)); then
         stop_jobs 8 || fail 'replacement owner did not stop cleanly'
         start_cas 8
     fi

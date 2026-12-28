@@ -133,7 +133,8 @@ It requires eight fresh Bazel output bases, checks execution-log action
 identity and outcome for each build, and verifies exact output sizes and
 digests. It checks same UID reopen, rejects wrong identities before
 readiness, kills one owner, proves a surviving hit and an affected local
-build, then enrolls a fresh owner and checks refill after cold edge reopen.
+build, then enrolls a fresh owner, refills it and checks exact outputs after
+strict replacement-owner and cold edge reopen.
 The lost store is retained and its binding, index and segment are checked
 for changes after the crash. The success marker follows service teardown.
 
