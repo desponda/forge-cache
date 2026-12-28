@@ -5,7 +5,7 @@ use crate::incoming::{
     drain::{CHECK_INTERVAL, Pending},
 };
 use hyper_util::rt::TokioIo;
-#[cfg(any(test, not(feature = "guest-lab")))]
+#[cfg(test)]
 use std::net::Ipv4Addr;
 use std::{
     io,
@@ -193,11 +193,7 @@ impl Owner {
     fn connect(&self) -> Generation {
         let port = self.port;
         self.connect_with(move || async move {
-            #[cfg(not(feature = "guest-lab"))]
-            let ip = Ipv4Addr::LOCALHOST;
-            #[cfg(feature = "guest-lab")]
-            let ip = crate::guest::destination(port)?;
-            tokio::net::TcpStream::connect((ip, port)).await
+            tokio::net::TcpStream::connect(super::owner_address::resolve(port)?).await
         })
     }
 

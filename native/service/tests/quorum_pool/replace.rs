@@ -1,6 +1,8 @@
 //! Permanent disk loss against real voters, with a failed initial rebuild.
 #[path = "replace/interrupted.rs"]
 mod interrupted;
+#[path = "replace/strict.rs"]
+mod strict;
 
 use super::{
     CALL, CAPTURE, Result, START, api, catalog::Catalog, connect, process, refusal, rpc, service,
@@ -137,7 +139,7 @@ fn reopen(root: &TestRoot, dir: &Path, port: u16) -> Service {
     root.start(cmd, START).expect("strict owner reopen")
 }
 
-async fn pin(
+pub(super) async fn pin(
     owner: &Service,
     expected: Option<&str>,
 ) -> std::result::Result<String, tonic::Status> {

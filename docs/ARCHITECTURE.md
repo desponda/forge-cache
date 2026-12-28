@@ -650,6 +650,12 @@ The guest commands explicitly select the large profile. A profile mismatch
 stops the command. This lab wiring does not change the ordinary service
 or enable independent-host deployment.
 
+Serving and stopped-owner survivor probes share the owner-port address
+resolver. Reclaim and sweep pair each survivor port with the pin from the
+selected CONFIG epoch. Ordinary commands resolve to loopback, and the
+explicit guest profile accepts only its fixed links. The maintenance
+commands have no guest invocation.
+
 In the [same-disk repair trial](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
 the host waits for two partial client responses before stopping one
 storage VM. It closes both routes, verifies the repair record from an

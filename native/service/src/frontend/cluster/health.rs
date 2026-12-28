@@ -51,6 +51,11 @@ pub(super) fn endpoint(ip: Ipv4Addr, port: u16) -> Result<Endpoint, tonic::trans
         .http2_max_header_list_size(4096))
 }
 
+pub(super) fn owner_endpoint(port: u16) -> Result<Endpoint, Box<dyn Error>> {
+    let address = super::super::owner_address::resolve(port)?;
+    Ok(endpoint(*address.ip(), address.port())?)
+}
+
 pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
     let Topology {
         guard,
@@ -165,11 +170,7 @@ pub(super) async fn observe(
     let mut probes = JoinSet::new();
     let profile = plan.profile;
     for (&port, &id) in plan.ports.iter().flatten().zip(plan.ids) {
-        #[cfg(not(feature = "guest-lab"))]
-        let ip = std::net::Ipv4Addr::LOCALHOST;
-        #[cfg(feature = "guest-lab")]
-        let ip = crate::guest::destination(port)?;
-        let endpoint = endpoint(ip, port)?;
+        let endpoint = owner_endpoint(port)?;
         probes.spawn(async move {
             let started = Instant::now();
             let status = probe_profile(endpoint, id, profile, deadline).await;

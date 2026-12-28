@@ -6,7 +6,7 @@ export VERIFY_TEST_ACTIVE=1
 repo=$(pwd -P)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-full=(native tests-{1..10} guest-unit guest-tools examples service-contracts bazel-smoke bazel-cluster bazel-recovery)
+full=(native tests-{1..10} guest-unit guest-tools examples service-contracts bazel-smoke bazel-cluster bazel-recovery voter-reclaim voter-sweep voter-owner-loss)
 fail() { echo "$*" >&2; exit 1; }
 
 # Unknown arguments must be rejected before fetching anything.
@@ -58,6 +58,13 @@ FILTER_RESULT='test tests::verify_owner_is_unavailable_without_guest_lab ... ok'
     test -f voter-controls-ran && test -f voter-drills-ran
     printf '%s\n' 'exit 37' >test/ci/voter-loss.sh
     FILTER_RESULT='running 0 tests' dispatch 37 tests-4
+    # The dedicated lane skips the default shard and invokes just its suite.
+    printf '%s\n' 'exit 38' >test/ci/service.sh
+    printf '%s\n' 'exit 39' >test/ci/voter-loss-test.sh
+    printf '%s\n' '[[ $# == 1 && $1 == voter-owner-loss ]]' >test/ci/voter-loss.sh
+    dispatch 0 voter-owner-loss
+    printf '%s\n' 'exit 37' >>test/ci/voter-loss.sh
+    dispatch 37 voter-owner-loss
 ) >/dev/null
 
 cd "$tmp"
@@ -86,6 +93,32 @@ expect() {
 }
 merge
 expect "${full[@]}"  # Empty diff
+# Exercise each harness dependency in a merge with exactly one changed path.
+single_path() {
+    local path=$1
+    shift
+    mkdir -p "$(dirname "$path")"
+    touch "$path"
+    merge
+    [[ $(git diff --name-only "$BASE_SHA" HEAD) == "$path" ]]
+    expect "$@"
+    rm "$path"
+}
+for path in native/service/tests/quorum_pool.rs \
+    native/service/tests/quorum_pool/replace/strict.rs \
+    native/service/tests/quorum_pool/deferred_cut.rs; do
+    single_path "$path" native guest-tools tests-{1..10} voter-reclaim voter-sweep voter-owner-loss
+done
+single_path test/ci/voter-loss.sh "${full[@]}"
+for path in \
+    native/service/tests/quorum_large_loss/voters.rs \
+    native/service/tests/replace_recovery/gate.rs \
+    native/service/tests/support/mod.rs \
+    native/service/tests/support/full_pipe.rs \
+    native/service/examples/forge-verify/process.rs \
+    native/service/examples/forge-verify/operator/rpc.rs; do
+    single_path "$path" "${full[@]}"
+done
 mkdir -p docs test/team-workspace deploy/helm
 touch 'docs/a guide.md'
 merge
@@ -125,6 +158,16 @@ mkdir -p native/service/tests
 touch native/service/tests/sample.rs
 merge
 expect native bazel-smoke bazel-recovery guest-tools tests-{1..10}
+mkdir -p native/service/tests/quorum_pool
+touch native/service/tests/quorum_pool/reclaim_refusal.rs
+merge
+expect native bazel-smoke bazel-recovery guest-tools tests-{1..10} voter-reclaim voter-sweep voter-owner-loss
+rm native/service/tests/quorum_pool/reclaim_refusal.rs
+mkdir -p test/guest
+touch test/guest/owner-address.rs
+merge
+expect native bazel-smoke bazel-recovery guest-tools guest-unit tests-{1..10} voter-reclaim voter-sweep voter-owner-loss
+rm test/guest/owner-address.rs
 mv native/service/src/lib.rs docs/copied.md
 merge
 expect "${full[@]}"  # Rename retains the deleted source path
@@ -145,7 +188,9 @@ results=$(jq -cn --args '{plan:{result:"success",outputs:{suites:($ARGS.position
 RESULTS=$results bash gate.sh
 RESULTS=$(jq -c '.plan.outputs.suites="[\"native\"]" | .linux.outputs={native:env.GITHUB_SHA}' <<< "$results") bash gate.sh
 for edit in '.plan.result="failure"' '.linux.result="failure"' '.linux.result="cancelled"' \
-    '.linux.result="skipped"' 'del(.linux.outputs.examples)' '.linux.outputs.native="stale"' \
+    '.linux.result="skipped"' 'del(.linux.outputs.examples)' 'del(.linux.outputs["voter-reclaim"])' \
+    'del(.linux.outputs["voter-owner-loss"])' '.linux.outputs["voter-owner-loss"]="stale"' \
+    '.linux.outputs["voter-sweep"]="stale"' '.linux.outputs.native="stale"' \
     '.plan.outputs.suites="[]" | .linux.outputs={}'; do
     if RESULTS=$(jq -c "$edit" <<< "$results") bash gate.sh; then fail "accepted $edit"; fi
 done

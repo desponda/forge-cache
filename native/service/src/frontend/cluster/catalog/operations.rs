@@ -533,7 +533,7 @@ impl Catalog {
 
     #[cfg(test)]
     async fn action_at(&self, key: Key, size: u64) -> Result<(Vec<u8>, i64), Status> {
-        self.read_action(key, size)
+        self.read_action(key, size, |bytes| Ok(bytes.to_vec()))
             .await
             .map(|(bytes, read)| (bytes, read.epoch))
     }

@@ -240,3 +240,44 @@ fn history_limit_preserves_every_retired_pin_and_keeps_append_available() {
         .unwrap();
     assert!(reopen(&base, &grown).follows(&routes));
 }
+
+#[test]
+fn strict_replacement_lineage_refuses_cold_open_in_both_phases() {
+    let strict = fixture(1);
+    let two = two_copy(1);
+    let selected = initial(&two)
+        .begin_replacement(&two, 0, [1; 32], REPLACEMENT)
+        .unwrap();
+    for route in [selected.clone(), selected.finish_replacement().unwrap()] {
+        let mut record = route.encode(&two).unwrap();
+        assert!(record.starts_with(REPLACED));
+        assert_eq!(reopen(&two, &route).rebuilding(), route.rebuilding());
+        assert_eq!(
+            Routes::decode(&strict, &record, 20000)
+                .err()
+                .unwrap()
+                .to_string(),
+            "catalog routes belong to a different base configuration"
+        );
+
+        // Use a valid strict fingerprint to reach lineage validation.
+        // Completion retains the same compatibility boundary as selection.
+        let fingerprint = Sha256::digest(strict.encode().unwrap());
+        record[REPLACED.len()..REPLACED.len() + DIGEST_BYTES].copy_from_slice(&fingerprint);
+        rechecksum(&mut record);
+        assert_eq!(
+            Routes::decode(&strict, &record, 20000)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid catalog replacement state"
+        );
+        assert_eq!(
+            Routes::decode(&two, &record, 20000)
+                .err()
+                .unwrap()
+                .to_string(),
+            "catalog routes belong to a different base configuration"
+        );
+    }
+}

@@ -38,6 +38,11 @@ impl Catalog {
         Self::start_with_quota(root, 16 << 20).await
     }
 
+    pub(super) async fn start_with_restart_ports(root: &TestRoot) -> Self {
+        let ports = crate::restart_ports::reserve().expect("reserve restartable owner endpoints");
+        Self::start_topology(root, 16 << 20, 1, &[], Some(ports)).await
+    }
+
     // Leave headroom for MVCC history so Forge reaches its own 64 MiB
     // action limit before the test voters reach their storage limit.
     pub(super) async fn start_for_pressure(root: &TestRoot) -> Self {
@@ -45,15 +50,15 @@ impl Catalog {
     }
 
     async fn start_with_quota(root: &TestRoot, backend_bytes: u64) -> Self {
-        Self::start_topology(root, backend_bytes, 1, &[]).await
+        Self::start_topology(root, backend_bytes, 1, &[], None).await
     }
 
     pub(super) async fn start_for_ram(root: &TestRoot) -> Self {
-        Self::start_topology(root, 16 << 20, 2, &[("FORGE_INVENTORY_PORT", "0")]).await
+        Self::start_topology(root, 16 << 20, 2, &[("FORGE_INVENTORY_PORT", "0")], None).await
     }
 
     pub(super) async fn start_for_capacity(root: &TestRoot) -> Self {
-        Self::start_topology(root, 16 << 20, 1, &[("FORGE_PREFILL_SOURCE", "1")]).await
+        Self::start_topology(root, 16 << 20, 1, &[("FORGE_PREFILL_SOURCE", "1")], None).await
     }
 
     async fn start_topology(
@@ -61,6 +66,7 @@ impl Catalog {
         backend_bytes: u64,
         groups: usize,
         owner_env: &[(&str, &str)],
+        restart_ports: Option<[TcpListener; 3]>,
     ) -> Self {
         let etcd = binary("FORGE_TEST_ETCD");
         let etcdctl = binary("FORGE_TEST_ETCDCTL");
@@ -138,10 +144,14 @@ impl Catalog {
         })
         .await;
 
+        let mut restart_ports = restart_ports.map(IntoIterator::into_iter);
         let owners: Vec<_> = (0..groups * 3)
             .map(|index| {
                 let path = root.store(&format!("owner-{index}")).unwrap();
-                let mut command = root.owner(&path, 0);
+                let port = restart_ports.as_mut().map_or(0, |ports| {
+                    crate::restart_ports::release(ports.next().expect("reserved owner port"))
+                });
+                let mut command = root.owner(&path, port);
                 command.envs(owner_env.iter().copied());
                 root.start(command, START).expect("owner readiness")
             })
@@ -180,6 +190,39 @@ impl Catalog {
             // The pool is already shut down. Match the existing quorum drill's
             // exact signal-and-reap cleanup for disposable etcd processes.
             voter.kill().await;
+        }
+    }
+
+    /// Clean up after a fixture has already reaped one owner and strict reopen
+    /// failed. Preserve cleanup of every other owner and voter without trying
+    /// to signal the reaped process a second time.
+    pub(super) async fn stop_with_dead_owner(
+        self,
+        dead_owner: usize,
+    ) -> std::result::Result<(), String> {
+        if dead_owner >= self.owners.len() {
+            return Err(format!(
+                "dead owner slot {dead_owner} is outside the roster"
+            ));
+        }
+        let mut failures = Vec::new();
+        for (slot, mut owner) in self.owners.into_iter().enumerate() {
+            if slot == dead_owner {
+                continue;
+            }
+            match owner.terminate(START) {
+                Ok(exit) if exit.status.success() => {}
+                Ok(exit) => failures.push(format!("owner {slot} shutdown failed: {exit:?}")),
+                Err(error) => failures.push(format!("owner {slot} shutdown failed: {error}")),
+            }
+        }
+        for voter in &self.voters {
+            voter.kill().await;
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
         }
     }
 }
