@@ -185,6 +185,7 @@ fn binary_argument(prefix: &[&str], aliases: &BTreeMap<&str, &str>) -> bool {
             ("rpc-replay", "bursts")
                 | ("reclaim-replay", "batch")
                 | ("forge-verify", "native-health" | "native-inventory-pins")
+                | ("rolling-expand", "preview" | "apply")
         )
     {
         return true;
@@ -415,7 +416,12 @@ impl<'a> Scan<'a> {
             aliases.remove(name);
             if matches!(
                 basename(value),
-                "forge-service" | "rpc-replay" | "reclaim-replay" | "forge-verify" | "cargo"
+                "forge-service"
+                    | "rpc-replay"
+                    | "reclaim-replay"
+                    | "forge-verify"
+                    | "cargo"
+                    | "rolling-expand"
             ) {
                 aliases.insert(name, value);
             }

@@ -179,6 +179,8 @@ fn tree(leaf: &Blob) -> Blob {
 
 #[path = "disposable_edges/disk_loss.rs"]
 mod disk_loss;
+#[path = "disposable_edges/expandcli.rs"]
+mod expandcli;
 #[path = "disposable_edges/rolling_expand.rs"]
 mod rolling_expand;
 #[path = "disposable_edges/rolling_failures.rs"]

@@ -741,6 +741,12 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_max_handoff -- --show-output
 ```
 
+The shared Linux [port reservation test](../native/service/tests/support/restart_ports.rs)
+holds a duplicate listener descriptor through release to model a concurrent
+child before exec. A sibling must avoid the offline port. The test must
+rebind the original address on its first attempt, and a second bind while
+that listener is active must fail.
+
 The maximum-size case has its own default Cargo target. Cargo finishes
 one target before starting the next, so the 128 MiB proof does not
 compete with the other large edge fixtures in the same test harness.
@@ -763,6 +769,42 @@ requires one additional origin stream and the protected download
 requires zero. The known full payload length gives the transferred
 payload bytes for that extra stream. This excludes HTTP/2 framing
 and gives no measurement of disk writes or build latency.
+
+## Resume an operator-managed append
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges rolling_expand_cli
+```
+
+Two real rolling edges keep their endpoints across two standard CAS
+appends. The fixture discards the leader's prepare response and then
+its activation response before the companion can save either. The
+prepared follower reads a fresh upload from the active leader. Each
+resume reads the durable service status, preserves completed evidence
+and advances only the same approved append. The trial verifies old and
+new payloads, an original action hit, exact placement reports and the
+new owner's bytes. It refuses a stale head, incomplete roots, a wrong
+pin, reuse of an occupied operation directory and a resumed old
+operation after the next append. With only the first root prepared,
+preview and apply refuse without creating a journal or changing either
+durable root. An enrolled action owner is refused by preview, apply
+and direct service prepare with both roots unchanged. The layout check
+also covers original CAS ports and pins after replacement. Resume
+preserves the root identities and membership. A large-profile fixture repeats the
+interruption controls with typed large owners and separate spools.
+The turnover-profile fixture repeats them with turnover owners and
+checks that a live large owner with its valid pin is refused by apply
+and resume before either root advances. It verifies reads through both
+edges and checks pinned presence only on the intended new owner.
+The wide-roster fixture starts with eight CAS owners, crosses to nine,
+then appends a tenth using a compact predecessor receipt. It checks
+mixed-view reads on both appends, direct reads from each new owner,
+exact verified receipts at each root, idempotent resume and refusal
+of a stale journal. Parser cases reject a mismatched roster diagnostic
+and independently exercise the addition and total roster limits.
+These are one-host process tests. They do not inject power loss or
+measure transfer performance and device cost.
 
 ## Replace and expand a large rolling fleet
 
@@ -2610,6 +2652,11 @@ With Helm on PATH, run the offline mount and cleanup faults using
 `cargo run --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
 The fixture uses a local stand-in for kubectl. It renders the actual audit template
 and checks the container, writable root mount, claim identity and deletion rules.
+The five offline Helm calls share 25 seconds of elapsed command time. The first
+can use up to 10 seconds for startup and rendering. Each later call gets at most
+5 seconds or the remaining budget, whichever is smaller. The shell guards keep
+their own deadlines. Run the budget and failure checks on Unix without Helm
+using `cargo test --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
 
 The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
 a CLI replay using deterministic snapshots. Run it on Linux from the
