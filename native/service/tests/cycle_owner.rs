@@ -646,3 +646,177 @@ async fn pod_cycle_owner_proves_incarnation_and_files_before_readiness() {
     rejected(&root, pod_start(&dir, UID, &pin));
     assert_eq!(fs::read(&segment).unwrap(), payload);
 }
+
+const DIRECT_UID: &str = "10000000-0000-0000-0000-000000000001";
+
+fn direct(verb: &str, control: &Path, media: &Path, objects: u64) -> Command {
+    let mut cmd = command();
+    settings(&mut cmd, 4096, objects);
+    match verb {
+        "authorize" => cmd.arg("pod-cycle-direct-authorize"),
+        "init" => cmd.arg("pod-cycle-direct-init"),
+        "owner" => cmd.arg("pod-cycle-direct-owner"),
+        _ => unreachable!(),
+    };
+    cmd.arg(control).arg(media).arg(DIRECT_UID);
+    if verb == "owner" {
+        cmd.arg("0");
+    }
+    cmd
+}
+
+fn direct_output(cmd: &mut Command, expected: Option<&str>) -> String {
+    let out = process::output(cmd, WAIT, 8192).unwrap();
+    match expected {
+        Some(message) => {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(message),
+                "{out:?}"
+            );
+        }
+        None => assert!(out.status.success() && out.stderr.is_empty(), "{out:?}"),
+    }
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn direct_spent_cut_refuses_same_uid_same_quota_foreign_volume() {
+    use std::fs;
+    let root = TestRoot::new().unwrap();
+    let control = root.store("authority").unwrap();
+    let media = root.store("media").unwrap();
+    let foreign = root.store("foreign").unwrap();
+
+    direct_output(&mut direct("authorize", &control, &media, 2), None);
+    let record = control.join("first-use.v1");
+    let grant = fs::read_to_string(&record).unwrap();
+    // Reconstruct the exact durable cut after spending and before Commit.
+    // The foreign store is prepared through the real legacy init path.
+    let spent = grant.strip_suffix("authorized\n").unwrap().to_owned() + "spent\n";
+    fs::write(&record, &spent).unwrap();
+    direct_output(
+        &mut direct("init", &control, &media, 2),
+        Some("spent first-use"),
+    );
+    direct_output(
+        settings(&mut command(), 4096, 2)
+            .arg("pod-cycle-init")
+            .arg(&foreign)
+            .arg(DIRECT_UID),
+        None,
+    );
+    // Preserve both approved parent identities. Substitute only the complete
+    // foreign store and its self-record, with the same UID and quotas.
+    for name in ["store", "pod-cycle.v1"] {
+        fs::rename(foreign.join(name), media.join(name)).unwrap();
+    }
+    let index = media.join("store").join(INDEX);
+    let original = fs::read(&index).unwrap();
+    direct_output(
+        &mut direct("init", &control, &media, 2),
+        Some("spent first-use"),
+    );
+    direct_output(
+        &mut direct("owner", &control, &media, 2),
+        Some("spent first-use"),
+    );
+    assert_eq!(fs::read_to_string(record).unwrap(), spent);
+    assert_eq!(fs::read(index).unwrap(), original);
+}
+
+#[tokio::test]
+async fn direct_first_use_replays_pin_and_preserves_bytes_across_restart() {
+    use std::fs;
+
+    let root = TestRoot::new().unwrap();
+    let control = root.store("authority").unwrap();
+    let media = root.store("media").unwrap();
+    let staged = control.join(".first-use.v1");
+    let record = control.join("first-use.v1");
+    fs::write(&staged, b"interrupted unpublished grant").unwrap();
+    direct_output(
+        &mut direct("init", &control, &media, 2),
+        Some("incomplete or unexpected first-use control record"),
+    );
+    assert!(!record.exists());
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+    fs::remove_file(staged).unwrap();
+    direct_output(&mut direct("authorize", &control, &media, 2), None);
+    let grant = fs::read(&record).unwrap();
+    direct_output(
+        &mut direct("owner", &control, &media, 2),
+        Some("not been explicitly initialized"),
+    );
+    direct_output(
+        &mut direct("init", &control, &media, 3),
+        Some("identity or quotas changed"),
+    );
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+    assert_eq!(fs::read(&record).unwrap(), grant);
+    let pin = direct_output(&mut direct("init", &control, &media, 2), None);
+    let committed = fs::read(&record).unwrap();
+    // Repeat init after an unobserved committed reply. No new store or pin.
+    assert_eq!(
+        direct_output(&mut direct("init", &control, &media, 2), None),
+        pin
+    );
+    assert_eq!(fs::read(&record).unwrap(), committed);
+    let raw = pin.strip_suffix('\n').unwrap();
+    let typed = format!("cycle-v1.{raw}");
+    let payload = b"original physical owner";
+    let key = digest(payload);
+    let mut service = root
+        .start(direct("owner", &control, &media, 2), WAIT)
+        .unwrap();
+    require_capabilities(channel(&service).await, raw).await;
+    assert_eq!(
+        statuses(channel(&service).await, &typed, &[(&key, payload)]).await,
+        [0]
+    );
+    assert!(!service.crash(WAIT).unwrap().status.success());
+
+    let service = root
+        .start(direct("owner", &control, &media, 2), WAIT)
+        .unwrap();
+    require_capabilities(channel(&service).await, raw).await;
+    let reply = ContentAddressableStorageClient::new(channel(&service).await)
+        .batch_read_blobs(request(
+            Some(&typed),
+            api::BatchReadBlobsRequest {
+                digests: vec![key.clone()],
+                digest_function: 1,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    let rows = identity(reply, &typed).responses;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].digest.as_ref(), Some(&key));
+    assert_eq!(rows[0].compressor, 0);
+    assert!(rows[0].status.is_none());
+    assert_eq!(rows[0].data.as_ref(), payload);
+    stop(service).await;
+
+    let other = root.store("replacement").unwrap();
+    for name in ["store", "pod-cycle.v1"] {
+        fs::rename(media.join(name), other.join(name)).unwrap();
+    }
+    // Same parent inode with a missing store, and a different parent with
+    // the original store. Neither may initialize, rebind or change control.
+    rejected(&root, direct("owner", &control, &media, 2));
+    assert!(
+        !process::output(&mut direct("init", &control, &media, 2), WAIT, 8192)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+    direct_output(
+        &mut direct("owner", &control, &other, 2),
+        Some("identity or quotas changed"),
+    );
+    assert_eq!(fs::read(record).unwrap(), committed);
+}

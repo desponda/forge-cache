@@ -5104,3 +5104,19 @@ GITHUB_EVENT_NAME=workflow_dispatch bash scripts/verify-plan.sh
 
 Replay a listed suite with `bash scripts/verify-linux.sh SUITE` in a
 clean Linux checkout with the runner tools and a private `RUNNER_TEMP`.
+
+## Trusted local direct first use
+
+On Linux as the ordinary service user run the two focused process cases.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml --test cycle_owner direct_
+```
+
+The first case reconstructs the durable spent cut and moves a complete
+foreign same-UID and same-quota store under the original parent. Both
+init and serve must refuse with unchanged index and control bytes.
+The second case checks an incomplete grant, changed quota, exact
+committed replay, strict same-pin restart and exact bytes after an abrupt
+stop, and refusal before readiness on blank or moved media. These are
+local process and modeled control publication cuts.
