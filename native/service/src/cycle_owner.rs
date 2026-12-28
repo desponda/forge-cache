@@ -298,11 +298,12 @@ impl ContentAddressableStorage for CycleOwner {
         let missing_blob_digests = self
             .work(move |store, live| {
                 let db = store.read().map_err(unavailable)?;
+                let mut presence = db.presence();
                 let mut misses = Vec::new();
                 for digest in request.blob_digests {
                     check_live(live)?;
                     let (key, size) = parse(&digest)?;
-                    if !db.contains(key, size).map_err(storage_error)? {
+                    if !presence(key, size).map_err(storage_error)? {
                         misses.push(digest);
                     }
                 }

@@ -262,8 +262,27 @@ async fn cycle_owner_strict_start_and_partial_batch_preserve_success() {
     let b = [2; 4096];
     let (first, second) = (digest(&a), digest(&b));
     let mut cas = ContentAddressableStorageClient::new(client.clone());
+    let absent = digest(b"never uploaded");
+    let wrong_size = api::Digest {
+        size_bytes: first.size_bytes - 1,
+        ..first.clone()
+    };
+    let empty = digest(b"");
+    let wrong_empty = api::Digest {
+        size_bytes: 0,
+        ..first.clone()
+    };
     let find = api::FindMissingBlobsRequest {
-        blob_digests: vec![first.clone(), second.clone(), second.clone()],
+        blob_digests: vec![
+            empty,
+            second.clone(),
+            first.clone(),
+            absent.clone(),
+            wrong_size.clone(),
+            second.clone(),
+            wrong_empty.clone(),
+            first.clone(),
+        ],
         digest_function: 1,
         ..Default::default()
     };
@@ -310,7 +329,25 @@ async fn cycle_owner_strict_start_and_partial_batch_preserve_success() {
     );
     assert_eq!(
         missing.missing_blob_digests,
-        [second.clone(), second.clone()]
+        [
+            second.clone(),
+            absent.clone(),
+            wrong_size.clone(),
+            second.clone(),
+            wrong_empty.clone(),
+        ]
+    );
+    let mut invalid = find.clone();
+    invalid.blob_digests.push(api::Digest {
+        size_bytes: -1,
+        ..first.clone()
+    });
+    assert_eq!(
+        cas.find_missing_blobs(request(Some(&typed), invalid))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
     );
     let report = capacity(client.clone(), &typed).await;
     assert!(report.segment_writable);
@@ -334,6 +371,23 @@ async fn cycle_owner_strict_start_and_partial_batch_preserve_success() {
 
     // The next request may evict the earlier success after its response.
     assert_eq!(statuses(client, &typed, &[(&second, &b)]).await, [0]);
+    let after_eviction = [
+        first.clone(),
+        absent,
+        wrong_size,
+        wrong_empty,
+        first.clone(),
+    ];
+    assert_eq!(
+        identity(
+            cas.find_missing_blobs(request(Some(&typed), find.clone()))
+                .await
+                .unwrap(),
+            &typed
+        )
+        .missing_blob_digests,
+        after_eviction
+    );
     drop(cas);
     stop(live).await;
     let reopened = root.start(serving(&dir, bytes, 1, &pin), WAIT).unwrap();
@@ -348,7 +402,7 @@ async fn cycle_owner_strict_start_and_partial_batch_preserve_success() {
             &typed
         )
         .missing_blob_digests,
-        [first.clone()]
+        after_eviction
     );
     let read = api::BatchReadBlobsRequest {
         digests: vec![second.clone(), first, second],

@@ -209,6 +209,33 @@ impl LargeCycle {
         self.store.contains(key, size)
     }
 
+    /// Check exact committed presence under one immutable borrow, with at
+    /// most one object table opened lazily for a batch of digests.
+    pub fn presence(&self) -> impl FnMut(Key, u64) -> io::Result<bool> + '_ {
+        self.presence_with(|| self.store.presence_index())
+    }
+
+    fn presence_with<'a>(
+        &'a self,
+        mut open: impl FnMut() -> io::Result<crate::store::PresenceIndex<'a>> + 'a,
+    ) -> impl FnMut(Key, u64) -> io::Result<bool> + 'a {
+        let mut index = None;
+        move |key, size| {
+            // Even empty and oversized digests must refuse an uncertain index.
+            self.store.index()?;
+            if let Some(present) =
+                crate::store::presence::immediate_presence(&key, size, self.store.object_limit())
+            {
+                return Ok(present);
+            }
+            let view = match &mut index {
+                Some(view) => view,
+                slot => slot.insert(open()?),
+            };
+            view.contains_indexed(&key, size)
+        }
+    }
+
     /// Ordered, individually durable outcomes. A storage failure aborts
     /// reporting, not earlier durable commits. Never retry a failed write.
     pub fn put_batch(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {

@@ -172,3 +172,9 @@ physical owner and does not initialize blank media. The cycle format and
 typed loopback service are unchanged. Directory identity provides
 continuity under local custody. It cannot prove physical durability or
 attest a remote Pod. This path changes no routes and leaves the chart gated.
+
+Cycle-owner `FindMissingBlobs` checks committed metadata using one lazily
+opened object table per request. Each digest still requires an exact size
+check, and an uncertain index refuses the request. The view lasts only for
+the synchronous store read. Action proof and ByteStream reads still verify
+the referenced bytes.
