@@ -569,6 +569,16 @@ callbacks qualify reply handling at these cuts. Process death,
 power loss, Kubernetes discovery, ephemeral disk loss and
 independent hosts require separate evidence.
 
+The [rolling owner survey](OWNER_ROTATION.md#count-verified-owners-after-growth)
+uses the same 19-owner convergence fixture above. Require full observation
+across both roots, then stop the final owner and check the partial counts.
+Run the parser, work-budget and intersection tests separately:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --example rolling-expand owner_count
+```
+
 ## Wide rolling placement
 
 The wide activation tests compare every promoted writer and fallback with

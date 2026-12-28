@@ -421,6 +421,10 @@ operation arguments and journal for recovery. Status has a 120-second
 service-call budget with at most two passes over the roots. Local
 filesystem latency is outside that budget.
 
+Use the [owner survey](#count-verified-owners-after-growth) at a shared active
+head to distinguish verified enrollment from how many pinned owners answered
+and how many reported writable segments on every inspected root.
+
 Convergence consumes a roster of provisioned, pinned owners. Discovery,
 Pod admission, endpoint binding and replacement after storage loss are
 separate work. A Kubernetes scaling event alone does not invoke this
@@ -484,3 +488,33 @@ the outage. Repeat with `--with-uploads` immediately after `rolling.sh`
 and a new empty directory. That run kills the owner, checks the exact
 affected upload warning, and verifies a warm read on the other edge before
 restarting either. See [the observed outcomes](VERIFICATION.md#replace-a-live-one-copy-slot).
+
+## Count verified owners after growth
+
+Run this read-only survey from a trusted Linux admin host with access to
+all enrolled control roots. Use the exact active head from matching status
+receipts and the same service binary and sealed map used for the fleet.
+
+```sh
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
+"$EXPAND" owner-count "$FORGE" "$MAP" "$ACTIVE_HEAD" "$ROOT_A" "$ROOT_B"
+```
+
+Supply every enrolled root. The command verifies the active roster before
+and after reading sequential eight-slot capacity pages. It emits one JSON
+line. `observed_slots` counts distinct slots observed under the expected pin
+at any root. `observed_on_all_roots` and `writable_on_all_roots` count the
+respective intersections. `failed_slots` lists slots lacking a verified
+observation at one or more roots. An observed write fence still counts as
+an observation and never as writable. An owner timeout or identity refusal
+can yield a partial report with `complete: false` and `all_writable: false`.
+An invalid page, changed root, command error or whole-survey timeout
+fails without a report.
+
+The survey supports up to 1,024 enrolled owners and eight roots. That
+bounds it to 1,024 sequential page calls and two status passes under one
+120-second deadline. Pages cover at most eight slots and use at most 16 KiB
+per reply. Large or slow surveys may expire before all pages are read.
+Counts reflect sequential probes at one durable head. They do not attest
+simultaneous capacity, live edge adoption, a client request, Kubernetes
+readiness or safe scale-down.

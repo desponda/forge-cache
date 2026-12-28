@@ -2,6 +2,8 @@
 mod converge;
 #[path = "durable.rs"]
 mod durable;
+#[path = "owner_count.rs"]
+mod owner_count;
 #[allow(dead_code)]
 #[path = "../forge-verify/process.rs"]
 mod process;
@@ -682,6 +684,7 @@ pub(super) fn run(
         deadline: Instant::now() + Duration::from_secs(120),
     };
     let (journal, intent) = match args {
+        [mode, rest @ ..] if mode == "owner-count" => return owner_count::run(&service, rest),
         [mode, rest @ ..] if mode == "reconcile" => {
             return reconcile_step(&service, rest, &mut after_commit);
         }
