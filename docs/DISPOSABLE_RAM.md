@@ -128,3 +128,45 @@ The Rust driver now verifies each arm's warm-up and timed deltas
 before accepting a result. Compare versions only with the same
 admission settings and driver. Repeat with multiple owners, a
 partially hot corpus and competing transfers before extrapolating.
+
+## Manual ARM64 warm-dispatch comparison
+
+From the exact trial branch, dispatch the existing workflow explicitly:
+
+```sh
+gh workflow run verify.yml --repo desponda/forge-cache \
+  --ref warm-read-linux-fixed --field warm_dispatch_benchmark=true
+```
+
+Check the workflow run's branch and head before using its results. On this
+branch the opt-in runs one standard ARM64 Linux job. The default remains
+ordinary verification. Keep this fixed-revision adapter on the trial branch.
+
+Run locally only from the same clean trial checkout on an idle, unprivileged
+ARM64 Linux worker with stable Rust, Bash, Python 3, jq and GNU tools,
+including GNU time:
+
+```sh
+bash scripts/benchmark-warm-dispatch.sh
+```
+
+Both arms use identical bin-only release commands, locked dependencies and
+one toolchain. The service compiles protobuf descriptors with the locked
+Rust implementation. The shared driver builds separately. The script
+records the compiler version, matched Cargo feature receipt, and binary
+and fixture hashes. It runs the rolling fixture base, candidate, candidate,
+base with fresh scratch and the same loopback ports.
+
+Stage watchdogs stop the dedicated process session and allow up to 45 seconds
+for teardown, including nested driver groups. Scratch monitoring checks
+6 GiB of sampled private allocation and a 3 GiB free-space reserve. The
+monitor is sampled, so leave room for allocation between checks. The
+hosted job has a 55-minute deadline.
+
+Require the final comparison completion marker and keep all 96 cell rows. Compare corresponding RAM-on batch p99 at each
+client count and check verified bytes, refusals, goodput and zero timed
+owner requests. Use RAM-off as the owner-path control. The resource
+record is whole-fixture user and system CPU plus GNU time's process RSS
+high-water value. It includes warm-up, both RAM settings and the driver.
+It cannot establish per-cell costs or total concurrent peak memory.
+The fixed workload does not exercise partially resident batches.

@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      warm_dispatch_benchmark:
+        description: Run the fixed ARM64 warm dispatch comparison
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +25,7 @@ env:
 
 jobs:
   windows:
+    if: github.event_name != 'workflow_dispatch' || !inputs.warm_dispatch_benchmark
     name: verify (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 10
@@ -41,6 +47,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Bazel HTTP smoke failed' }
 
   plan:
+    if: github.event_name != 'workflow_dispatch' || !inputs.warm_dispatch_benchmark
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
@@ -106,7 +113,7 @@ jobs:
   verify:
     name: verify (ubuntu-latest)
     needs: [plan, linux]
-    if: always()
+    if: always() && (github.event_name != 'workflow_dispatch' || !inputs.warm_dispatch_benchmark)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -121,6 +128,32 @@ jobs:
             ($plan | sort) == (.linux.outputs | keys) and
             all(.linux.outputs[]; . == env.GITHUB_SHA)
           ' <<< "$RESULTS"
+
+  warm-dispatch-benchmark:
+    if: github.event_name == 'workflow_dispatch' && inputs.warm_dispatch_benchmark && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Check trial tools
+        shell: bash
+        run: |
+          command -v python3 jq rustup
+          if [[ ! -x /usr/bin/time ]]; then
+            tools="$RUNNER_TEMP/warm-dispatch-tools"
+            mkdir -m 700 -- "$tools"
+            cd -- "$tools"
+            timeout --kill-after=10 90 apt-get download time
+            packages=(time_*.deb)
+            [[ ${#packages[@]} == 1 && -f ${packages[0]} ]]
+            dpkg-deb -x "${packages[0]}" "$tools"
+            "$tools/usr/bin/time" --version
+          fi
+      - name: Compare fixed warm dispatch revisions
+        run: bash scripts/benchmark-warm-dispatch.sh
 
   release:
     needs: [verify, windows]
