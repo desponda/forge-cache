@@ -131,14 +131,7 @@ fn render(readings: &[Reading]) -> Report {
     let owners: Vec<_> = readings
         .iter()
         .enumerate()
-        .map(|(slot, reading)| match reading {
-            Ok(sample) => json!({
-                "slot": slot,
-                "status": if sample.segment_writable { "ok" } else { "write_fenced" },
-                "capacity": owner_capacity(sample),
-            }),
-            Err(status) => json!({ "slot": slot, "status": status, "capacity": null }),
-        })
+        .map(|(slot, reading)| owner_reading(slot, reading))
         .collect();
     let all_writable = readings
         .iter()
@@ -156,6 +149,17 @@ fn render(readings: &[Reading]) -> Report {
         },
     });
     Report { json, all_writable }
+}
+
+pub(super) fn owner_reading(slot: usize, reading: &Reading) -> Value {
+    match reading {
+        Ok(sample) => json!({
+            "slot": slot,
+            "status": if sample.segment_writable { "ok" } else { "write_fenced" },
+            "capacity": owner_capacity(sample),
+        }),
+        Err(status) => json!({ "slot": slot, "status": status, "capacity": null }),
+    }
 }
 
 fn owner_capacity(sample: &CapacityResponse) -> Value {

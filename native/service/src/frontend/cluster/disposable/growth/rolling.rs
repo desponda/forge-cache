@@ -119,6 +119,64 @@ impl Control<'_> {
         self.confirm(epoch)
     }
 
+    async fn capacity_page(
+        &self,
+        epoch: &Epoch,
+        head: &str,
+        start: &str,
+        probe: impl AsyncFnOnce(
+            &[super::super::Frontend],
+            migration::Profile,
+        ) -> Result<Vec<super::super::super::capacity::Reading>>,
+    ) -> Result<Value> {
+        if epoch.prepared {
+            return Err("capacity page requires an active rolling CAS epoch".into());
+        }
+        if head != hex(epoch.id(self.map, self.fleet)) {
+            return Err("expected the current rolling CAS head".into());
+        }
+        let count = epoch.owners.len();
+        let window = page_window(start, count)?;
+        let members = &epoch.owners[window.clone()];
+        // This is durable membership, independent of edge adoption.
+        self.confirm(epoch)?;
+        let peers = switch::connect_members(members, None, self.map.profile)?;
+        let profile = if self.map.profile.large() {
+            migration::Profile::Large
+        } else {
+            migration::Profile::Standard
+        };
+        let readings = probe(&peers, profile).await?;
+        self.confirm(epoch)?;
+        if readings.len() != members.len() {
+            return Err("incomplete capacity page rows".into());
+        }
+        let owners: Vec<_> = readings
+            .iter()
+            .zip(members)
+            .enumerate()
+            .map(|(i, (reading, (port, _)))| {
+                let mut row = capacity::owner_reading(window.start + i, reading);
+                row["port"] = json!(port);
+                row
+            })
+            .collect();
+        Ok(json!({
+            "schema": "forge-disposable-capacity-page-v1",
+            "base_sha256": hex(self.map.digest),
+            "fleet_sha256": hex(self.fleet.digest),
+            "root_id": hex(self.fleet.local),
+            "generation": epoch.generation,
+            "phase": epoch.phase(),
+            "head_sha256": head,
+            "edge_adoption": "unobserved",
+            "owner_count": count,
+            "start_slot": window.start,
+            "end_slot": window.end,
+            "owners": owners,
+        }))
+    }
+
     async fn transition(&self, current: &Epoch, next: &Epoch, fenced: Option<&str>) -> Result<()> {
         let candidates = match next.change {
             Change::Initial => return Err("cannot stage the initial roster".into()),
@@ -157,6 +215,27 @@ impl Control<'_> {
         }
         unchanged(self.path, self.map)?;
         self.state.commit(self.map, current, next)
+    }
+}
+
+fn page_window(raw: &str, count: usize) -> Result<std::ops::Range<usize>> {
+    const WIDTH: usize = crate::frontend::cluster::placement::MAX_GROUPS;
+    let start = raw
+        .parse::<usize>()
+        .ok()
+        .filter(|&start| start < count && start % WIDTH == 0 && start.to_string() == raw)
+        .ok_or("invalid capacity page start; expected an aligned zero-based slot")?;
+    Ok(start..(start + WIDTH).min(count))
+}
+
+#[cfg(test)]
+#[test]
+fn rolling_capacity_page_canonical_window() {
+    assert_eq!(page_window("0", 9).unwrap(), 0..8);
+    assert_eq!(page_window("8", 9).unwrap(), 8..9);
+    assert_eq!(page_window("1016", 1024).unwrap(), 1016..1024);
+    for raw in ["", " 0", "+0", "00", "7", "1024", "18446744073709551616"] {
+        assert!(page_window(raw, 1024).is_err(), "{raw:?}");
     }
 }
 
@@ -260,6 +339,13 @@ pub(super) async fn command(
             let mut active = current.clone();
             active.prepared = false;
             Some(active)
+        }
+        ("disposable-live-capacity", [flag, head, start]) if flag == "--page" => {
+            let page = control
+                .capacity_page(&current, head, start, capacity::probe)
+                .await?;
+            println!("{page}");
+            return Ok(());
         }
         ("disposable-live-capacity", flags)
             if flags.is_empty() || matches!(flags,[f] if f=="--require-writable") =>

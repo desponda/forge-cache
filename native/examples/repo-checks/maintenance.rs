@@ -235,6 +235,7 @@ fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
                 args.len() >= 5 || args.get(3) == Some(&"--fleet")
             }
             Some("disposable-live-activate-fleet") => args.len() >= 6,
+            Some("disposable-live-capacity-page") => args.get(3) == Some(&"--page"),
             _ => true,
         };
         if !selected {
@@ -1012,6 +1013,32 @@ FORGE=/another/path/to/forge-service
                 ],
             );
         }
+
+        let page = "disposable-live-capacity FILE ROOT --page HEAD START_SLOT";
+        assert!(usage.split(" | ").any(|command| command == page));
+        assert!(matches(&config["usageCommands"], page));
+        let words: Vec<_> = page.split_ascii_whitespace().collect();
+        assert_eq!(
+            form(scan.forms, &words).unwrap()["id"],
+            "disposable-live-capacity-page"
+        );
+        assert!(scan.documented.contains("disposable-live-capacity-page"));
+        scan.shell(
+            r#""$FORGE" disposable-live-capacity FILE ROOT --page HEAD
+"$FORGE" disposable-live-capacity FILE ROOT --page HEAD 0 --require-writable"#,
+            DISPOSABLE_GROWTH_GUIDE,
+        );
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [
+                format!(
+                    "{DISPOSABLE_GROWTH_GUIDE}: missing arguments for disposable-live-capacity-page: got 5, need 6"
+                ),
+                format!(
+                    "{DISPOSABLE_GROWTH_GUIDE}: extra arguments for disposable-live-capacity-page: got 7, max 6"
+                ),
+            ],
+        );
 
         scan.shell(
             r#""$FORGE" disposable-live-capacity FILE ROOT

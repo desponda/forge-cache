@@ -145,6 +145,33 @@ CAS batch reads and presence checks share a five-second budget across the
 two placements. There is one write destination. A client uploading an old
 digest again after activation can leave bytes on both owners.
 
+## Inspect a wide rolling roster in pages
+
+On an active rolling root, copy the current `head_sha256` from
+`disposable-live-status FILE ROOT --roster`. Request one page at a time:
+
+```sh
+"$FORGE" disposable-live-capacity "$MAP" "$ROOT" --page "$HEAD" 0
+"$FORGE" disposable-live-capacity "$MAP" "$ROOT" --page "$HEAD" 8
+```
+
+Start slots are zero-based and aligned to eight. Request a start only
+when it is below `owner_count`. Each page covers `[start_slot, end_slot)`
+and reports one observation per absolute slot, with its configured port.
+The head binds the ordered ports and pins. Compare it with the local roster.
+The page does not print raw pins, paths or upstream errors. Failed probes
+have a status and null capacity. A stale or prepared epoch prevents a
+page. If the durable epoch changes during probing, the command discards
+the report and exits with an error.
+
+Only the requested slice is probed, with the existing two-second budget
+including admission. The report marks edge adoption as unobserved. It
+contains no fleet total and cannot be combined with `--require-writable`.
+Use the existing capacity command for the strict check. To compare pages,
+require one exact partition with the same root, fleet, layout, generation,
+phase, head and owner count. Reject duplicates, gaps, overlaps and changed
+slots or ports. Page readings occur at different times.
+
 ## Failure handling and limits
 
 On an error, stop and inspect `disposable-live-status`. Preserve the map,

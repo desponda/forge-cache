@@ -145,3 +145,80 @@ async fn wide_acknowledgments_require_a_still_eligible_pinned_destination() -> R
     assert_eq!(outcomes, [Success, Unavailable, DataLoss]);
     Ok(())
 }
+
+#[tokio::test]
+async fn rolling_capacity_page_discards_observations_across_durable_prepare() -> Result<()> {
+    let scratch = Dir::new();
+    let file = scratch.0.join("layout");
+    let root = scratch.0.join("root");
+    Layout::create(
+        &file,
+        &format!("19101={}", hex([2; 32])),
+        &format!("19201={},19202={}", hex([3; 32]), hex([4; 32])),
+    )?;
+    let map = Layout::load(&file)?;
+    State::create_rolling(
+        &map,
+        &root,
+        &Identity {
+            local: [5; 32],
+            count: 2,
+        },
+    )?;
+    State::bind(&map, &root, &format!("{},{}", hex([5; 32]), hex([6; 32])))?;
+    let state = State::open(&map, &root)?;
+    let fleet = state.fleet().unwrap();
+    let (active, _) = state.current(&map)?;
+    let head = hex(active.id(&map, fleet));
+    let control = Control {
+        map: &map,
+        path: &file,
+        state: &state,
+        fleet,
+    };
+    for (head, start) in [("invalid", "0"), (&head, "8")] {
+        assert!(
+            control
+                .capacity_page(&active, head, start, async |_, _| {
+                    panic!("invalid requests must refuse before probes");
+                })
+                .await
+                .is_err()
+        );
+    }
+
+    let unobserved = state.guard(true)?;
+    unobserved.try_lock_shared()?;
+    assert!(matches!(
+        state.guard(true)?.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let stable = control
+        .capacity_page(&active, &head, "0", async |peers, _| {
+            assert_eq!(peers.len(), 1);
+            Ok(vec![Err("timeout")])
+        })
+        .await?;
+    assert_eq!(stable["edge_adoption"], "unobserved");
+    assert_eq!(stable["owners"][0]["status"], "timeout");
+    assert!(stable["owners"][0]["capacity"].is_null());
+    drop(unobserved);
+    let prepared = active.append(&map, fleet, &format!("19102={}", hex([7; 32])))?;
+    let drift = control
+        .capacity_page(&active, &head, "0", async |peers, _| {
+            assert_eq!(peers.len(), 1);
+            // End the observation under a different real persisted epoch, without
+            // borrowing time from the transport deadline or simulating state reads.
+            state.commit(&map, &active, &prepared)?;
+            Ok(vec![Err("timeout")])
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        drift
+            .to_string()
+            .contains("CAS roster changed during observation")
+    );
+    assert_eq!(State::open(&map, &root)?.current(&map)?.0, prepared);
+    Ok(())
+}

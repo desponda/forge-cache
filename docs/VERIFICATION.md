@@ -904,6 +904,15 @@ immediately after the first exits even while that descriptor is alive.
 These are one-host process tests. They do not inject power loss or
 measure transfer performance and device cost.
 
+The nine-owner companion fixture also checks the paged capacity command
+at starts zero and eight. It rejects a stale head, invalid starts, a
+prepared root and strict mode combined with paging. A foreign owner at
+an enrolled slot must return a pin refusal and null capacity. A separate
+rolling unit case commits a real durable prepare at a controlled probe
+boundary and requires the page to discard the response. The old shared
+deadline permits 128 probe windows at width 1,024, so 20 ms per window
+would already exceed two seconds before other costs.
+
 ## Replace and expand a large rolling fleet
 
 Run the mixed-size case on Linux with local scratch supporting the
