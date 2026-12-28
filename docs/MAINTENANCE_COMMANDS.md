@@ -104,6 +104,10 @@ terminal and enroll its port and pin in the turnover layout. Use the
 ordinary mapped commands to bind and serve the action shards. Use the
 fixed edge command or [rolling enrollment](DISPOSABLE_CACHE.md#grow-or-replace-turnover-owners-while-serving).
 
+For [mixed-size cycle CAS](DISPOSABLE_CYCLE.md#provision-and-enroll), use
+`prepare-member --large-cycle DIR` with the explicit sealed quotas. The
+printed pin selects the dedicated role at serving startup.
+
 Follow the [live disposable CAS procedure](DISPOSABLE_GROWTH.md) for the
 order of commands and the shared local Linux state directory. Use the
 exact stage digest returned by prepare to activate. The live capacity
@@ -447,7 +451,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-large-turnover-retire", "usage": "quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-large-turnover", "retire"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover.rs", "text": "run(&mut mutation(&config, \"retire\", marked), RETIRE_LIMIT)?" }] },
     { "id": "quorum-sweep", "usage": "quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/retired_disk.rs", "text": "success(&mut sweep(config, before_sweep, port, &dir, &[&retired]));" }] },
     { "id": "quorum-large-sweep", "usage": "quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ...", "prefix": ["quorum-large-sweep"], "minArgs": 8, "maxArgs": 38, "argGroupSize": 2, "evidence": [{ "file": "native/service/tests/quorum_pool/large_turnover/sweep.rs", "text": "operator(\"quorum-large-sweep\")" }] },
-    { "id": "prepare-member", "usage": "prepare-member [--large|--disposable] DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
+    { "id": "prepare-member", "usage": "prepare-member [--large|--disposable|--large-cycle] DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 3, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },
     { "id": "quorum-action-pressure-preview", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "preview"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_action_pressure.rs", "text": "pressure(&config, revision, \"preview\", \"candidate\", FIRST_HIGH)?" }] },

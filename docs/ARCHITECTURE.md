@@ -47,6 +47,14 @@ any pending announcement before selecting which slot to restart. The
 [pool](QUORUM_POOL.md) does not retry ambiguous writes. A supervisor or
 host failure still requires separate recovery.
 
+The supervisor and each worker require an explicit match to the catalog's
+immutable acknowledgement policy. The [standard three-ack pool](QUORUM_POOL.md#require-three-payload-copies)
+uses the same receipt path as a strict standalone router. A new nonempty
+blob needs three pinned owner acknowledgements before the metadata quorum
+can publish its receipt. One unavailable owner can leave private copies
+on the other two. A routed read still requires a receipt and verified bytes.
+This mode starts no degraded-write repair task.
+
 Bazel may accept a cached action result long before it downloads the
 outputs. A missing dependency detected at lookup can prevent a hit.
 After a hit, a later missing blob can fail the build. A router therefore
@@ -331,6 +339,13 @@ When configured for [strict reopen](decisions/0014-reopen.md), the serving proce
 The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts using retained local-path claims. The chart rolls one owner forward from initialization to strict reopen. The four-guest fixture replaces the authority and one owner while preserving repair debt and acknowledged blobs. An offline Rust verifier checks the recorded Kubernetes identities and workload reports. The four guests use one physical host. The lab does not change the stock chart or the service's normal request path.
 
 ## Disposable shards
+
+The opt-in [mixed-size cycle owner](DISPOSABLE_CYCLE.md) shares bounded
+turnover across small CAS objects and ByteStream payloads through 128 MiB.
+Its sealed layout, index and typed replica identity isolate it from
+ordinary large and standard turnover owners. Retirement commits before
+reuse. The owner fences failed replay, and strict reopen audits surviving
+state. The rolling edge rechecks action dependencies through pinned owners.
 
 [Dedicated turnover owners](decisions/0050-disposable-turnover.md)
 isolate the right to evict behind a distinct CAS identity, index, layout
@@ -746,7 +761,7 @@ Both server roles [admit requests before protobuf decoding](decisions/0004-rust-
 
 The byte budget covers segment length plus live encoded action bytes. Separate limits bound objects and ordered references. Each action consumes a slot in both limits. Writes that need more than the remaining budget fail. Allow additional space for the index, pinned revisions and temporary files.
 
-Stop the service before [offline maintenance](decisions/0005-offline-eviction.md). Eviction removes a selected manifest, its last-owner chunks and dependent actions together. Trimming removes only an audited unpublished suffix. Bounded compaction can move live tail chunks into sufficiently large interior gaps. Optional [live reference counts](decisions/0005-offline-eviction.md#live-ownership-inspection) bind the digest and length at each tracked chunk end and describe one blob at a time, including which bytes are exclusive and how many action results refer to it. The Rust library can [reclaim a selected tail](decisions/0005-offline-eviction.md#reclaiming-a-selected-tail-in-an-open-store) under exclusive ownership. It can [free an interior span](decisions/0005-offline-eviction.md#reclaiming-an-interior-span-in-an-open-store) by removing a selected blob without action dependents after verifying its exclusive chunks. An explicit library call can also [reuse an audited gap](decisions/0005-offline-eviction.md#direct-gap-reuse) for up to 64 new chunks totaling at most 4 MiB in one upload without moving live data. [Bounded replacement](decisions/0005-offline-eviction.md#bounded-replacement) can try four caller-selected candidates and remove at most one blob after accounting for lost sharing. The [coalescing variant](decisions/0005-offline-eviction.md#joining-adjacent-free-blocks) also considers adjacent whole blocks from the remembered gap. Removal and refill commit separately. An opt-in [retaining store](decisions/0005-offline-eviction.md#volatile-victim-selection) uses FIFO or one volatile bit per blob for second chance. A pressured put inspects at most eight queue entries. The owner defaults to rejection at capacity. [Opt-in retention](decisions/0005-offline-eviction.md#opt-in-owner-retention) can remove one unpinned CAS object per ByteStream upload or grouped batch flush.
+Stop the service before [offline maintenance](decisions/0005-offline-eviction.md). Eviction removes a selected manifest, its last-owner chunks and dependent actions together. Trimming removes only an audited unpublished suffix. Bounded compaction can move live tail chunks into sufficiently large interior gaps. Optional [live reference counts](decisions/0005-offline-eviction.md#live-ownership-inspection) bind the digest and length at each tracked chunk end and describe one blob at a time, including which bytes are exclusive and how many action results refer to it. The Rust library can [reclaim a selected tail](decisions/0005-offline-eviction.md#reclaiming-a-selected-tail-in-an-open-store) under exclusive ownership. It can [free an interior span](decisions/0005-offline-eviction.md#reclaiming-an-interior-span-in-an-open-store) by removing a selected blob without action dependents after verifying its exclusive chunks. An explicit library call can also [reuse an audited gap](decisions/0005-offline-eviction.md#direct-gap-reuse) for up to 64 new chunks totaling at most 4 MiB in one upload without moving live data. [Bounded replacement](decisions/0005-offline-eviction.md#bounded-replacement) can try four caller-selected candidates and remove at most one blob after accounting for lost sharing. The [coalescing variant](decisions/0005-offline-eviction.md#joining-adjacent-free-blocks) also considers adjacent whole blocks from the remembered gap. Removal and refill commit separately. An opt-in [retaining store](decisions/0005-offline-eviction.md#volatile-victim-selection) uses FIFO or one volatile bit per blob for second chance. A pressured put inspects at most eight queue entries and offers at most four distinct cold victims. The owner defaults to rejection at capacity. [Opt-in retention](decisions/0005-offline-eviction.md#opt-in-owner-retention) can remove one unpinned CAS object per ByteStream upload or grouped batch flush.
 
 ## Test fixtures and historical reference
 

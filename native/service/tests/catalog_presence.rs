@@ -4,6 +4,8 @@
 
 #[path = "support/catalog_rpc.rs"]
 mod catalog_rpc;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[allow(dead_code)]
 mod support;
 
@@ -466,6 +468,22 @@ fn start_router_with_policy(root: &TestRoot, config: &Path, acknowledgements: u8
         .expect("catalog router readiness")
 }
 
+// An enrolled owner must keep its endpoint across stop and reopen. A
+// port-zero bind can otherwise give its stopped address to a sibling.
+fn start_restartable_owners<const N: usize>(
+    root: &TestRoot,
+    mut command: impl FnMut(usize, u16) -> Command,
+) -> [Service; N] {
+    let reservations: [_; N] = restart_ports::reserve().expect("reserve enrolled owner endpoints");
+    let mut reservations = reservations.into_iter();
+    std::array::from_fn(|slot| {
+        let port = restart_ports::release(reservations.next().unwrap());
+        let owner = root.start(command(slot, port), START).expect("owner ready");
+        assert_eq!(owner.ready.address.port(), port);
+        owner
+    })
+}
+
 fn stop(service: &mut Service) {
     let exit = service.terminate(START).expect("stop fixture process");
     assert!(exit.status.success(), "{exit:?}");
@@ -525,9 +543,8 @@ async fn start_metadata(
 async fn catalog_readiness_requires_two_available_pinned_owners() {
     let root = TestRoot::new().unwrap();
     let paths = ["first", "second", "third"].map(|name| root.store(name).unwrap());
-    let mut owners = paths
-        .each_ref()
-        .map(|dir| root.start(root.owner(dir, 0), START).unwrap());
+    let mut owners: [_; 3] =
+        start_restartable_owners(&root, |slot, port| root.owner(&paths[slot], port));
     let owner_ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let (first_pin, second_pin, third_pin) =
         tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));

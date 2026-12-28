@@ -127,15 +127,24 @@ impl TransportTask {
 
 pub(in crate::frontend) struct ResponseFuture {
     inner: Option<(channel::ResponseFuture, Arc<Lease>)>,
+    echo: Option<hyper::header::HeaderValue>,
 }
 
 impl ResponseFuture {
     pub(super) fn refused() -> Self {
-        Self { inner: None }
+        Self {
+            inner: None,
+            echo: None,
+        }
     }
 
-    pub(super) fn running(future: channel::ResponseFuture, lease: Arc<Lease>) -> Self {
+    pub(super) fn running(
+        future: channel::ResponseFuture,
+        lease: Arc<Lease>,
+        echo: Option<hyper::header::HeaderValue>,
+    ) -> Self {
         Self {
+            echo,
             inner: Some((future, lease)),
         }
     }
@@ -154,7 +163,8 @@ impl Future for ResponseFuture {
             // Inspect the original envelope before tonic can discard an
             // initial failure or duplicate trailers. Keep the same lease on
             // the surviving response body.
-            super::super::completion::inspect(reply).map(|body| track(body, lease))
+            super::super::completion::inspect_owner(reply, self.echo.as_ref())
+                .map(|body| track(body, lease))
         }))
     }
 }

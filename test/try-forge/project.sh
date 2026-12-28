@@ -9,13 +9,17 @@ project_blocks() (
         /^## / {
             selected = (FILENAME ~ /README\.md$/ && $0 == "## Cache your own project") ||
                        (FILENAME ~ /FIRST_BUILD\.md$/ && $0 == "## Cache a build from your project")
+            local_build = FILENAME ~ /FIRST_BUILD\.md$/ && $0 == "## Build without Kiln"
         }
-        !selected { next }
+        !selected && !local_build { next }
         FILENAME ~ /README\.md$/ && index($0, "](docs/FIRST_BUILD.md#cache-a-build-from-your-project)") { link = 1 }
         /^```sh$/ {
             if (FILENAME ~ /README\.md$/) {
                 if (++launches != 1) exit 1
                 name = "launch"
+            } else if (local_build) {
+                if (++rollbacks != 1) exit 1
+                name = "rollback"
             } else {
                 if (++section > 4) exit 1
                 name = names[section]
@@ -26,12 +30,12 @@ project_blocks() (
         }
         /^```$/ && code { close(out "/" name); code = 0; next }
         code { print > (out "/" name) }
-        END { if (!launches || !link || builds != 4 || code) exit 1 }
+        END { if (!launches || !link || builds != 4 || rollbacks != 1 || code) exit 1 }
     ' "$repo/README.md" "$repo/docs/FIRST_BUILD.md" || {
-        printf 'Expected the README launch, its project guide link and four project shell blocks.\n' >&2
+        printf 'Expected the README launch, project guide link, four project blocks and local rollback block.\n' >&2
         exit 1
     }
-    for block in launch settings functions seed warm; do
+    for block in launch settings functions seed warm rollback; do
         [ -s "$destination/$block" ] || exit 1
     done
     [ "$(cat "$destination/launch")" = './try-forge --new-cache "$HOME/forge-cache-data"' ] ||
@@ -94,7 +98,7 @@ real_project_quickstart() (
     trap 'exit 143' TERM HUP
 
     : "${CARGO_HOME:=$HOME/.cargo}" "${RUSTUP_HOME:=$HOME/.rustup}"
-    unset PROJECT_READ_ONLY
+    unset PROJECT_READ_ONLY PROJECT_LOCAL_ONLY
     export CARGO_HOME RUSTUP_HOME CARGO_NET_OFFLINE=true HOME="$run/home" TMPDIR="$run/tmp" LC_ALL=C
     mkdir "$HOME" "$TMPDIR" "$run/workspace"
     project_blocks "$run/doc"
@@ -138,7 +142,14 @@ if [ "${PROJECT_READ_ONLY:-0}" = 1 ]; then
             --remote_upload_local_results|--remote_upload_local_results=true) disabled=0 ;;
         esac
     done
-    [ "$disabled" = 1 ] || { printf 'The documented warm build must disable uploads.\n' >&2; exit 1; }
+    [ "$disabled" = 1 ] || { printf 'The documented read-only build must disable uploads.\n' >&2; exit 1; }
+fi
+if [ "${PROJECT_LOCAL_ONLY:-0}" = 1 ]; then
+    cache=unset
+    for arg do
+        case $arg in --remote_cache=*) cache=${arg#*=} ;; esac
+    done
+    [ -z "$cache" ] || { printf 'The documented rollback must clear the remote endpoint.\n' >&2; exit 1; }
 fi
 exec env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" TMPDIR="$TMPDIR" \
     "$REAL_BAZEL" --nosystem_rc --nohome_rc --output_user_root="$BAZEL_USER_ROOT" \
@@ -203,14 +214,22 @@ BAZEL_WRAPPER
 set -eu
 run=$1
 cd "$run/workspace"
-. "$run/doc/settings"
+if [ "${3:-}" != rollback ]; then . "$run/doc/settings"; fi
 . "$run/service"
 inventory=$2
 target=//:project_pair
 output=bazel-bin/admin.bundle
 . "$run/doc/functions"
+if [ "${3:-}" = rollback ]; then
+    { IFS= read -r check && IFS= read -r seed_output; } <"$run/project-context"
+    export PROJECT_READ_ONLY=1 PROJECT_LOCAL_ONLY=1
+    . "$run/doc/rollback"
+    cmp "$run/expected" "$local_output"
+    exit
+fi
 . "$run/doc/seed"
 cmp "$run/expected" "$seed_output"
+printf '%s\n' "$check" "$seed_output" >"$run/project-context"
 seed_internal=$(output=bazel-bin/internal.txt proof_output seed)
 cmp "$run/expected-internal" "$seed_internal"
 export PROJECT_READ_ONLY=1
@@ -221,12 +240,16 @@ seed_output=$seed_internal
 proof_hit unindexed >"$run/unindexed.out"
 cmp "$run/expected-internal" "$(proof_output unindexed)"
 CLIENT
-    setsid timeout --foreground -k 5 180 sh "$run/client.sh" "$run" "$inventory" \
-        >"$run/client.out" 2>"$run/client.err" &
-    client_pid=$!
-    wait_group "$client_pid" 950 || fail 'Bazel client group did not exit'
-    wait "$client_pid" || fail 'documented Bazel commands failed'
-    client_pid=
+    project_client() {
+        phase=$1
+        setsid timeout --foreground -k 5 180 sh "$run/client.sh" "$run" "$inventory" "$phase" \
+            >"$run/client-$phase.out" 2>"$run/client-$phase.err" &
+        client_pid=$!
+        wait_group "$client_pid" 950 || fail "Bazel $phase client group did not exit"
+        wait "$client_pid" || fail "documented Bazel $phase commands failed"
+        client_pid=
+    }
+    project_client cache
     check_hit_link() {
         grep -Fx 'Before outcomes | remote hits: 0 | disk hits: 0 | local executions: 1 | remote executions: 0 | unknown outcomes: 0' "$run/$1.out"
         grep -Fx 'After outcomes | remote hits: 1 | disk hits: 0 | local executions: 0 | remote executions: 0 | unknown outcomes: 0' "$run/$1.out"
@@ -252,5 +275,7 @@ CLIENT
     wait "$launcher_pid" || fail 'launcher exited with an error'
     launcher_pid=
     for port in 19092 19101 19102 19103 "$inventory_port"; do closed "$port"; done
-    printf 'Documented project quickstart passed with three indexed bundle copies and an unindexed internal output.\n'
+    project_client rollback
+    cat "$run/client-rollback.out"
+    printf 'Documented project quickstart passed with three indexed bundle copies, an unindexed internal output and a local rebuild after shutdown.\n'
 )

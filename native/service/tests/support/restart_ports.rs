@@ -2,7 +2,8 @@
 use std::{
     collections::BTreeSet,
     fs, io,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    os::fd::OwnedFd,
     sync::Mutex,
 };
 
@@ -84,7 +85,11 @@ pub(crate) fn reserve<const N: usize>() -> io::Result<[TcpListener; N]> {
 
 pub(crate) fn release(reservation: TcpListener) -> u16 {
     let port = reservation.local_addr().unwrap().port();
-    drop(reservation);
+    // Close the Linux listener itself. A concurrent child can hold a copy
+    // of the descriptor until exec, even when it is marked close-on-exec.
+    TcpStream::from(OwnedFd::from(reservation))
+        .shutdown(Shutdown::Both)
+        .expect("stop listening on the reserved endpoint");
     port
 }
 
@@ -135,6 +140,9 @@ fn sibling_does_not_select_the_offline_endpoint() {
         parse_range(&fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap())
             .unwrap();
     let [owner, router] = reserve().unwrap();
+    let endpoint = owner.local_addr().unwrap();
+    // A concurrent child can retain the listener between fork and exec.
+    let inherited = owner.try_clone().unwrap();
     let owner = release(owner);
     let [sibling] = reserve().unwrap();
     let sibling = release(sibling);
@@ -144,5 +152,11 @@ fn sibling_does_not_select_the_offline_endpoint() {
     }
     assert_eq!(BTreeSet::from([owner, router, sibling]).len(), 3);
     let restored = TcpListener::bind((Ipv4Addr::LOCALHOST, owner)).unwrap();
-    assert_eq!(restored.local_addr().unwrap().port(), owner);
+    assert_eq!(restored.local_addr().unwrap(), endpoint);
+    drop(inherited);
+    // A different live listener must still prevent a second bind.
+    assert_eq!(
+        TcpListener::bind(endpoint).unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
 }
