@@ -189,7 +189,7 @@ fn binary_argument(prefix: &[&str], aliases: &BTreeMap<&str, &str>) -> bool {
                 | ("forge-verify", "native-health" | "native-inventory-pins")
                 | (
                     "rolling-expand",
-                    "preview" | "apply" | "reconcile" | "converge" | "converge-status"
+                    "preview" | "apply" | "reconcile" | "converge" | "converge-status" | "owner-count"
                 )
         )
     {
@@ -1926,6 +1926,17 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "guide.md: unknown forge-service command stale-after-build",
             ]
         );
+    }
+
+    #[test]
+    fn rolling_owner_count_recognizes_service_binary_argument() {
+        let aliases = BTreeMap::from([("EXPAND", "/fixture/rolling-expand")]);
+        assert!(binary_argument(&["$EXPAND", "owner-count"], &aliases));
+        assert!(!binary_argument(&["$EXPAND", "unknown"], &aliases));
+        assert!(!binary_argument(
+            &["/fixture/other", "owner-count"],
+            &aliases
+        ));
     }
 
     #[test]

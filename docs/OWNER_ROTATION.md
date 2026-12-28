@@ -492,6 +492,7 @@ all enrolled control roots. Use the exact active head from matching status
 receipts and the same service binary and sealed map used for the fleet.
 
 ```sh
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
 "$EXPAND" owner-count "$FORGE" "$MAP" "$ACTIVE_HEAD" "$ROOT_A" "$ROOT_B"
 ```
 
