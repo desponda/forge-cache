@@ -122,4 +122,5 @@ pub(super) fn run(
 }
 
 #[cfg(test)]
+#[path = "rotate/tests.rs"]
 mod tests;
