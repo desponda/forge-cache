@@ -1,7 +1,10 @@
 //! Test-only in-process bridge to the normal rolling command implementation.
 use super::*;
+#[path = "enrollment/adoption.rs"]
+mod adoption;
 #[path = "enrollment/lib.rs"]
 pub(crate) mod core;
+pub(crate) use adoption::{RotationCustody, RotationIdentity};
 #[cfg(test)]
 #[path = "enrollment/discovery.rs"]
 pub(crate) mod discovery;
@@ -308,6 +311,29 @@ fn bridge_refuses_foreign_writer_and_layout_drift() -> super::super::Result<()> 
     drop(writer);
     let mut reopened = link.reopen().unwrap();
     let before = fs::read(state.join("state"))?;
+    struct NoCustody;
+    impl RotationCustody for NoCustody {
+        fn verify_and_observe(
+            &mut self,
+            _: Scope,
+            _: Epoch,
+            _: Epoch,
+            _: usize,
+            _: (u16, core::Digest),
+            _: (u16, core::Digest),
+        ) -> TickResult<RotationIdentity> {
+            panic!("missing rotation evidence must refuse before consulting custody")
+        }
+    }
+    let op = scratch.0.join("missing-rotation");
+    let mut custody = NoCustody;
+    let mut session = link.rotation_session(&op, &mut custody);
+    assert!(matches!(
+        reopened.adopt_rotation(&mut session),
+        Err(Error::Rolling(_))
+    ));
+    assert_eq!(fs::read(state.join("state"))?, before);
+
     fs::write(&map, b"changed layout")?;
     assert!(matches!(
         link.tick(&mut reopened, &snapshot, |_, _| unreachable!()),
