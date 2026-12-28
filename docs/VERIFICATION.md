@@ -552,6 +552,32 @@ successful query and checks refusal for stale heads, missing roots in
 the invocation, damaged checkpoints and conflicting saved predecessor
 receipts.
 
+The interrupted run pauses inside the existing post-activation hook
+after the lower root is active and the other remains prepared at both
+widths. While the operator is paused, both unchanged client addresses
+serve concurrent foreground writes and a read. The all-bucket test
+oracle predicts the old and new write owners independently of the
+service. A generation-zero key moved in both appends is deliberately
+outside the final two-location route. The fixture expects a CAS and
+ActionCache miss while still proving its original bytes on the old
+pinned disk. A separate historical action must return its exact result.
+
+At the second split, stop and reap the last candidate and confirm
+connection refusal. A write directed to it must return Unavailable.
+The affected action and blob must miss on both edges while the
+unaffected action still hits. Reopen the same owner on the same port and
+check the refused upload is absent on both eligible owners. After
+convergence, cold-reopen the distinct writing stores one at a time
+under their original pins. Read the complete exact bytes of all eight
+acknowledged keys directly from their predicted writing stores. Cold
+reopen both unchanged frontend addresses and require exact bytes for
+every eligible key, the expected historical misses and exact action
+results. Neither the loss probe nor the cold reopen increases the
+number of concurrent processes. Reserve the two edge restart endpoints
+outside the Linux ephemeral range after all 21 owner/listener
+reservations have been released. These scheduled foreground samples
+exercise a real interrupted operation and do not measure throughput.
+
 Require a direct 8 → 16 → 19 append chain and a second run with a
 lost leader prepare reply, an interruption before the first checkpoint
 and a lost activation reply on the final step. Check refusal of a

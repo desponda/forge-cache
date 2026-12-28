@@ -44,7 +44,8 @@ can drive the same append chain from one durable operation directory. Its
 [progress query](OWNER_ROTATION.md#inspect-convergence-progress) reports
 verified enrollment separately from desired width while recovery is pending.
 Run the [isolated Linux process fixture](VERIFICATION.md#desired-roster-convergence)
-before assigning a production qualification gate. Kubernetes scale
+to check foreground traffic through split activation and cold pinned
+readback before assigning a production qualification gate. Kubernetes scale
 events, Pod incarnation admission and ephemeral loss recovery still
 need separate qualification.
 
