@@ -739,6 +739,21 @@ action results on the surviving slot, a miss on the lost slot, and
 strict cold reopen and journal replay after replacement. Run
 `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test disposable_edges rolling_loss::`.
 
+The fenced rotation reattachment fixture in the rolling-loss suite keeps the
+same enrollment directory through 2 → 3 → 3 → 4. It checks split-root refusal,
+the completed rotation journal, the operator grant, stale evidence, a
+publication cut and replay, and retired identity exclusion before append.
+Surviving actions remain readable and the lost action hits only after its
+original digest is refilled. This loopback fixture supplies local identity
+custody. Kubernetes lifecycle, remote operator authentication and remote
+routing require separate verification.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact \
+  rolling_loss::adopt::fenced_rotation_reattaches_original_executor_and_appends
+```
+
 Use [the one-command trial](TRY_ROLLING.md) to exercise the replacement
 from Bazel. To check live reads, use the [traffic fixture](../test/disposable-cache/README.md#rolling-replacement-with-foreground-traffic).
 Two ARM64 guest runs, one with uploads enabled and one with uploads

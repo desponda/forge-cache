@@ -102,7 +102,8 @@ impl Guard for &mut Fake {
                     &plan.target,
                     Epoch {
                         head: [8; 32],
-                        generation: 12,
+                        generation: plan.base.epoch.generation
+                            + (plan.target.len() - plan.base.enrolled.len()).div_ceil(8) as u64,
                     },
                 );
                 if n == 2 {
@@ -346,3 +347,6 @@ pub(in super::super) fn model_writer(root: &Path, mapping: Mapping) -> (Executor
     let writer = Executor::initialize(root, mapping, &mut fake).unwrap();
     (writer, snapshot)
 }
+
+#[path = "adoption_tests.rs"]
+mod adoption_tests;

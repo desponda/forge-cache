@@ -425,3 +425,6 @@ async fn rolling_expand_rotates_and_resumes_fenced_cas_owner() {
         .await
         .expect("rolling-expand CAS rotation deadline");
 }
+
+#[path = "rolling_loss/adopt.rs"]
+mod adopt;

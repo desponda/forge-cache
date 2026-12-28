@@ -97,6 +97,30 @@ pub struct Receipt {
     pub phase: Phase,
     pub roster: Vec<(u16, Digest)>,
 }
+/// A completed journal and fresh identity evidence checked under a provider guard.
+pub struct CompletedRotation {
+    pub scope: Scope,
+    pub before: Epoch,
+    pub after: Epoch,
+    pub slot: usize,
+    pub old: Owner,
+    pub replacement: Owner,
+    pub roots: [Receipt; 2],
+    pub observation: Snapshot,
+}
+
+/// Owns custody of the completed journal, old-owner fence, retired identity
+/// exclusions and live disk/routes throughout adoption. Inputs are in-process.
+pub trait RotationGuard {
+    fn completed_rotation(&mut self, current: &Mapping) -> Result<CompletedRotation, Error>;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Adoption {
+    Adopted,
+    AlreadyAdopted,
+}
+
 pub enum Progress {
     /// Provider verified both roots at the exact base, with no conflicting intent.
     AtBase,
@@ -168,6 +192,8 @@ pub struct Executor {
     pending: Option<Plan>,
     floor: u64,
     poisoned: bool,
+    #[cfg(test)]
+    cut_adoption_after_rename: bool,
 }
 impl Executor {
     pub(super) fn directory(&self) -> &Path {
@@ -208,6 +234,8 @@ impl Executor {
             pending: None,
             floor,
             poisoned: false,
+            #[cfg(test)]
+            cut_adoption_after_rename: false,
         })
     }
     pub fn open(dir: &Path) -> Result<Self, Error> {
@@ -219,8 +247,91 @@ impl Executor {
             pending,
             floor,
             poisoned: false,
+            #[cfg(test)]
+            cut_adoption_after_rename: false,
         })
     }
+    pub fn adopt_rotation(&mut self, guard: &mut impl RotationGuard) -> Result<Adoption, Error> {
+        if self.poisoned {
+            return Err(Error::Unknown);
+        }
+        if self.pending.is_some() {
+            return Err(Error::Unsafe);
+        }
+        let proof = guard.completed_rotation(&self.state)?;
+        let replay = proof.after == self.state.epoch;
+        if proof.scope != self.state.scope
+            || (!replay && proof.before != self.state.epoch)
+            || proof.observation.sequence < self.floor
+            || (!replay && proof.observation.sequence == self.floor)
+        {
+            return Err(Error::Stale);
+        }
+        if proof.before.head == [0; 32]
+            || proof.before.head == proof.after.head
+            || proof.before.generation.checked_add(1) != Some(proof.after.generation)
+            || !valid_owners(&[proof.old])
+            || proof.old.uid == proof.replacement.uid
+            || proof.old.alias == proof.replacement.alias
+            || proof.old.pin == proof.replacement.pin
+        {
+            return Err(Error::Unsafe);
+        }
+
+        let mut next = self.state.clone();
+        let slot = next.enrolled.get_mut(proof.slot).ok_or(Error::Unsafe)?;
+        if replay {
+            if *slot != proof.replacement {
+                return Err(Error::Unsafe);
+            }
+        } else {
+            if *slot != proof.old {
+                return Err(Error::Unsafe);
+            }
+            *slot = proof.replacement;
+        }
+        if !valid_owners(&next.enrolled)
+            || next.enrolled.iter().any(|owner| {
+                owner.uid == proof.old.uid
+                    || owner.alias == proof.old.alias
+                    || owner.pin == proof.old.pin
+            })
+            || proof.observation.desired != next.enrolled.len()
+        {
+            return Err(Error::Unsafe);
+        }
+        exact(
+            &proof.roots,
+            &next,
+            &next.enrolled,
+            proof.after.generation,
+            Some(proof.after.head),
+        )?;
+        if admitted(&proof.observation, &next, self.floor)?.0 != next.enrolled {
+            return Err(Error::Unsafe);
+        }
+        if replay {
+            return Ok(Adoption::AlreadyAdopted);
+        }
+        next.epoch = proof.after;
+        next.observation = proof.observation.sequence;
+        self.poisoned = true;
+        #[cfg(test)]
+        if std::mem::take(&mut self.cut_adoption_after_rename) {
+            self.disk.fault = Some(disk::Fault::AfterRename);
+        }
+        self.disk.publish(&next, None, next.observation)?;
+        self.floor = next.observation;
+        self.state = next;
+        self.poisoned = false;
+        Ok(Adoption::Adopted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_adoption_after_rename(&mut self) {
+        self.cut_adoption_after_rename = true;
+    }
+
     pub fn tick(&mut self, provider: &mut impl Provider) -> Result<Step, Error> {
         if self.poisoned {
             return Err(Error::Unknown);
