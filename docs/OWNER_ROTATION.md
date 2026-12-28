@@ -1,7 +1,8 @@
 # Replace a lost disk while two frontends keep serving
 
 Use this procedure for a **rolling one-copy fleet** with a standard, large
-or turnover layout on a trusted Linux deployment. A replacement changes one CAS
+or turnover layout, including [mixed-size cycle](DISPOSABLE_CYCLE.md), on a
+trusted Linux deployment. A replacement changes one CAS
 destination. It starts empty. The other disks keep their contents. A client
 rebuilds outputs that existed only on the lost
 disk. An affected upload can warn or fail during the outage. Losing a disk
@@ -26,7 +27,8 @@ initializer response. Pass the same comma-separated set of root IDs to
 `disposable-live-bind FILE ROOT ROOT_IDS` on every host. Compare the returned
 fleet digests before starting listeners. Start each with
 `disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256`. For a
-[large layout](DISPOSABLE_LARGE.md), append `--spool DIR` using a separate
+[large layout](DISPOSABLE_LARGE.md) or a [cycle layout](DISPOSABLE_CYCLE.md),
+append `--spool DIR` using a separate
 canonical, empty private directory per edge. Reuse that spool and root on
 restart.
 The root with the lowest lowercase hexadecimal ID selects each change.
@@ -106,6 +108,10 @@ For a [turnover layout](DISPOSABLE_CACHE.md#grow-or-replace-turnover-owners-whil
 use `prepare-member --disposable "$NEW_DIR"` and start it with
 `disposable-owner "$NEW_DIR" "$NEW_PORT" MAX_BYTES MAX_OBJECTS MAX_PARTS`.
 The turnover pin and writable accounting are required at both steps.
+For a [cycle layout](DISPOSABLE_CYCLE.md), prepare with
+`prepare-member --large-cycle "$NEW_DIR"` and the three explicit quotas.
+Start the candidate with the same quotas and `FORGE_LARGE_CYCLE_PIN`.
+Both prepare and activate check the typed cycle identity.
 
 Wait for the candidate to announce its loopback address. Selection checks
 the pin, writability and empty store. Take `CURRENT_HEAD` and `OLD_PIN` from

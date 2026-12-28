@@ -91,7 +91,7 @@ fn unchanged(path: &Path, map: &Layout) -> Result<()> {
 async fn candidates(stage: &Stage) -> Result<()> {
     let peers = switch::added_owners(stage, None)?;
     stage.profile.check_peers(&peers).await?;
-    capacity::expanded(&peers, stage.profile == Profile::Large)
+    capacity::expanded(&peers, stage.profile.large())
         .await?
         .check(true)?;
     Ok(())
@@ -148,7 +148,7 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
     let path = Path::new(file);
     let root = Path::new(root);
     let map = Layout::load(path)?;
-    if map.profile == Profile::Turnover
+    if map.profile.turnover()
         && name == "disposable-live-init"
         && !matches!(options, [flag, _] if flag == "--rolling")
     {
@@ -254,7 +254,7 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
             if let Phase::Active(ref stage) = phase {
                 owners.extend(switch::added_owners(stage, owners.first())?);
             }
-            let sample = capacity::expanded(&owners, map.profile == Profile::Large).await?;
+            let sample = capacity::expanded(&owners, map.profile.large()).await?;
             unchanged(path, &map)?;
             if state.phase(&map)? != phase {
                 return Err("placement changed during disposable capacity check".into());
