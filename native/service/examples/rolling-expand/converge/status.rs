@@ -182,7 +182,7 @@ pub(in super::super) fn observe_with<T>(
     finish(result, &predecessor, &fleet, &confirmed)
 }
 
-fn require_unchanged(
+pub(super) fn require_unchanged(
     roots: &[PathBuf],
     rows: &[Receipt],
     confirmed_roots: &[PathBuf],

@@ -8,7 +8,7 @@ mod control;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use control::{Result, enrollment};
 
-const USAGE: &str = "usage: rolling-expand preview|apply FORGE MAP HEAD ADDITIONS OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand reconcile FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand converge|converge-status FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand owner-count FORGE MAP HEAD ROOT ROOT [ROOT ...]\n       rolling-expand resume OP_DIR\n       rolling-expand rotate FORGE MAP OLD_HEAD SLOT OLD_PIN PORT=PIN --old-owner-fenced OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand rotate-resume OP_DIR";
+const USAGE: &str = "usage: rolling-expand preview|apply FORGE MAP HEAD ADDITIONS OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand reconcile FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand converge [--check-tail] FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand converge-status FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand owner-count FORGE MAP HEAD ROOT ROOT [ROOT ...]\n       rolling-expand resume OP_DIR\n       rolling-expand rotate FORGE MAP OLD_HEAD SLOT OLD_PIN PORT=PIN --old-owner-fenced OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand rotate-resume OP_DIR";
 
 #[cfg(target_os = "linux")]
 pub(crate) fn run(

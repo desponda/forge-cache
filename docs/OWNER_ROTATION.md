@@ -426,6 +426,28 @@ parent create interruption can leave hidden stages alongside the
 operation directory. Those siblings are outside this scan and must
 also be retained for inspection.
 
+### Check new owners before the first append
+
+Use `--check-tail` when a fresh convergence should check the entire
+new-owner tail before publishing its intent.
+
+```sh
+"$EXPAND" converge --check-tail "$FORGE" "$MAP" "$ORIGINAL_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
+```
+
+The companion asks the first root in receipt order to verify the typed
+pin, emptiness and writability of each candidate in batches of at most
+eight. It uses one sweep within the initial 120-second service-call
+budget, then rechecks the layout and exact active receipts of every
+root. A failed check leaves the fresh operation path unpublished and
+the roots unchanged by this command. Existing prepare and activation
+checks still run. A candidate can disappear or change after the sweep.
+
+An existing matching operation skips this fresh-only check even if the
+flag is repeated. Preserve the saved operation and original arguments
+on retry. The check writes no admission receipt and supplies no
+enrollment or availability guarantee.
+
 ### Inspect convergence progress
 
 Use the same exact arguments to inspect the operation without resuming

@@ -290,3 +290,88 @@ async fn rolling_capacity_page_discards_observations_across_durable_prepare() ->
     assert_eq!(State::open(&map, &root)?.current(&map)?.0, next);
     Ok(())
 }
+
+#[tokio::test]
+async fn destination_check_validates_before_probing_and_rejects_drift() -> Result<()> {
+    let scratch = Dir::new();
+    let path = scratch.0.join("layout");
+    let root = scratch.0.join("root");
+    let member = |slot: u16| format!("{}={}", 19101 + slot, hex([10 + slot as u8; 32]));
+    Layout::create_cycle(
+        &path,
+        &member(0),
+        &format!("19201={},19202={}", hex([3; 32]), hex([4; 32])),
+    )?;
+    let map = Layout::load(&path)?;
+    State::create_rolling(
+        &map,
+        &root,
+        &Identity {
+            local: [5; 32],
+            count: 2,
+        },
+    )?;
+    State::bind(&map, &root, &format!("{},{}", hex([5; 32]), hex([6; 32])))?;
+    let state = State::open(&map, &root)?;
+    let fleet = state.fleet().unwrap();
+    let control = Control {
+        map: &map,
+        path: &path,
+        state: &state,
+        fleet,
+    };
+    let (current, _) = state.current(&map)?;
+    let head = hex(current.id(&map, fleet));
+    let entries = (1..9).map(member).collect::<Vec<_>>().join(",");
+    let over_limit = (1..10).map(member).collect::<Vec<_>>().join(",");
+    let prepared = current.append(&map, fleet, &entries)?;
+    for (epoch, requested, tail) in [
+        (&current, head.as_str(), ""),
+        (&current, head.as_str(), over_limit.as_str()),
+        (&current, head.as_str(), member(0).as_str()),
+        (&current, "wrong-head", entries.as_str()),
+        (&prepared, head.as_str(), entries.as_str()),
+    ] {
+        assert!(
+            control
+                .check_destinations(epoch, requested, tail, async |_, _, _| {
+                    panic!("invalid destinations must refuse before probing");
+                })
+                .await
+                .is_err()
+        );
+    }
+
+    control
+        .check_destinations(
+            &current,
+            &head,
+            &entries,
+            async |members, empty, profile| {
+                assert_eq!(members, &prepared.owners[1..]);
+                assert!(empty);
+                assert!(matches!(profile, Profile::Cycle));
+                Ok(())
+            },
+        )
+        .await?;
+    assert_eq!(state.current(&map)?.0, current);
+    let refused = control
+        .check_destinations(&current, &head, &entries, async |_, _, _| {
+            Err("candidate refusal".into())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "candidate refusal");
+    assert_eq!(state.current(&map)?.0, current);
+
+    let drifted = control
+        .check_destinations(&current, &head, &entries, async |_, _, _| {
+            state.commit(&map, &current, &prepared)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(drifted.to_string(), "CAS roster changed during observation");
+    assert_eq!(state.current(&map)?.0, prepared);
+    Ok(())
+}
