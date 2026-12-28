@@ -223,7 +223,7 @@ for fault in slot-replay swapped-report bad-head generation cas-count old-pin wr
     wrong-cas wrong-hit nonzero-miss-bytes missing-audit wrong-vm early-follower missing-substitute early-active \
     changed-root partial-report no-steady retired-log retired-disk wrong-disk wrong-steady-pin \
     reused-boot wrong-retired-map stale-active truncated-steady missed-absence wrong-absent-pin \
-    old-owner-read extra-write extra-marker; do
+    old-owner-read extra-write extra-marker unexpected-steady-checked; do
     lab=$work/$fault
     cp -R -- "$work/leader-2" "$lab"
     case $fault in
@@ -288,6 +288,12 @@ for fault in slot-replay swapped-report bad-head generation cas-count old-pin wr
         extra-write)
             rewrite "$lab/steady/node1.log" '/ mode=verify port=19000 id=1 / { line=$0; sub(/ mode=verify /," mode=seed ",line); print line } { print }' ;;
         extra-marker) : >"$lab/steady/bin/replace-again" ;;
+        unexpected-steady-checked)
+            boot=$(awk '/^DLAB_BOOT / { for (i=1;i<=NF;i++) if ($i ~ /^boot=/) { sub(/^boot=/,"",$i); print $i; exit } }' \
+                "$lab/steady/node1.log")
+            awk -v boot="$boot" '/^DLAB_RESTORED / { printf "DLAB_CHECKED slot=1 boot=%s phase=steady\r\n", boot } { print }' \
+                "$lab/steady/node1.log" >"$work/rewritten"
+            mv -- "$work/rewritten" "$lab/steady/node1.log" ;;
     esac
     rc=0
     sh "$verify" "$lab" >"$work/output" 2>&1 || rc=$?

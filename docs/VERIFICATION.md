@@ -591,8 +591,30 @@ both relays before the degraded checks. It does not qualify a slow or partitione
 transcript controls without a hypervisor from the repository root.
 
 ```sh
-sh test/guest/disposable/tests/verify.sh
+sh test/guest/disposable/tests/portable.sh
 ```
+
+Linux CI requires this command in `guest-tools`. It runs the portable
+transcript controls and the standalone Rust refusal parser tests.
+The [nine-guest Bazel rehearsal](../test/guest/disposable/bazel/README.md#grow-through-two-live-appends)
+uses the separate signed Apple Silicon host tool for the full trial and
+offline replay.
+
+On 27 December 2026, nine guests on one physical host completed four
+boots using service `097dd017a5ca100d30e838b0bb2ef856f0d26d79` and
+Bazel 7.6.1. The tested `test/guest/disposable/bazel` tree is
+`2f6afb778b95006b0a330e55b7d47a0ec151407b` (`git rev-parse HEAD:test/guest/disposable/bazel`).
+The retained preboot manifest pinned the staged host tool, guest scripts,
+service and Bazel binaries, kernel, initrd and root filesystem.
+
+All 18 builds succeeded, with 25 remote action hits and five local
+executions. The CAS roster expanded from two to three to four owners,
+then reopened on the same disks. During the outage pair, Bazel executed
+the affected action locally and hit the healthy action through each edge.
+Each edge returned `UNAVAILABLE` with `owner unavailable` for two
+ByteStream writes to the stopped slot, verified by exact digest and size.
+The host stopped the owner between build batches. The trial covers one
+physical host and gives no interrupted-RPC or throughput result.
 
 ## Action turnover under pressure
 

@@ -111,6 +111,7 @@ guest_tools() {
     sh "$dual/tests/repair-relay.sh"
     sh "$dual/tests/bazel-repair-shell.sh"
     bash "$dual/tests/bazel-stage.sh"
+    sh ../../test/guest/disposable/tests/portable.sh
     test_examples -- "$growth_example"
     sh ../../test/guest/growth-trials/test-run-pairs.sh
     cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
