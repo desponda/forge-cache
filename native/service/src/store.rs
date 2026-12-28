@@ -1,6 +1,8 @@
 mod action_pressure;
 #[cfg(test)]
 mod action_pressure_tests;
+#[cfg(target_os = "linux")]
+mod index_open;
 mod replicas;
 use forge_storage::{
     segment::{Location, Segment},
@@ -583,7 +585,8 @@ impl Store {
             }
         }
         let segment_metadata = store_file(&seg)?;
-        let create = match (&segment_metadata, store_file(&index)?) {
+        let index_metadata = store_file(&index)?;
+        let create = match (&segment_metadata, &index_metadata) {
             (None, None)
                 if matches!(
                     mode,
@@ -663,6 +666,16 @@ impl Store {
                         let path = format!("/proc/self/fd/{}", database.as_raw_fd());
                         let db = builder.open(path).map_err(Error::other)?;
                         index_observer = inventory::Observer::bind(&index, Ok(pin));
+                        (payload, db)
+                    }
+                    #[cfg(target_os = "linux")]
+                    OpenMode::Existing if format == StoreFormat::Standard => {
+                        let expected = index_metadata.as_ref().ok_or_else(corrupt)?;
+                        let pin = index_open::IndexPin::prepare(&index, expected)?;
+                        let payload = Segment::open(&seg, max_bytes)?;
+                        let (db, observation) = index_open::IndexPin::open(&builder, &index, pin)
+                            .map_err(Error::other)?;
+                        index_observer = inventory::Observer::Bound(observation.map(Arc::new));
                         (payload, db)
                     }
                     _ => (
