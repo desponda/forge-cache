@@ -377,6 +377,75 @@ async fn rolling_expand_cli_crosses_eight_and_resumes_from_compact_predecessor()
         .unwrap();
 }
 
+fn capacity_page(
+    fleet: &Fleet<'_>,
+    head: &str,
+    start: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    process::output(
+        fleet
+            .command(0, "capacity")
+            .args(["--page", head, start])
+            .args(extra),
+        START,
+        16 * 1024,
+    )
+    .expect("bounded capacity page response")
+}
+
+fn page_refused(fleet: &Fleet<'_>, head: &str, start: &str, extra: &[&str], want: &str) {
+    let output = capacity_page(fleet, head, start, extra);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(want),
+        "{output:?}"
+    );
+}
+
+fn page(
+    fleet: &Fleet<'_>,
+    receipt: &serde_json::Value,
+    start: usize,
+    end: usize,
+    members: &[String],
+) -> serde_json::Value {
+    let output = capacity_page(
+        fleet,
+        receipt["head_sha256"].as_str().unwrap(),
+        &start.to_string(),
+        &[],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let view = report(std::str::from_utf8(&output.stdout).unwrap());
+    for key in [
+        "base_sha256",
+        "fleet_sha256",
+        "root_id",
+        "generation",
+        "head_sha256",
+        "phase",
+    ] {
+        assert_eq!(view[key], receipt[key], "{key}");
+    }
+    assert_eq!(view["schema"], "forge-disposable-capacity-page-v1");
+    assert_eq!(view["edge_adoption"], "unobserved");
+    assert_eq!(view["owner_count"], receipt["cas_count"]);
+    assert_eq!(view["start_slot"], start);
+    assert_eq!(view["end_slot"], end);
+    assert!(view.get("totals").is_none() && view.get("complete").is_none());
+    let rows = view["owners"].as_array().unwrap();
+    assert_eq!(rows.len(), end - start);
+    for (slot, row) in (start..end).zip(rows) {
+        let (port, pin) = members[slot].split_once('=').unwrap();
+        assert_eq!(row["slot"], slot);
+        assert_eq!(row["port"], port.parse::<u16>().unwrap());
+        assert!(!std::str::from_utf8(&output.stdout).unwrap().contains(pin));
+    }
+    view
+}
+
 async fn exercise_wide() {
     let root = TestRoot::new().unwrap();
     let map = root.path().join("layout");
@@ -422,6 +491,7 @@ async fn exercise_wide() {
     let initial = Blob::new(b"wide original bytes");
     clients[1].put(&[&initial]).await;
     let mut prior = rows(&fleet);
+    let genesis_head = prior[0]["head_sha256"].as_str().unwrap().to_owned();
     for width in [9, 10] {
         let history = if width == 9 {
             &[8, 9][..]
@@ -469,6 +539,13 @@ async fn exercise_wide() {
         assert_eq!(cut[0]["phase"], "prepared");
         assert_eq!(cut[0]["cas_count"], width);
         assert_eq!(cut[1], prior[1]);
+        page_refused(
+            &fleet,
+            cut[0]["head_sha256"].as_str().unwrap(),
+            "0",
+            &[],
+            "requires an active",
+        );
         if width == 10 {
             assert_eq!(read_json(&op.join("before-0.json")), prior[0]);
         }
@@ -511,12 +588,54 @@ async fn exercise_wide() {
                 format!("{row}\n").as_bytes(),
             );
         }
+        if width == 9 {
+            let head = prior[0]["head_sha256"].as_str().unwrap();
+            for (expected, start, extra, message) in [
+                (
+                    genesis_head.clone(),
+                    "0",
+                    &[][..],
+                    "expected the current rolling CAS head",
+                ),
+                (head.into(), "01", &[][..], "invalid capacity page start"),
+                (head.into(), "1", &[][..], "invalid capacity page start"),
+                (head.into(), "16", &[][..], "invalid capacity page start"),
+                (
+                    head.into(),
+                    "0",
+                    &["--require-writable"][..],
+                    "invalid rolling CAS command",
+                ),
+            ] {
+                page_refused(&fleet, &expected, start, extra, message);
+            }
+            for (start, end) in [(0, 8), (8, 9)] {
+                let view = page(&fleet, &prior[0], start, end, &members);
+                for row in view["owners"].as_array().unwrap() {
+                    assert_eq!(row["status"], "ok", "{row}");
+                    assert_eq!(row["capacity"]["segment_writable"], true);
+                }
+            }
+            assert_eq!(rows(&fleet), prior);
+        }
         clients[0].read(&[&initial, &new], &[Code::Ok; 2]).await;
     }
     let stale = invoke(&["resume".into(), path(&root.path().join("op-9"))]).unwrap_err();
     assert!(stale.contains("different head"), "{stale}");
     assert_eq!(rows(&fleet), prior);
     assert_eq!(edges.each_ref().map(|edge| edge.ready.address), endpoints);
+    let last = owners.pop().unwrap();
+    let port = last.ready.address.port();
+    stop(last);
+    let impostor = root.store("wrong-capacity-member").unwrap();
+    assert_ne!(prepare(&impostor), members[9].split_once('=').unwrap().1);
+    let wrong = owner(&root, &impostor, port);
+    let view = page(&fleet, &prior[0], 8, 10, &members);
+    assert_eq!(view["owners"][0]["status"], "ok");
+    assert_eq!(view["owners"][1]["status"], "identity_mismatch");
+    assert!(view["owners"][1]["capacity"].is_null());
+    assert_eq!(rows(&fleet), prior);
+    stop(wrong);
     for node in edges.into_iter().chain(actions).chain(owners) {
         stop(node);
     }

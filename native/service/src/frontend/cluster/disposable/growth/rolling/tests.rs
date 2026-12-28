@@ -145,3 +145,148 @@ async fn wide_acknowledgments_require_a_still_eligible_pinned_destination() -> R
     assert_eq!(outcomes, [Success, Unavailable, DataLoss]);
     Ok(())
 }
+
+#[tokio::test]
+async fn rolling_capacity_page_discards_observations_across_durable_prepare() -> Result<()> {
+    let scratch = Dir::new();
+    let file = scratch.0.join("layout");
+    let root = scratch.0.join("root");
+    use crate::wire::forge::migration::v1::{CapacityQuota, CapacityResponse};
+
+    let member = |slot: u16| format!("{}={}", 19101 + slot, hex([10 + slot as u8; 32]));
+    let sample = |slot: usize| {
+        let used = 400 + slot as u64;
+        CapacityResponse {
+            committed_end_bytes: used,
+            segment_writable: true,
+            bytes: Some(CapacityQuota {
+                used,
+                limit: 4096,
+                remaining: 4096 - used,
+            }),
+            objects: Some(CapacityQuota {
+                used: 1,
+                limit: 10,
+                remaining: 9,
+            }),
+            parts: Some(CapacityQuota {
+                used: 1,
+                limit: 10,
+                remaining: 9,
+            }),
+            ..Default::default()
+        }
+    };
+    Layout::create_cycle(
+        &file,
+        &member(0),
+        &format!("19201={},19202={}", hex([3; 32]), hex([4; 32])),
+    )?;
+    let map = Layout::load(&file)?;
+    State::create_rolling(
+        &map,
+        &root,
+        &Identity {
+            local: [5; 32],
+            count: 2,
+        },
+    )?;
+    State::bind(&map, &root, &format!("{},{}", hex([5; 32]), hex([6; 32])))?;
+    let state = State::open(&map, &root)?;
+    let fleet = state.fleet().unwrap();
+    let (genesis, _) = state.current(&map)?;
+    let entries = (1..9).map(member).collect::<Vec<_>>().join(",");
+    let prepared = genesis.append(&map, fleet, &entries)?;
+    state.commit(&map, &genesis, &prepared)?;
+    let mut active = prepared.clone();
+    active.prepared = false;
+    state.commit(&map, &prepared, &active)?;
+    let head = hex(active.id(&map, fleet));
+    let control = Control {
+        map: &map,
+        path: &file,
+        state: &state,
+        fleet,
+    };
+
+    for (epoch, head, start, message) in [
+        (
+            &active,
+            "invalid".to_owned(),
+            "0",
+            "expected the current rolling CAS head",
+        ),
+        (
+            &active,
+            hex(genesis.id(&map, fleet)),
+            "0",
+            "expected the current rolling CAS head",
+        ),
+        (&active, head.clone(), "16", "invalid capacity page start"),
+        (&prepared, head.clone(), "0", "requires an active"),
+    ] {
+        let error = control
+            .capacity_page(epoch, &head, start, async |_, _| {
+                panic!("invalid requests must refuse before probes");
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    let unobserved = state.guard(true)?;
+    unobserved.try_lock_shared()?;
+    assert!(matches!(
+        state.guard(true)?.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    for (start, end) in [(0, 8), (8, 9)] {
+        let page = control
+            .capacity_page(
+                &active,
+                &head,
+                &start.to_string(),
+                async |peers, profile| {
+                    assert!(matches!(profile, migration::Profile::Large));
+                    assert_eq!(peers.len(), end - start);
+                    for (slot, peer) in (start..end).zip(peers) {
+                        assert_eq!(peer.owner.fixture_port(), 19101 + slot as u16);
+                        let expected_pin = format!("cycle-v1.{}", hex([10 + slot as u8; 32]));
+                        assert_eq!(
+                            peer.replica.as_ref().unwrap().to_str().unwrap(),
+                            expected_pin
+                        );
+                    }
+                    Ok((start..end).map(|slot| Ok(sample(slot))).collect())
+                },
+            )
+            .await?;
+        assert_eq!(page["edge_adoption"], "unobserved");
+        let rows = page["owners"].as_array().unwrap();
+        assert_eq!(rows.len(), end - start);
+        for (slot, row) in (start..end).zip(rows) {
+            assert_eq!(row["slot"], slot);
+            assert_eq!(row["status"], "ok");
+            assert_eq!(row["capacity"]["bytes"]["used"], (400 + slot).to_string());
+        }
+    }
+    drop(unobserved);
+
+    let next = active.append(&map, fleet, &member(9))?;
+    let drift = control
+        .capacity_page(&active, &head, "8", async |peers, _| {
+            assert_eq!(peers.len(), 1);
+            // A successful nonzero sample becomes stale at the durable cut.
+            state.commit(&map, &active, &next)?;
+            Ok(vec![Ok(sample(8))])
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        drift
+            .to_string()
+            .contains("CAS roster changed during observation")
+    );
+    assert_eq!(State::open(&map, &root)?.current(&map)?.0, next);
+    Ok(())
+}
