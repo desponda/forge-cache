@@ -438,8 +438,12 @@ async fn disposable_turnover_rpc_reaches_distinct_victim_and_reopens() {
         ] {
             read_pinned(&mut stream, &pin, bytes, expected).await;
         }
+        // Let the client runtime close its HTTP/2 connection while the
+        // server drains and the fixture waits for its graceful exit.
         drop(stream);
-        stop(owner);
+        tokio::task::spawn_blocking(move || stop(owner))
+            .await
+            .expect("join original owner shutdown");
 
         let reopened = start();
         let mut stream = large_streams::Streams::new(&reopened, None);
@@ -451,7 +455,10 @@ async fn disposable_turnover_rpc_reaches_distinct_victim_and_reopens() {
             read_pinned(&mut stream, &pin, bytes, expected).await;
         }
         assert_eq!(std::fs::metadata(&segment).unwrap().len(), 4341);
-        stop(reopened);
+        drop(stream);
+        tokio::task::spawn_blocking(move || stop(reopened))
+            .await
+            .expect("join reopened owner shutdown");
     })
     .await
     .expect("distinct retention victim RPC deadline");
