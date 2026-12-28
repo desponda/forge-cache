@@ -731,6 +731,12 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_max_handoff -- --show-output
 ```
 
+The shared Linux [port reservation test](../native/service/tests/support/restart_ports.rs)
+holds a duplicate listener descriptor through release to model a concurrent
+child before exec. A sibling must avoid the offline port. The test must
+rebind the original address on its first attempt, and a second bind while
+that listener is active must fail.
+
 The maximum-size case has its own default Cargo target. Cargo finishes
 one target before starting the next, so the 128 MiB proof does not
 compete with the other large edge fixtures in the same test harness.
