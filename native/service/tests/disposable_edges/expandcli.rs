@@ -491,6 +491,7 @@ async fn exercise_wide() {
     let initial = Blob::new(b"wide original bytes");
     clients[1].put(&[&initial]).await;
     let mut prior = rows(&fleet);
+    let genesis_head = prior[0]["head_sha256"].as_str().unwrap().to_owned();
     for width in [9, 10] {
         let history = if width == 9 {
             &[8, 9][..]
@@ -591,7 +592,7 @@ async fn exercise_wide() {
             let head = prior[0]["head_sha256"].as_str().unwrap();
             for (expected, start, extra, message) in [
                 (
-                    "aa".repeat(32),
+                    genesis_head.clone(),
                     "0",
                     &[][..],
                     "expected the current rolling CAS head",

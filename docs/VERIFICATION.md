@@ -908,8 +908,10 @@ The nine-owner companion fixture also checks the paged capacity command
 at starts zero and eight. It rejects a stale head, invalid starts, a
 prepared root and strict mode combined with paging. A foreign owner at
 an enrolled slot must return a pin refusal and null capacity. A separate
-rolling unit case commits a real durable prepare at a controlled probe
-boundary and requires the page to discard the response. The old shared
+rolling unit case checks the exact eight and one owner destinations and
+cycle pins with unequal scripted replies. It commits a real durable
+prepare at the probe boundary and requires the page to discard a
+successful observation. This unit case does not execute the wire probe. The old shared
 deadline permits 128 probe windows at width 1,024, so 20 ms per window
 would already exceed two seconds before other costs.
 

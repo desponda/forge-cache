@@ -123,6 +123,11 @@ impl Owner {
         owner
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_port(&self) -> u16 {
+        self.port
+    }
+
     pub(super) fn is_masked(&self) -> bool {
         self.masked
     }
