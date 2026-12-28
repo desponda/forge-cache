@@ -692,7 +692,15 @@ fn step_evidence(path: &Path) -> std::collections::BTreeMap<std::ffi::OsString, 
         .collect()
 }
 
-async fn acknowledge_tranche(client: &Client, history: &[usize], owner: &Service, member: &str) {
+#[path = "expandcli/foreground.rs"]
+mod foreground;
+
+async fn acknowledge_tranche(
+    client: &Client,
+    history: &[usize],
+    owner: &Service,
+    member: &str,
+) -> foreground::Acknowledged {
     let slot = history.last().unwrap() - 1;
     let cut = wide_oracle::cut(history);
     let item = witness(&format!("convergence tranche {slot}"), |key| {
@@ -705,6 +713,10 @@ async fn acknowledge_tranche(client: &Client, history: &[usize], owner: &Service
     client.put(&[&item]).await;
     pinned_presence(owner, PresencePin::Standard(pin), &item, Some(true)).await;
     Client::new(owner).read(&[&item], &[Code::Ok]).await;
+    foreground::Acknowledged {
+        blob: item,
+        home: slot,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -818,7 +830,17 @@ async fn converge_wide(interrupt: bool) {
         &map,
         ["root-a", "root-b"].map(|name| root.path().join(name)),
     );
-    let edges = [0, 1].map(|i| root.start(fleet.edge_command(i, 0), START).unwrap());
+    // Reserve restart addresses after releasing all 21 owner reservations.
+    // The helper keeps both ports outside automatic allocation and prevents
+    // sibling fixtures from issuing them again during the cold owner reads.
+    let [left_edge, right_edge] = restart_ports::reserve().unwrap();
+    let start_edge = |i, slot| {
+        let port = restart_ports::release(slot);
+        let edge = root.start(fleet.edge_command(i, port), START).unwrap();
+        assert_eq!(edge.ready.address.port(), port);
+        edge
+    };
+    let edges = [start_edge(0, left_edge), start_edge(1, right_edge)];
     let endpoints = edges.each_ref().map(|edge| edge.ready.address);
     let clients = edges.each_ref().map(Client::new);
     let old = Blob::new(b"convergence keeps the historical payload");
@@ -829,6 +851,11 @@ async fn converge_wide(interrupt: bool) {
         clients[0].update(&action_key, &action).await.unwrap(),
         action
     );
+    let traffic = interrupt.then(|| foreground::Traffic::new(&old));
+    if let Some(traffic) = &traffic {
+        traffic.seed(&clients[0]).await;
+    }
+    let mut tranches = Vec::new();
     let genesis = rows(&fleet);
     let op = root.path().join("convergence");
     let args = [
@@ -841,7 +868,7 @@ async fn converge_wide(interrupt: bool) {
         path(&fleet.roots[1]),
         path(&fleet.roots[0]),
     ];
-    if interrupt {
+    if let Some(traffic) = &traffic {
         progress(
             &args,
             &fleet,
@@ -918,7 +945,25 @@ async fn converge_wide(interrupt: bool) {
         assert!(!op.join("step-001").exists());
         fs::write(&before_file, before).unwrap();
 
+        let mut first_cut = false;
         let error = expand::run(&args, |verb, step| {
+            if (verb, step) == ("activate", 0) {
+                assert!(!first_cut, "repeated first activation barrier");
+                first_cut = true;
+                let split = rows(&fleet);
+                fleet.check(0, &split[0], "active", 1);
+                fleet.check(1, &split[1], "prepared", 1);
+                assert_eq!(split[0]["head_sha256"], split[1]["head_sha256"]);
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(traffic.mixed(
+                        0,
+                        &clients,
+                        &old,
+                        &action_key,
+                        &action,
+                    ))
+                });
+            }
             if (verb, step) == ("checkpoint", 0) {
                 let refused = invoke(&args).unwrap_err();
                 assert!(
@@ -935,6 +980,7 @@ async fn converge_wide(interrupt: bool) {
                 .to_string()
                 .contains("lost first convergence checkpoint")
         );
+        assert!(first_cut, "first activation foreground barrier did not run");
         let cut = rows(&fleet);
         for row in &cut {
             assert_eq!(row["phase"], "active");
@@ -995,7 +1041,7 @@ async fn converge_wide(interrupt: bool) {
         assert_eq!(rows(&fleet), cut);
         fs::remove_dir(&premature).unwrap();
 
-        acknowledge_tranche(&clients[0], &[8, 16], &owners[15], &members[15]).await;
+        tranches.push(acknowledge_tranche(&clients[0], &[8, 16], &owners[15], &members[15]).await);
 
         // Recover an existing child at the stage cap. Creating a new
         // child must wait for an abandoned stage to be archived.
@@ -1083,6 +1129,19 @@ async fn converge_wide(interrupt: bool) {
         fs::rename(archive.join(stage_name), op.join(stage_name)).unwrap();
         let error = expand::run(&args, |verb, index| {
             if (verb, index) == ("activate", 0) {
+                let split = rows(&fleet);
+                fleet.check(0, &split[0], "active", 2);
+                fleet.check(1, &split[1], "prepared", 2);
+                assert_eq!(split[0]["head_sha256"], split[1]["head_sha256"]);
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(traffic.mixed(
+                        1,
+                        &clients,
+                        &old,
+                        &action_key,
+                        &action,
+                    ))
+                });
                 return Err("lost final step activation reply".into());
             }
             Ok(())
@@ -1123,6 +1182,17 @@ async fn converge_wide(interrupt: bool) {
             (19, 16),
             &cut[0],
         );
+
+        // Keep both frontends and the interrupted journal live. Remove only
+        // the final destination, prove refusal, then open its same store.
+        let lost = owners.pop().unwrap();
+        let port = lost.ready.address.port();
+        lose(lost).await;
+        traffic.outage(&clients, &action_key, &action).await;
+        owners.push(owner(&root, &root.path().join("cas-18"), port));
+        traffic.refused_bytes(&owners, &members).await;
+        assert_eq!(rows(&fleet), partial);
+        assert_eq!(step_evidence(&first_step), first_evidence);
     }
     let first_step = op.join("step-000");
     let first_before_retry = interrupt.then(|| step_evidence(&first_step));
@@ -1154,7 +1224,7 @@ async fn converge_wide(interrupt: bool) {
         [0, 1].map(|step| step_evidence(&op.join(format!("step-{step:03}")))),
         complete_evidence
     );
-    acknowledge_tranche(&clients[0], &[8, 16, 19], &owners[18], &members[18]).await;
+    tranches.push(acknowledge_tranche(&clients[0], &[8, 16, 19], &owners[18], &members[18]).await);
     let first = read_json(&op.join("step-000/verified-0.json"));
     let second = read_json(&op.join("step-001/verified-0.json"));
     assert_eq!(first["cas_count"], 16);
@@ -1184,6 +1254,32 @@ async fn converge_wide(interrupt: bool) {
     for edge in edges {
         stop(edge);
     }
+    if let Some(traffic) = &traffic {
+        let original_home = foreground::original_home(&old);
+        let acknowledged = || traffic.acknowledged().chain(&tranches);
+        let mut cold_slots = [false; 19];
+        cold_slots[original_home] = true;
+        for item in acknowledged() {
+            cold_slots[item.home] = true;
+        }
+        owners = owners
+            .into_iter()
+            .enumerate()
+            .map(|(slot, service)| {
+                if cold_slots[slot] {
+                    let port = service.ready.address.port();
+                    stop(service);
+                    owner(&root, &root.path().join(format!("cas-{slot}")), port)
+                } else {
+                    service
+                }
+            })
+            .collect();
+        foreground::pinned_bytes(&owners[original_home], &members[original_home], &old).await;
+        for item in acknowledged() {
+            foreground::pinned_bytes(&owners[item.home], &members[item.home], &item.blob).await;
+        }
+    }
     for (i, endpoint) in endpoints.into_iter().enumerate() {
         let edge = root
             .start(fleet.edge_command(i, endpoint.port()), START)
@@ -1192,6 +1288,9 @@ async fn converge_wide(interrupt: bool) {
         let client = Client::new(&edge);
         client.read(&[&old], &[Code::Ok]).await;
         assert_eq!(client.action(&action_key).await.unwrap(), action);
+        if let Some(traffic) = &traffic {
+            traffic.cold_edge(&client, &tranches).await;
+        }
         stop(edge);
     }
     if !interrupt {
