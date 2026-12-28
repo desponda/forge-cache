@@ -37,6 +37,14 @@ async fn second_page_sigkill_recovers_with_legacy_and_batch_cursors() {
         3,
     );
     let f = Topology::grow(1, &items, &action, 4).await;
+    // A regression to port-zero owner allocation must fail even when
+    // the kernel happens not to recycle a port during this run.
+    let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let mut bounds = range.split_ascii_whitespace();
+    let mut endpoint = || bounds.next().unwrap().parse::<u16>().unwrap();
+    let (first, last) = (endpoint(), endpoint());
+    assert!(first <= last && bounds.next().is_none());
+    assert!(f.ports.iter().all(|port| !(first..=last).contains(port)));
     let configs = f.configs();
     let mut cases = Vec::new();
 

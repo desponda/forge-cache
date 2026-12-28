@@ -10,6 +10,8 @@ mod cas_dir;
 #[allow(dead_code)]
 #[path = "support/growth_process.rs"]
 mod growth_process;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[allow(dead_code)]
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 mod rpc;
