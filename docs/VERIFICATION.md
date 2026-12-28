@@ -262,7 +262,17 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test-threads=1 --nocapture
 ```
 
-The default harness runs the 16 MiB + 1 byte case. In Linux CI,
+The default harness runs the 16 MiB + 1 byte case with a Pod-bound cycle
+owner in the appended slot. It checks an acknowledged upload directly at
+that owner and through the live edges. After killing and reaping the owner,
+it rejects strict startup with a changed UID or a blank store. The action
+that depends on the unavailable slot misses while the earlier action stays
+readable. Strict same-UID reopen restores exact output and the existing
+action result before the cold fleet check. The fixture uses synthetic UIDs
+and loopback processes. Kubernetes discovery, a Deployment scale event and
+client re-execution still need separate evidence.
+
+In Linux CI,
 `tests-3` also runs the opt-in 128 MiB case in a separate invocation
 after its default targets. Require one named passing result for
 `large_rolling::cycle::mixed_turnover_max`. A successful process exit

@@ -25,24 +25,56 @@ async fn range(stream: &mut Stream, key: &api::Digest, tail: u8) {
     assert_eq!(bytes, [0, 0, tail]);
 }
 
-async fn run(size: usize, tail: u8) {
+fn pod_owner(dir: &Path, uid: &str, pin: &str, port: u16) -> Command {
+    let mut cli = limits();
+    cli.env("FORGE_LOCAL_VERIFY", "1")
+        .arg("pod-cycle-owner")
+        .arg(dir)
+        .args([uid, pin])
+        .arg(port.to_string());
+    cli
+}
+
+fn pod_refused(cli: &mut Command, diagnostic: &str) {
+    let result = process::output(cli, START, 4096).expect("bounded strict owner refusal");
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(diagnostic),
+        "{result:?}"
+    );
+}
+
+async fn run(size: usize, tail: u8, pod_uid: Option<&str>) {
     let root = TestRoot::new().unwrap();
     let map = root.path().join("mixed.layout");
     let dirs = ["stable", "lost", "added", "replacement"].map(|name| root.store(name).unwrap());
-    let pins = dirs.each_ref().map(|dir| {
-        prepared_pin(setup(
-            limits().args(["prepare-member", "--large-cycle"]).arg(dir),
-        ))
+    let pins = std::array::from_fn::<_, 4, _>(|i| {
+        let mut cli = limits();
+        match pod_uid.filter(|_| i == 2) {
+            Some(uid) => {
+                cli.arg("pod-cycle-init").arg(&dirs[i]).arg(uid);
+            }
+            None => {
+                cli.args(["prepare-member", "--large-cycle"]).arg(&dirs[i]);
+            }
+        }
+        prepared_pin(setup(&mut cli))
     });
     let sockets = restart_ports::reserve::<4>().unwrap();
     let ports = sockets.each_ref().map(|s| s.local_addr().unwrap().port());
     let cas = [0, 1, 2, 3].map(|i| format!("{}={}", ports[i], pins[i]));
     let start = |i: usize| {
-        let mut cmd = limits();
-        cmd.env("FORGE_LOCAL_VERIFY", "1")
-            .env("FORGE_LARGE_CYCLE_PIN", &pins[i])
-            .arg(&dirs[i])
-            .arg(ports[i].to_string());
+        let cmd = if let Some(uid) = pod_uid.filter(|_| i == 2) {
+            pod_owner(&dirs[i], uid, &pins[i], ports[i])
+        } else {
+            let mut cli = limits();
+            cli.env("FORGE_LOCAL_VERIFY", "1")
+                .env("FORGE_LARGE_CYCLE_PIN", &pins[i])
+                .arg(&dirs[i])
+                .arg(ports[i].to_string());
+            cli
+        };
         let s = root.start(cmd, START).unwrap();
         assert_eq!(s.ready.address.port(), ports[i]);
         s
@@ -375,6 +407,69 @@ async fn run(size: usize, tail: u8) {
         direct.read(&large, old).await;
         direct.read(&fresh, new).await;
     }
+    let (added, pod_action) = if let Some(uid) = pod_uid {
+        // Use the other action shard so these proofs cannot evict the
+        // original action from its one-record shard.
+        let id = digest(&on_slot(1, |i| {
+            format!("pod append action-{i}").into_bytes()
+        }));
+        let result = api::ActionResult {
+            output_files: vec![api::OutputFile {
+                path: "new-owner".into(),
+                digest: Some(fresh.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let b = Client::new(&follower);
+        assert_eq!(a.update(&id, &result).await.unwrap(), result);
+        assert_eq!(b.action(&id).await.unwrap(), result);
+        let binding = dirs[2].join("pod-cycle.v1");
+        let retained = fs::read(&binding).unwrap();
+        lose(added).await;
+        pod_refused(
+            &mut pod_owner(
+                &dirs[2],
+                "10000000-0000-4000-8000-000000000002",
+                &pins[2],
+                0,
+            ),
+            "pod UID, cycle pin, quotas or store files changed",
+        );
+        let blank = root.store("blank-pod").unwrap();
+        pod_refused(
+            &mut pod_owner(&blank, uid, &pins[2], 0),
+            "No such file or directory",
+        );
+        assert_empty(&blank);
+        assert_eq!(fs::read(&binding).unwrap(), retained);
+        assert_eq!(statuses(), rows);
+        first.read(&fresh, Code::NotFound).await;
+        second.read(&fresh, Code::NotFound).await;
+        for client in [&a, &b] {
+            let unavailable = client.action(&id).await.unwrap_err();
+            assert_eq!(unavailable.code(), Code::NotFound);
+            assert_eq!(
+                unavailable.message(),
+                "disposable action output unavailable"
+            );
+            assert_eq!(client.action(&key).await.unwrap(), action);
+        }
+
+        let reopened = start(2);
+        let mut direct = Stream::single(&reopened, None).await;
+        direct.pin = Some(format!("cycle-v1.{}", pins[2]));
+        direct.read(&fresh, Code::Ok).await;
+        assert_eq!(fs::read(&binding).unwrap(), retained);
+        first.read(&fresh, Code::Ok).await;
+        range(&mut second, &fresh, 5).await;
+        for client in [&a, &b] {
+            assert_eq!(client.action(&id).await.unwrap(), result);
+        }
+        (reopened, Some((id, result)))
+    } else {
+        (added, None)
+    };
     drop((a, first, second));
     [leader, follower]
         .into_iter()
@@ -390,6 +485,9 @@ async fn run(size: usize, tail: u8) {
         let client = Client::new(&cold);
         miss(&client, &old).await;
         assert_eq!(client.action(&key).await.unwrap(), action);
+        if let Some((id, result)) = &pod_action {
+            assert_eq!(&client.action(id).await.unwrap(), result);
+        }
         let mut stream = Stream::single(&cold, None).await;
         range(&mut stream, &large, tail).await;
         stream.read(&side_key, Code::Ok).await;
@@ -404,15 +502,18 @@ async fn run(size: usize, tail: u8) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_turnover() {
-    timeout(Duration::from_secs(180), run(SIZE, 2))
-        .await
-        .unwrap();
+    timeout(
+        Duration::from_secs(180),
+        run(SIZE, 2, Some("10000000-0000-4000-8000-000000000001")),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "128 MiB pressure, mixed action proof, replacement and growth"]
 async fn mixed_turnover_max() {
-    timeout(Duration::from_secs(300), run(MAX_SIZE, 7))
+    timeout(Duration::from_secs(300), run(MAX_SIZE, 7, None))
         .await
         .unwrap();
 }
