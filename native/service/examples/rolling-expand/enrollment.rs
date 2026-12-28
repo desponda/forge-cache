@@ -2,6 +2,9 @@
 use super::*;
 #[path = "enrollment/lib.rs"]
 pub(crate) mod core;
+#[cfg(test)]
+#[path = "enrollment/discovery.rs"]
+pub(crate) mod discovery;
 use self::core::{
     Epoch, Error, Executor, Guard, Mapping, Plan, Progress, Provider, Scope, Snapshot, Step,
 };

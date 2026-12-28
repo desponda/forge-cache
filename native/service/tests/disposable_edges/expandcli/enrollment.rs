@@ -2,8 +2,127 @@ use super::*;
 use expand::enrollment::{
     Link,
     core::{Counts, Epoch, Error, Executor, Mapping, Owner, Pod, Scope, Snapshot, Step},
+    discovery::{self, Binding, Capture, ScaleIntent, StoreMount, Trust},
     parse_digest, parse_member,
 };
+
+// The process fixture owns these synthetic API bodies and the loopback
+// routes. Modify only synthetic identity/count fields to bind the real pins.
+fn observation(
+    mapping: &Mapping,
+    rows: &[Owner],
+    actions: &[(u16, [u8; 32])],
+    sequence: u64,
+) -> Snapshot {
+    type Value = serde_json::Value;
+    use serde_json::json;
+    let uuid = |id: &[u8; 16]| {
+        let text = id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .concat();
+        format!(
+            "{}-{}-{}-{}-{}",
+            &text[..8],
+            &text[8..12],
+            &text[12..16],
+            &text[16..20],
+            &text[20..]
+        )
+    };
+    let dep = uuid(&mapping.scope.deployment);
+    let rs = uuid(&mapping.scope.replica_set);
+    let desired = rows.len();
+    let generation = if desired == 8 { 1 } else { 2 };
+    let mut deployment: Value = serde_json::from_slice(include_bytes!(
+        "../../../examples/rolling-expand/enrollment/review-data/settled-scale.a.deployment.json"
+    ))
+    .unwrap();
+    let mut sets: Value = serde_json::from_slice(include_bytes!(
+        "../../../examples/rolling-expand/enrollment/review-data/settled-scale.a.replicasets.json"
+    ))
+    .unwrap();
+    let mut pods: Value = serde_json::from_slice(include_bytes!(
+        "../../../examples/rolling-expand/enrollment/review-data/settled-scale.a.pods.json"
+    ))
+    .unwrap();
+    deployment["metadata"]["uid"] = json!(dep);
+    deployment["metadata"]["generation"] = json!(generation);
+    deployment["status"]["observedGeneration"] = json!(generation);
+    sets["items"][0]["metadata"]["generation"] = json!(generation + 3);
+    sets["items"][0]["status"]["observedGeneration"] = json!(generation + 3);
+    deployment["spec"]["replicas"] = json!(desired);
+    sets["items"][0]["metadata"]["uid"] = json!(rs);
+    sets["items"][0]["metadata"]["ownerReferences"][0]["uid"] = json!(dep);
+    sets["items"][0]["spec"]["replicas"] = json!(desired);
+    for status in [&mut deployment["status"], &mut sets["items"][0]["status"]] {
+        for key in ["replicas", "readyReplicas", "availableReplicas"] {
+            status[key] = json!(desired);
+        }
+    }
+    deployment["status"]["updatedReplicas"] = json!(desired);
+    sets["items"][0]["status"]["fullyLabeledReplicas"] = json!(desired);
+    let items = pods["items"].as_array_mut().unwrap();
+    items.truncate(desired);
+    for (pod, owner) in items.iter_mut().zip(rows) {
+        pod["metadata"]["uid"] = json!(uuid(&owner.uid));
+        pod["metadata"]["ownerReferences"][0]["uid"] = json!(rs);
+    }
+    let bindings: Vec<_> = items
+        .iter()
+        .zip(rows)
+        .map(|(pod, &owner)| Binding {
+            pod_name: pod["metadata"]["name"].as_str().unwrap(),
+            owner,
+            disk: owner.uid,
+            volume: "cache",
+            store_path: "/data/store",
+            witnesses: [owner; 3],
+        })
+        .collect();
+    let deployment = serde_json::to_vec(&deployment).unwrap();
+    let sets = serde_json::to_vec(&sets).unwrap();
+    let mut readback = pods.clone();
+    readback["items"].as_array_mut().unwrap().reverse();
+    readback["metadata"]["resourceVersion"] = json!("different");
+    let pods = serde_json::to_vec(&pods).unwrap();
+    let readback = serde_json::to_vec(&readback).unwrap();
+    let first = Capture {
+        deployment: &deployment,
+        replica_sets: &sets,
+        pods: &pods,
+    };
+    let second = Capture {
+        pods: &readback,
+        ..first
+    };
+    let selector = [("app.kubernetes.io/name".into(), "kiln-storage".into())].into();
+    let trust = Trust {
+        mapping,
+        sequence,
+        observation_floor: mapping.observation,
+        intent: ScaleIntent {
+            namespace: "kiln-review",
+            deployment: "kiln-storage",
+            deployment_uid: mapping.scope.deployment,
+            selector: &selector,
+            generation,
+            desired,
+        },
+        store: StoreMount {
+            container: "cache",
+            volume: "cache",
+            mount_path: "/data",
+            store_path: "/data/store",
+        },
+        bindings: &bindings,
+        actions,
+        reserved_aliases: &[],
+        retired_pins: &[],
+    };
+    discovery::project_observation(first, second, &trust).unwrap()
+}
 
 pub(super) struct Controller {
     link: Link,
@@ -48,18 +167,23 @@ impl Controller {
                 generation: 0,
             },
             enrolled: rows[..8].to_vec(),
-            observation: 1,
+            observation: 0,
         };
-        let mut snapshot = Snapshot {
-            scope,
-            desired: 8,
-            sequence: 1,
-            pods: rows[..8].iter().rev().copied().map(verified).collect(),
-            actions: action_members
-                .split(',')
-                .map(|member| parse_member(member).unwrap())
-                .collect(),
-        };
+        let actions: Vec<_> = action_members
+            .split(',')
+            .map(|member| parse_member(member).unwrap())
+            .collect();
+        let initial = observation(&mapping, &rows[..8], &actions, 1);
+        let snapshot = observation(&mapping, &rows, &actions, 2);
+        let actual: Vec<_> = snapshot
+            .pods
+            .iter()
+            .map(|pod| match pod {
+                Pod::Verified { owner, .. } => *owner,
+                _ => panic!("fixture route proof missing"),
+            })
+            .collect();
+        assert_eq!(actual, rows);
         let state = root.store("enrollment-controller").unwrap();
         let link = Link::new(
             env!("CARGO_BIN_EXE_forge-service"),
@@ -70,14 +194,11 @@ impl Controller {
         )
         .unwrap();
         let journal = link.journal(&mapping.epoch.head);
-        let mut writer = link.initialize(mapping, &snapshot).unwrap();
+        let mut writer = link.initialize(mapping, &initial).unwrap();
         assert!(matches!(link.reopen(), Err(Error::Unknown)));
 
         // One desired-scale event. Incomplete, surplus and unverified route
         // observations are all refused before a mutation or intent publication.
-        snapshot.desired = 19;
-        snapshot.sequence = 2;
-        snapshot.pods = rows.iter().rev().copied().map(verified).collect();
         let original_state = fs::read(state.join("state")).unwrap();
         let before = root_records(fleet);
         let mut held = snapshot.clone();
@@ -92,10 +213,16 @@ impl Controller {
             link.tick(&mut writer, &held, no_commit),
             Err(Error::Surge)
         ));
-        held.pods.pop();
+        held.pods = snapshot.pods.clone();
+        held.pods[18] = Pod::Terminating;
+        assert!(matches!(
+            link.tick(&mut writer, &held, no_commit),
+            Err(Error::Terminating)
+        ));
+        held.pods = snapshot.pods.clone();
         let mut substituted = rows[18];
         substituted.pin[0] ^= 1;
-        held.pods[0] = Pod::Verified {
+        held.pods[18] = Pod::Verified {
             owner: rows[18],
             witnesses: [substituted; 3],
         };
@@ -106,11 +233,12 @@ impl Controller {
         held.pods = snapshot.pods.clone();
         let mut incumbent = rows[0];
         incumbent.pin[0] ^= 1;
-        held.pods[18] = verified(incumbent);
+        held.pods[0] = verified(incumbent);
         assert!(matches!(
             link.tick(&mut writer, &held, no_commit),
             Err(Error::Unsafe)
         ));
+        held.pods = snapshot.pods.clone();
         held.scope.deployment[0] ^= 1;
         assert!(matches!(
             link.tick(&mut writer, &held, no_commit),
@@ -138,12 +266,12 @@ impl Controller {
             Err(Error::Stale),
         ));
         let mut drift = self.snapshot.clone();
-        let Pod::Verified { mut owner, .. } = drift.pods[0] else {
+        let Pod::Verified { mut owner, .. } = drift.pods[18] else {
             unreachable!()
         };
         owner.uid = [91; 16];
         drift.sequence += 1;
-        drift.pods[0] = verified(owner);
+        drift.pods[18] = verified(owner);
         // Even though the endpoint and pin agree, an alternate UID is disallowed.
         assert!(matches!(
             self.link.tick(&mut self.writer, &drift, no_commit),

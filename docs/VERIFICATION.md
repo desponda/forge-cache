@@ -587,10 +587,12 @@ reservations have been released. These scheduled foreground samples
 exercise a real interrupted operation and do not measure throughput.
 
 Require a direct 8 → 16 → 19 append chain and a second run through
-the test-only enrollment controller. Its provider supplies a shuffled,
-in-process observation. Pending and surplus owners, mismatched route
-pins, a changed Deployment UID, and a substituted incumbent must leave
-the durable state intact. Reopen the enrollment executor after dropped
+the test-only enrollment controller. Its in-process provider projects
+synthetic typed Deployment, ReplicaSet and Pod responses with shuffled
+list order and advancing list resource versions. The fixture supplies
+route proofs separately from Kubernetes eligibility. Pending, surplus
+and terminating owners, mismatched route pins, a changed Deployment UID
+and a substituted incumbent must leave the durable state intact. Reopen the enrollment executor after dropped
 replies and refuse a stale observation or substituted UID without changing
 either root. Exercise a lost leader prepare reply, an interruption before
 the first checkpoint, and a lost activation reply on the final step.
