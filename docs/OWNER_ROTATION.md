@@ -235,6 +235,72 @@ cold miss. For example, growing from two to four to eight stores allows
 at most three possible homes per key. Adding one store at a time from
 one to eight allows up to eight. [See the placement costs](decisions/0052-repeated-growth.md#cost-and-alternatives).
 
+## Add capacity from one admin host
+
+If every enrolled root is directly accessible on one Linux admin host,
+the Rust companion can carry the reports through the same append steps
+for standard, large and turnover layouts. Run only one operation per
+fleet at a time. Keep both edges running.
+Start fresh owners of the layout's storage profile as above and use the current active head
+from the fleet. Keep evidence on a durable local filesystem outside the
+control roots. The evidence filesystem needs Linux `O_TMPFILE` and
+`/proc/self/fd` support.
+
+```sh
+cargo build --locked --offline --release --manifest-path native/service/Cargo.toml \
+  --example rolling-expand
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
+OP="$RECEIPTS/append-1"
+"$EXPAND" preview "$FORGE" "$MAP" "$CURRENT_HEAD" "$ADDITIONS" "$OP" "$ROOT_A" "$ROOT_B"
+"$EXPAND" apply "$FORGE" "$MAP" "$CURRENT_HEAD" "$ADDITIONS" "$OP" "$ROOT_A" "$ROOT_B"
+```
+
+`FORGE` is an absolute path to the trusted service executable. Supply
+every enrolled root exactly once, in any order. The companion accepts
+two to eight roots and one to eight new CAS owners per operation, up to
+1,024 CAS slots total. Preview checks the exact active head and complete
+enrollment, then shows the proposed roster. It rejects additions that
+reuse a current CAS port or pin, an original CAS port or pin (including
+replaced members), or an enrolled action port or pin. It leaves the
+operation directory absent and does not contact owners. The service checks candidate
+identity, emptiness and writability during apply, including the typed
+turnover pin and capacity for a turnover layout.
+
+Above eight CAS slots, the companion reads `status --roster` separately
+at each root and checks the root, fleet, head, phase, generation, parent
+and count against that root's compact receipt. Only the original compact
+receipt goes into the service's append barrier. A mismatch stops the
+operation. Keep Bazel pointed at its existing edges throughout.
+
+Apply publishes one immutable intent containing the layout digest, root
+paths, prior head, exact additions and prior receipts before dispatching
+prepare. It records each observed phase without replacing earlier
+reports. Once the operation directory exists, continue it with:
+
+```sh
+"$EXPAND" resume "$OP"
+```
+
+Resume reads fresh status for every root. It recovers a lost response
+when the live phase belongs to the exact approved append. Stop on
+conflicting state. If a root is already prepared for this append, resume
+its existing operation instead of starting another preview or apply.
+Restore a stalled but unchanged prerequisite before resuming and keep
+all evidence. If the service refused an incorrect owner type and neither
+root advanced, retain the refused operation and use a new operation
+directory with the corrected candidate and current active head. If initialization stopped before the
+operation directory appeared, no prepare was sent. Inspect fresh
+status before repeating apply. Leave any hidden staging directory for
+inspection. The command bounds each service call to 12 seconds and its
+service-call budget to 120 seconds per invocation.
+
+Require the final JSON phase `verified`. It means the service verified
+the same active head on every root. A later operation can advance that
+head. This companion never enrolls, starts, replaces or fences stores.
+If a selected store is permanently lost, use the fenced procedure
+below. It also cannot certify remote host health or protect a later
+download after owner loss.
+
 ## If the selected candidate is lost
 
 Fencing only finishes a proposal selected by the lowest-ID root while the candidate was reachable. It cannot

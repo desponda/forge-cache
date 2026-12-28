@@ -15,7 +15,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Command, ExitCode},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -25,6 +25,7 @@ const CHART_RUNNER: &str = include_str!("../../../test/k3s/chart/smoke.sh");
 const UID: &str = "audit-uid";
 const POD: &str = "pod/forge-owner3-audit";
 const OUTPUT_LIMIT: usize = 8192;
+const RENDER_LIMIT: Duration = Duration::from_secs(5);
 const TRACE_LIMIT: u64 = 256;
 const TRACE_HEADER: &[u8] = b"forge-k3s-audit-fixture\n";
 const CASES: [&str; 15] = [
@@ -153,7 +154,22 @@ fn helm_template(root: &Path, chart: &Path, release: &str, values: &Path) -> Res
     Ok(helm)
 }
 
-fn render_witnesses(root: &Path) -> Result<BTreeMap<String, String>> {
+// The first invocation may borrow one render slot for cold startup. Charge
+// only time in Helm, leaving the separate shell guard deadlines unchanged.
+fn render(helm: &mut Command, remaining: &mut Duration, limit: Duration) -> Result<Vec<u8>> {
+    let timeout = limit.min(*remaining);
+    require(!timeout.is_zero(), "Helm render budget exhausted")?;
+    let start = Instant::now();
+    let bytes = process::run_with_limit(helm, timeout, OUTPUT_LIMIT)?;
+    let elapsed = start.elapsed();
+    // The process helper can observe completed pipes on its last poll.
+    require(elapsed < timeout, "Helm render deadline exceeded")?;
+    *remaining -= elapsed;
+    require(!bytes.is_empty(), "empty Helm render")?;
+    Ok(bytes)
+}
+
+fn render_witnesses(root: &Path, remaining: &mut Duration) -> Result<BTreeMap<String, String>> {
     let chart = root.join("chart");
     write_chart(
         &chart,
@@ -170,7 +186,7 @@ fn render_witnesses(root: &Path) -> Result<BTreeMap<String, String>> {
     let values = root.join("pods.json");
     fs::write(&values, serde_json::to_vec(&json!({"pods":pods}))?)?;
     let mut helm = helm_template(root, &chart, "audit", &values)?;
-    let out = process::run_with_limit(&mut helm, Duration::from_secs(5), OUTPUT_LIMIT)?;
+    let out = render(&mut helm, remaining, RENDER_LIMIT * 2)?;
     let mut result = BTreeMap::new();
     for line in std::str::from_utf8(&out)?.lines() {
         let Some((key, value)) = line
@@ -319,7 +335,7 @@ fn fake_kc(args: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_chart_rollout(root: &Path) -> Result<()> {
+fn check_chart_rollout(root: &Path, remaining: &mut Duration) -> Result<()> {
     let (preflight, _) = CHART_RUNNER
         .split_once("\nstarted=yes\nkc 60 create ")
         .ok_or("missing initial chart create boundary")?;
@@ -356,13 +372,13 @@ data:
         ),
     )?;
     let inputs = root.join("rendered.json");
-    let project = |strict| -> Result<String> {
+    let mut project = |strict| -> Result<String> {
         let mut helm = helm_template(root, &chart, "guest", &values)?;
         helm.args(["--namespace", "default", "--kube-version", "1.32.0"]);
         if strict {
             helm.args(["--set", "storage.requireExistingStore=true"]);
         }
-        let rendered = process::run_with_limit(&mut helm, Duration::from_secs(5), OUTPUT_LIMIT)?;
+        let rendered = render(&mut helm, remaining, RENDER_LIMIT)?;
         let documents = std::str::from_utf8(&rendered)?
             .strip_prefix("---\n")
             .ok_or("missing Helm document separator")?
@@ -374,7 +390,7 @@ data:
         )?;
         fs::write(&inputs, serde_json::to_vec(&json!({"objects": documents}))?)?;
         let mut helm = helm_template(root, &projector, "projection", &inputs)?;
-        let result = process::run_with_limit(&mut helm, Duration::from_secs(5), OUTPUT_LIMIT)?;
+        let result = render(&mut helm, remaining, RENDER_LIMIT)?;
         let output = std::str::from_utf8(&result)?
             .lines()
             .find_map(|line| line.strip_prefix("  projection: "))
@@ -438,7 +454,9 @@ CHART_GUARD
 
 fn run_cases() -> Result<()> {
     let root = cas_dir::Dir::new();
-    let witnesses = render_witnesses(&root.0)?;
+    // One witness render, then the chart and its projection in both modes.
+    let mut remaining = RENDER_LIMIT * 5;
+    let witnesses = render_witnesses(&root.0, &mut remaining)?;
     let script = root.0.join("audit.sh");
     fs::write(
         &script,
@@ -513,7 +531,7 @@ fn run_cases() -> Result<()> {
         )?;
         println!("{case}: passed");
     }
-    check_chart_rollout(&root.0)
+    check_chart_rollout(&root.0, &mut remaining)
 }
 
 fn main() -> Result<ExitCode> {
@@ -525,5 +543,46 @@ fn main() -> Result<ExitCode> {
         }
         [mode, commands @ ..] if mode == "fake-kc" => fake_kc(commands),
         _ => Err("usage: guest-k3s-audit".into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charge_success_and_reject_missing_or_failed_renders() {
+        let mut remaining = RENDER_LIMIT;
+        let run = |script: &str, budget: &mut Duration| {
+            render(
+                Command::new("/bin/sh").args(["-c", script]),
+                budget,
+                RENDER_LIMIT,
+            )
+        };
+        assert_eq!(run("printf ok", &mut remaining).unwrap(), b"ok");
+        assert!(remaining < RENDER_LIMIT);
+        assert!(run("exit 0", &mut remaining).is_err());
+        assert!(run("printf partial; exit 17", &mut remaining).is_err());
+        remaining = Duration::ZERO;
+        assert_eq!(
+            run("printf ok", &mut remaining).unwrap_err().to_string(),
+            "Helm render budget exhausted"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn inherited_pipe_cannot_outlast_the_smaller_render_limit() {
+        let short = Duration::from_millis(100);
+        for (mut remaining, limit) in [(short, RENDER_LIMIT), (RENDER_LIMIT, short)] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "sleep 10 & printf partial"]);
+            let error = render(&mut command, &mut remaining, limit).unwrap_err();
+            assert!(
+                error.to_string().contains("command exceeded 100ms"),
+                "{error}"
+            );
+        }
     }
 }

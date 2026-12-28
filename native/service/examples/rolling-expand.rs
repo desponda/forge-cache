@@ -1,0 +1,47 @@
+//! Resumable local operator workflow for one rolling CAS append.
+#![forbid(unsafe_code)]
+
+#[cfg(target_os = "linux")]
+#[path = "rolling-expand/control.rs"]
+mod control;
+
+const USAGE: &str = "usage: rolling-expand preview|apply FORGE MAP HEAD ADDITIONS OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand resume OP_DIR";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run(
+    args: &[String],
+    after_commit: impl FnMut(&str, usize) -> control::Result<()>,
+) -> control::Result<String> {
+    control::run(args, after_commit)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.as_slice() == ["--help"] {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    let result = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "expected UTF-8 arguments".into())
+        })
+        .collect::<control::Result<Vec<_>>>()
+        .and_then(|args| run(&args, |_, _| Ok(())));
+    #[cfg(not(target_os = "linux"))]
+    let result: Result<String, &str> = Err("rolling-expand requires Linux");
+    match result {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("rolling-expand: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
