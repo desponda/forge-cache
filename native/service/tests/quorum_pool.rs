@@ -6,6 +6,9 @@
 //!   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 #![cfg(target_os = "linux")]
 
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
+
 #[path = "quorum_pool/action_proofs.rs"]
 mod action_proofs;
 #[path = "quorum_pool/catalog.rs"]
@@ -14,6 +17,8 @@ mod catalog;
 mod child;
 #[path = "quorum_pool/deferred.rs"]
 mod deferred;
+#[path = "quorum_pool/deferred_cut.rs"]
+mod deferred_cut;
 #[path = "quorum_pool/degraded_roles.rs"]
 mod degraded_roles;
 #[path = "quorum_pool/large_turnover.rs"]

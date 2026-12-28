@@ -117,9 +117,9 @@ for scenario in valid absent short overflow checksum missing wrong-version no-ha
     [[ -z $(ls -A "$fixture/tmp") ]] || exit 1
     awk '$0 != 130 { exit 1 }' "$fixture/deadlines"
 done
-# Verify the maintenance dispatch independently of the production mapping.
-maintenance() {
-    local suite=$1 first=$2 second=$3 second_deadline=$4 status expected
+# Verify each dedicated suite independently of the production mapping.
+check_suite() {
+    local suite=$1 first=$2 second=$3 first_deadline=$4 second_deadline=$5 status expected
     printf '%s\n' "$first" "$second" >"$fixture/expected"
     for scenario in valid wrong-name late-error; do
         echo "$scenario" >"$fixture/scenario"
@@ -134,15 +134,18 @@ maintenance() {
             late-error) [[ $status != 0 ]] ;;
         esac
         head -n "$expected" "$fixture/expected" | cmp - "$fixture/invocations"
-        printf '160\n%s\n' "$second_deadline" | head -n "$expected" | cmp - "$fixture/deadlines"
+        printf '%s\n%s\n' "$first_deadline" "$second_deadline" | head -n "$expected" | cmp - "$fixture/deadlines"
         [[ -z $(ls -A "$fixture/tmp") ]]
     done
 }
 
-maintenance voter-reclaim \
+check_suite voter-reclaim \
     reclaim::rolling_reclaim_trims_only_moved_copies_and_preserves_catalog_and_service \
-    reclaim_refusal::quorum_reclaim_refuses_without_current_replica_proof 160
-maintenance voter-sweep \
+    reclaim_refusal::quorum_reclaim_refuses_without_current_replica_proof 160 160
+check_suite voter-sweep \
     retired_disk::sweep_refusals_preserve_bytes_and_retired_digest_can_be_republished \
-    large_turnover::sweep::large_sweep_reuses_interior_space_after_strict_reopen 250
+    large_turnover::sweep::large_sweep_reuses_interior_space_after_strict_reopen 160 250
+check_suite voter-owner-loss \
+    replace::strict::strict_standard_loss_refuses_new_owner \
+    deferred_cut::deferred_download_finishes_exactly_after_its_owner_is_lost_after_progress 130 130
 echo 'Voter verification controls passed'
