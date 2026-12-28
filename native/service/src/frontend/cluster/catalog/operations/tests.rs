@@ -22,6 +22,7 @@ mod large_actions;
 mod large_grace;
 mod large_proof_race;
 mod logical_admission;
+mod partition_receipts;
 mod pressure_count;
 mod pressure_fences;
 mod protected_lookup;
@@ -233,6 +234,7 @@ struct RepairWatch {
 }
 
 struct Ledger {
+    cluster_id: u64,
     rows: BTreeMap<Vec<u8>, Entry>,
     revision: i64,
     baseline: [u64; 3],
@@ -268,6 +270,7 @@ impl Ledger {
 
     fn bootstrap(config: &[u8], baseline: [u64; 3], two_copy: bool) -> Self {
         let mut ledger = Self {
+            cluster_id: CLUSTER,
             rows: BTreeMap::new(),
             revision: 0,
             baseline,
@@ -663,9 +666,9 @@ impl Ledger {
         Ok(TxnReply {
             header: Some(Header {
                 cluster: if matches!(fault, Fault::OtherCluster) {
-                    CLUSTER + 1
+                    self.cluster_id + 1
                 } else {
-                    CLUSTER
+                    self.cluster_id
                 },
                 member: VOTERS[index],
                 revision: if applied {
@@ -824,13 +827,24 @@ impl Fixture {
         groups: Vec<[u16; 3]>,
         ids: Vec<Key>,
     ) -> Self {
+        Self::start_identified_roster(baseline, two_copy, large, groups, ids, CLUSTER).await
+    }
+
+    async fn start_identified_roster(
+        baseline: [u64; 3],
+        two_copy: bool,
+        large: bool,
+        groups: Vec<[u16; 3]>,
+        ids: Vec<Key>,
+        cluster_id: u64,
+    ) -> Self {
         let mut listeners = Vec::new();
         for _ in 0..3 {
             listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
         }
         let endpoints = std::array::from_fn(|i| listeners[i].local_addr().unwrap().port());
         let catalog = Catalog::new(&Config {
-            cluster_id: CLUSTER,
+            cluster_id,
             member_ids: VOTERS,
             endpoints,
             groups,
@@ -844,11 +858,13 @@ impl Fixture {
             },
         })
         .unwrap();
-        let ledger = Arc::new(Mutex::new(if two_copy {
+        let mut ledger = if two_copy {
             Ledger::bootstrap(&catalog.config, baseline, true)
         } else {
             Ledger::new(&catalog.config, baseline)
-        }));
+        };
+        ledger.cluster_id = cluster_id;
+        let ledger = Arc::new(Mutex::new(ledger));
         let mut peers = JoinSet::new();
         for (index, listener) in listeners.into_iter().enumerate() {
             let peer = Peer {

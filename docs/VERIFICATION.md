@@ -1245,6 +1245,25 @@ writes in both modes. All 24 runs confirmed every item. Healthy
 write waves were 2.6% shorter with striped counters. Read waves were
 1.09 ms longer. Repeat with separate data and metadata disks.
 
+## Two receipt authorities on one test instance
+
+Run the following from the repository root:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service -- --exact \
+  frontend::cluster::catalog::operations::tests::partition_receipts::partition_receipts_cross_seeded_cap_and_refuse_without_same_home
+```
+
+Require one named passing test. The fixture drives singleton CAS calls
+through one loopback listener into two independent catalog ledgers and
+pinned owner triples. A third-owner refusal leaves two owner copies and
+no catalog charge. After a committed receipt reply is lost, an explicit
+retry must preserve the same receipt revision and leave the other
+authority untouched. The quota baseline is seeded. Voter replies use
+transaction fixtures, and this test provides no deployed partition
+profile or restore evidence.
+
 ## Concurrent batch publication
 
 For current disk-backed admission, use the
