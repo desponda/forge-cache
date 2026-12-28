@@ -102,6 +102,79 @@ pub(crate) fn validate_read(r: &ReadRequest) -> Result<ReadRange, Status> {
     })
 }
 
+/// Owns the first frame and its original name without consuming the fallible tail.
+struct FirstFrame {
+    input: Streaming<WriteRequest>,
+    first: WriteRequest,
+    name: String,
+}
+
+impl FirstFrame {
+    async fn open(mut input: Streaming<WriteRequest>) -> Result<Self, Status> {
+        let mut first = input
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("empty stream"))?;
+        let name = std::mem::take(&mut first.resource_name);
+        Ok(Self { input, first, name })
+    }
+}
+
+/// A validated downstream resource, independent of the original wire name.
+pub(crate) struct CanonicalUpload {
+    name: String,
+    key: [u8; 32],
+    size: u64,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl CanonicalUpload {
+    pub(crate) fn parse(name: &str) -> Result<Self, Status> {
+        let (key, size) = resource(name, true)?;
+        Ok(Self {
+            name: name.to_owned(),
+            key,
+            size,
+        })
+    }
+}
+
+/// Standard Cluster intake owns its transfer charge before polling any frame.
+pub(crate) struct WriteIntake {
+    frame: FirstFrame,
+    permit: OwnedSemaphorePermit,
+}
+
+impl WriteIntake {
+    pub(crate) async fn open(
+        input: Streaming<WriteRequest>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Self, Status> {
+        let frame = FirstFrame::open(input).await?;
+        Ok(Self { frame, permit })
+    }
+
+    pub(crate) async fn buffered(
+        self,
+    ) -> Result<(([u8; 32], String, Vec<u8>), OwnedSemaphorePermit), Status> {
+        let upload = buffered(self.frame, None, |_| Ok(())).await?;
+        Ok((upload, self.permit))
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn original_name(&self) -> &str {
+        &self.frame.name
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn buffered_as(
+        self,
+        canonical: CanonicalUpload,
+    ) -> Result<(([u8; 32], String, Vec<u8>), OwnedSemaphorePermit), Status> {
+        let upload = buffered(self.frame, Some(canonical), |_| Ok(())).await?;
+        Ok((upload, self.permit))
+    }
+}
+
 pub(crate) async fn upload(
     input: Streaming<WriteRequest>,
 ) -> Result<([u8; 32], String, Vec<u8>), Status> {
@@ -113,7 +186,15 @@ pub(crate) async fn upload_checked(
     input: Streaming<WriteRequest>,
     admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
 ) -> Result<([u8; 32], String, Vec<u8>), Status> {
-    match receive(input, None, admit).await? {
+    buffered(FirstFrame::open(input).await?, None, admit).await
+}
+
+async fn buffered(
+    intake: FirstFrame,
+    canonical: Option<CanonicalUpload>,
+    admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
+) -> Result<([u8; 32], String, Vec<u8>), Status> {
+    match receive_started(intake, None, canonical, admit).await? {
         Upload::Routed(RouterUpload::Buffered(key, name, bytes)) => Ok((key, name, bytes)),
         _ => Err(Status::internal("unexpected staged upload")),
     }
@@ -164,16 +245,28 @@ enum ScratchWriter {
 // Use the same resource, offset, length and clean-EOF rules for memory
 // and scratch uploads.
 async fn receive(
-    mut input: Streaming<WriteRequest>,
+    input: Streaming<WriteRequest>,
     target: Option<ScratchTarget<'_>>,
     admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
 ) -> Result<Upload, Status> {
-    let mut frame = input
-        .message()
-        .await?
-        .ok_or_else(|| Status::invalid_argument("empty stream"))?;
-    let name = std::mem::take(&mut frame.resource_name);
-    let (key, size) = resource(&name, true)?;
+    receive_started(FirstFrame::open(input).await?, target, None, admit).await
+}
+
+async fn receive_started(
+    intake: FirstFrame,
+    target: Option<ScratchTarget<'_>>,
+    canonical: Option<CanonicalUpload>,
+    admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
+) -> Result<Upload, Status> {
+    let FirstFrame {
+        mut input,
+        first: mut frame,
+        name,
+    } = intake;
+    let (key, size) = match canonical.as_ref() {
+        Some(resource) => (resource.key, resource.size),
+        None => resource(&name, true)?,
+    };
     let mut bytes = Vec::new();
     let mut scratch = if size > OBJECT_LIMIT as u64 {
         let scratch = match target {
@@ -270,6 +363,7 @@ async fn receive(
             .await?
             .ok_or_else(|| Status::invalid_argument("unfinished upload"))?;
     }
+    let name = canonical.map_or(name, |resource| resource.name);
     match scratch {
         Some((ScratchWriter::Owner(writer), permit)) => Ok(Upload::Staged(
             large::blocking(permit, move || writer.prepare()).await?,
