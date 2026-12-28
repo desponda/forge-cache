@@ -286,6 +286,28 @@ impl Controller {
         }
     }
 
+    pub(super) fn refuses_unverified_tail(mut self, fleet: &Fleet<'_>) -> Self {
+        let state = self.journal.parent().unwrap().join("state");
+        let before_state = fs::read(&state).unwrap();
+        let before_roots = root_records(fleet);
+        let before_status = rows(fleet);
+        assert!(!self.journal.exists());
+        let refusal = self.link.tick(&mut self.writer, &self.snapshot, no_commit);
+        assert!(
+            matches!(&refusal, Err(Error::Rolling(message)) if message.contains("check-destinations")),
+            "expected the live destination check to refuse: {refusal:?}"
+        );
+        assert_eq!(fs::read(&state).unwrap(), before_state);
+        assert!(!self.journal.exists());
+        assert_eq!(root_records(fleet), before_roots);
+        assert_eq!(rows(fleet), before_status);
+
+        let reopened = self.reopen();
+        assert_eq!(fs::read(&state).unwrap(), before_state);
+        assert!(!reopened.journal.exists());
+        reopened
+    }
+
     pub(super) fn refused_drift(&mut self, fleet: &Fleet<'_>) {
         let before = root_records(fleet);
         let child = self.journal.join("step-000");

@@ -44,6 +44,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(super) fn check_base(&self, roots: &[Receipt; 2]) -> Result<(), Error> {
+        exact(
+            roots,
+            &self.base,
+            &self.base.enrolled,
+            self.base.epoch.generation,
+            Some(self.base.epoch.head),
+        )?;
+        Ok(())
+    }
+
     /// Exact ordered CSV. Bind the companion journal path to scope and
     /// predecessor, and pass base.epoch.head as the original HEAD.
     pub fn desired_csv(&self) -> String {
@@ -143,6 +154,10 @@ pub enum Progress {
 pub trait Guard {
     fn snapshot(&mut self) -> Result<Snapshot, Error>;
     fn active(&mut self) -> Result<[Receipt; 2], Error>;
+    /// Check a fresh, unpublished append against the exact base and every
+    /// new destination. Return the base receipts revalidated after the sweep.
+    /// Never call this on an existing pending operation.
+    fn preflight(&mut self, plan: &Plan) -> Result<[Receipt; 2], Error>;
     fn progress(&mut self, plan: &Plan) -> Result<Progress, Error>;
     fn converge(&mut self, plan: &Plan) -> Result<(), Error>;
 }
@@ -340,14 +355,14 @@ impl Executor {
         let snap = guard.snapshot()?;
         let (target, counts) = admitted(&snap, &self.state, self.floor)?;
         if self.pending.is_none() {
-            exact(
-                &guard.active()?,
-                &self.state,
-                &self.state.enrolled,
-                self.state.epoch.generation,
-                Some(self.state.epoch.head),
-            )?;
             if counts.desired == counts.enrolled {
+                exact(
+                    &guard.active()?,
+                    &self.state,
+                    &self.state.enrolled,
+                    self.state.epoch.generation,
+                    Some(self.state.epoch.head),
+                )?;
                 if snap.sequence > self.state.observation {
                     let next = Mapping {
                         observation: snap.sequence,
@@ -369,6 +384,7 @@ impl Executor {
                 target: target.clone(),
                 observation: snap.sequence,
             };
+            plan.check_base(&guard.preflight(&plan)?)?;
             self.poisoned = true;
             self.disk.publish(&self.state, Some(&plan), snap.sequence)?;
             self.floor = snap.sequence;

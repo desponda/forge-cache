@@ -631,7 +631,12 @@ synthetic typed Deployment, ReplicaSet and Pod responses with shuffled
 list order and advancing list resource versions. The fixture supplies
 route proofs separately from Kubernetes eligibility. Pending, surplus
 and terminating owners, mismatched route pins, a changed Deployment UID
-and a substituted incumbent must leave the durable state intact. Reopen the enrollment executor after dropped
+and a substituted incumbent must leave the durable state intact. For a
+fresh append, require the same bounded whole-tail service check before
+the executor publishes its pending mapping. A refused destination must
+leave the existing mapping bytes, operation path and control roots
+unchanged. A matching pending append resumes without checking already-used
+destinations for emptiness. Reopen the enrollment executor after dropped
 replies and refuse a stale observation or substituted UID without changing
 either root. Exercise a lost leader prepare reply, an interruption before
 the first checkpoint, and a lost activation reply on the final step.

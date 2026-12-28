@@ -162,6 +162,17 @@ impl<H: FnMut(&str, usize) -> Result<()>> Guard for &mut Session<'_, H> {
         scoped_receipts(self.link.scope, &rows).map_err(rolling)
     }
 
+    fn preflight(&mut self, plan: &Plan) -> TickResult<[core::Receipt; 2]> {
+        let args = self.arguments(plan).map_err(rolling)?;
+        converge::check_fresh_tail(&args, |rows| {
+            let roots = scoped_receipts(plan.base.scope, rows)?;
+            plan.check_base(&roots)
+                .map_err(|_| "live predecessor differs from fresh enrollment intent")?;
+            Ok(roots)
+        })
+        .map_err(rolling)
+    }
+
     fn progress(&mut self, plan: &Plan) -> TickResult<Progress> {
         let args = self.arguments(plan).map_err(rolling)?;
         let scope = plan.base.scope;

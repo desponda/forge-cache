@@ -44,6 +44,18 @@ impl Plan {
         Ok((roots, rows, layout))
     }
 
+    fn append_tail(&self, active: &Receipt, layout: &[u8]) -> Result<&[String]> {
+        let tail = desired_tail(&active.roster, &self.desired)?;
+        if !tail.is_empty() {
+            check_layout_additions(layout, tail)?;
+            active
+                .generation
+                .checked_add(tail.len().div_ceil(MAX_ADDITIONS) as u64)
+                .ok_or("generation limit reached")?;
+        }
+        Ok(tail)
+    }
+
     fn check_tail(
         &self,
         service: &Service,
@@ -343,6 +355,29 @@ fn request(args: &[String]) -> Result<(Plan, PathBuf, Value)> {
     Ok((plan, path, binding))
 }
 
+#[cfg(test)]
+pub(super) fn check_fresh_tail<T>(
+    args: &[String],
+    check_base: impl FnOnce(&[Receipt]) -> Result<T>,
+) -> Result<T> {
+    let service = Service {
+        deadline: Instant::now() + STEP_LIMIT,
+    };
+    let (plan, path, binding) = request(args)?;
+    if exists(&path)? {
+        return Err("fresh enrollment already has a convergence journal".into());
+    }
+    let head = string(&binding["head"])?;
+    let (roots, rows, layout) = plan.active(&service, head)?;
+    let verified = check_base(&rows)?;
+    let tail = plan.append_tail(&rows[0], &layout)?;
+    if tail.is_empty() {
+        return Err("fresh enrollment has no destinations to check".into());
+    }
+    plan.check_tail(&service, &path, head, &roots, &rows, tail)?;
+    Ok(verified)
+}
+
 pub(super) fn run(
     args: &[String],
     after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
@@ -367,7 +402,7 @@ pub(super) fn run(
         };
         let (roots, rows, layout) = plan.active(&service, &head)?;
         let active = &rows[0];
-        let tail = desired_tail(&active.roster, &plan.desired)?;
+        let tail = plan.append_tail(active, &layout)?;
         if tail.is_empty() {
             let current = Progress {
                 head: head.clone(),
@@ -376,11 +411,6 @@ pub(super) fn run(
             };
             return Ok(plan.report(&current, "unchanged"));
         }
-        check_layout_additions(&layout, tail)?;
-        active
-            .generation
-            .checked_add(tail.len().div_ceil(MAX_ADDITIONS) as u64)
-            .ok_or("generation limit reached")?;
         if check_tail {
             plan.check_tail(&service, &path, &head, &roots, &rows, tail)?;
         }
