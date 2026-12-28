@@ -69,7 +69,9 @@ fn observation(
         pod["metadata"]["uid"] = json!(uuid(&owner.uid));
         pod["metadata"]["ownerReferences"][0]["uid"] = json!(rs);
     }
-    let bindings: Vec<_> = items
+    let bindings: Vec<_> = pods["items"]
+        .as_array()
+        .unwrap()
         .iter()
         .zip(rows)
         .map(|(pod, &owner)| Binding {
