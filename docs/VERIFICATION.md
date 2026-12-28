@@ -565,6 +565,18 @@ fixture's exact bytes and action results. The disposable edge CLI suite also
 checks both schedules through two bound control roots and verifies that a
 stale head fails with empty stdout and unchanged placement metadata.
 
+The fixture exercises fresh `converge --check-tail` with a different
+store at the nineteenth candidate's port. An incorrect pin and then
+the live pin after an acknowledged write both refuse before a root
+change or parent journal. Both live edges still return the existing
+payload and action result. Reopening the intended store lets the
+original flagged command complete. A flagged retry of the interrupted
+arm recovers the first checkpoint with a populated candidate, and a
+completed retry preserves the saved evidence. The service unit test
+checks pre-probe refusal and local epoch drift after a successful probe.
+A live write-fence and drift on a different root during the final probe
+remain separate verification cases.
+
 The same fixture exercises `converge-status` before the journal exists,
 after an interrupted prepare, with all sixteen active before the first
 checkpoint with partial and full saved verification, at the staging

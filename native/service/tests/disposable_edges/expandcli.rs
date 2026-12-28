@@ -880,6 +880,8 @@ async fn converge_wide(interrupt: bool) {
         path(&fleet.roots[1]),
         path(&fleet.roots[0]),
     ];
+    let mut checked_args = args.to_vec();
+    checked_args.insert(1, "--check-tail".into());
     if let Some(traffic) = &traffic {
         progress(
             &args,
@@ -1057,7 +1059,7 @@ async fn converge_wide(interrupt: bool) {
         for nonce in 0..129 {
             fs::create_dir(op.join(format!(".rolling-expand-{nonce:016x}"))).unwrap();
         }
-        let error = invoke(&args).unwrap_err();
+        let error = invoke(&checked_args).unwrap_err();
         assert!(
             error.contains("convergence staging limit reached"),
             "{error}"
@@ -1065,6 +1067,9 @@ async fn converge_wide(interrupt: bool) {
         let first_step = op.join("step-000");
         let first_evidence = step_evidence(&first_step);
         assert!(first_step.join("checkpoint").exists());
+        // The checked retry recovered the first checkpoint despite a
+        // populated owner in that tranche, and did not create step 001.
+        assert_eq!(read_json(&first_step.join("verified-0.json")), cut[0]);
         progress(
             &args,
             &fleet,
@@ -1225,7 +1230,60 @@ async fn converge_wide(interrupt: bool) {
         assert!(!op.join("step-001/checkpoint").exists());
         writer.finish();
     }
-    let done = invoke(&args).unwrap();
+    if !interrupt {
+        // Slot 18 is in the second append. Keep the exact requested roster
+        // but serve a different physical store at that candidate's address.
+        let last = owners.pop().unwrap();
+        let port = last.ready.address.port();
+        stop(last);
+        let impostor = root.store("preflight-impostor").unwrap();
+        let impostor_pin = prepare(&impostor);
+        assert_ne!(impostor_pin, members[18].split_once('=').unwrap().1);
+        let wrong = owner(&root, &impostor, port);
+        let before = root_records(&fleet);
+        assert!(!op.exists());
+        let result = expand::run(&checked_args, |verb, index| {
+            panic!("late wrong pin allowed {verb} {index}")
+        });
+        assert!(result.is_err(), "late wrong pin was accepted: {result:?}");
+        assert!(!op.exists(), "late wrong pin published the parent journal");
+        assert_eq!(root_records(&fleet), before);
+        assert_eq!(rows(&fleet), genesis);
+
+        // Now request the live store's actual pin, after an acknowledged
+        // write. Identity alone must not make this candidate admissible.
+        let seeded = Blob::new(b"late candidate already contains committed bytes");
+        let direct = Client::new(&wrong);
+        assert_eq!(
+            direct.upload(&seeded).await.unwrap(),
+            seeded.data.len() as i64
+        );
+        direct.read(&[&seeded], &[Code::Ok]).await;
+        let mut nonempty_roster = members.clone();
+        nonempty_roster[18] = format!("{port}={impostor_pin}");
+        let mut nonempty_args = checked_args.clone();
+        nonempty_args[5] = nonempty_roster.join(",");
+        let result = expand::run(&nonempty_args, |verb, index| {
+            panic!("late nonempty candidate allowed {verb} {index}")
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("expected an empty CAS candidate"), "{error}");
+        assert!(
+            !op.exists(),
+            "late nonempty candidate published the parent journal"
+        );
+        assert_eq!(root_records(&fleet), before);
+        assert_eq!(rows(&fleet), genesis);
+        direct.read(&[&seeded], &[Code::Ok]).await;
+
+        for client in &clients {
+            client.read(&[&old], &[Code::Ok]).await;
+            assert_eq!(client.action(&action_key).await.unwrap(), action);
+        }
+        stop(wrong);
+        owners.push(owner(&root, &root.path().join("cas-18"), port));
+    }
+    let done = invoke(if interrupt { &args[..] } else { &checked_args }).unwrap();
     if let Some(before) = first_before_retry {
         assert_eq!(step_evidence(&first_step), before);
     }
@@ -1240,7 +1298,7 @@ async fn converge_wide(interrupt: bool) {
     let complete_evidence = [0, 1].map(|step| step_evidence(&op.join(format!("step-{step:03}"))));
     // Ignore the prior returned result as a recovery input. A repeated
     // invocation may check live status and sync, but must not mutate.
-    let replayed = expand::run(&args, |verb, index| {
+    let replayed = expand::run(&checked_args, |verb, index| {
         panic!("completed replay attempted {verb} {index}")
     })
     .unwrap();

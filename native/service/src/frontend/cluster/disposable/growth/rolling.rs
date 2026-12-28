@@ -9,7 +9,7 @@ use super::{
 };
 use crate::migration;
 pub(super) use epoch::Epoch;
-use epoch::{Change, Id, hex};
+use epoch::{Change, Id, Member, hex};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -118,6 +118,30 @@ impl Control<'_> {
     async fn observed(&self, epoch: &Epoch) -> Result<()> {
         wait_guard(self.state, self.state.guard(!epoch.prepared)?).await?;
         self.confirm(epoch)
+    }
+
+    // Check a single bounded append tranche without publishing a proposal.
+    // The companion checks the complete ordered tail and revalidates all
+    // roots before creating its journal.
+    async fn check_destinations(
+        &self,
+        current: &Epoch,
+        head: &str,
+        entries: &str,
+        probe: impl AsyncFnOnce(&[Member], bool, Profile) -> Result<()>,
+    ) -> Result<()> {
+        if current.prepared || head != hex(current.id(self.map, self.fleet)) {
+            return Err("destination check requires the exact active rolling CAS head".into());
+        }
+        let proposal = current.append(self.map, self.fleet, entries)?;
+        self.confirm(current)?;
+        probe(
+            &proposal.owners[current.owners.len()..],
+            true,
+            self.map.profile,
+        )
+        .await?;
+        self.confirm(current)
     }
 
     async fn capacity_page(
@@ -305,6 +329,11 @@ pub(super) async fn command(
         _ => (args, None),
     };
     let next = match (name, args) {
+        ("disposable-live-check-destinations", [head, entries]) => {
+            return control
+                .check_destinations(&current, head, entries, verify_destinations)
+                .await;
+        }
         ("disposable-live-status", []) => None,
         ("disposable-live-status", [flag]) if flag == "--roster" => {
             // The diagnostic is local even when a failed owner cannot be probed.

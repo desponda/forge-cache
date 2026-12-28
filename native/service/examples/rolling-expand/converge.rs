@@ -44,6 +44,49 @@ impl Plan {
         Ok((roots, rows, layout))
     }
 
+    fn check_tail(
+        &self,
+        service: &Service,
+        path: &Path,
+        head: &str,
+        roots: &[PathBuf],
+        rows: &[Receipt],
+        tail: &[String],
+    ) -> Result<()> {
+        let root = &roots[0];
+        for batch in tail.chunks(MAX_ADDITIONS) {
+            let reply = service.invoke(
+                self.destination_check(root, head, &batch.join(",")),
+                "check-destinations",
+                root,
+                RECEIPT_LIMIT,
+            )?;
+            if !reply.is_empty() {
+                return Err("unexpected destination preflight output".into());
+            }
+        }
+        let (confirmed_roots, confirmed, _) = self.active(service, head)?;
+        status::require_unchanged(roots, rows, &confirmed_roots, &confirmed)?;
+        if exists(path)? {
+            return Err("convergence journal appeared during the destination preflight".into());
+        }
+        if Instant::now() >= service.deadline {
+            return Err("destination preflight deadline expired".into());
+        }
+        Ok(())
+    }
+
+    fn destination_check(&self, root: &Path, head: &str, additions: &str) -> Command {
+        let mut cmd = Command::new(&self.forge);
+        cmd.env_clear()
+            .env("LC_ALL", "C")
+            .arg("disposable-live-check-destinations")
+            .arg(&self.map)
+            .arg(root)
+            .args([head, additions]);
+        cmd
+    }
+
     fn child_intent(
         &self,
         before: &Progress,
@@ -305,6 +348,10 @@ pub(super) fn run(
     after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<String> {
     let deadline = Instant::now() + CONVERGE_LIMIT;
+    let (check_tail, args) = match args {
+        [flag, args @ ..] if flag == "--check-tail" => (true, args),
+        _ => (false, args),
+    };
     let (plan, path, binding) = request(args)?;
     let head = string(&binding["head"])?.to_owned();
     let (parent, start) = if exists(&path)? {
@@ -318,7 +365,7 @@ pub(super) fn run(
         let service = Service {
             deadline: deadline.min(Instant::now() + STEP_LIMIT),
         };
-        let (_, rows, layout) = plan.active(&service, &head)?;
+        let (roots, rows, layout) = plan.active(&service, &head)?;
         let active = &rows[0];
         let tail = desired_tail(&active.roster, &plan.desired)?;
         if tail.is_empty() {
@@ -334,6 +381,9 @@ pub(super) fn run(
             .generation
             .checked_add(tail.len().div_ceil(MAX_ADDITIONS) as u64)
             .ok_or("generation limit reached")?;
+        if check_tail {
+            plan.check_tail(&service, &path, &head, &roots, &rows, tail)?;
+        }
         let start = json!({"binding": binding, "fleet": active.fleet,
             "count":active.count, "generation": active.generation});
         let parent = Journal::create(path, &serde_json::to_vec(&start)?)?;
