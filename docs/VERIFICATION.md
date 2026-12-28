@@ -162,6 +162,16 @@ services.
 
 ## Rolling one-copy CAS turnover
 
+On Linux, the focused store tests verify tail and aligned-gap refill at
+the same tiny quota across both insertion orders and all initial popularity
+states. They also check that a fragmented layout without an eligible victim
+refuses the upload and preserves its residents.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib singleton_pressure
+```
+
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges rolling_turnover
