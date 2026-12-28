@@ -35,6 +35,8 @@ case $1 in
         case "$*" in
             *"--exact expandcli::rolling_expand_cli_converges_eight_to_nineteen_with_retry --test-threads=1")
                 echo "$WIDE_RESULT"; exit "${WIDE_STATUS:-0}" ;;
+            "test --locked --offline --manifest-path native/service/Cargo.toml --test disposable_edges -- --ignored --exact expandcli::cycle_witness::typed_cycle_route_witness_checks_live_media_and_restore --test-threads=1")
+                echo "$CYCLE_RESULT"; exit "${CYCLE_STATUS:-0}" ;;
             *) echo "$FILTER_RESULT"; exit "${FILTER_STATUS:-0}" ;;
         esac
         ;;
@@ -53,7 +55,12 @@ FILTER_RESULT='test tests::verify_owner_is_unavailable_without_guest_lab ... ok'
     printf '%s\n' 'exit 0' >test/ci/service.sh
     cat >"$tmp/timeout" <<'MOCK'
 #!/bin/sh
-[ "$1" = "--kill-after=15s" ] && [ "$2" = "330s" ] || exit 41
+[ "$1" = "--kill-after=15s" ] || exit 41
+case "$*" in
+    *"--exact expandcli::cycle_witness::typed_cycle_route_witness_checks_live_media_and_restore --test-threads=1")
+        [ "$2" = "180s" ] || exit 41 ;;
+    *) [ "$2" = "330s" ] || exit 41 ;;
+esac
 shift 2
 exec "$@"
 MOCK
@@ -69,7 +76,13 @@ MOCK
     FILTER_RESULT="$success" WIDE_RESULT="$wide"$'
 '"$wide" dispatch 1 tests-3
     FILTER_RESULT="$success" WIDE_RESULT="$wide" WIDE_STATUS=124 dispatch 124 tests-3
-    FILTER_RESULT="$success" WIDE_RESULT="$wide" dispatch 0 tests-3
+    cycle='test expandcli::cycle_witness::typed_cycle_route_witness_checks_live_media_and_restore ... ok'
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" CYCLE_RESULT='running 0 tests' dispatch 1 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" CYCLE_RESULT="$wide" dispatch 1 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" CYCLE_RESULT="$cycle"$'\n'"$cycle" dispatch 1 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" CYCLE_RESULT="$cycle" CYCLE_STATUS=124 dispatch 124 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" CYCLE_RESULT="$cycle" CYCLE_STATUS=101 dispatch 101 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" CYCLE_RESULT="$cycle" dispatch 0 tests-3
     printf '%s\n' 'touch voter-controls-ran' >test/ci/voter-loss-test.sh
     printf '%s\n' 'test -f voter-controls-ran && touch voter-drills-ran' >test/ci/voter-loss.sh
     test ! -e voter-controls-ran && test ! -e voter-drills-ran

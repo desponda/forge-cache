@@ -523,6 +523,21 @@ requires one exact named pass within a 330-second watchdog and the
 existing job deadline. It qualifies the hosted Linux configuration.
 The separate ARM64 guest trial checks its own artifact and cleanup gates.
 
+After convergence, the same shard runs the isolated 8→9 Cycle route
+witness. It requires one exact named pass within the existing job
+deadline. The external watchdog sends TERM at 180 seconds and KILL
+after a 15-second grace period. The fixture checks real typed capacity,
+a refused wrong physical store at a reused alias, and same-media
+restart under the original grant. Two edges read exact bytes through
+the local routes. The API observations are fixture data and the
+processes share one IPv4 loopback namespace.
+
+```sh
+timeout --kill-after=15s 180s cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test disposable_edges -- \
+  --ignored --exact expandcli::cycle_witness::typed_cycle_route_witness_checks_live_media_and_restore --test-threads=1
+```
+
 Run the wide process fixture in isolation in a Linux guest. Its two
 serial runs each use nineteen standard owners, two action stores and
 two frontends on IPv4 loopback. The harness invokes the companion entry

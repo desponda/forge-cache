@@ -183,7 +183,7 @@ esac
 case $1 in
     tests-[1-9]|tests-10)
         bash test/ci/service.sh "${1#tests-}"
-        # Reuse this shard's disposable_edges build. Run both wide cases
+        # Reuse this shard's disposable_edges build. Run the isolated cases
         # separately after the default tests and require exact libtest success.
         if [[ $1 == tests-3 ]]; then
             maximum=large_rolling::cycle::mixed_turnover_max
@@ -196,6 +196,12 @@ case $1 in
                 --manifest-path native/service/Cargo.toml --test disposable_edges -- \
                 --ignored --exact "$converge" --test-threads=1 |
                 awk -v name="$converge" '{print} $0 == "test " name " ... ok" {seen++}
+                    END {exit seen != 1}'
+            cycle=expandcli::cycle_witness::typed_cycle_route_witness_checks_live_media_and_restore
+            timeout --kill-after=15s 180s cargo test --locked --offline \
+                --manifest-path native/service/Cargo.toml --test disposable_edges -- \
+                --ignored --exact "$cycle" --test-threads=1 |
+                awk -v name="$cycle" '{print} $0 == "test " name " ... ok" {seen++}
                     END {exit seen != 1}'
         fi
         if [[ $1 == tests-4 ]]; then
