@@ -317,6 +317,7 @@ including the exact active prefix. Use the active head from the whole
 fleet and a fresh operation directory for the step.
 
 ```sh
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
 "$EXPAND" reconcile "$FORGE" "$MAP" "$CURRENT_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
 ```
 
