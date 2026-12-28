@@ -268,6 +268,9 @@ load, multiple hosts and cost claims need separate evidence.
 
 ## Portable controls
 
+The native Linux verification job runs these offline controls. Both
+installed trials still require separate runs on disposable hosts.
+
 ```sh
 bash test/team-cache/test-recovery-check.sh
 ```
