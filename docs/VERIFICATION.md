@@ -749,6 +749,14 @@ concurrently after killing the owner. Check the reported update and
 lookup times separately. Both still use the service's ordinary proof
 deadlines.
 
+The service test profile uses release optimization level 3 for `sha2`
+alone. Debug assertions and overflow checks remain enabled.
+An unoptimized 128 MiB lookup exceeded the eight-second peer deadline on
+hosted Linux. For a paired control on the same host, add
+`--config profile.test.package.sha2.opt-level=0` before `--test` in the
+last command. Keep failures and compare both timings. These runs check
+the download contract. Measure production latency separately.
+
 In the healthy comparison both lookups require two owner streams
 because owner-local verification is off. The default full download
 requires one additional origin stream and the protected download
