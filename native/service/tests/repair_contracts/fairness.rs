@@ -109,8 +109,13 @@ async fn profile(blocked: bool) -> Value {
     let mut owners: Vec<_> = (0..GROUPS * 3)
         .map(|slot| Node::owner(&root, slot, true))
         .collect();
-    let mut router_node = router(&root, &actions, &owners, 0, Some(0), true);
-    let port = router_node.address.port();
+    let mut router_node = router(
+        &root,
+        &actions,
+        &owners,
+        Ports::Fresh { inventory: true },
+        true,
+    );
     let metrics = router_node.metrics.unwrap();
     let client = Client::connect(&router_node).await;
     let counts = [if blocked { 48 } else { 0 }, RECOVERABLE, RECOVERABLE, 0];
@@ -162,7 +167,13 @@ async fn profile(blocked: bool) -> Value {
     let before = reads(&owners[1..]).await;
     assert_eq!(before, [0; 11], "ByteStream loads before recovery");
     let started = Instant::now();
-    router_node = router(&root, &actions, &owners, port, Some(metrics.port()), false);
+    router_node = router(
+        &root,
+        &actions,
+        &owners,
+        Ports::Restart(&router_node),
+        false,
+    );
     let mut previous = [0; GROUPS];
     let mut previous_failures = 0;
     let mut previous_issued = started;
