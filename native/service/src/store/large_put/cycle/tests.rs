@@ -666,3 +666,50 @@ fn check_stream(numbered: bool) {
         side
     );
 }
+
+#[test]
+fn presence_batches_share_one_object_table_and_preserve_exact_checks() {
+    use std::cell::Cell;
+
+    let dir = Dir::new();
+    let mut owner = create(&dir, 8192);
+    let key = digest(b"present");
+    let empty = digest(b"");
+    owner.put(key, b"present").unwrap();
+
+    for count in [1, 16, 64] {
+        let opens = Cell::new(0);
+        let mut presence = owner.presence_with(|| {
+            opens.set(opens.get() + 1);
+            owner.store.presence_index()
+        });
+        for (key, size, expected) in [(empty, 0, true), (key, 0, false), (key, u64::MAX, false)] {
+            assert_eq!(presence(key, size).unwrap(), expected);
+        }
+        assert_eq!(opens.get(), 0);
+        for row in 0..count {
+            let (key, size, expected) = match row % 3 {
+                0 => (key, 7, true),
+                1 => (key, 8, false),
+                _ => (digest(b"missing"), 7, false),
+            };
+            assert_eq!(owner.contains(key, size).unwrap(), expected);
+            assert_eq!(presence(key, size).unwrap(), expected);
+        }
+        assert_eq!(opens.get(), 1, "indexed rows: {count}");
+    }
+
+    let new = digest(b"new");
+    {
+        let mut presence = owner.presence();
+        assert!(!presence(new, 3).unwrap());
+    }
+    owner.put(new, b"new").unwrap();
+    assert!(owner.presence()(new, 3).unwrap());
+
+    owner.store.fence_index();
+    let mut presence = owner.presence_with(|| panic!("an uncertain index must refuse before open"));
+    for (key, size) in [(empty, 0), (key, u64::MAX), (key, 7)] {
+        assert!(presence(key, size).is_err());
+    }
+}
