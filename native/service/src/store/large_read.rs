@@ -169,7 +169,9 @@ impl ReadSource<'_> {
                 "invalid large blob size or range",
             ));
         }
-        if let Self::Store(store) = &self {
+        if let Self::Store(store) = &self
+            && store.format != super::StoreFormat::Cycle
+        {
             store.require_large_append_only()?;
         }
         let check = || {

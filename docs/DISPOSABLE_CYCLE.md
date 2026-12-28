@@ -1,0 +1,107 @@
+# Mixed-size turnover on a rolling one-copy fleet
+
+The dedicated large cycle owner is an opt-in Linux CAS role for one-copy
+rolling fleets. A single owner admits small batch objects and ByteStream
+objects through 128 MiB against the same sealed byte, object and part
+budgets. Under pressure it can retire cold manifests and reuse their
+unshared storage. Action shards stay separate. A surviving action record
+whose dependency has been evicted becomes a cache miss on the next lookup.
+A hit can still lose its only copy before the client's download.
+
+The unary transfer limit is 3 MiB. Use ByteStream for large objects. Each
+large edge has its own spool with two reservations and at most 256 MiB
+reserved. The owner also bounds concurrent staging. Pressure admission can
+inspect at most eight candidates and retire at most four victims across a
+unary batch or a streamed write. A read pins its manifest while it uses the
+bytes, so pinned data can reduce the space available to admit a write.
+
+An ordinary admission refusal before retirement leaves resident objects in
+place. It may consume their in-memory second chance. Successful rows of a
+batch are held through that batch's decisions. An acknowledgement means the
+object was installed durably. Future pressure can evict it. A write to an
+unavailable owner fails without writing to another slot.
+
+## Provision and enroll
+
+Use a cycle-capable binary on every participant. Start from fresh private
+directories on the intended volumes. Set `FORGE` to the absolute path to
+that binary. For each CAS owner, set the same three explicit positive
+limits at provisioning and on every start. Run these commands in a shell with those limits set.
+
+```sh
+install -d -m 700 "$OWNER_DIR"
+pin=$(
+  env -i PATH="$PATH" FORGE_MAX_BYTES="$BYTES" \
+  FORGE_MAX_OBJECTS="$OBJECTS" FORGE_MAX_PARTS="$PARTS" \
+    "$FORGE" prepare-member --large-cycle "$OWNER_DIR"
+) || exit 1
+env -i PATH="$PATH" FORGE_LARGE_CYCLE_PIN="$pin" FORGE_MAX_BYTES="$BYTES" \
+  FORGE_MAX_OBJECTS="$OBJECTS" FORGE_MAX_PARTS="$PARTS" \
+  "$FORGE" "$OWNER_DIR" "$OWNER_PORT"
+```
+
+The byte limit is at most 9,223,372,036,854,775,807 and the part limit is
+at most 262,144. Keep the pin and quota settings with that volume. The
+owner listens on loopback. At serving time, `FORGE_MIN_FREE_BYTES` can reserve filesystem
+headroom independently of the sealed quotas. Keep staging space and index
+overhead in the volume budget. For compact owner-local action-read proofs,
+enable `FORGE_LOCAL_VERIFY=1` on the edge and all of its eligible CAS owners,
+including replacement or growth candidates. The owner still verifies the
+whole object's bytes. Action publication checks the dependency bytes.
+
+Use `disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS` with
+`FILE` named `layout` or ending in `.layout`. Supply the ordered, pinned
+`PORT=PIN` lists. Use cycle owners for the entire CAS list and separately
+prepared standard members for action storage. The command validates the
+CAS owner types and writes a distinct sealed cycle layout. Use the existing
+[action binding and startup](DISPOSABLE_CACHE.md#independent-action-shards) procedure.
+Initialize and bind fresh roots with the [rolling fleet procedure](OWNER_ROTATION.md#set-up-the-fleet-once).
+Start each edge with `disposable-live-edge FILE ROOT PORT --fleet FLEET_SHA256 --spool DIR`.
+Use an exclusive canonical empty spool per edge. Cycle layouts require a
+rolling root and reject RAM caching and download handoff. Use
+`disposable-live-capacity FILE ROOT --require-writable` to check the pinned
+fleet before sending traffic. Logical live bytes and segment occupancy are
+capacity observations. Device write cost requires separate measurement.
+
+## Change owners or roll back clients
+
+Use the manual [replacement](OWNER_ROTATION.md#prepare-a-fresh-candidate-and-select-it)
+and [growth](OWNER_ROTATION.md#add-capacity) commands. For a single addition,
+run `disposable-live-prepare` and `disposable-live-activate` on every root.
+The `rolling-expand` companion does not accept cycle layouts.
+Use fresh, empty, typed cycle candidates, the current head and complete
+fleet reports. Keep the original layout and action roster. Fence a lost
+owner and its writers before selecting a fresh pin on a new port. Never
+reuse the retired pin. Prepare and activation check the candidate's typed
+identity. An ordinary large owner at a prepared address blocks activation.
+Restore the matching cycle candidate to resume that head. Old eligible
+homes may still serve after growth. Only clean opening absence or a typed
+opening disconnect can permit fallback. Bad pins, corrupt data and
+incomplete proof fail closed.
+
+The cycle store has its own `index.cycle.v1.redb` and member seal. Cycle
+data RPCs require the typed `cycle-v1.` pin in
+`x-forge-static-replica-v1`. Exact identity is required on a clean
+opening miss too. An ordinary owner or older protocol cannot stand in
+for that identity. Reopen a cycle owner with a compatible binary and its
+original directory, pin and limits. For rollout, keep the prior cache
+routable and qualify a separate cycle endpoint before redirecting clients.
+For rollback, switch clients back to that retained endpoint. Leave the
+cycle roots and stores intact for diagnosis or forward recovery. There is
+no in-place store conversion or roster downgrade.
+
+## Filesystem exhaustion remains a separate gate
+
+An ordinary capacity refusal before mutation leaves residents intact.
+Once the owner starts a guarded retirement or publication, a storage-full
+error fences the writer and signals shutdown. If the RPC returns the
+wrapped error, the caller sees a hard failure. Shutdown can also interrupt
+the reply. A retired manifest may already be gone and earlier batch rows
+can be durable without acknowledgements. Use strict reopen with the
+original pin and quotas to reconcile survivors before retrying.
+
+The Linux replay test injects ENOSPC after a durable retirement and checks
+the error, fence, stop signal, inventory and exact surviving bytes on
+reopen. Physical device exhaustion during writes or sync, power loss and
+lost RPC replies still require qualification. See the
+[Linux commands and results](VERIFICATION.md#mixed-size-one-copy-turnover).
