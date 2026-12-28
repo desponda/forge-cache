@@ -45,6 +45,13 @@ reused across adoption and share admission limits. A capacity observation
 runs at most eight probes concurrently with a shared two-second deadline.
 Unobserved slots make strict readiness fail.
 
+After accepting the exact prepared-to-active append, the watcher copies
+the prepared wide pairs and reverses those whose fallback is in the
+appended suffix. This preserves older sources for unmoved buckets and
+leaves retained prepared views intact. The active map has a new identity
+for proof rechecks. The watcher still replays on prepare, replacement and
+cold open. Lookup uses the same pair directly in either phase.
+
 ## Failure and recovery
 
 The first prepare past eight writes a v3 head with the ordered pinned

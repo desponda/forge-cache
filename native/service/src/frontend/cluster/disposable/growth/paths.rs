@@ -89,6 +89,26 @@ impl Paths {
         })
     }
 
+    // Use only for the validated activation of this prepared append.
+    pub(super) fn activate_wide_append(&self, preceding_width: usize) -> Option<Self> {
+        let Self::Wide(prepared) = self else {
+            return None;
+        };
+        let active = prepared
+            .iter()
+            .map(|&[writer, source]| {
+                // Only the final append can have put a new slot in the
+                // prepared fallback position. Historical slots stay put.
+                if source != u16::MAX && usize::from(source) >= preceding_width {
+                    [source, writer]
+                } else {
+                    [writer, source]
+                }
+            })
+            .collect();
+        Some(Self::Wide(active))
+    }
+
     pub(super) fn expanded(&self) -> bool {
         !matches!(self, Self::Legacy { sources: None, .. })
     }

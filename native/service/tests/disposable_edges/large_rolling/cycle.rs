@@ -269,7 +269,27 @@ async fn run(size: usize, tail: u8) {
     stop(wrong);
     let added = start(2);
 
+    // Lose the first response while only the leader has prepared.
+    // Resume must recover that receipt before preparing the follower.
     let error = expand::run(&args("apply", &cas[2], &op), |verb, index| {
+        assert_eq!((verb, index), ("prepare", 0));
+        Err("lost cycle leader prepare result".into())
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lost cycle leader prepare result")
+    );
+    assert!(!op.join("prepared-0.json").exists());
+    assert!(!op.join("prepared-1.json").exists());
+    let leader_only = statuses();
+    let leader_status: serde_json::Value = serde_json::from_str(&leader_only[0]).unwrap();
+    let leader_head = fleet.check(0, &leader_status, "prepared", 2).to_owned();
+    assert_eq!(leader_status["cas"], serde_json::json!(expected));
+    assert_eq!(leader_only[1], original[1]);
+
+    let error = expand::run(&resume, |verb, index| {
         if (verb, index) == ("prepare", 1) {
             return Err("lost cycle prepare result".into());
         }
@@ -283,6 +303,8 @@ async fn run(size: usize, tail: u8) {
         .each_ref()
         .map(|row| serde_json::from_str(row).unwrap());
     let target = fleet.check(0, &prepared_rows[0], "prepared", 2).to_owned();
+    assert_eq!(target, leader_head);
+    assert_eq!(prepared[0], leader_only[0]);
     assert_eq!(fleet.check(1, &prepared_rows[1], "prepared", 2), target);
     for row in &prepared_rows {
         assert_eq!(row["cas"], serde_json::json!(expected));

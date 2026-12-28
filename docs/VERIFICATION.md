@@ -255,7 +255,11 @@ The default harness runs the 16 MiB + 1 byte case. In Linux CI,
 `tests-3` also runs the opt-in 128 MiB case in a separate invocation
 after its default targets. Require one named passing result for
 `large_rolling::cycle::mixed_turnover_max`. A successful process exit
-with zero matching cases fails the job.
+with zero matching cases fails the job. The current fixture injects a lost
+successful leader prepare reply before the companion saves either prepared
+receipt. It checks the leader’s durable prepared head and the unchanged
+follower, then resumes the same operation. This is a simulated controller
+interruption over real local roots. Independent-host qualification remains open.
 
 In one ARM64 Linux guest at `f37b7237`, all four Verify protocol tests
 passed. The ordinary 16 MiB + 1 byte and opt-in 128 MiB mixed scenarios
@@ -475,6 +479,18 @@ direct owner checks. This measured functional behavior with synthetic
 requests. It did not measure throughput or loss of a control disk.
 
 ## Wide rolling placement
+
+The wide activation tests compare every promoted writer and fallback with
+full replay. They hold the old prepared table across a durable activation
+and verify its original routes. The watcher test also checks unchanged
+polls, cold replay, and refusal of a repeated adoption.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service wide_activation_retains_prepared_view_and_refuses_repeated_adoption
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service rolling_scale_quota_order_and_recent_distinct_writer
+```
 
 On Linux, compare every bucket in both phases at selected widths through
 1,024 against the [independent model](../native/service/tests/disposable_edges/rolling_scale/model.rs).

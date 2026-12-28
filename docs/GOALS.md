@@ -19,8 +19,10 @@ to start. Keep the same client address as a cluster grows. The
 after a replacement. It adds storage twice and checks outputs written
 between additions after a full restart. [Mixed-size turnover](VERIFICATION.md#mixed-size-one-copy-turnover)
 passed replacement, one addition and cold reopen in one ARM64 Linux
-guest. Qualify the cycle append companion through interrupted prepare,
-partial activation and a follower restart after a foreground write.
+guest. Qualify the cycle append companion by losing the leader’s successful
+prepare reply before saving its receipt, with the follower still at the
+predecessor. Also exercise interrupted follower prepare, partial activation
+and a follower restart after a foreground write.
 Next qualify the fenced outcome after physical ENOSPC and run the mixed
 workload on independent hosts. Compare reads per miss, spool use
 and cost per successful build as disks fill.

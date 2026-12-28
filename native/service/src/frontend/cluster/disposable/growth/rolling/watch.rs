@@ -18,15 +18,19 @@ struct Root {
     state: State,
 }
 
-struct Installed {
+struct View {
     epoch: Epoch,
     paths: Paths,
-    file: Arc<File>,
+    file: File,
+}
+
+struct Installed {
+    view: Arc<View>,
     _guard: File,
 }
 
 impl Root {
-    fn load(&self) -> Result<Installed> {
+    fn load(&self, previous: Option<&View>) -> Result<Installed> {
         unchanged(&self.path, &self.map)?;
         let (epoch, file) = self.state.current(&self.map)?;
         let guard = self.state.guard(epoch.prepared)?;
@@ -36,35 +40,53 @@ impl Root {
         if self.state.changed(&file)? {
             return Err("rolling CAS changed while acquiring the adoption guard".into());
         }
-        let paths = Paths::replay(
-            self.initial.clone(),
-            &epoch.widths,
-            epoch.prepared && epoch.change == Change::Append,
-        )?;
+        let promoted = if let Some(previous) = previous {
+            let fleet = self.state.fleet().ok_or("missing rolling membership")?;
+            if !epoch.follows(&previous.epoch, &self.map, fleet) {
+                return Err("rolling CAS skipped or rewound an adoption step".into());
+            }
+            if previous.epoch.prepared && previous.epoch.change == Change::Append {
+                previous
+                    .paths
+                    .activate_wide_append(previous.epoch.before_append())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let paths = match promoted {
+            Some(paths) => paths,
+            None => Paths::replay(
+                self.initial.clone(),
+                &epoch.widths,
+                epoch.prepared && epoch.change == Change::Append,
+            )?,
+        };
         Ok(Installed {
-            paths,
-            epoch,
-            file: Arc::new(file),
+            view: Arc::new(View { paths, epoch, file }),
             _guard: guard,
         })
     }
 
     async fn poll(self: &Arc<Self>, current: &Installed) -> Result<Option<Installed>> {
         let root = self.clone();
-        let observed = current.file.clone();
+        // A detached poll can keep the sampled view, but admission alone owns
+        // the previous phase guard.
+        let observed = current.view.clone();
         let candidate = tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
-            if !root.state.changed(&observed).map_err(|e| e.to_string())? {
+            if !root
+                .state
+                .changed(&observed.file)
+                .map_err(|e| e.to_string())?
+            {
                 return Ok(None);
             }
-            root.load().map(Some).map_err(|e| e.to_string())
+            root.load(Some(&observed))
+                .map(Some)
+                .map_err(|e| e.to_string())
         })
         .await??;
-        if let Some(view) = &candidate {
-            let fleet = self.state.fleet().ok_or("missing rolling membership")?;
-            if !view.epoch.follows(&current.epoch, &self.map, fleet) {
-                return Err("rolling CAS skipped or rewound an adoption step".into());
-            }
-        }
         Ok(candidate)
     }
 }
@@ -78,7 +100,7 @@ struct Listener {
 
 impl Listener {
     fn install(&self, current: &Installed, previous: Option<&Epoch>) -> Result<()> {
-        let view = &current.epoch;
+        let view = &current.view.epoch;
         if view.owners.iter().any(|&(p, _)| p == self.port) {
             return Err("rolling replacement and edge share a port".into());
         }
@@ -100,7 +122,7 @@ impl Listener {
             _ => None,
         };
         self.switch
-            .install_roster(peers, current.paths.clone(), blocked)
+            .install_roster(peers, current.view.paths.clone(), blocked)
     }
 }
 
@@ -125,7 +147,7 @@ pub(in super::super) fn attach(
         port,
         switch,
     };
-    let mut current = root.load()?;
+    let mut current = root.load(None)?;
     listener.install(&current, None)?;
     Ok(async move {
         let mut reported = false;
@@ -133,7 +155,7 @@ pub(in super::super) fn attach(
             tokio::time::sleep(Duration::from_millis(200)).await;
             let observation = root.poll(&current).await.and_then(|next| {
                 if let Some(next) = next {
-                    listener.install(&next, Some(&current.epoch))?;
+                    listener.install(&next, Some(&current.view.epoch))?;
                     current = next;
                 }
                 Ok(())
@@ -148,4 +170,118 @@ pub(in super::super) fn attach(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{super::Identity, hex};
+    use super::*;
+    use crate::cas_dir::Dir;
+
+    #[tokio::test]
+    async fn wide_activation_retains_prepared_view_and_refuses_repeated_adoption() -> Result<()> {
+        let scratch = Dir::new();
+        let path = scratch.0.join("layout");
+        let directory = scratch.0.join("root");
+        let members = (1..=8u8)
+            .map(|i| format!("{}={}", 19000 + u16::from(i), hex([i; 32])))
+            .collect::<Vec<_>>()
+            .join(",");
+        Layout::create(
+            &path,
+            &members,
+            &format!("19201={},19202={}", hex([10; 32]), hex([11; 32])),
+        )?;
+        let map = Layout::load(&path)?;
+        State::create_rolling(
+            &map,
+            &directory,
+            &Identity {
+                local: [12; 32],
+                count: 2,
+            },
+        )?;
+        State::bind(
+            &map,
+            &directory,
+            &format!("{},{}", hex([12; 32]), hex([13; 32])),
+        )?;
+        let state = State::open(&map, &directory)?;
+        let root = Arc::new(Root {
+            map,
+            initial: Arc::new(Placement::initial(8)?),
+            path,
+            state,
+        });
+        let fleet = root.state.fleet().unwrap();
+        let genesis = root.load(None)?;
+        assert!(root.poll(&genesis).await?.is_none());
+        let prepared =
+            genesis
+                .view
+                .epoch
+                .append(&root.map, fleet, &format!("19009={}", hex([9; 32])))?;
+        root.state
+            .commit(&root.map, &genesis.view.epoch, &prepared)?;
+        let before = root.poll(&genesis).await?.unwrap();
+        let listener = Listener {
+            base: Routes::base(
+                connect_members(&genesis.view.epoch.owners, None, root.map.profile)?.into(),
+                root.initial.clone(),
+            ),
+            profile: root.map.profile,
+            port: 19300,
+            switch: Arc::new(Switch::default()),
+        };
+        listener.install(&before, None)?;
+        let retained = listener.switch.routes().unwrap();
+        let held_poll_view = before.view.clone();
+        drop(genesis);
+
+        let mut next = prepared.clone();
+        next.prepared = false;
+        root.state.commit(&root.map, &prepared, &next)?;
+        let activated = root.poll(&before).await?.unwrap();
+        listener.install(&activated, Some(&before.view.epoch))?;
+        let live = listener.switch.routes().unwrap();
+        assert_eq!(activated.view.epoch, next);
+        assert!(!live.same_sources(&retained));
+        assert!(retained.paths.same_map(&held_poll_view.paths));
+        assert!(root.poll(&activated).await?.is_none());
+        assert!(root.load(Some(&activated.view)).is_err());
+
+        let cold = root.load(None)?;
+        let expected_before = Paths::replay(root.initial.clone(), &[8, 9], true)?;
+        for i in 0..=u16::MAX {
+            let mut key = [0; 32];
+            key[..2].copy_from_slice(&i.to_le_bytes());
+            assert_eq!(live.index(&key), cold.view.paths.index(&key));
+            assert!(
+                live.other_slots(&key)
+                    .eq(cold.view.paths.alternatives(&key))
+            );
+            assert!(live.covers_sources(&retained, &key));
+            assert_eq!(retained.index(&key), expected_before.index(&key));
+            assert!(
+                retained
+                    .other_slots(&key)
+                    .eq(expected_before.alternatives(&key))
+            );
+        }
+        let later = next.append(&root.map, fleet, &format!("19010={}", hex([14; 32])))?;
+        let blocked = root.state.commit(&root.map, &next, &later).unwrap_err();
+        assert!(matches!(
+            blocked.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(root.state.current(&root.map)?.0, next);
+        drop(before);
+        root.state.commit(&root.map, &next, &later)?;
+        assert_eq!(root.state.current(&root.map)?.0, later);
+        let adopted = root.poll(&activated).await?.unwrap();
+        listener.install(&adopted, Some(&activated.view.epoch))?;
+        assert_eq!(adopted.view.epoch, later);
+        assert!(retained.paths.same_map(&held_poll_view.paths));
+        Ok(())
+    }
 }
