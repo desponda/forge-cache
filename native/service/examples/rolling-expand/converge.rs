@@ -5,6 +5,8 @@ use std::ffi::OsString;
 #[path = "converge/status.rs"]
 mod status;
 pub(super) use status::observe;
+#[cfg(test)]
+pub(super) use status::observe_with;
 
 const PLAN_SCHEMA: &str = "forge-rolling-converge-v1";
 const CONVERGE_LIMIT: Duration = Duration::from_secs(240);
@@ -21,10 +23,11 @@ struct Plan {
     base: String,
 }
 
-struct Progress {
-    head: String,
-    count: usize,
-    generation: u64,
+#[derive(Clone)]
+pub(super) struct Progress {
+    pub(super) head: String,
+    pub(super) count: usize,
+    pub(super) generation: u64,
 }
 
 impl Plan {

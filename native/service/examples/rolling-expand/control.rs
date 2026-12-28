@@ -2,6 +2,9 @@
 mod converge;
 #[path = "durable.rs"]
 mod durable;
+#[cfg(test)]
+#[path = "enrollment.rs"]
+pub(crate) mod enrollment;
 #[path = "owner_count.rs"]
 mod owner_count;
 #[allow(dead_code)]
@@ -67,7 +70,7 @@ fn destination(input: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn check_layout_additions(layout: &[u8], added: &[String]) -> Result<()> {
+fn layout_rosters(layout: &[u8]) -> Result<(&str, &str)> {
     let mut rows = std::str::from_utf8(layout)?.lines();
     if !matches!(
         rows.next(),
@@ -89,6 +92,11 @@ fn check_layout_additions(layout: &[u8], added: &[String]) -> Result<()> {
         .and_then(|row| row.strip_prefix("actions "))
         .ok_or("missing action roster")?;
 
+    Ok((original, actions))
+}
+
+fn check_layout_additions(layout: &[u8], added: &[String]) -> Result<()> {
+    let (original, actions) = layout_rosters(layout)?;
     // The service validated the complete layout and the active receipts
     // bind its bytes. Only check the additions against its reserved slots.
     const MAX_LAYOUT_MEMBERS: usize = 16;

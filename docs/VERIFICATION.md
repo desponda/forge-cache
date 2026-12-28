@@ -578,9 +578,17 @@ outside the Linux ephemeral range after all 21 owner/listener
 reservations have been released. These scheduled foreground samples
 exercise a real interrupted operation and do not measure throughput.
 
-Require a direct 8 → 16 → 19 append chain and a second run with a
-lost leader prepare reply, an interruption before the first checkpoint
-and a lost activation reply on the final step. Check refusal of a
+Require a direct 8 → 16 → 19 append chain and a second run through
+the test-only enrollment controller. Its provider supplies a shuffled,
+in-process observation. Pending and surplus owners, mismatched route
+pins, a changed Deployment UID, and a substituted incumbent must leave
+the durable state intact. Reopen the enrollment executor after dropped
+replies and refuse a stale observation or substituted UID without changing
+either root. Exercise a lost leader prepare reply, an interruption before
+the first checkpoint, and a lost activation reply on the final step.
+With both roots active at nineteen but the final checkpoint absent,
+require one checkpoint-only retry and a separate fresh exact two-root
+observation before recording promotion. Check refusal of a
 competing writer in the same directory, changed desired roster,
 premature child, wrong physical pin, altered checkpoint seal and a
 missing verification receipt. At the staging cap, an existing child
