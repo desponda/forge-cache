@@ -84,6 +84,12 @@ mod tests {
             let (&width, prior) = widths.split_last().unwrap();
             let old = Paths::replay(base.clone(), prior, false).unwrap();
             let prepared = Paths::replay(base.clone(), &widths, true).unwrap();
+            let retained = prepared.clone();
+            let promoted = prepared
+                .activate_wide_append(*prior.last().unwrap())
+                .unwrap();
+            assert!(retained.same_map(&prepared));
+            assert!(!retained.same_map(&promoted));
             let start = Instant::now();
             let active = Paths::replay(base, &widths, false).unwrap();
             eprintln!(
@@ -97,6 +103,10 @@ mod tests {
                 key[..2].copy_from_slice(&id.to_le_bytes());
                 let before = old.index(&key);
                 let after = active.index(&key);
+                assert_eq!(promoted.index(&key), after);
+                assert!(promoted.alternatives(&key).eq(active.alternatives(&key)));
+                assert_eq!(retained.index(&key), before);
+                assert!(retained.alternatives(&key).eq(prepared.alternatives(&key)));
                 counts[after] += 1;
                 assert_eq!(prepared.index(&key), before);
                 let mut first = prepared.alternatives(&key);

@@ -476,6 +476,18 @@ requests. It did not measure throughput or loss of a control disk.
 
 ## Wide rolling placement
 
+The wide activation tests compare every promoted writer and fallback with
+full replay. They hold the old prepared table across a durable activation
+and verify its original routes. The watcher test also checks unchanged
+polls, cold replay, and refusal of a repeated adoption.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service wide_activation_retains_prepared_view_and_refuses_repeated_adoption
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service rolling_scale_quota_order_and_recent_distinct_writer
+```
+
 On Linux, compare every bucket in both phases at selected widths through
 1,024 against the [independent model](../native/service/tests/disposable_edges/rolling_scale/model.rs).
 Run the two opt-in process cases separately from the default suite. Each
