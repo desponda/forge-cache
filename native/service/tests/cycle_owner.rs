@@ -544,17 +544,43 @@ async fn pod_cycle_owner_proves_incarnation_and_files_before_readiness() {
     rejected(&root, pod_start(&dir, UID, &new_pin));
     assert_eq!(fs::read(&index).unwrap(), original);
 
+    // Model a provisioner stopping after the store is durable, first
+    // with no binding written and then with only the staged record.
     let record = dir.join("pod-cycle.v1");
+    let staged = dir.join(".pod-cycle.v1");
     let saved_record = fresh.join("saved-record");
+    let binding = fs::read(&record).unwrap();
     fs::rename(&record, &saved_record).unwrap();
-    rejected(&root, pod_start(&dir, UID, &pin));
-    assert!(!record.exists());
-    fs::rename(&saved_record, &record).unwrap();
+    for record_staged in [false, true] {
+        if record_staged {
+            fs::rename(&saved_record, &staged).unwrap();
+        }
+        rejected(&root, pod_start(&dir, UID, &pin));
+        assert!(!record.exists());
+        assert_eq!(staged.exists(), record_staged);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1 + usize::from(record_staged)
+        );
+        assert_eq!(fs::read(&index).unwrap(), original);
+        assert_eq!(fs::metadata(store.join(SEGMENT)).unwrap().len(), 0);
+    }
+    assert_eq!(fs::read(&staged).unwrap(), binding);
+    fs::rename(&staged, &record).unwrap();
     let mut wrong_limits = pod_start(&dir, UID, &pin);
     wrong_limits.env("FORGE_MAX_OBJECTS", "3");
     rejected(&root, wrong_limits);
 
+    let mut legacy_pin = pod_start(&dir, UID, &pin);
+    legacy_pin.env("FORGE_LARGE_CYCLE_PIN", &pin);
+    rejected(&root, legacy_pin);
+
+    let root_guard = fs::File::open(&dir).unwrap();
     let live = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
+    assert!(matches!(
+        root_guard.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     rejected(&root, pod_start(&dir, UID, &pin));
     let data = b"same pod after restart";
     let digest = digest(data);
@@ -565,29 +591,35 @@ async fn pod_cycle_owner_proves_incarnation_and_files_before_readiness() {
     );
     stop(live).await;
 
-    let live = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
-    let client = channel(&live).await;
-    require_capabilities(client.clone(), &pin).await;
-    let reply = ContentAddressableStorageClient::new(client)
-        .batch_read_blobs(request(
-            Some(&typed),
-            api::BatchReadBlobsRequest {
-                digests: vec![digest],
-                digest_function: 1,
-                ..Default::default()
-            },
-        ))
-        .await
-        .unwrap();
-    let rows = identity(reply, &typed).responses;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].status.as_ref().unwrap().code, 0);
-    assert_eq!(rows[0].data.as_ref(), data);
-    let mut live = live;
-    assert!(!live.crash(WAIT).unwrap().status.success());
-    let reopened = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
-    require_capabilities(channel(&reopened).await, &pin).await;
-    stop(reopened).await;
+    for crash_after_read in [true, false] {
+        let mut live = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
+        let client = channel(&live).await;
+        require_capabilities(client.clone(), &pin).await;
+        let reply = ContentAddressableStorageClient::new(client)
+            .batch_read_blobs(request(
+                Some(&typed),
+                api::BatchReadBlobsRequest {
+                    digests: vec![digest.clone()],
+                    digest_function: 1,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        let rows = identity(reply, &typed).responses;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].digest.as_ref(), Some(&digest));
+        assert_eq!(rows[0].compressor, 0);
+        assert!(rows[0].status.is_none());
+        assert_eq!(rows[0].data.as_ref(), data);
+        if crash_after_read {
+            assert!(!live.crash(WAIT).unwrap().status.success());
+        } else {
+            stop(live).await;
+        }
+    }
+    root_guard.try_lock().unwrap();
+    drop(root_guard);
 
     let saved = fresh.join("saved-store");
     fs::rename(&store, &saved).unwrap();

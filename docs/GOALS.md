@@ -4,6 +4,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Pod-bound cycle owner startup](DISPOSABLE_CYCLE.md#bind-a-disposable-volume-to-a-pod-uid)
+covers local disposable media identity and restart. The Deployment scale
+workflow still requires enrollment control and remote peer transport.
+
 Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.

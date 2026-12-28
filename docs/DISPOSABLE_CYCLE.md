@@ -71,10 +71,17 @@ to the parent when provisioning the mount, then create the child as that
 UID. First use requires a separate authorization from durable placement
 control. With the same quota variables as above, run
 `forge-service pod-cycle-init ROOT POD_UID` once and retain its printed pin
-with the admitted Pod UID. Start or restart with
-`forge-service pod-cycle-owner ROOT POD_UID PIN PORT`, using that pin and
+with the admitted Pod UID. Start or restart using the retained pin and
 the canonical lowercase Pod UID supplied by the launcher. Leave
 `FORGE_LARGE_CYCLE_PIN` unset for these commands.
+
+```sh
+"$FORGE" pod-cycle-init "$ROOT" "$POD_UID"
+```
+
+```sh
+"$FORGE" pod-cycle-owner "$ROOT" "$POD_UID" "$ENROLLED_PIN" "$OWNER_PORT"
+```
 
 Startup checks the local record, quotas, directory and file identities,
 then strictly reopens the cycle store and checks its member pin before

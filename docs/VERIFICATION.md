@@ -5,11 +5,11 @@
 On Linux run
 `cargo test --locked --manifest-path native/service/Cargo.toml --test cycle_owner`.
 The Pod case exercises the existing typed loopback service, clean and
-abrupt process restart, exact bytes after a clean reopen and refusal
-before readiness on the wrong UID, wrong pin or substituted store.
-The in-place foreign-index case requires unchanged payload bytes.
-This fixture uses private local directories and synthetic UIDs.
-
+abrupt process restart, exact bytes after both reopens, and refusal
+before readiness on a wrong UID, wrong pin, incomplete init or substituted
+store. The in-place foreign-index case requires unchanged payload bytes.
+The running service holds the root lock. This fixture uses private local
+directories and synthetic UIDs.
 
 ## Build through owner filesystem loss
 
