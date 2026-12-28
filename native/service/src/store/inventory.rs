@@ -938,6 +938,39 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_strict_reopen_reports_its_original_index_after_path_swap() {
+        let dir = Dir::new();
+        let digest = digest(b"abc");
+        let mut store = Store::open(&dir.0, 4096, 16, 16).unwrap();
+        store.put(digest, b"abc").unwrap();
+        drop(store);
+
+        let store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
+        let files = store.inventory_files().clone();
+        let initial = files.observe().index;
+        let length = initial.apparent_bytes.unwrap();
+        assert!(initial.filesystem_available_bytes.is_some());
+        let parked = dir.0.join("original");
+        std::fs::rename(&files.index, &parked).unwrap();
+        File::create_new(&files.index)
+            .unwrap()
+            .set_len(length + 4096)
+            .unwrap();
+        assert_eq!(files.observe().index.apparent_bytes, Some(length));
+        assert_eq!(store.get(digest, 3).unwrap().as_deref(), Some(&b"abc"[..]));
+        std::fs::rename(parked, &files.index).unwrap();
+
+        drop(store);
+        let reopened = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
+        assert_eq!(
+            reopened.get(digest, 3).unwrap().as_deref(),
+            Some(&b"abc"[..])
+        );
+        assert!(files.observe().index.apparent_bytes.is_some());
+    }
+
     #[test]
     fn allocated_total_requires_both_samples_and_preserves_the_full_sum() {
         let mut files = StorageObservation {
