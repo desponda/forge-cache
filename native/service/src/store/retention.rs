@@ -208,7 +208,7 @@ impl RetainingStore {
         Ok(results)
     }
 
-    /// Inspect at most eight entries, offering at most four cold candidates.
+    /// Inspect at most eight entries, offering at most four distinct cold candidates.
     /// On Full the queue may advance, but the persisted store is unchanged.
     /// A replacement error requires reopening because removal may have committed.
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<RetentionResult> {
@@ -233,8 +233,9 @@ impl RetainingStore {
         let mut pending = None;
         let mut rotations = 0;
         let mut attempts = 0;
+        let mut offered = [[0; 32]; 4];
         let mut inspected = 0;
-        let limit = (self.queue.len() - protected.len()).min(4) as u64;
+        let limit = (self.queue.len() - protected.len()).min(offered.len()) as u64;
         let candidates = std::iter::from_fn(|| {
             if let Some(old) = pending.take() {
                 self.queue.push_back(old);
@@ -242,8 +243,11 @@ impl RetainingStore {
             while attempts < limit && inspected < 8 {
                 let old = self.queue.pop_front()?;
                 inspected += 1;
-                if protected.binary_search(&old).is_ok() {
-                    // A flush pin is independent of the read popularity bit.
+                if protected.binary_search(&old).is_ok()
+                    || offered[..attempts as usize].contains(&old)
+                {
+                    // A rotated queue can revisit a rejected candidate in
+                    // the same turn. Spend attempts only on distinct keys.
                     self.queue.push_back(old);
                     continue;
                 }
@@ -257,6 +261,7 @@ impl RetainingStore {
                     rotations += 1;
                     continue;
                 }
+                offered[attempts as usize] = old;
                 attempts += 1;
                 pending = Some(old);
                 return Some(old);
@@ -373,3 +378,7 @@ mod tests {
         assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
     }
 }
+
+#[cfg(test)]
+#[path = "retention/pressure_tests.rs"]
+mod pressure_tests;
