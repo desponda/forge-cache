@@ -89,6 +89,12 @@ impl Segment {
         })
     }
 
+    /// Metadata for the open segment, including when writes are fenced.
+    #[doc(hidden)]
+    pub fn file_metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
     /// Check the handle's write fence before publishing metadata, including
     /// manifests that reuse existing chunks and do not call a segment writer.
     /// A failed mutation can leave the handle fenced until reopening. Direct

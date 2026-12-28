@@ -437,12 +437,12 @@ async fn capacity_reports_a_retained_gap_after_fifo_reopen() {
     stop(service, client).await;
 }
 
-struct ParkedIndex {
+struct ParkedFile {
     original: PathBuf,
     parked: PathBuf,
 }
 
-impl ParkedIndex {
+impl ParkedFile {
     fn new(original: &Path) -> Self {
         let parked = original.with_extension("redb.hidden");
         assert!(!parked.exists());
@@ -454,11 +454,11 @@ impl ParkedIndex {
     }
 }
 
-impl Drop for ParkedIndex {
+impl Drop for ParkedFile {
     fn drop(&mut self) {
         let result = fs::rename(&self.parked, &self.original);
         if !std::thread::panicking() {
-            result.expect("restore the actual index before continuing");
+            result.expect("restore the actual file before continuing");
         }
     }
 }
@@ -523,31 +523,39 @@ async fn capacity_separates_sparse_physical_storage_and_full_width_quotas() {
     for name in ["bytes", "objects", "parts"] {
         assert_eq!(admission[name], quota(u64::MAX, 0));
     }
-    {
-        // The idle owner still holds the original inode. The replacement
-        // pathname is used for sampling only, never passed back to redb.
-        let _parked = ParkedIndex::new(&index);
+    let initial = http.capacity().await;
+    for path in [&segment, &index] {
+        // Swap one pathname while the owner still holds the original inode.
+        let parked = ParkedFile::new(path);
         let missing = http.capacity().await;
         assert_eq!(missing["admission"], admission);
         assert_eq!(
             missing["observedFileLengths"],
-            json!({"segmentBytes":"0","indexBytes":null})
+            initial["observedFileLengths"]
         );
-        physical(&missing["observedStorage"], &segment, None);
-        let apparent = 8 << 20;
-        let placeholder = sparse_file(&index, apparent);
+        let placeholder = sparse_file(path, 8 << 20);
         placeholder.write_all_at(&[1], 0).unwrap();
         drop(placeholder);
-        let sparse = http.capacity().await;
-        assert_eq!(sparse["admission"], admission);
+        let observed = http.capacity().await;
+        assert_eq!(observed["admission"], admission);
         assert_eq!(
-            sparse["observedFileLengths"]["indexBytes"],
-            apparent.to_string()
+            observed["observedFileLengths"],
+            initial["observedFileLengths"]
         );
-        physical(&sparse["observedStorage"], &segment, Some(&index));
-        println!(
-            "synthetic index: {apparent} apparent bytes, {} allocated",
-            sparse["observedStorage"]["index"]["allocatedBytes"]
+        let original_segment = if path == &segment {
+            &parked.parked
+        } else {
+            &segment
+        };
+        let original_index = if path == &index {
+            &parked.parked
+        } else {
+            &index
+        };
+        physical(
+            &observed["observedStorage"],
+            original_segment,
+            Some(original_index),
         );
     }
     let seed = Blob::new(b"sparse index fixture".to_vec());

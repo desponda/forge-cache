@@ -607,14 +607,15 @@ impl Store {
         let mut builder = Database::builder();
         builder.set_cache_size(16 << 20);
         let mut large_gap = None;
+        let mut index_observer = inventory::Observer::Legacy;
         let (payload, db) = match create {
             true => {
                 // All formats claim and sync the same segment before creating
                 // an index. A competing initializer or a partial pair fails closed.
                 let payload = Segment::create(&seg, max_bytes)?;
-                let db = builder
-                    .create_file(File::create_new(&index)?)
-                    .map_err(Error::other)?;
+                let index_file = File::create_new(&index)?;
+                index_observer = inventory::Observer::bind(&index, index_file.metadata());
+                let db = builder.create_file(index_file).map_err(Error::other)?;
                 let mut tx = db.begin_write().map_err(Error::other)?;
                 tx.set_durability(Durability::Immediate);
                 match format {
@@ -660,7 +661,9 @@ impl Store {
                         // redb's strict opener takes a path. Reopen the pinned
                         // descriptor so another rename cannot select a copy.
                         let path = format!("/proc/self/fd/{}", database.as_raw_fd());
-                        (payload, builder.open(path).map_err(Error::other)?)
+                        let db = builder.open(path).map_err(Error::other)?;
+                        index_observer = inventory::Observer::bind(&index, Ok(pin));
+                        (payload, db)
                     }
                     _ => (
                         Segment::open(&seg, max_bytes)?,
@@ -759,6 +762,7 @@ impl Store {
                 (payload, db)
             }
         };
+        let segment_observer = inventory::Observer::bind(&seg, payload.file_metadata());
         Ok(Self {
             format,
             repair_policy,
@@ -780,6 +784,8 @@ impl Store {
             inventory_files: inventory::InventoryFiles {
                 segment: seg,
                 index,
+                segment_observer,
+                index_observer,
             },
             indexed_bytes: None,
             owners: None,

@@ -2,9 +2,11 @@
 //! The service bounds concurrent snapshots and releases idle cursors on expiry.
 use super::{ACTION_LIMIT, ACTIONS, CHUNKS, Key, OBJECTS, Store, USAGE, action_usage, corrupt};
 use redb::{ReadOnlyTable, ReadableTable, ReadableTableMetadata, TableError};
+use std::fs::{File, Metadata};
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -64,6 +66,79 @@ impl Quota {
 pub struct InventoryFiles {
     pub(super) segment: PathBuf,
     pub(super) index: PathBuf,
+    pub(super) segment_observer: Observer,
+    pub(super) index_observer: Observer,
+}
+
+// Independent of the writer's open file description. A sample can outlive
+// Store without extending the writer's lock.
+#[derive(Clone)]
+pub(super) enum Observer {
+    Bound(Option<Arc<File>>),
+    Legacy,
+}
+
+impl Observer {
+    pub(super) fn bind(path: &Path, metadata: io::Result<Metadata>) -> Self {
+        Self::Bound(
+            metadata
+                .ok()
+                .and_then(|expected| open_observer(path, &expected))
+                .map(Arc::new),
+        )
+    }
+
+    fn observe(&self, path: &Path) -> FileObservation {
+        match self {
+            Self::Bound(Some(file)) => observe_handle(file),
+            Self::Bound(None) => FileObservation::default(),
+            Self::Legacy => observe_file(path),
+        }
+    }
+}
+
+fn open_observer(path: &Path, expected: &Metadata) -> Option<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let matches = |sample: &Metadata| {
+        sample.is_file() && (sample.dev(), sample.ino()) == (expected.dev(), expected.ino())
+    };
+    if !expected.is_file() || !matches(&path.symlink_metadata().ok()?) {
+        return None;
+    }
+    // Linux O_PATH does not open the underlying device, including if the
+    // name changes after the regular-file check. Elsewhere use a nonblocking
+    // read-only open in the trusted store directory.
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY | OFlags::NONBLOCK;
+    let file = File::from(
+        open(
+            path,
+            access | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    matches(&file.metadata().ok()?).then_some(file)
+}
+
+fn observe_handle(file: &File) -> FileObservation {
+    let Ok(metadata) = file.metadata() else {
+        return FileObservation::default();
+    };
+    #[cfg(target_os = "linux")]
+    let available = rustix::fs::fstatvfs(file)
+        .ok()
+        .and_then(|fs| available_bytes(fs.f_bavail, fs.f_blocks, fs.f_frsize));
+    #[cfg(not(target_os = "linux"))]
+    let available = None;
+    FileObservation {
+        apparent_bytes: Some(metadata.len()),
+        allocated_bytes: metadata.blocks().checked_mul(512),
+        filesystem_available_bytes: available,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,11 +163,11 @@ impl StorageObservation {
 
 impl InventoryFiles {
     /// Observe the files and their backing filesystems outside the store lock.
-    /// Each path lookup is independent of the redb revision.
+    /// These observations are independent of the redb revision.
     pub fn observe(&self) -> StorageObservation {
         StorageObservation {
-            segment: observe_file(&self.segment),
-            index: observe_file(&self.index),
+            segment: self.segment_observer.observe(&self.segment),
+            index: self.index_observer.observe(&self.index),
         }
     }
 }
@@ -826,6 +901,41 @@ mod tests {
         let mut page = db.inventory().unwrap();
         assert_eq!(page.summary().bytes_quota, quota(1024, 3));
         assert_eq!(page.page(1).unwrap().entries[0].digest, digest(b"abc"));
+    }
+
+    #[test]
+    fn capacity_observers_follow_growth_without_holding_store_locks() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 4096, 16, 16).unwrap();
+        let files = db.inventory_files().clone();
+        assert_eq!(files.observe().segment.apparent_bytes, Some(0));
+        db.put(digest(b"abc"), b"abc").unwrap();
+        assert_eq!(files.observe().segment.apparent_bytes, Some(3));
+        drop(db);
+
+        let reopened = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
+        assert_eq!(
+            reopened.get(digest(b"abc"), 3).unwrap(),
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(files.observe().segment.apparent_bytes, Some(3));
+        drop(reopened);
+
+        #[cfg(target_os = "linux")]
+        {
+            let pins = [&files.segment, &files.index].map(|path| File::open(path).unwrap());
+            let db = Store::open_pinned(&dir.0, 4096, 16, 16, pins).unwrap();
+            let pinned = db.inventory_files().clone();
+            let prior = pinned.observe().index.apparent_bytes.unwrap();
+            let parked = dir.0.join("parked-index");
+            std::fs::rename(&files.index, &parked).unwrap();
+            File::create_new(&files.index)
+                .unwrap()
+                .set_len(prior + 1)
+                .unwrap();
+            assert_eq!(pinned.observe().index.apparent_bytes, Some(prior));
+            std::fs::rename(parked, &files.index).unwrap();
+        }
     }
 
     #[test]
