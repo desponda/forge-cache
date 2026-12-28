@@ -284,9 +284,9 @@ async fn run(size: usize, tail: u8) {
     assert!(!op.join("prepared-0.json").exists());
     assert!(!op.join("prepared-1.json").exists());
     let leader_only = statuses();
-    let leader: serde_json::Value = serde_json::from_str(&leader_only[0]).unwrap();
-    let leader_head = fleet.check(0, &leader, "prepared", 2).to_owned();
-    assert_eq!(leader["cas"], serde_json::json!(expected));
+    let leader_status: serde_json::Value = serde_json::from_str(&leader_only[0]).unwrap();
+    let leader_head = fleet.check(0, &leader_status, "prepared", 2).to_owned();
+    assert_eq!(leader_status["cas"], serde_json::json!(expected));
     assert_eq!(leader_only[1], original[1]);
 
     let error = expand::run(&resume, |verb, index| {
