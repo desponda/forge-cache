@@ -339,6 +339,39 @@ converges through 16 and then 19. The frontend endpoint stays unchanged.
 Use one operator per fleet. This command does not discover or provision
 owners and does not configure Kubernetes scaling.
 
+### Converge in one invocation
+
+Supply the same inputs as reconcile and one fresh operation directory
+on durable local storage disjoint from the control roots. Serialize
+all roster mutations for the fleet through one operator. The exclusive
+lock covers this operation directory and its steps.
+
+```sh
+"$EXPAND" converge "$FORGE" "$MAP" "$CURRENT_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
+```
+
+The command attempts successive appends of at most eight owners, so
+eight to nineteen goes through sixteen. It saves a child journal per
+step and checkpoints it only after all roots verify the exact
+successor. Expect final phase `verified` with `remaining` zero. An equal
+roster with a fresh operation path returns `unchanged` without a journal.
+
+On failure or service-call budget expiry, keep the operation directory,
+correct the reported prerequisite and repeat the exact `converge`
+command, including the original head and desired roster. The command
+validates saved receipt links and recovers the first incomplete step
+before further changes. A completed retry rechecks the current roots.
+Leave any hidden staging directories for inspection. A separate
+operation or legacy `resume` against a child can interfere with
+recovery. The service-call limits are 12 seconds per subprocess, 120
+seconds per step and 240 seconds per invocation. Append-only progress
+already verified on the roots remains active across retries.
+
+Convergence consumes a roster of provisioned, pinned owners. Discovery,
+Pod admission, endpoint binding and replacement after storage loss are
+separate work. A Kubernetes scaling event alone does not invoke this
+command. See the [process verification](VERIFICATION.md#desired-roster-convergence).
+
 ## If the selected candidate is lost
 
 Fencing only finishes a proposal selected by the lowest-ID root while the candidate was reachable. It cannot

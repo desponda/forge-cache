@@ -36,6 +36,12 @@ plans one bounded append from a complete, trusted CAS roster. Qualify
 direct growth from eight to nineteen owners under load and repeated journal
 recovery before integrating an orchestrator. Keep the control roots
 durable and admit each newly provisioned owner by its pinned identity.
+The [convergence companion](OWNER_ROTATION.md#converge-in-one-invocation)
+can drive the same append chain from one durable operation directory.
+Run the [isolated Linux process fixture](VERIFICATION.md#desired-roster-convergence)
+before assigning a production qualification gate. Kubernetes scale
+events, Pod incarnation admission and ephemeral loss recovery still
+need separate qualification.
 
 In one ARM64 Linux guest, the [standard three-ack pool](VERIFICATION.md#standard-three-ack-pool)
 served verified hits and refused new writes with one owner down through

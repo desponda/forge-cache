@@ -187,7 +187,10 @@ fn binary_argument(prefix: &[&str], aliases: &BTreeMap<&str, &str>) -> bool {
             ("rpc-replay", "bursts")
                 | ("reclaim-replay", "batch")
                 | ("forge-verify", "native-health" | "native-inventory-pins")
-                | ("rolling-expand", "preview" | "apply" | "reconcile")
+                | (
+                    "rolling-expand",
+                    "preview" | "apply" | "reconcile" | "converge"
+                )
         )
     {
         return true;

@@ -1,3 +1,5 @@
+#[path = "converge.rs"]
+mod converge;
 #[path = "durable.rs"]
 mod durable;
 #[allow(dead_code)]
@@ -657,6 +659,11 @@ pub(super) fn run(
     args: &[String],
     mut after_commit: impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<String> {
+    if let [mode, args @ ..] = args
+        && mode == "converge"
+    {
+        return converge::run(args, &mut after_commit);
+    }
     let service = Service {
         deadline: Instant::now() + Duration::from_secs(120),
     };

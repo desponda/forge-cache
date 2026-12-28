@@ -502,6 +502,33 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --test disposable_edges expandcli::rolling_expand_cli_crosses_eight_and_resumes_from_compact_predecessor
 ```
 
+### Desired roster convergence
+
+Run the wide process fixture in isolation on Linux. Its two serial runs
+each use nineteen standard owners, two action stores and two frontends
+on IPv4 loopback. The test harness invokes the companion entry point
+with fault callbacks and launches the real service CLI for root
+operations. Run the repository checks to verify the operator command
+in the guide.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --ignored --exact expandcli::rolling_expand_cli_converges_eight_to_nineteen_with_retry --test-threads=1
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example repo-checks
+```
+
+Require a direct 8 → 16 → 19 append chain, then repeat on a fresh
+fleet with a lost leader prepare reply and an interruption after
+verification before the first checkpoint. Check refusal of a
+competing writer in the same operation directory, changed desired
+roster, premature child and wrong physical pin. Require exact retry
+to converge without repeating an append, a journal-free equal-roster
+result, stable frontend addresses and successful payload and action
+reads before and after reopening the frontends. Qualification of
+Kubernetes discovery, ephemeral disk loss and independent hosts
+remains separate.
+
 ## Wide rolling placement
 
 The wide activation tests compare every promoted writer and fallback with
