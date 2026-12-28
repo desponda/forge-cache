@@ -4811,7 +4811,10 @@ the killed command and verifies that both cursor retry paths preserve the same
 inventory. The [repair status fixture](REPAIR_STATUS.md#verification)
 covers command and restart behavior, [strict resumption](REPAIR_RESUMPTION.md) checks the durable
 queue and all replica bytes, and [repair fairness](REPAIR_FAIRNESS.md) preserves the blocked and
-control profiles with per-owner read accounting.
+control profiles with per-owner read accounting. The repair fixtures
+reserve owner, router and inventory ports outside the Linux ephemeral
+range before first launch. Strict restarts must report the same
+configured endpoints without selecting a replacement port.
 
 ## After expansion
 

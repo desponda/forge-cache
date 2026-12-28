@@ -13,8 +13,13 @@ async fn exercise() {
     let root = Fixture::new(Duration::from_secs(75));
     let actions = root.store("actions");
     let mut owners: Vec<_> = (0..3).map(|slot| Node::owner(&root, slot, false)).collect();
-    let mut authority = router(&root, &actions, &owners, 0, None, true);
-    let port = authority.address.port();
+    let mut authority = router(
+        &root,
+        &actions,
+        &owners,
+        Ports::Fresh { inventory: false },
+        true,
+    );
     let mut client = Client::connect(&authority).await;
     let placement =
         || ["placement.v1", "members.v1"].map(|file| fs::read(actions.join(file)).unwrap());
@@ -58,7 +63,7 @@ async fn exercise() {
 
     authority.crash();
     cli::fails(&actions, cli::ABSENT).await;
-    authority = router(&root, &actions, &owners, port, None, false);
+    authority = router(&root, &actions, &owners, Ports::Restart(&authority), false);
     client = Client::connect(&authority).await;
     expect_report(&actions, status_report(&[pending]), false, true).await;
     assert_eq!(placement(), original);
