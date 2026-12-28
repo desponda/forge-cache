@@ -157,7 +157,13 @@ case $1 in
     guest-tools|examples) cargo fetch --locked --manifest-path test/ci/example-guard/Cargo.toml ;;
 esac
 case $1 in
-    tests-[1-9]|tests-10) bash test/ci/service.sh "${1#tests-}" ;;
+    tests-[1-9]|tests-10)
+        bash test/ci/service.sh "${1#tests-}"
+        if [[ $1 == tests-4 ]]; then
+            bash test/ci/voter-loss-test.sh
+            bash test/ci/voter-loss.sh
+        fi
+        ;;
     guest-unit)
         cd native/service
         cargo test --locked --offline --features guest-lab --bin forge-service

@@ -4619,6 +4619,28 @@ has ten minutes with unchanged command deadlines. Linux requires every
 planned completion at the tested SHA and successful planner and matrix
 results. Publishing a tag requires both platform checks.
 
+Hosted `tests-4` also runs the [strict and two-ack loss drills](#standard-three-ack-pool)
+serially, after its default shard. The [driver](../test/ci/voter-loss.sh)
+fetches the 23,996,548-byte Linux AMD64 archive from the official
+[etcd v3.7.5 release](https://github.com/etcd-io/etcd/releases/tag/v3.7.5).
+It checks the pinned object generation's size and
+[published SHA-256](https://github.com/etcd-io/etcd/releases/download/v3.7.5/SHA256SUMS)
+before extracting only `etcd` and `etcdctl`. Each test uses disposable
+loopback processes and must report exactly one named pass within 130 seconds.
+This checks process loss on one host. Voters remain running during the faults.
+
+On an isolated Linux AMD64 worker with the locked service dependencies
+cached, run from the repository root with an absolute, executable scratch
+directory in `RUNNER_TEMP`. The [controls](../test/ci/voter-loss-test.sh)
+use local substitutes and require no network. The second command needs HTTPS
+access to the release archive. Both use Bash, jq, GNU coreutils, util-linux
+and procps. The live run also needs Cargo, curl and GNU tar.
+
+```sh
+bash test/ci/voter-loss-test.sh
+bash test/ci/voter-loss.sh
+```
+
 Linux selects [service example harnesses](../test/ci/README.md#example-tests)
 from locked Cargo metadata. The default shards still build ordinary
 examples. The `examples` suite tests them except for the targets assigned
