@@ -54,6 +54,8 @@ mod retired_disk;
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 #[allow(dead_code)]
 mod rpc;
+#[path = "quorum_pool/strict.rs"]
+mod strict;
 #[allow(dead_code)]
 mod support;
 #[path = "quorum_pool/turnover.rs"]

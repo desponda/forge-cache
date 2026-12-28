@@ -3,7 +3,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::Read,
-    net::{Ipv4Addr, TcpListener},
     os::unix::fs::MetadataExt,
     path::PathBuf,
 };
@@ -84,16 +83,16 @@ fn disposable_ram_settings_are_validated_before_startup_or_mutation() {
     let [cas, authority, fresh, a, b] =
         ["cas", "authority", "fresh", "a", "b"].map(|name| root.store(name).unwrap());
     let cas_pin = prepare(&cas);
-    let mut backend = owner(&root, &cas, 0);
+    let [cas_socket, action_a, action_b, router_socket, edge_socket] =
+        restart_ports::reserve().expect("reserve distinct owner, action and frontend ports");
+    let mut backend = owner(&root, &cas, restart_ports::release(cas_socket));
     let cas_port = backend.ready.address.port().to_string();
     let authority = authority.to_str().unwrap();
     let fresh = fresh.to_str().unwrap();
     let [a_pin, b_pin] = [prepare(&a), prepare(&b)];
     let [a, b] = [a.to_str().unwrap(), b.to_str().unwrap()];
-    let ports = [(); 2].map(|()| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-    let [port_a, port_b] = ports
-        .each_ref()
-        .map(|socket| socket.local_addr().unwrap().port().to_string());
+    let [port_a, port_b] =
+        [&action_a, &action_b].map(|socket| socket.local_addr().unwrap().port().to_string());
     let cas_members = format!("{cas_port}={cas_pin}");
     let action_members = format!("{port_a}={a_pin},{port_b}={b_pin}");
     let map = root.path().join("fixed.layout");
@@ -103,18 +102,27 @@ fn disposable_ram_settings_are_validated_before_startup_or_mutation() {
     setup("disposable-init", &[authority, &cas_port]);
     setup("disposable-layout", &[map, &cas_members, &action_members]);
     setup("disposable-bind", &[map, &port_a, a]);
-    drop(ports);
     assert!(backend.terminate(START).unwrap().status.success());
 
+    // Force the collision that a port-zero frontend could hit after shutdown.
+    // Binding the enrolled CAS port must still be rejected by the real edge.
+    refused(
+        command("disposable-edge", &[map, &cas_port]).env(BYTES, "0"),
+        "edge cannot listen on a storage or action port",
+    );
+
     let serving = [("disposable-router", authority), ("disposable-edge", map)];
-    // Establish that both original inputs can actually start with caching off.
-    for (role, path) in serving {
-        let mut start = command(role, &[path, "0"]);
+    // Keep unused action ports reserved and release each frontend port only
+    // for its child. Both original inputs must start with caching off.
+    for ((role, path), socket) in serving.into_iter().zip([router_socket, edge_socket]) {
+        let port = restart_ports::release(socket);
+        let mut start = command(role, &[path, &port.to_string()]);
         start
             .env(BYTES, "0")
             .env(ADMISSION, "second-hit")
             .env(COALESCE, "1");
         let mut service = root.start(start, START).unwrap();
+        assert_eq!(service.ready.address.port(), port);
         assert!(service.terminate(START).unwrap().status.success());
     }
 

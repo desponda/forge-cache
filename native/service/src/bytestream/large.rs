@@ -123,19 +123,77 @@ impl AsRef<[u8]> for BufferedRange {
     }
 }
 
-enum State {
-    Ready(LargeRead),
-    Pending(AbortQueued<io::Result<(LargeRead, Option<Vec<u8>>)>>),
+trait ChunkRead {
+    fn read(&mut self) -> io::Result<Option<Vec<u8>>>;
+}
+
+impl ChunkRead for LargeRead {
+    fn read(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.next_chunk()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ChunkRead for forge_service::store::CycleRead {
+    fn read(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.next_chunk()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cycle_frames(
+    reader: forge_service::store::CycleRead,
+    permit: OwnedSemaphorePermit,
+) -> BoxStream<ReadResponse> {
+    let permit = Arc::new(permit);
+    let frames = Frames {
+        state: State::Ready(reader),
+        data: Bytes::new(),
+        permit: permit.clone(),
+    };
+    timed(
+        Box::pin(frames),
+        permit,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cycle_small_frames(
+    bytes: Vec<u8>,
+    permit: OwnedSemaphorePermit,
+) -> BoxStream<ReadResponse> {
+    let permit = Arc::new(permit);
+    let frames = Frames::<LargeRead> {
+        state: State::Done,
+        data: Bytes::from_owner(BufferedRange {
+            bytes,
+            _permit: permit.clone(),
+        }),
+        permit: permit.clone(),
+    };
+    timed(
+        Box::pin(frames),
+        permit,
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    )
+}
+
+enum State<R> {
+    Ready(R),
+    Pending(AbortQueued<ChunkResult<R>>),
     Done,
 }
 
-struct Frames {
-    state: State,
+type ChunkResult<R> = io::Result<(R, Option<Vec<u8>>)>;
+
+struct Frames<R> {
+    state: State<R>,
     data: Bytes,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
-impl Stream for Frames {
+impl<R: ChunkRead + Send + Unpin + 'static> Stream for Frames<R> {
     type Item = Result<ReadResponse, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -153,7 +211,7 @@ impl Stream for Frames {
                     let permit = self.permit.clone();
                     let worker = tokio::task::spawn_blocking(move || {
                         let _guard = permit;
-                        let data = reader.next_chunk()?;
+                        let data = reader.read()?;
                         Ok((reader, data))
                     });
                     self.state = State::Pending(AbortQueued(worker));

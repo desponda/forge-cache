@@ -1,0 +1,523 @@
+//! Interrupt the companion after an authoritative mutation but before it
+//! has saved the reply. The next invocation must use real durable status.
+use super::{
+    large_fixture,
+    rolling_support::{Fleet, report},
+    rolling_turnover::{direct_presence, prepare_cas, reject, turnover_owner},
+    *,
+};
+use placement_oracle::Placement;
+use std::fs;
+
+#[path = "../../examples/rolling-expand.rs"]
+mod expand;
+
+fn path(path: &Path) -> String {
+    path.to_str().unwrap().into()
+}
+
+fn invoke(args: &[String]) -> Result<serde_json::Value, String> {
+    expand::run(args, |_, _| Ok(()))
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .map_err(|error| error.to_string())
+}
+
+fn rows(fleet: &Fleet<'_>) -> [serde_json::Value; 2] {
+    [0, 1].map(|i| report(&setup(&mut fleet.command(i, "status"))))
+}
+
+// Observe only the service's durable rolling metadata. Locks and edge-local
+// observations do not establish durable progress.
+fn root_records(fleet: &Fleet<'_>) -> [[Option<Vec<u8>>; 3]; 2] {
+    [0, 1].map(|i| {
+        ["head", "identity", "members"].map(|name| match fs::read(fleet.roots[i].join(name)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if name == "head" && error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("cannot read root {i} {name}: {error}"),
+        })
+    })
+}
+
+fn witness(label: &str, belongs: impl Fn(&[u8; 32]) -> bool) -> Blob {
+    use sha2::{Digest as _, Sha256};
+    for i in 0..128 {
+        let bytes = format!("{label}-{i}");
+        if belongs(&Sha256::digest(bytes.as_bytes()).into()) {
+            return Blob::new(bytes.as_bytes());
+        }
+    }
+    panic!("missing fixture witness");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rolling_expand_cli_resumes_two_live_appends() {
+    timeout(Duration::from_secs(100), exercise(Profile::Standard))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rolling_expand_cli_large_layout() {
+    timeout(Duration::from_secs(100), exercise(Profile::Large))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rolling_expand_cli_turnover_layout() {
+    timeout(Duration::from_secs(100), exercise(Profile::Turnover))
+        .await
+        .unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Standard,
+    Large,
+    Turnover,
+}
+
+async fn exercise(profile: Profile) {
+    let root = TestRoot::new().unwrap();
+    let map = root.path().join("layout");
+    let cas = ["cas0", "cas1", "cas2"].map(|name| root.store(name).unwrap());
+    let ac = ["ac0", "ac1"].map(|name| root.store(name).unwrap());
+    let pins = cas.each_ref().map(|dir| match profile {
+        Profile::Standard => prepare(dir),
+        Profile::Large => large_fixture::prepare_large(dir),
+        Profile::Turnover => prepare_cas(dir),
+    });
+    let ac_pins = ac.each_ref().map(|dir| prepare(dir));
+    let [a, b, c, left, right] = restart_ports::reserve().unwrap();
+    let ports = [&left, &right].map(|s| s.local_addr().unwrap().port());
+    let start_owner = |i: usize, socket| {
+        let port = restart_ports::release(socket);
+        let service = match profile {
+            Profile::Standard => owner(&root, &cas[i], port),
+            Profile::Large => large_fixture::inventory_owner(&root, &cas[i], port),
+            Profile::Turnover => turnover_owner(&root, &cas[i], port, 4),
+        };
+        (service, format!("{port}={}", pins[i]))
+    };
+    let (initial, first) = start_owner(0, a);
+    setup(
+        command()
+            .arg(match profile {
+                Profile::Standard => "disposable-layout",
+                Profile::Large => "disposable-large-layout",
+                Profile::Turnover => "disposable-turnover-layout",
+            })
+            .arg(&map)
+            .arg(&first)
+            .arg(member_list(ports, &ac_pins)),
+    );
+    let actions = [left, right]
+        .into_iter()
+        .enumerate()
+        .map(|(i, socket)| {
+            let port = restart_ports::release(socket);
+            setup(
+                command()
+                    .arg("disposable-bind")
+                    .arg(&map)
+                    .arg(port.to_string())
+                    .arg(&ac[i]),
+            );
+            authority(&root, &map, port, &ac[i])
+        })
+        .collect::<Vec<_>>();
+    let fleet = Fleet::enroll(&map, ["root-a", "root-b"].map(|n| root.path().join(n)));
+    let spools = ["spool-a", "spool-b"].map(|n| root.store(n).unwrap().canonicalize().unwrap());
+    let edges = [0, 1].map(|i| {
+        let mut start = fleet.edge_command(i, 0);
+        if profile == Profile::Large {
+            start.arg("--spool").arg(&spools[i]);
+        }
+        root.start(start, START).unwrap()
+    });
+    let endpoints = edges.each_ref().map(|edge| edge.ready.address);
+    let clients = edges.each_ref().map(Client::new);
+    let mut owners = vec![initial];
+    let mut placement = Placement::initial(1).unwrap();
+    let first_map = placement.append(1).unwrap();
+    let second_map = first_map.append(1).unwrap();
+    let initial_blob = witness("old", |key| {
+        first_map.route(key) == 1 && second_map.route(key) == 2
+    });
+    clients[0].put(&[&initial_blob]).await;
+    let action_key = digest(b"keep this pre-append action");
+    let action = action_result(&[&initial_blob], None);
+    assert_eq!(
+        clients[0].update(&action_key, &action).await.unwrap(),
+        action
+    );
+    let mut corpus = vec![initial_blob];
+    let mut prior = rows(&fleet);
+    let first_op = root.path().join("op-1");
+
+    for (i, socket) in [b, c].into_iter().enumerate() {
+        if profile != Profile::Standard && i == 1 {
+            break;
+        }
+        let (candidate, addition) = start_owner(i + 1, socket);
+        let op = root.path().join(format!("op-{}", i + 1));
+        let args = |mode: &str, head: &str, add: &str, path_arg: &Path| {
+            [
+                mode.into(),
+                env!("CARGO_BIN_EXE_forge-service").into(),
+                path(&map),
+                head.into(),
+                add.into(),
+                path(path_arg),
+                path(&fleet.roots[1]),
+                path(&fleet.roots[0]),
+            ]
+        };
+        placement = placement.append(1).unwrap();
+        let new = witness(&format!("new-{i}"), |key| placement.route(key) == i + 1);
+        let head = prior[0]["head_sha256"].as_str().unwrap();
+        let resume = ["resume".into(), path(&op)];
+        let before = root_records(&fleet);
+        let preview = invoke(&args("preview", head, &addition, &op)).unwrap();
+        assert_eq!(preview["phase"], "preview");
+        assert_eq!(preview["generation"], (i + 1) as u64);
+        assert!(!op.exists());
+        assert_eq!(rows(&fleet), prior);
+        assert_eq!(root_records(&fleet), before);
+        let apply = args("apply", head, &addition, &op);
+
+        if profile == Profile::Standard && i == 0 {
+            let entry = format!("{}={}", ports[0], ac_pins[0]);
+            let enrolled = root.path().join("already-enrolled");
+            for mode in ["preview", "apply"] {
+                let refused = invoke(&args(mode, head, &entry, &enrolled)).unwrap_err();
+                assert!(
+                    refused.contains("distinct from original CAS and action owners"),
+                    "{refused}"
+                );
+                assert!(!enrolled.exists());
+            }
+            let prior_receipts = [0, 1].map(|r| {
+                let file = root.path().join(format!("enrolled-before-{r}.json"));
+                fs::write(&file, setup(&mut fleet.command(r, "status"))).unwrap();
+                file
+            });
+            reject(
+                fleet
+                    .command(0, "prepare")
+                    .args([head, &entry])
+                    .args(prior_receipts),
+                "CAS ports and pins must be distinct from current and original members",
+            );
+            assert_eq!(root_records(&fleet), before);
+            assert_eq!(rows(&fleet), prior);
+        }
+
+        if i == 0 {
+            let stale = "aa".repeat(32);
+            assert!(invoke(&args("apply", &stale, &addition, &op)).is_err());
+            assert!(invoke(&apply[..7]).is_err());
+            assert!(!op.exists());
+
+            let failed = root.path().join("failed");
+            let port = addition.split_once('=').unwrap().0;
+            let wrong_pin = format!("{port}={}", "ab".repeat(32));
+            let refused = invoke(&args("apply", head, &wrong_pin, &failed)).unwrap_err();
+            assert!(refused.contains("prepare"), "{refused}");
+            assert_eq!(rows(&fleet), prior);
+            assert!(failed.join("intent").exists());
+            assert!(invoke(&args("apply", head, &addition, &failed)).is_err());
+            assert!(invoke(&["resume".into(), path(&failed)]).is_err());
+            assert_eq!(rows(&fleet), prior);
+            assert_eq!(root_records(&fleet), before);
+
+            if profile == Profile::Turnover {
+                // This is a responsive owner with its genuine pin, but it
+                // does not have the turnover storage profile.
+                let dir = root.store("wrong-profile").unwrap();
+                let wrong_pin = large_fixture::prepare_large(&dir);
+                let [socket] = restart_ports::reserve().unwrap();
+                let port = restart_ports::release(socket);
+                let wrong_owner = large_fixture::inventory_owner(&root, &dir, port);
+                let entry = format!("{port}={wrong_pin}");
+                let failed = root.path().join("wrong-profile-op");
+                let preview = invoke(&args("preview", head, &entry, &failed)).unwrap();
+                assert_eq!(preview["phase"], "preview");
+                assert!(!failed.exists());
+                let refused = invoke(&args("apply", head, &entry, &failed)).unwrap_err();
+                assert!(refused.contains("wrong storage member"), "{refused}");
+                assert!(!failed.join("prepared-0.json").exists());
+                let retry = invoke(&["resume".into(), path(&failed)]).unwrap_err();
+                assert!(retry.contains("wrong storage member"), "{retry}");
+                assert_eq!(root_records(&fleet), before);
+                assert_eq!(rows(&fleet), prior);
+                stop(wrong_owner);
+            }
+
+            let mut interrupted = false;
+            let error = expand::run(&apply, |verb, index| {
+                assert_eq!((verb, index), ("prepare", 0));
+                assert!(
+                    invoke(&resume)
+                        .unwrap_err()
+                        .contains("operation directory unavailable")
+                );
+                interrupted = true;
+                Err("dropped prepare response".into())
+            })
+            .unwrap_err();
+            assert!(interrupted && error.to_string().contains("dropped prepare response"));
+            assert!(!op.join("prepared-0.json").exists());
+            let cut = rows(&fleet);
+            assert_eq!(cut[0]["phase"], "prepared");
+            assert_eq!(cut[1], prior[1]);
+            let prepared = root_records(&fleet);
+            assert_ne!(prepared[0][0], before[0][0]);
+            assert_eq!(prepared[0][1..], before[0][1..]);
+            assert_eq!(prepared[1], before[1]);
+            let skew = root.path().join("skew");
+            for mode in ["preview", "apply"] {
+                let refused = invoke(&args(mode, head, &addition, &skew)).unwrap_err();
+                assert!(
+                    refused.contains("expected the exact active predecessor"),
+                    "{refused}"
+                );
+                assert!(!skew.exists());
+                assert_eq!(root_records(&fleet), prepared);
+                assert_eq!(rows(&fleet), cut);
+            }
+            clients[1].read(&[&corpus[0]], &[Code::Ok]).await;
+
+            let mut interrupted = false;
+            let error = expand::run(&resume, |verb, index| {
+                if (verb, index) == ("activate", 0) {
+                    interrupted = true;
+                    return Err("dropped activation response".into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(interrupted && error.to_string().contains("dropped activation response"));
+            assert!(!op.join("active-0.json").exists());
+            let cut = rows(&fleet);
+            assert_eq!(cut[0]["phase"], "active");
+            assert_eq!(cut[1]["phase"], "prepared");
+            assert_eq!(cut[0]["head_sha256"], cut[1]["head_sha256"]);
+            let mixed = root_records(&fleet);
+            assert_ne!(mixed[0][0], prepared[0][0]);
+            assert_ne!(mixed[1][0], before[1][0]);
+            for r in 0..2 {
+                assert_eq!(mixed[r][1..], before[r][1..]);
+            }
+            clients[0].put(&[&new]).await;
+            clients[1].read(&[&corpus[0], &new], &[Code::Ok; 2]).await;
+        } else {
+            assert_eq!(invoke(&apply).unwrap()["phase"], "verified");
+            clients[1].put(&[&new]).await;
+        }
+
+        let summary = invoke(&resume).unwrap();
+        assert_eq!(summary["phase"], "verified");
+        prior = rows(&fleet);
+        let after = root_records(&fleet);
+        for r in 0..2 {
+            assert_ne!(after[r][0], before[r][0]);
+            assert_eq!(after[r][1..], before[r][1..]);
+        }
+        assert_eq!(invoke(&resume).unwrap(), summary);
+        assert_eq!(root_records(&fleet), after);
+        assert_eq!(summary["head_sha256"], prior[0]["head_sha256"]);
+        assert_eq!(prior[0]["head_sha256"], prior[1]["head_sha256"]);
+        for r in 0..2 {
+            for phase in ["before", "prepared", "active", "verified"] {
+                assert!(
+                    op.join(format!("{phase}-{r}.json")).is_file(),
+                    "{phase} {r}"
+                );
+            }
+            assert_eq!(read_json(&op.join(format!("verified-{r}.json"))), prior[r]);
+        }
+
+        if profile == Profile::Turnover {
+            direct_presence(&candidate, &pins[i + 1], &new, Some(true)).await;
+            direct_presence(&candidate, &pins[i + 1], &corpus[0], Some(false)).await;
+        } else {
+            Client::new(&candidate).read(&[&new], &[Code::Ok]).await;
+        }
+        owners.push(candidate);
+        corpus.push(new);
+        let blobs = corpus.iter().collect::<Vec<_>>();
+        for client in &clients {
+            client.read(&blobs, &vec![Code::Ok; blobs.len()]).await;
+            assert_eq!(client.action(&action_key).await.unwrap(), action);
+        }
+    }
+    if profile == Profile::Standard {
+        let stale = invoke(&["resume".into(), path(&first_op)]).unwrap_err();
+        assert!(stale.contains("different head"), "{stale}");
+        assert_eq!(rows(&fleet), prior);
+    }
+    assert_eq!(edges.each_ref().map(|edge| edge.ready.address), endpoints);
+    for node in edges.into_iter().chain(actions).chain(owners) {
+        stop(node);
+    }
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[path = "rolling_scale/model.rs"]
+mod wide_oracle;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rolling_expand_cli_crosses_eight_and_resumes_from_compact_predecessor() {
+    timeout(Duration::from_secs(100), exercise_wide())
+        .await
+        .unwrap();
+}
+
+async fn exercise_wide() {
+    let root = TestRoot::new().unwrap();
+    let map = root.path().join("layout");
+    let [cas @ .., left, right] = restart_ports::reserve::<12>().unwrap();
+    let ac_ports = [&left, &right].map(|slot| slot.local_addr().unwrap().port());
+    let mut members = Vec::new();
+    let mut owners = Vec::new();
+    for (i, socket) in cas.into_iter().enumerate() {
+        let store = root.store(&format!("cas-{i}")).unwrap();
+        let pin = prepare(&store);
+        let port = restart_ports::release(socket);
+        members.push(format!("{port}={pin}"));
+        owners.push(owner(&root, &store, port));
+    }
+    let ac = [root.store("ac-0").unwrap(), root.store("ac-1").unwrap()];
+    let pins = ac.each_ref().map(|dir| prepare(dir));
+    setup(
+        command()
+            .arg("disposable-layout")
+            .arg(&map)
+            .arg(members[..8].join(","))
+            .arg(member_list(ac_ports, &pins)),
+    );
+    let actions = [left, right]
+        .into_iter()
+        .zip(&ac)
+        .map(|(socket, store)| {
+            let port = restart_ports::release(socket);
+            setup(
+                command()
+                    .arg("disposable-bind")
+                    .arg(&map)
+                    .arg(port.to_string())
+                    .arg(store),
+            );
+            authority(&root, &map, port, store)
+        })
+        .collect::<Vec<_>>();
+    let fleet = Fleet::enroll(&map, ["root-a", "root-b"].map(|n| root.path().join(n)));
+    let edges = [0, 1].map(|i| root.start(fleet.edge_command(i, 0), START).unwrap());
+    let endpoints = edges.each_ref().map(|edge| edge.ready.address);
+    let clients = edges.each_ref().map(Client::new);
+    let initial = Blob::new(b"wide original bytes");
+    clients[1].put(&[&initial]).await;
+    let mut prior = rows(&fleet);
+    for width in [9, 10] {
+        let history = if width == 9 {
+            &[8, 9][..]
+        } else {
+            &[8, 9, 10][..]
+        };
+        let expected = wide_oracle::cut(history);
+        let new = witness(&format!("append-{width}"), |key| {
+            let bucket = u16::from_le_bytes([key[0], key[1]]) as usize;
+            usize::from(expected.active[bucket].0) == width - 1
+        });
+        let op = root.path().join(format!("op-{width}"));
+        let resume = ["resume".into(), path(&op)];
+        let mut args = [
+            "preview".into(),
+            env!("CARGO_BIN_EXE_forge-service").into(),
+            path(&map),
+            prior[0]["head_sha256"].as_str().unwrap().into(),
+            members[width - 1].clone(),
+            path(&op),
+            path(&fleet.roots[1]),
+            path(&fleet.roots[0]),
+        ];
+        assert_eq!(
+            invoke(&args).unwrap()["cas"],
+            serde_json::json!(members[..width])
+        );
+        assert!(!op.exists());
+        assert_eq!(rows(&fleet), prior);
+        args[0] = "apply".into();
+        let first_cut = expand::run(&args, |verb, i| {
+            assert_eq!((verb, i), ("prepare", 0));
+            Err("lost compact prepare reply".into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            first_cut.to_string(),
+            format!(
+                "lost compact prepare reply; preserve evidence, correct the reported issue and run rolling-expand resume {}",
+                op.display()
+            ),
+        );
+        assert!(!op.join("prepared-0.json").exists());
+        let cut = rows(&fleet);
+        assert_eq!(cut[0]["phase"], "prepared");
+        assert_eq!(cut[0]["cas_count"], width);
+        assert_eq!(cut[1], prior[1]);
+        if width == 10 {
+            assert_eq!(read_json(&op.join("before-0.json")), prior[0]);
+        }
+        let second_cut = expand::run(&resume, |verb, i| {
+            if (verb, i) == ("activate", 0) {
+                return Err("lost compact active reply".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            second_cut.to_string(),
+            format!(
+                "lost compact active reply; preserve evidence, correct the reported issue and run rolling-expand resume {}",
+                op.display()
+            ),
+        );
+        assert!(!op.join("active-0.json").exists());
+        let cut = rows(&fleet);
+        assert_eq!(cut[0]["phase"], "active");
+        assert_eq!(cut[1]["phase"], "prepared");
+        assert_eq!(cut[0]["head_sha256"], cut[1]["head_sha256"]);
+        clients[0].put(&[&new]).await;
+        clients[1].read(&[&initial, &new], &[Code::Ok; 2]).await;
+        Client::new(&owners[width - 1])
+            .read(&[&new], &[Code::Ok])
+            .await;
+        let verified = invoke(&resume).unwrap();
+        assert_eq!(verified["phase"], "verified");
+        assert_eq!(verified["cas"], serde_json::json!(members[..width]));
+        assert_eq!(invoke(&resume).unwrap(), verified);
+        prior = rows(&fleet);
+        for (i, row) in prior.iter().enumerate() {
+            assert_eq!(row["cas_count"], width);
+            assert_eq!(row["phase"], "active");
+            assert!(row.get("cas").is_none());
+            assert_eq!(row["head_sha256"], verified["head_sha256"]);
+            assert_eq!(
+                fs::read(op.join(format!("verified-{i}.json"))).unwrap(),
+                format!("{row}\n").as_bytes(),
+            );
+        }
+        clients[0].read(&[&initial, &new], &[Code::Ok; 2]).await;
+    }
+    let stale = invoke(&["resume".into(), path(&root.path().join("op-9"))]).unwrap_err();
+    assert!(stale.contains("different head"), "{stale}");
+    assert_eq!(rows(&fleet), prior);
+    assert_eq!(edges.each_ref().map(|edge| edge.ready.address), endpoints);
+    for node in edges.into_iter().chain(actions).chain(owners) {
+        stop(node);
+    }
+}
