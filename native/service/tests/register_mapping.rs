@@ -7,6 +7,8 @@
 mod rpc;
 #[allow(dead_code)]
 mod support;
+#[path = "register_mapping/upload_terminal_error.rs"]
+mod upload_terminal_error;
 #[allow(dead_code, clippy::doc_lazy_continuation)]
 mod wire {
     tonic::include_proto!("api");

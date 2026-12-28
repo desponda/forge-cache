@@ -321,3 +321,145 @@ async fn disposable_cas_window_replays_bazel_byte_pressure() {
     .await
     .expect("Bazel-size CAS window fixture deadline");
 }
+
+const DISTINCT_VICTIM_BYTES: u64 = 8191;
+
+fn pinned<T>(body: T, pin: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(body);
+    request.set_timeout(RPC);
+    request.metadata_mut().insert(
+        "x-forge-static-replica-v1",
+        format!("disposable-v1-{pin}").parse().unwrap(),
+    );
+    request
+}
+
+async fn upload_pinned(
+    stream: &mut large_streams::Streams,
+    pin: &str,
+    bytes: &[u8],
+) -> Result<i64, tonic::Status> {
+    use wire::google::bytestream::WriteRequest;
+
+    let name = large_streams::blob_name(&digest(bytes));
+    let frame = WriteRequest {
+        resource_name: format!("uploads/distinct-victim/{name}"),
+        write_offset: 0,
+        finish_write: true,
+        data: bytes.to_vec(),
+    };
+    let response = stream
+        .wire
+        .write(pinned(tokio_stream::iter([frame]), pin))
+        .await?;
+    Ok(response.into_inner().committed_size)
+}
+
+async fn read_pinned(stream: &mut large_streams::Streams, pin: &str, bytes: &[u8], expected: Code) {
+    use wire::google::bytestream::ReadRequest;
+
+    let request = ReadRequest {
+        resource_name: large_streams::blob_name(&digest(bytes)),
+        ..Default::default()
+    };
+    let response = stream.wire.read(pinned(request, pin)).await;
+    if expected != Code::Ok {
+        assert_eq!(response.unwrap_err().code(), expected);
+        return;
+    }
+    let mut frames = response.unwrap().into_inner();
+    let mut offset = 0;
+    while let Some(frame) = frames.message().await.unwrap() {
+        assert!(frame.data.len() <= bytes.len() - offset);
+        let end = offset + frame.data.len();
+        assert_eq!(frame.data, bytes[offset..end]);
+        offset = end;
+    }
+    assert_eq!(offset, bytes.len());
+}
+
+#[tokio::test]
+async fn disposable_turnover_rpc_reaches_distinct_victim_and_reopens() {
+    timeout(Duration::from_secs(60), async {
+        let root = TestRoot::new().unwrap();
+        let dir = root.store("distinct-victim").unwrap();
+        let pin = rolling_turnover::prepare_cas(&dir);
+        let [socket] = restart_ports::reserve().unwrap();
+        let port = restart_ports::release(socket);
+        let start = || {
+            let mut cmd = command();
+            cmd.arg("disposable-owner").arg(&dir).args([
+                port.to_string(),
+                DISTINCT_VICTIM_BYTES.to_string(),
+                "16".to_owned(),
+                "16".to_owned(),
+            ]);
+            let owner = root
+                .start(cmd, START)
+                .expect("open prepared turnover owner");
+            assert_eq!(owner.ready.address.port(), port);
+            owner
+        };
+        let segment = dir.join(forge_service::store::STORE_SEGMENT_FILE);
+        let small = [0x91; 245];
+        let old = [0x42; 4096];
+        let incoming = [0x43; 4096];
+
+        let owner = start();
+        let mut stream = large_streams::Streams::new(&owner, None);
+        for bytes in [small.as_slice(), old.as_slice()] {
+            assert_eq!(
+                upload_pinned(&mut stream, &pin, bytes).await.unwrap(),
+                bytes.len() as i64
+            );
+        }
+        assert_eq!(std::fs::metadata(&segment).unwrap().len(), 4341);
+
+        // Read only the large resident. The small cold candidate in
+        // queue order cannot free enough space. Rotating the warm large
+        // resident must not let the small key spend the second offer.
+        read_pinned(&mut stream, &pin, &old, Code::Ok).await;
+        assert_eq!(
+            upload_pinned(&mut stream, &pin, &incoming)
+                .await
+                .unwrap_or_else(|error| panic!(
+                    "refill RPC failed with {:?}: {}",
+                    error.code(),
+                    error.message()
+                )),
+            4096
+        );
+        assert_eq!(std::fs::metadata(&segment).unwrap().len(), 4341);
+
+        for (bytes, expected) in [
+            (small.as_slice(), Code::Ok),
+            (old.as_slice(), Code::NotFound),
+            (incoming.as_slice(), Code::Ok),
+        ] {
+            read_pinned(&mut stream, &pin, bytes, expected).await;
+        }
+        // Let the client runtime close its HTTP/2 connection while the
+        // server drains and the fixture waits for its graceful exit.
+        drop(stream);
+        tokio::task::spawn_blocking(move || stop(owner))
+            .await
+            .expect("join original owner shutdown");
+
+        let reopened = start();
+        let mut stream = large_streams::Streams::new(&reopened, None);
+        for (bytes, expected) in [
+            (small.as_slice(), Code::Ok),
+            (old.as_slice(), Code::NotFound),
+            (incoming.as_slice(), Code::Ok),
+        ] {
+            read_pinned(&mut stream, &pin, bytes, expected).await;
+        }
+        assert_eq!(std::fs::metadata(&segment).unwrap().len(), 4341);
+        drop(stream);
+        tokio::task::spawn_blocking(move || stop(reopened))
+            .await
+            .expect("join reopened owner shutdown");
+    })
+    .await
+    .expect("distinct retention victim RPC deadline");
+}
