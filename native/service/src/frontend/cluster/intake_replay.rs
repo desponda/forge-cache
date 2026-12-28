@@ -418,3 +418,6 @@ async fn legacy_cluster_write_requires_clean_eof_and_recovers_after_cancel() {
     .await
     .expect("legacy intake test deadline");
 }
+
+#[path = "namespace_compact.rs"]
+mod namespace_compact;

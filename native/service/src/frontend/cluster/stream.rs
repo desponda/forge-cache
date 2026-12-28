@@ -1056,6 +1056,18 @@ impl Cluster {
             .await
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn write_named_intake(
+        &self,
+        intake: WriteIntake,
+        canonical: crate::bytestream::CanonicalUpload,
+    ) -> Result<Response<WriteResponse>, Status> {
+        assert!(self.spool.is_none());
+        let ((key, name, bytes), permit) = intake.buffered_as(canonical).await?;
+        self.finish_buffered_write(key, name, bytes, permit, None)
+            .await
+    }
+
     async fn finish_buffered_write(
         &self,
         key: [u8; 32],
