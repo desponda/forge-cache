@@ -162,6 +162,16 @@ services.
 
 ## Rolling one-copy CAS turnover
 
+On Linux, the focused store tests verify tail and aligned-gap refill at
+the same tiny quota across both insertion orders and all initial popularity
+states. They also check that a fragmented layout without an eligible victim
+refuses the upload and preserves its residents.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib singleton_pressure
+```
+
 ```sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_edges rolling_turnover
@@ -731,6 +741,12 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test disposable_max_handoff -- --show-output
 ```
 
+The shared Linux [port reservation test](../native/service/tests/support/restart_ports.rs)
+holds a duplicate listener descriptor through release to model a concurrent
+child before exec. A sibling must avoid the offline port. The test must
+rebind the original address on its first attempt, and a second bind while
+that listener is active must fail.
+
 The maximum-size case has its own default Cargo target. Cargo finishes
 one target before starting the next, so the 128 MiB proof does not
 compete with the other large edge fixtures in the same test harness.
@@ -738,6 +754,14 @@ The fixture still reads the full output, range and companion batch
 concurrently after killing the owner. Check the reported update and
 lookup times separately. Both still use the service's ordinary proof
 deadlines.
+
+The service test profile uses release optimization level 3 for `sha2`
+alone. Debug assertions and overflow checks remain enabled.
+An unoptimized 128 MiB lookup exceeded the eight-second peer deadline on
+hosted Linux. For a paired control on the same host, add
+`--config profile.test.package.sha2.opt-level=0` before `--test` in the
+last command. Keep failures and compare both timings. These runs check
+the download contract. Measure production latency separately.
 
 In the healthy comparison both lookups require two owner streams
 because owner-local verification is off. The default full download
@@ -2691,6 +2715,11 @@ With Helm on PATH, run the offline mount and cleanup faults using
 `cargo run --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
 The fixture uses a local stand-in for kubectl. It renders the actual audit template
 and checks the container, writable root mount, claim identity and deletion rules.
+The five offline Helm calls share 25 seconds of elapsed command time. The first
+can use up to 10 seconds for startup and rendering. Each later call gets at most
+5 seconds or the remaining budget, whichever is smaller. The shell guards keep
+their own deadlines. Run the budget and failure checks on Unix without Helm
+using `cargo test --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
 
 The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
 a CLI replay using deterministic snapshots. Run it on Linux from the
