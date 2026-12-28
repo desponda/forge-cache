@@ -4877,6 +4877,17 @@ before extracting only `etcd` and `etcdctl`. Each test uses disposable
 loopback processes and must report exactly one named pass within 130 seconds.
 This checks process loss on one host. Voters remain running during the faults.
 
+The separate `voter-owner-loss` job runs two exact, ignored cases serially:
+`replace::strict::strict_standard_loss_refuses_new_owner` and
+`deferred_cut::deferred_download_finishes_exactly_after_its_owner_is_lost_after_progress`.
+The strict case checks command refusal, unchanged catalog metadata and verified
+reads after owner loss. The two-ack case checks completion of an open client
+response by consuming one verified frame, observing source death, and then
+consuming the remaining exact bytes through clean EOF without another source
+attempt. Transport may already have buffered the remaining response.
+Each case has a 130-second deadline and a five-second kill grace. The job has
+12 minutes including setup and the locked harness build.
+
 On an isolated Linux AMD64 worker with the locked service dependencies
 cached, run from the repository root with an absolute, executable scratch
 directory in `RUNNER_TEMP`. The [controls](../test/ci/voter-loss-test.sh)
@@ -4887,6 +4898,7 @@ and procps. The live run also needs Cargo, curl and GNU tar.
 ```sh
 bash test/ci/voter-loss-test.sh
 bash test/ci/voter-loss.sh
+bash test/ci/voter-loss.sh voter-owner-loss
 ```
 
 Linux selects [service example harnesses](../test/ci/README.md#example-tests)

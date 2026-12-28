@@ -5,7 +5,7 @@ umask 077
 [[ $# -le 1 ]] || exit 2
 suite=${1-loss}
 case $suite in
-    loss|voter-reclaim|voter-sweep) ;;
+    loss|voter-reclaim|voter-sweep|voter-owner-loss) ;;
     *) echo "Unknown voter suite: $suite" >&2; exit 2 ;;
 esac
 [[ $(uname -sm) == 'Linux x86_64' && ${RUNNER_TEMP:-} == /* ]] ||
@@ -112,6 +112,10 @@ case $suite in
     loss)
         run_case strict::three_acks_survive_worker_loss_and_cold_reopen 130
         run_case quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts 130
+        ;;
+    voter-owner-loss)
+        run_case replace::strict::strict_standard_loss_refuses_new_owner 130
+        run_case deferred_cut::deferred_download_finishes_exactly_after_its_owner_is_lost_after_progress 130
         ;;
     voter-reclaim)
         run_case reclaim::rolling_reclaim_trims_only_moved_copies_and_preserves_catalog_and_service 160

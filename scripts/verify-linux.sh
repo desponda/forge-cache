@@ -162,7 +162,7 @@ service_contracts() {
 [[ $# == 1 ]] || { echo 'One verification suite is required' >&2; exit 2; }
 case $1 in
     native) native; exit ;;
-    tests-[1-9]|tests-10|voter-reclaim|voter-sweep|guest-unit|guest-tools|examples|service-contracts|bazel-smoke|bazel-cluster|bazel-recovery) ;;
+    tests-[1-9]|tests-10|voter-reclaim|voter-sweep|voter-owner-loss|guest-unit|guest-tools|examples|service-contracts|bazel-smoke|bazel-cluster|bazel-recovery) ;;
     *) echo "Unknown verification suite: $1" >&2; exit 2 ;;
 esac
 cargo fetch --locked --manifest-path native/service/Cargo.toml
@@ -186,7 +186,7 @@ case $1 in
             bash test/ci/voter-loss.sh
         fi
         ;;
-    voter-reclaim|voter-sweep) bash test/ci/voter-loss.sh "$1" ;;
+    voter-reclaim|voter-sweep|voter-owner-loss) bash test/ci/voter-loss.sh "$1" ;;
     guest-unit)
         bash test/guest/test-owner-address.sh
         cd native/service
