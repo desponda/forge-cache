@@ -46,7 +46,13 @@ async fn exercise() {
     let root = Fixture::new(Duration::from_secs(75));
     let actions = root.store("actions");
     let mut owners: Vec<_> = (0..6).map(|slot| Node::owner(&root, slot, false)).collect();
-    let mut authority = router(&root, &actions, &owners, 0, None, true);
+    let mut authority = router(
+        &root,
+        &actions,
+        &owners,
+        Ports::Fresh { inventory: false },
+        true,
+    );
     let client = Client::connect(&authority).await;
     let blobs = [Blob::new(b"alpha"), Blob::new(b"beta"), Blob::new(b"delta")];
     assert_eq!(blobs.each_ref().map(|blob| blob.prefix % 2), [0, 0, 1]);
@@ -73,7 +79,7 @@ async fn exercise() {
         .unwrap()
         .write_all(b"unrelated file")
         .unwrap();
-    authority = router(&root, &actions, &owners, 0, None, true);
+    authority = router(&root, &actions, &owners, Ports::Restart(&authority), true);
     expect_report(&actions, entries.clone(), false, false).await;
     assert_eq!(fs::read(&marker).unwrap(), b"unrelated file");
     drop(old);
@@ -84,7 +90,7 @@ async fn exercise() {
     let mut blocked = cli::Call::start(&actions);
     let (accepted, _) = timeout(EXIT, collision.accept()).await.unwrap().unwrap();
     blocked.signal("-STOP");
-    authority = router(&root, &actions, &owners, 0, None, true);
+    authority = router(&root, &actions, &owners, Ports::Restart(&authority), true);
     let client = Client::connect(&authority).await;
     write_actions(&client, "occupied address", 2).await;
     drop((accepted, collision));

@@ -19,6 +19,8 @@ mod codec {
 mod cli;
 #[path = "repair_contracts/fairness.rs"]
 mod fairness;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[path = "repair_contracts/resumption.rs"]
 mod resumption;
 #[path = "repair_contracts/status.rs"]
@@ -28,7 +30,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     fs,
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Command,
@@ -70,10 +72,45 @@ impl Fixture {
         self.root.store(name).unwrap()
     }
 
-    fn start(&self, command: Command) -> Service {
-        self.root
+    fn start(&self, ports: Ports<'_>, command: impl FnOnce(u16) -> Command) -> Service {
+        let (rpc, metrics, reservations) = match ports {
+            Ports::Fresh { inventory: true } => {
+                let [rpc, inventory] = restart_ports::reserve().expect("reserve fixture endpoints");
+                (
+                    reserved_address(&rpc),
+                    Some(reserved_address(&inventory)),
+                    [Some(rpc), Some(inventory)],
+                )
+            }
+            Ports::Fresh { inventory: false } => {
+                let [rpc] = restart_ports::reserve().expect("reserve fixture endpoint");
+                (reserved_address(&rpc), None, [Some(rpc), None])
+            }
+            Ports::Restart(node) => {
+                assert!(
+                    node.service.is_none(),
+                    "restart requires a reaped fixture service"
+                );
+                (node.address, node.metrics, [None, None])
+            }
+        };
+        let mut command = command(rpc.port());
+        if let Some(address) = metrics {
+            inventory(&mut command, address.port());
+        }
+        // Keep the listener reservations until the entire command is ready.
+        for reservation in reservations.into_iter().flatten() {
+            restart_ports::release(reservation);
+        }
+        let service = self
+            .root
             .start_until(command, START, self.deadline)
-            .expect("fixture readiness")
+            .unwrap_or_else(|error| {
+                panic!("fixture readiness at {rpc} with inventory {metrics:?}: {error:?}")
+            });
+        assert_eq!(service.ready.address, rpc);
+        assert_eq!(service.ready.inventory, metrics);
+        service
     }
 }
 
@@ -105,6 +142,15 @@ struct Node {
     service: Option<Service>,
 }
 
+enum Ports<'a> {
+    Fresh { inventory: bool },
+    Restart(&'a Node),
+}
+
+fn reserved_address(listener: &TcpListener) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port())
+}
+
 fn inventory(command: &mut Command, port: u16) {
     command.env("FORGE_INVENTORY_PORT", port.to_string());
     command.env("FORGE_MAX_BYTES", (1 << 20).to_string());
@@ -114,12 +160,12 @@ fn inventory(command: &mut Command, port: u16) {
 impl Node {
     fn owner(root: &Fixture, slot: usize, metrics: bool) -> Self {
         let dir = root.store(&format!("owner-{slot}"));
-        let mut command = root.root.owner(&dir, 0);
-        if metrics {
-            inventory(&mut command, 0);
-        }
-        command.env("TOKIO_WORKER_THREADS", "2");
-        Self::new(dir, root.start(command))
+        let service = root.start(Ports::Fresh { inventory: metrics }, |port| {
+            let mut command = root.root.owner(&dir, port);
+            command.env("TOKIO_WORKER_THREADS", "2");
+            command
+        });
+        Self::new(dir, service)
     }
 
     fn new(dir: PathBuf, service: Service) -> Self {
@@ -138,27 +184,16 @@ impl Node {
     }
 
     fn rejoin(&mut self, root: &Fixture) {
-        assert!(self.service.is_none());
-        let mut command = root.root.owner(&self.dir, self.address.port());
-        command.env(STRICT, "1").env("TOKIO_WORKER_THREADS", "2");
-        if let Some(address) = self.metrics {
-            inventory(&mut command, address.port());
-        }
-        let service = root.start(command);
-        assert_eq!(service.ready.address, self.address);
-        assert_eq!(service.ready.inventory, self.metrics);
+        let service = root.start(Ports::Restart(self), |port| {
+            let mut command = root.root.owner(&self.dir, port);
+            command.env(STRICT, "1").env("TOKIO_WORKER_THREADS", "2");
+            command
+        });
         self.service = Some(service);
     }
 }
 
-fn router(
-    root: &Fixture,
-    dir: &Path,
-    owners: &[Node],
-    port: u16,
-    metrics_port: Option<u16>,
-    degraded: bool,
-) -> Node {
+fn router(root: &Fixture, dir: &Path, owners: &[Node], ports: Ports<'_>, degraded: bool) -> Node {
     let groups: Vec<_> = owners
         .as_chunks::<3>()
         .0
@@ -166,25 +201,18 @@ fn router(
         .map(|group| std::array::from_fn(|i| group[i].address.port()))
         .collect();
     assert_eq!(groups.len() * 3, owners.len());
-    let mut command = root.root.router(dir, port, &groups);
-    command.env("TOKIO_WORKER_THREADS", "2");
-    if degraded {
-        command.env("FORGE_MIRROR_ACKS", "2");
-    }
-    if let Some(port) = metrics_port {
-        inventory(&mut command, port);
-    }
-    if dir.join("members.v1").exists() {
-        command.env(STRICT, "1");
-    }
-    let node = Node::new(dir.to_owned(), root.start(command));
-    if port != 0 {
-        assert_eq!(node.address.port(), port);
-    }
-    if let Some(port) = metrics_port.filter(|&port| port != 0) {
-        assert_eq!(node.metrics.unwrap().port(), port);
-    }
-    node
+    let service = root.start(ports, |port| {
+        let mut command = root.root.router(dir, port, &groups);
+        command.env("TOKIO_WORKER_THREADS", "2");
+        if degraded {
+            command.env("FORGE_MIRROR_ACKS", "2");
+        }
+        if dir.join("members.v1").exists() {
+            command.env(STRICT, "1");
+        }
+        command
+    });
+    Node::new(dir.to_owned(), service)
 }
 
 struct Client(Channel);
