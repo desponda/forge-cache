@@ -496,3 +496,121 @@ async fn check_stream() {
     drop((frames, stream));
     stop(next).await;
 }
+
+fn pod_start(dir: &Path, uid: &str, pin: &str) -> Command {
+    let mut cmd = command();
+    settings(&mut cmd, 4096, 2)
+        .arg("pod-cycle-owner")
+        .arg(dir)
+        .args([uid, pin, "0"]);
+    cmd
+}
+
+fn pod_init(dir: &Path, uid: &str) -> String {
+    let result = process::output(
+        settings(&mut command(), 4096, 2)
+            .arg("pod-cycle-init")
+            .arg(dir)
+            .arg(uid),
+        WAIT,
+        8192,
+    )
+    .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn pod_cycle_owner_proves_incarnation_and_files_before_readiness() {
+    use std::fs;
+
+    const UID: &str = "10000000-0000-0000-0000-000000000001";
+    const NEW_UID: &str = "10000000-0000-0000-0000-000000000002";
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("pod").unwrap();
+    let fresh = root.store("fresh").unwrap();
+    let pin = pod_init(&dir, UID);
+    let store = dir.join("store");
+    let index = store.join(INDEX);
+    let original = fs::read(&index).unwrap();
+    rejected(&root, pod_start(&dir, NEW_UID, &pin));
+    rejected(&root, pod_start(&fresh, UID, &pin));
+    assert!(fs::read_dir(&fresh).unwrap().next().is_none());
+    let new_pin = pod_init(&fresh, NEW_UID);
+    assert_ne!(pin, new_pin);
+    rejected(&root, pod_start(&dir, UID, &new_pin));
+    assert_eq!(fs::read(&index).unwrap(), original);
+
+    let record = dir.join("pod-cycle.v1");
+    let saved_record = fresh.join("saved-record");
+    fs::rename(&record, &saved_record).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    assert!(!record.exists());
+    fs::rename(&saved_record, &record).unwrap();
+    let mut wrong_limits = pod_start(&dir, UID, &pin);
+    wrong_limits.env("FORGE_MAX_OBJECTS", "3");
+    rejected(&root, wrong_limits);
+
+    let live = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    let data = b"same pod after restart";
+    let digest = digest(data);
+    let typed = format!("cycle-v1.{pin}");
+    assert_eq!(
+        statuses(channel(&live).await, &typed, &[(&digest, data)]).await,
+        [0]
+    );
+    stop(live).await;
+
+    let live = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
+    let client = channel(&live).await;
+    require_capabilities(client.clone(), &pin).await;
+    let reply = ContentAddressableStorageClient::new(client)
+        .batch_read_blobs(request(
+            Some(&typed),
+            api::BatchReadBlobsRequest {
+                digests: vec![digest],
+                digest_function: 1,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    let rows = identity(reply, &typed).responses;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status.as_ref().unwrap().code, 0);
+    assert_eq!(rows[0].data.as_ref(), data);
+    let mut live = live;
+    assert!(!live.crash(WAIT).unwrap().status.success());
+    let reopened = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
+    require_capabilities(channel(&reopened).await, &pin).await;
+    stop(reopened).await;
+
+    let saved = fresh.join("saved-store");
+    fs::rename(&store, &saved).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    fs::rename(fresh.join("store"), &store).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    fs::rename(&store, fresh.join("store")).unwrap();
+    fs::rename(&saved, &store).unwrap();
+    let saved_index = fresh.join("saved-index");
+    fs::rename(&index, &saved_index).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    fs::copy(fresh.join("store").join(INDEX), &index).unwrap();
+    let substitute = fs::read(&index).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    assert_eq!(fs::read(&index).unwrap(), substitute);
+
+    // A valid foreign index written into the original inode reaches the
+    // existing cycle pin check. It must never trim the original segment.
+    fs::rename(&saved_index, &index).unwrap();
+    fs::write(&index, substitute).unwrap();
+    let segment = store.join(SEGMENT);
+    let payload = fs::read(&segment).unwrap();
+    assert!(!payload.is_empty());
+    rejected(&root, pod_start(&dir, UID, &pin));
+    assert_eq!(fs::read(&segment).unwrap(), payload);
+}
