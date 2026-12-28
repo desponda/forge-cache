@@ -719,6 +719,16 @@ fn direct(verb: &str, control: &Path, media: &Path, objects: u64) -> Command {
     cmd
 }
 
+fn consume(control: &Path, media: &Path, uid: &str, port: &str) -> Command {
+    let mut cmd = command();
+    settings(&mut cmd, 4096, 2)
+        .arg("pod-cycle-direct-owner")
+        .arg(control)
+        .arg(media)
+        .args([uid, port, "--consume-authorized"]);
+    cmd
+}
+
 fn direct_output(cmd: &mut Command, expected: Option<&str>) -> String {
     let out = process::output(cmd, WAIT, 8192).unwrap();
     match expected {
@@ -755,6 +765,11 @@ fn direct_spent_cut_refuses_same_uid_same_quota_foreign_volume() {
         Some("spent first-use"),
     );
     direct_output(
+        &mut consume(&control, &media, DIRECT_UID, "0"),
+        Some("spent first-use"),
+    );
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+    direct_output(
         settings(&mut command(), 4096, 2)
             .arg("pod-cycle-init")
             .arg(&foreign)
@@ -774,6 +789,10 @@ fn direct_spent_cut_refuses_same_uid_same_quota_foreign_volume() {
     );
     direct_output(
         &mut direct("owner", &control, &media, 2),
+        Some("spent first-use"),
+    );
+    direct_output(
+        &mut consume(&control, &media, DIRECT_UID, "0"),
         Some("spent first-use"),
     );
     assert_eq!(fs::read_to_string(record).unwrap(), spent);
@@ -873,4 +892,125 @@ async fn direct_first_use_replays_pin_and_preserves_bytes_across_restart() {
         Some("identity or quotas changed"),
     );
     assert_eq!(fs::read(record).unwrap(), committed);
+}
+
+#[tokio::test]
+async fn direct_owner_consumes_authorized_grant_and_reopens_same_media() {
+    use std::fs;
+
+    let root = TestRoot::new().unwrap();
+    let control = root.store("authority").unwrap();
+    let media = root.store("media").unwrap();
+    let foreign = root.store("foreign").unwrap();
+    let record = control.join("first-use.v1");
+    let start = || consume(&control, &media, DIRECT_UID, "0");
+    rejected(&root, start());
+    assert_eq!(fs::read_dir(&control).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+
+    direct_output(&mut direct("authorize", &control, &media, 2), None);
+    let grant = fs::read_to_string(&record).unwrap();
+    let mut bad_quota = start();
+    bad_quota.env("FORGE_MAX_OBJECTS", "3");
+    let mut env_pin = start();
+    env_pin.env("FORGE_LARGE_CYCLE_PIN", "0".repeat(64));
+    let mut extra = start();
+    extra.arg("extra");
+    let mut invalid_floor = start();
+    invalid_floor.env("FORGE_MIN_FREE_BYTES", "invalid-floor");
+    let mut invalid_verify = start();
+    invalid_verify.env("FORGE_LOCAL_VERIFY", "2");
+    for refusal in [
+        direct("owner", &control, &media, 2),
+        consume(&control, &media, DIRECT_UID, "invalid-port"),
+        consume(&control, &media, "invalid-uid", "0"),
+        consume(&control, &foreign, DIRECT_UID, "0"),
+        bad_quota,
+        env_pin,
+        extra,
+        invalid_floor,
+        invalid_verify,
+    ] {
+        rejected(&root, refusal);
+        assert_eq!(fs::read_to_string(&record).unwrap(), grant);
+        assert_eq!(fs::read_dir(&control).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&media).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&foreign).unwrap().count(), 0);
+    }
+
+    let occupant = media.join("existing");
+    fs::write(&occupant, b"existing payload").unwrap();
+    rejected(&root, start());
+    assert_eq!(fs::read_to_string(&record).unwrap(), grant);
+    assert_eq!(fs::read_dir(&control).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 1);
+    assert_eq!(fs::read(&occupant).unwrap(), b"existing payload");
+    fs::remove_file(occupant).unwrap();
+
+    // Consumption durably commits before attempting to bind. Hold an
+    // actual socket to make this failure and its subsequent retry exact.
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port().to_string();
+    direct_output(
+        &mut consume(&control, &media, DIRECT_UID, &occupied_port),
+        Some("Address already in use"),
+    );
+    let committed = fs::read_to_string(&record).unwrap();
+    drop(occupied);
+    let mut service = root.start(start(), WAIT).unwrap();
+    assert_eq!(fs::read_to_string(&record).unwrap(), committed);
+    let pin = committed
+        .strip_prefix(grant.strip_suffix("authorized\n").unwrap())
+        .unwrap()
+        .strip_prefix("committed ")
+        .unwrap()
+        .strip_suffix('\n')
+        .unwrap();
+    let typed = format!("cycle-v1.{pin}");
+    let control_lock = fs::File::open(&control).unwrap();
+    let media_lock = fs::File::open(&media).unwrap();
+    for lock in [&control_lock, &media_lock] {
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    }
+    let payload = b"preserved after consuming first use";
+    let key = digest(payload);
+    require_capabilities(channel(&service).await, pin).await;
+    assert_eq!(
+        statuses(channel(&service).await, &typed, &[(&key, payload)]).await,
+        [0]
+    );
+    let address = service.ready.address;
+    let exit = service.crash(WAIT).unwrap();
+    assert!(!exit.status.success(), "{exit:?}");
+    assert_eq!(exit.stdout, format!("{address}\n"));
+    assert_eq!(fs::read_to_string(&record).unwrap(), committed);
+
+    let service = root.start(start(), WAIT).unwrap();
+    require_capabilities(channel(&service).await, pin).await;
+    let reply = ContentAddressableStorageClient::new(channel(&service).await)
+        .batch_read_blobs(request(
+            Some(&typed),
+            api::BatchReadBlobsRequest {
+                digests: vec![key.clone()],
+                digest_function: 1,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    let rows = identity(reply, &typed).responses;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].digest.as_ref(), Some(&key));
+    assert_eq!(rows[0].compressor, 0);
+    assert!(rows[0].status.is_none());
+    assert_eq!(rows[0].data.as_ref(), payload);
+    stop(service).await;
+    assert_eq!(fs::read_to_string(&record).unwrap(), committed);
+
+    let new_uid = "10000000-0000-0000-0000-000000000002";
+    rejected(&root, consume(&control, &media, new_uid, "0"));
+    rejected(&root, consume(&control, &foreign, DIRECT_UID, "0"));
+    assert_eq!(fs::read_to_string(&record).unwrap(), committed);
+    assert_eq!(fs::read_dir(&control).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&foreign).unwrap().count(), 0);
 }

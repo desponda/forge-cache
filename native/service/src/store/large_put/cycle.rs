@@ -80,13 +80,21 @@ impl LargeCycle {
         Self::load(dir, Some(expected), [bytes, objects, parts])
     }
 
-    fn load(dir: &Path, expected: Option<Key>, limits: [u64; 3]) -> io::Result<Self> {
-        let [bytes, objects, parts] = limits;
-        if limits.contains(&0)
+    /// Check the cycle admission limits without opening or creating any files.
+    pub fn validate_quotas([bytes, objects, parts]: [u64; 3]) -> io::Result<()> {
+        if [bytes, objects, parts].contains(&0)
             || bytes > i64::MAX as u64
             || parts > large_retire::MAX_PARTS
-            || !dir.symlink_metadata()?.is_dir()
         {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    fn load(dir: &Path, expected: Option<Key>, limits: [u64; 3]) -> io::Result<Self> {
+        Self::validate_quotas(limits)?;
+        let [bytes, objects, parts] = limits;
+        if !dir.symlink_metadata()?.is_dir() {
             return Err(ErrorKind::InvalidInput.into());
         }
         for entry in fs::read_dir(dir)? {

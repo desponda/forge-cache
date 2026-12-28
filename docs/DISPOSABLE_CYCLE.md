@@ -173,6 +173,23 @@ typed loopback service are unchanged. Directory identity provides
 continuity under local custody. It cannot prove physical durability or
 attest a remote Pod. This path changes no routes and leaves the chart gated.
 
+After the separate authorization command, an operator can instead start
+and restart with one invocation:
+
+```sh
+"$FORGE" pod-cycle-direct-owner "$CONTROL" "$MEDIA" "$POD_UID" "$OWNER_PORT" --consume-authorized
+```
+
+The explicit final option uses the same grant and holds both roots through
+initialization and serving. On first use it records the grant as spent
+before changing MEDIA and syncs the committed pin before opening a listener.
+With a committed record it strictly reopens the same pinned store. A bind
+failure after commitment can be retried with the same command and roots.
+A spent or incomplete record still requires reconciliation. The process
+prints the normal listener address and does not print a pin. Enrollment
+still requires independent identity and route proof. This option grants no
+new startup authority and does not authorize replacement after volume loss.
+
 Cycle-owner `FindMissingBlobs` checks committed metadata using one lazily
 opened object table per request. Each digest still requires an exact size
 check, and an uncertain index refuses the request. The view lasts only for

@@ -1,5 +1,6 @@
 //! A local operator grant for one exact disposable owner incarnation.
 use super::*;
+use forge_service::store::LargeCycle;
 use std::os::unix::fs::PermissionsExt;
 
 const RECORD: &str = "first-use.v1";
@@ -148,7 +149,7 @@ impl<'a> Custody<'a> {
         self.publish(State::Authorized)
     }
 
-    fn prepare(&self, uid: &str, limits: [u64; 3]) -> Startup<()> {
+    fn prepare(&self, uid: &str, limits: [u64; 3]) -> Startup<[u8; 32]> {
         let pin = match self.read()? {
             State::Authorized => {
                 if self.media.entries()?.next().transpose()?.is_some() {
@@ -188,7 +189,7 @@ impl<'a> Custody<'a> {
                 pin
             }
         };
-        print_pin(pin)
+        Ok(pin)
     }
 }
 
@@ -196,32 +197,54 @@ pub(crate) async fn run(args: &[String]) -> Startup<()> {
     let Some(verb) = args.first().map(String::as_str) else {
         return Err("missing direct cycle operation".into());
     };
+    let consume =
+        verb == "pod-cycle-direct-owner" && args.len() == 6 && args[5] == "--consume-authorized";
     let settings = match verb {
         "pod-cycle-direct-authorize" | "pod-cycle-direct-init" if args.len() == 4 => false,
-        "pod-cycle-direct-owner" if args.len() == 5 && std::env::var_os(PIN_ENV).is_none() => true,
+        "pod-cycle-direct-owner"
+            if (args.len() == 5 || consume) && std::env::var_os(PIN_ENV).is_none() =>
+        {
+            true
+        }
         _ => return Err("invalid direct cycle arguments or environment pin".into()),
     };
     let limits = validate_settings(settings)?;
+    // Refuse bad serving settings and store quotas before the grant can be
+    // spent. Port binding itself remains after a durable commitment.
+    let consumed_port = if consume {
+        let port: u16 = args[4].parse()?;
+        LargeCycle::validate_quotas(limits)?;
+        crate::limit("FORGE_MIN_FREE_BYTES", 0)?;
+        crate::local_verification()?;
+        Some(port)
+    } else {
+        None
+    };
     let uid = &args[3];
     let custody = Custody::lock(Path::new(&args[1]), Path::new(&args[2]), uid, limits)?;
     match verb {
         "pod-cycle-direct-authorize" => custody.authorize(),
-        "pod-cycle-direct-init" => custody.prepare(uid, limits),
+        "pod-cycle-direct-init" => print_pin(custody.prepare(uid, limits)?),
         "pod-cycle-direct-owner" => {
-            let pin = match custody.read()? {
-                State::Committed(pin) => pin,
-                State::Spent => {
-                    return Err("spent first-use authorization requires reconciliation".into());
-                }
-                State::Authorized => {
-                    return Err("first-use owner has not been explicitly initialized".into());
-                }
+            let (pin, port) = if let Some(port) = consumed_port {
+                (custody.prepare(uid, limits)?, port)
+            } else {
+                let pin = match custody.read()? {
+                    State::Committed(pin) => pin,
+                    State::Spent => {
+                        return Err("spent first-use authorization requires reconciliation".into());
+                    }
+                    State::Authorized => {
+                        return Err("first-use owner has not been explicitly initialized".into());
+                    }
+                };
+                (pin, args[4].parse()?)
             };
             serve_held(
                 custody.media.path,
                 uid,
                 pin,
-                args[4].parse()?,
+                port,
                 limits,
                 &custody.media.file,
                 &custody.media.id,
