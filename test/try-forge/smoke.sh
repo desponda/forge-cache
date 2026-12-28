@@ -796,7 +796,7 @@ MOCK
     for control in remote-hit wrong-bytes; do
         (
             original=$check
-            check=$(mktemp -d)
+            check=$(mktemp -d "$root/rollback-control.XXXXXXXX")
             cp "$original/seed.json" "$check/seed.json"
             export ROLLBACK_CONTROL=$control
             set +e
