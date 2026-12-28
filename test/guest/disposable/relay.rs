@@ -81,21 +81,61 @@ fn routes(slot: u8, fleet: bool) -> Vec<Route> {
     }
 }
 
+// The Bazel client talks only to the two public edge ports. Storage
+// routes and their edge peers are unchanged from the ordinary trial.
+fn bazel_routes(slot: u8, live: bool) -> Vec<Route> {
+    match slot {
+        7 => [1, 2]
+            .map(|edge| Route::local(18999 + u16::from(edge), SocketAddrV4::new(lan(edge), 19000)))
+            .into(),
+        1 | 2 => {
+            let mut mapped = routes(slot, false);
+            mapped.pop();
+            if live {
+                for (port, owner) in [(19103, 8), (19104, 9)] {
+                    mapped.push(Route::local(port, SocketAddrV4::new(lan(owner), port)));
+                }
+            }
+            mapped.push(Route {
+                listen: SocketAddrV4::new(lan(slot), 19000),
+                target: SocketAddrV4::new(LOCAL, 19000),
+                peers: [lan(7); 2],
+            });
+            mapped
+        }
+        8 | 9 if live => {
+            let port = 19095 + u16::from(slot);
+            vec![Route {
+                listen: SocketAddrV4::new(lan(slot), port),
+                target: SocketAddrV4::new(LOCAL, port),
+                peers: [lan(1), lan(2)],
+            }]
+        }
+        _ => routes(slot, false),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Trial {
-    ActionLoss,
-    Growth,
+    Action,
+    Fleet,
+    Bazel,
+    LiveBazel,
     Replacement,
     Steady,
 }
 
 impl Trial {
     fn fleet(self) -> bool {
-        self != Self::ActionLoss
+        matches!(self, Self::Fleet | Self::Replacement | Self::Steady)
     }
 
     fn paths(self, slot: u8) -> Vec<Route> {
-        let mut paths = routes(slot, self.fleet());
+        let mut paths = if matches!(self, Self::Bazel | Self::LiveBazel) {
+            bazel_routes(slot, self == Self::LiveBazel)
+        } else {
+            routes(slot, self.fleet())
+        };
         if self == Self::Steady {
             // No listener may claim the retired slot after the cold boot.
             paths.retain(|route| route.listen != CAS0);
@@ -105,9 +145,11 @@ impl Trial {
 
     fn outage(self) -> Option<(&'static Path, SocketAddrV4)> {
         match self {
-            Self::ActionLoss => Some((Path::new("/host/ac0-cut"), AC0)),
-            Self::Growth | Self::Steady => None,
-            Self::Replacement => Some((Path::new("/host/cas0-cut"), CAS0)),
+            Self::Action => Some((Path::new("/host/ac0-cut"), AC0)),
+            Self::Bazel | Self::LiveBazel | Self::Replacement => {
+                Some((Path::new("/host/cas0-cut"), CAS0))
+            }
+            Self::Fleet | Self::Steady => None,
         }
     }
 }
@@ -116,21 +158,26 @@ fn parse_slot(mut args: impl Iterator<Item = String>) -> io::Result<(u8, Trial)>
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: relay SLOT [--fleet|--rolling|--steady]",
+            "usage: relay SLOT [--fleet|--bazel|--bazel-live|--rolling|--steady]",
         )
     };
     let slot = args.next().ok_or_else(usage)?;
-    let mode = match args.next().as_deref() {
-        None => Trial::ActionLoss,
-        Some("--fleet") if args.next().is_none() => Trial::Growth,
+    let trial = match args.next().as_deref() {
+        None => Trial::Action,
+        Some("--fleet") if args.next().is_none() => Trial::Fleet,
+        Some("--bazel") if args.next().is_none() => Trial::Bazel,
+        Some("--bazel-live") if args.next().is_none() => Trial::LiveBazel,
         Some("--rolling") if args.next().is_none() => Trial::Replacement,
         Some("--steady") if args.next().is_none() => Trial::Steady,
         _ => return Err(usage()),
     };
     match slot.as_bytes() {
-        b"3" if mode == Trial::Steady => Err(usage()),
-        [digit @ b'1'..=b'9'] if *digit - b'0' <= last_slot(mode.fleet()) => {
-            Ok((*digit - b'0', mode))
+        b"3" if trial == Trial::Steady => Err(usage()),
+        [digit @ b'1'..=b'9'] if trial == Trial::LiveBazel => Ok((*digit - b'0', trial)),
+        [digit @ b'1'..=b'9']
+            if *digit - b'0' <= last_slot(trial.fleet() || trial == Trial::Bazel) =>
+        {
+            Ok((*digit - b'0', trial))
         }
         _ => Err(usage()),
     }
@@ -504,18 +551,20 @@ mod tests {
         let parse = |args: &[&str]| parse_slot(args.iter().copied().map(str::to_owned));
         for slot in 1..=6 {
             let text = slot.to_string();
-            assert_eq!(parse(&[&text]).unwrap(), (slot, Trial::ActionLoss));
-            assert_eq!(parse(&[&text, "--fleet"]).unwrap(), (slot, Trial::Growth));
+            assert_eq!(parse(&[&text]).unwrap(), (slot, Trial::Action));
+            assert_eq!(parse(&[&text, "--fleet"]).unwrap(), (slot, Trial::Fleet));
             assert_eq!(
                 parse(&[&text, "--rolling"]).unwrap(),
                 (slot, Trial::Replacement)
             );
         }
-        assert_eq!(parse(&["7", "--fleet"]).unwrap(), (7, Trial::Growth));
+        assert_eq!(parse(&["7", "--fleet"]).unwrap(), (7, Trial::Fleet));
+        assert_eq!(parse(&["7", "--bazel"]).unwrap(), (7, Trial::Bazel));
         assert_eq!(parse(&["7", "--rolling"]).unwrap(), (7, Trial::Replacement));
-        assert_eq!(Trial::Growth.outage(), None);
+        assert_eq!(Trial::Fleet.outage(), None);
         for (mode, marker, port) in [
-            (Trial::ActionLoss, "/host/ac0-cut", 19201),
+            (Trial::Action, "/host/ac0-cut", 19201),
+            (Trial::Bazel, "/host/cas0-cut", 19101),
             (Trial::Replacement, "/host/cas0-cut", 19101),
         ] {
             assert_eq!(
@@ -524,7 +573,7 @@ mod tests {
             );
             for edge in 1..=2 {
                 assert_eq!(
-                    routes(edge, mode.fleet())
+                    mode.paths(edge)
                         .iter()
                         .filter(|r| r.listen == SocketAddrV4::new(LOCAL, port))
                         .count(),
@@ -540,6 +589,7 @@ mod tests {
             &["fresh"],
             &["1", "extra"],
             &["8", "--fleet"],
+            &["8", "--bazel"],
             &["07", "--fleet"],
             &["--fleet", "7"],
             &["7", "--fleet=1"],
@@ -550,6 +600,50 @@ mod tests {
             &["8", "--rolling"],
         ] {
             assert_eq!(parse(args).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn live_bazel_adds_only_two_edge_to_cas_routes() {
+        assert_eq!(Trial::LiveBazel.paths(7), Trial::Bazel.paths(7));
+        for (slot, port) in [(8, 19103), (9, 19104)] {
+            assert_eq!(
+                parse_slot([slot.to_string(), "--bazel-live".into()].into_iter()).unwrap(),
+                (slot, Trial::LiveBazel)
+            );
+            let [owner]: [Route; 1] = Trial::LiveBazel.paths(slot).try_into().unwrap();
+            assert_eq!(owner.target, SocketAddrV4::new(LOCAL, port));
+            assert_eq!(owner.listen, SocketAddrV4::new(lan(slot), port));
+            assert!(!owner.allows(lan(7).into()));
+            for edge in 1..=2 {
+                assert!(owner.allows(lan(edge).into()));
+                let via = Trial::LiveBazel.paths(edge);
+                let route = via.iter().find(|r| r.target == owner.listen).unwrap();
+                assert_eq!(route.listen, owner.target);
+                assert!(!route.allows(lan(7).into()));
+            }
+        }
+        assert_eq!(Trial::LiveBazel.outage(), Trial::Bazel.outage());
+    }
+
+    #[test]
+    fn bazel_client_routes_only_through_public_edges() {
+        let mapped = bazel_routes(7, false);
+        assert_eq!(mapped.len(), 2);
+        for (edge, client) in [1, 2].into_iter().zip(mapped) {
+            assert_eq!(*client.listen.ip(), LOCAL);
+            assert_eq!(client.listen.port(), 18999 + u16::from(edge));
+            let edge_routes = bazel_routes(edge, false);
+            let (public, storage) = edge_routes.split_last().unwrap();
+            assert_eq!(storage, &routes(edge, false)[..4]);
+            assert_eq!(client.target, public.listen);
+            assert!(public.allows(lan(7).into()));
+            assert!(!public.allows(lan(3).into()));
+            assert_eq!(public.target, SocketAddrV4::new(LOCAL, 19000));
+        }
+        for slot in 3..=6 {
+            assert_eq!(bazel_routes(slot, false), routes(slot, false));
+            assert!(!bazel_routes(slot, false)[0].allows(lan(7).into()));
         }
     }
 

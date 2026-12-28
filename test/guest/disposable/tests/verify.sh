@@ -156,4 +156,5 @@ for fault in reused-boot duplicate-boot duplicate-pin changed-pin changed-disk \
         exit 1
     fi
 done
+sh "$here/bazel.sh"
 echo 'disposable transcript controls passed'

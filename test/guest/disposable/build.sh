@@ -12,7 +12,18 @@ if [[ $# != 1 || $1 != /* || -e $1 || -L $1 ]]; then usage >&2; exit 2; fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 entitlements=$here/../quorum-growth/vm/host/virtualization.plist
 swift_sources=("$here"/host/*.swift)
-scripts=(run.sh probe.sh fleet.sh rolling.sh)
+scripts=(run.sh probe.sh)
+client=(bazel-run.sh bootstrap.sh client.sh live.sh fixture.sh BUILD.bazel refusal-proof)
+fixture=$here/../../disposable-cache
+for script in bazel-run.sh bootstrap.sh live.sh; do sh -n "$here/bazel/$script"; done
+bash -n "$here/bazel/client.sh"
+bash -n "$fixture/fixture.sh"
+if [[ -e $here/fleet.sh || -L $here/fleet.sh ]]; then
+    scripts+=(fleet.sh)
+fi
+if [[ -e $here/rolling.sh || -L $here/rolling.sh ]]; then
+    scripts+=(rolling.sh)
+fi
 for source in "$here/relay.rs" "$entitlements" "${swift_sources[@]}"; do
     [[ -f $source ]] || fail "missing input $source"
 done
@@ -27,6 +38,7 @@ export RUSTUP_AUTO_INSTALL=0
 rust_flags=(--edition=2024 --target=aarch64-unknown-linux-musl -C linker=rust-lld -D warnings)
 rustc --test "${rust_flags[@]}" "$here/relay.rs" -o "$out/test-relay"
 rustc -O "${rust_flags[@]}" "$here/relay.rs" -o "$out/relay"
+rustc -O "${rust_flags[@]}" "$here/bazel/refusal.rs" -o "$out/refusal-proof"
 
 xcrun swiftc -j1 -warnings-as-errors -target arm64-apple-macos14.0 \
     -module-cache-path "$out/swift-cache" "${swift_sources[@]}" -o "$out/host"
@@ -36,8 +48,9 @@ codesign --verify --strict "$out/host"
 for script in "${scripts[@]}"; do
     install -m 0555 "$here/$script" "$out/$script"
 done
+install -m 0444 "$here/bazel/"{client,bootstrap,bazel-run,live}.sh "$fixture/fixture.sh" "$fixture/BUILD.bazel" "$out/"
 (
     cd -- "$out"
-    shasum -a 256 host test-relay relay "${scripts[@]}" >inputs.sha256.tmp
+    shasum -a 256 host test-relay relay "${scripts[@]}" "${client[@]}" >inputs.sha256.tmp
     mv -- inputs.sha256.tmp inputs.sha256
 )
