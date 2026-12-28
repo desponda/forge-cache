@@ -45,7 +45,9 @@ durable and admit each newly provisioned owner by its pinned identity.
 The [convergence companion](OWNER_ROTATION.md#converge-in-one-invocation)
 can drive the same append chain from one durable operation directory. Its
 [progress query](OWNER_ROTATION.md#inspect-convergence-progress) reports
-verified enrollment separately from desired width while recovery is pending.
+verified enrollment separately from desired width while recovery is pending. The
+[lookup forecast](OWNER_ROTATION.md#forecast-lookup-eligibility) compares
+legal append widths before an operator changes the roster.
 Run the [isolated Linux process fixture](VERIFICATION.md#desired-roster-convergence)
 to check foreground traffic through split activation and cold pinned
 readback and the trusted enrollment tick before assigning a production qualification gate. Kubernetes scale

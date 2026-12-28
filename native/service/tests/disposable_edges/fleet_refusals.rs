@@ -337,3 +337,87 @@ fn fleet_recovers_root_id_without_mutating_enrollment() {
     assert_eq!(snapshot(&a), damaged);
     assert_eq!(fs::read(map).unwrap(), map_bytes);
 }
+
+#[test]
+fn rolling_forecast_cli_checks_routes_without_touching_bound_roots() {
+    use super::rolling_support::{Fleet, report};
+
+    let scratch = TestRoot::new().unwrap();
+    let map = scratch.path().join("layout");
+    // Standard layouts bind the supplied roster offline. No owner or edge
+    // process is required for a width-only diagnostic.
+    let cas = (1..=8)
+        .map(|i| format!("{}={i:064x}", 19100 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let actions = [9, 10].map(|i| format!("{i:064x}"));
+    setup(
+        command()
+            .arg("disposable-layout")
+            .arg(&map)
+            .arg(cas)
+            .arg(member_list([19201, 19202], &actions)),
+    );
+    let fleet = Fleet::enroll(&map, ["a", "b"].map(|name| scratch.path().join(name)));
+    let initial = report(&setup(&mut fleet.command(0, "status")));
+    let head = fleet.check(0, &initial, "active", 0);
+    let before = fleet.roots.each_ref().map(|root| snapshot(root));
+    let layout = fs::read(&map).unwrap();
+    let forecast = |expected: &str, widths: &str| {
+        let mut cmd = command();
+        cmd.arg("disposable-live-forecast")
+            .arg(&map)
+            .args([expected, widths])
+            .arg(&fleet.roots[1])
+            .arg(&fleet.roots[0]);
+        process::output(&mut cmd, START, 4096).expect("bounded forecast")
+    };
+
+    for (widths, first, writers, lost) in [
+        ("16,19", 16, [32768, 10347], 5176),
+        ("11,19", 11, [17872, 27592], 7525),
+    ] {
+        let result = forecast(head, widths);
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        let row = report(std::str::from_utf8(&result.stdout).unwrap());
+        assert_eq!(row["schema"], "forge-disposable-route-forecast-v1");
+        assert_eq!(row["head_sha256"], head);
+        assert_eq!(row["generation"], 0);
+        assert_eq!(row["current_width"], 8);
+        assert_eq!(row["buckets"], 65536);
+        assert_eq!(row["current_initial_home_unreachable_buckets"], 0);
+        let [early, final_step] = row["steps"].as_array().unwrap().as_slice() else {
+            panic!("expected two forecast steps: {row}");
+        };
+        for ((step, width), changed) in [early, final_step]
+            .into_iter()
+            .zip([first, 19])
+            .zip(writers)
+        {
+            assert_eq!(step["width"], width);
+            assert_eq!(step["prepared"]["writer_changed_buckets"], 0);
+            assert_eq!(step["active"]["writer_changed_buckets"], changed);
+        }
+        for phase in ["prepared", "active"] {
+            assert_eq!(early[phase]["initial_home_unreachable_buckets"], 0);
+            assert_eq!(final_step[phase]["initial_home_unreachable_buckets"], lost);
+        }
+        assert_eq!(fleet.roots.each_ref().map(|root| snapshot(root)), before);
+        assert_eq!(fs::read(&map).unwrap(), layout);
+    }
+
+    let result = forecast(&different_id(head), "16,19");
+    assert!(
+        result.status.code().is_some_and(|code| code != 0),
+        "{result:?}"
+    );
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("forecast requires the exact active head on every enrolled root")
+    );
+    assert_eq!(fleet.roots.each_ref().map(|root| snapshot(root)), before);
+    assert_eq!(fs::read(map).unwrap(), layout);
+}

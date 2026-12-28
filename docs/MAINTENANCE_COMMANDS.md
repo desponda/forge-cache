@@ -156,6 +156,8 @@ up to 1,024 CAS slots (at most eight per step). Keep the prior active reports un
 has adopted the same successor. [Upgrade all participants](OWNER_ROTATION.md#add-capacity)
 before a second addition or crossing eight. To inspect even offline slots
 use `disposable-live-status FILE ROOT --roster` on a rolling root.
+[Forecast historical lookup eligibility](OWNER_ROTATION.md#forecast-lookup-eligibility)
+before choosing the next one or two append widths.
 
 On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
 two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
@@ -416,6 +418,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "disposable-live-activate", "usage": "disposable-live-activate FILE ROOT STAGE_SHA256", "prefix": ["disposable-live-activate"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
     { "id": "disposable-live-verify", "usage": "disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT...", "prefix": ["disposable-live-verify"], "minArgs": 6, "maxArgs": 12, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_fleet_checks_flags_and_receipt_counts()" }] },
     { "id": "disposable-live-status", "usage": "disposable-live-status FILE ROOT [--roster]", "prefix": ["disposable-live-status"], "minArgs": 3, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
+    { "id": "disposable-live-forecast", "usage": "disposable-live-forecast FILE HEAD WIDTHS ROOT ROOT [ROOT ...]", "prefix": ["disposable-live-forecast"], "minArgs": 6, "maxArgs": 12, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_rolling_checks_cli_and_fenced_receipts()" }] },
     { "id": "disposable-live-capacity-page", "usage": "disposable-live-capacity FILE ROOT --page HEAD START_SLOT", "prefix": ["disposable-live-capacity"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
     { "id": "disposable-live-capacity", "usage": "disposable-live-capacity FILE ROOT [--require-writable]", "prefix": ["disposable-live-capacity"], "minArgs": 3, "maxArgs": 4, "evidence": [{ "file": "native/examples/repo-checks/maintenance.rs", "text": "fn disposable_growth_checks_exact_cli_and_guide_aliases()" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },

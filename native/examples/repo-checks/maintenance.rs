@@ -110,6 +110,7 @@ const BARE_COMMANDS: &[&str] = &[
     "disposable-live-activate",
     "disposable-live-verify",
     "disposable-live-status",
+    "disposable-live-forecast",
     "disposable-live-capacity",
     "grow",
     "finish-growth",
@@ -1186,6 +1187,10 @@ FORGE=/absolute/path/to/forge-service
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
         for (id, expected) in [
             (
+                "disposable-live-forecast",
+                "disposable-live-forecast FILE HEAD WIDTHS ROOT ROOT [ROOT ...]",
+            ),
+            (
                 "disposable-live-init-rolling",
                 "disposable-live-init FILE ROOT --rolling COUNT",
             ),
@@ -1224,6 +1229,8 @@ FORGE=/absolute/path/to/forge-service
             )]
         );
         for invalid in [
+            "disposable-live-forecast MAP HEAD 16,19 A",
+            "disposable-live-forecast MAP HEAD 16,19 A B C D E F G H I",
             "disposable-live-init MAP ROOT --rolling",
             "disposable-live-prepare MAP ROOT HEAD ADDITIONS A",
             "disposable-live-replace MAP ROOT HEAD SLOT OLD NEW A",

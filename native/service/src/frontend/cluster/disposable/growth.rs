@@ -142,6 +142,9 @@ pub(super) async fn command(name: &str, args: &[String]) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Err("disposable live growth requires Linux".into());
     }
+    if name == "disposable-live-forecast" {
+        return rolling::forecast::run(args);
+    }
     let [file, root, options @ ..] = args else {
         return Err("expected a live layout and a shared local state directory".into());
     };
