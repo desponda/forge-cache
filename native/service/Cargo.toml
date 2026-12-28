@@ -48,3 +48,8 @@ rustix = { version = "1.1", features = ["process"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 h2 = "0.4"
 rustix = { version = "1.1", features = ["event"] }
+
+# Run the 128 MiB proof with release-level hash optimization while
+# retaining the test profile's debug assertions and overflow checks.
+[profile.test.package.sha2]
+opt-level = 3
