@@ -858,8 +858,11 @@ async fn converge_wide(interrupt: bool) {
                 .contains("expected the exact active predecessor")
         );
         status[3].clone_from(&args[3]);
-        status.pop();
-        assert!(invoke(&status).unwrap_err().contains("two to eight roots"));
+        assert!(
+            invoke(&status[..status.len() - 1])
+                .unwrap_err()
+                .contains("two to eight roots")
+        );
         assert!(!op.exists());
         let error = expand::run(&args, |verb, index| {
             assert_eq!((verb, index), ("prepare", 0));

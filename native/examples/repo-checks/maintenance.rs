@@ -1205,6 +1205,19 @@ FORGE=/absolute/path/to/forge-service
             DISPOSABLE_ROLLING_GUIDE,
         );
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        scan.shell(
+            r#"EXPAND=./rolling-expand
+"$EXPAND" converge-status "$FORGE" "$MAP" "$ORIGINAL_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
+"$FORGE" disposable-live-status MAP ROOT --roster
+"$FORGE" disposable-live-status MAP ROOT --rosters"#,
+            DISPOSABLE_ROLLING_GUIDE,
+        );
+        assert_eq!(
+            std::mem::take(&mut scan.errors),
+            [format!(
+                "{DISPOSABLE_ROLLING_GUIDE}: unsupported disposable-live-status option"
+            )]
+        );
         for invalid in [
             "disposable-live-init MAP ROOT --rolling",
             "disposable-live-prepare MAP ROOT HEAD ADDITIONS A",

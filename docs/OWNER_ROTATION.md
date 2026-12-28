@@ -390,6 +390,7 @@ observation reports a later head. For a fresh operation directory,
 supply the expected current active head.
 
 ```sh
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
 "$EXPAND" converge-status "$FORGE" "$MAP" "$ORIGINAL_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
 ```
 
