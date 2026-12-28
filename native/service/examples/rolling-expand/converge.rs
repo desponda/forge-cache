@@ -1,5 +1,6 @@
 //! Finish the exact bounded append chain without handing receipts to the operator.
 use super::*;
+use std::ffi::OsString;
 
 const PLAN_SCHEMA: &str = "forge-rolling-converge-v1";
 const CONVERGE_LIMIT: Duration = Duration::from_secs(240);
@@ -98,12 +99,22 @@ fn step_path(parent: &Journal, step: usize) -> PathBuf {
 // Journal::create staging directories may exist at the operation root.
 fn saved_steps(parent: &Journal, steps: usize) -> Result<(usize, usize)> {
     parent.check()?;
+    let entries = fs::read_dir(&parent.path)?.map(|entry| {
+        let entry = entry?;
+        Ok((entry.file_name(), entry.file_type()?.is_dir()))
+    });
+    scan_journal(entries, steps)
+}
+
+fn scan_journal(
+    entries: impl IntoIterator<Item = Result<(OsString, bool)>>,
+    steps: usize,
+) -> Result<(usize, usize)> {
     let mut count = 0;
     let mut end = 0;
     let mut stages = 0;
-    for entry in fs::read_dir(&parent.path)? {
-        let entry = entry?;
-        let name = entry.file_name();
+    for entry in entries {
+        let (name, directory) = entry?;
         let name = name.to_str().ok_or("invalid convergence journal entry")?;
         if name == "intent" {
             continue;
@@ -113,7 +124,7 @@ fn saved_steps(parent: &Journal, steps: usize) -> Result<(usize, usize)> {
                 || !nonce
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                || !entry.file_type()?.is_dir()
+                || !directory
             {
                 return Err("invalid convergence staging entry".into());
             }
@@ -126,7 +137,7 @@ fn saved_steps(parent: &Journal, steps: usize) -> Result<(usize, usize)> {
         let step = name
             .strip_prefix("step-")
             .and_then(|text| text.parse::<usize>().ok())
-            .filter(|&step| step < steps && name == format!("step-{step:03}"))
+            .filter(|&step| directory && step < steps && name == format!("step-{step:03}"))
             .ok_or("unexpected follow-on convergence step")?;
         count += 1;
         end = end.max(step + 1);
@@ -135,6 +146,13 @@ fn saved_steps(parent: &Journal, steps: usize) -> Result<(usize, usize)> {
         return Err("missing predecessor for a follow-on convergence step".into());
     }
     Ok((end, stages))
+}
+
+fn require_stage_room(stages: usize) -> Result<()> {
+    if stages == MAX_STAGES {
+        return Err("convergence staging limit reached; archive unpublished stages before creating a new step".into());
+    }
+    Ok(())
 }
 
 // The checkpoint binds the verified receipts and immutable child intent.
@@ -208,9 +226,7 @@ fn finish_steps(
         } else {
             // A failed create can leave one stage behind. A successful
             // create renames it, so it does not consume future stage space.
-            if stages == MAX_STAGES {
-                return Err("convergence staging limit reached; archive unpublished stages before creating a new step".into());
-            }
+            require_stage_room(stages)?;
             let (roots, before, layout) = plan.active(&service, &progress.head)?;
             plan.check_active(&before[0], &progress, fleet)?;
             let additions = plan.desired[progress.count..end].join(",");
@@ -334,4 +350,45 @@ pub(super) fn run(
         format!("{error}; preserve the convergence journal and repeat the exact converge command")
             .into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convergence_journal_keeps_completed_chain_replayable_at_stage_cap() {
+        let scan = |children: usize, stages: usize| {
+            let entries = std::iter::once(Ok(("intent".into(), false)))
+                .chain((0..children).map(|i| Ok((format!("step-{i:03}").into(), true))))
+                .chain((0..stages).map(|i| Ok((format!(".rolling-expand-{i:016x}").into(), true))));
+            scan_journal(entries, MAX_STEPS)
+        };
+        // Creating a child below the cap does not consume an abandoned stage.
+        let pending = scan(MAX_STEPS - 1, MAX_STAGES - 1).unwrap();
+        require_stage_room(pending.1).unwrap();
+        assert_eq!(
+            scan(MAX_STEPS, MAX_STAGES - 1).unwrap(),
+            (MAX_STEPS, MAX_STAGES - 1)
+        );
+        // A failed creation can leave the last abandoned stage. It must
+        // not prevent opening published children or replaying a full chain.
+        let capped = scan(MAX_STEPS - 1, MAX_STAGES).unwrap();
+        assert!(
+            require_stage_room(capped.1)
+                .unwrap_err()
+                .to_string()
+                .contains("staging limit reached")
+        );
+        assert_eq!(
+            scan(MAX_STEPS, MAX_STAGES).unwrap(),
+            (MAX_STEPS, MAX_STAGES)
+        );
+        assert!(scan(MAX_STEPS, MAX_STAGES + 1).is_err());
+        assert!(scan(MAX_STEPS + 1, MAX_STAGES).is_err());
+        assert!(scan_journal([Ok(("step-001".into(), true))], 2).is_err());
+        assert!(scan_journal([Ok(("step-000".into(), false))], 2).is_err());
+        assert!(scan_journal([Ok((".rolling-expand-000000000000000X".into(), true))], 2).is_err());
+        assert!(scan_journal([Ok((".rolling-expand-0000000000000000".into(), false))], 2).is_err());
+    }
 }

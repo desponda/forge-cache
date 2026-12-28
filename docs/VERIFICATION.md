@@ -504,6 +504,10 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml \
 
 ### Desired roster convergence
 
+Normal Linux verification runs the process-free journal scan regression
+in `disposable_edges`. It covers the full child and staging limits,
+continued validation at the cap, and malformed or discontinuous entries.
+
 Run the wide process fixture in isolation in a Linux guest. Its two
 serial runs each use nineteen standard owners, two action stores and
 two frontends on IPv4 loopback. The harness invokes the companion entry
@@ -533,7 +537,8 @@ can recover and a new child is refused until an unpublished stage is
 archived. Verify a completed replay at the cap leaves root records
 and child evidence unchanged. Require exact retry, a journal-free
 equal-roster result, stable frontend addresses, acknowledged writes
-to each new tranche with direct owner readbacks, and payload and
+to each new tranche with direct standard-pin owner readbacks and
+refusal of the turnover header on those same owners. Require payload and
 action reads before and after reopening the frontends. Fault
 callbacks qualify reply handling at these cuts. Process death,
 power loss, Kubernetes discovery, ephemeral disk loss and

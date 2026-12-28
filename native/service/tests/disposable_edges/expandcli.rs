@@ -700,9 +700,10 @@ async fn acknowledge_tranche(client: &Client, history: &[usize], owner: &Service
         usize::from(cut.active[bucket].0) == slot
     });
     let pin = member.split_once('=').unwrap().1;
-    direct_presence(owner, pin, &item, Some(false)).await;
+    pinned_presence(owner, PresencePin::Turnover(pin), &item, None).await;
+    pinned_presence(owner, PresencePin::Standard(pin), &item, Some(false)).await;
     client.put(&[&item]).await;
-    direct_presence(owner, pin, &item, Some(true)).await;
+    pinned_presence(owner, PresencePin::Standard(pin), &item, Some(true)).await;
     Client::new(owner).read(&[&item], &[Code::Ok]).await;
 }
 
