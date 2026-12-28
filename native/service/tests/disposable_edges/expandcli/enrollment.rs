@@ -87,7 +87,7 @@ impl Controller {
             Err(Error::Pending(_))
         ));
         held.pods = snapshot.pods.clone();
-        held.pods.push(Pod::Surge([81; 16]));
+        held.pods.push(Pod::Surge);
         assert!(matches!(
             link.tick(&mut writer, &held, no_commit),
             Err(Error::Surge)

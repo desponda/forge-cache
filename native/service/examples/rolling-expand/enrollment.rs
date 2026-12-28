@@ -260,3 +260,58 @@ fn hex(bytes: &core::Digest) -> String {
     }
     text
 }
+
+#[test]
+fn bridge_refuses_foreign_writer_and_layout_drift() -> super::super::Result<()> {
+    use super::super::enrollment::Link;
+    let scratch = core::tests::directory();
+    let map = scratch.0.join("layout");
+    let roots = ["a", "b"].map(|name| scratch.0.join(name));
+    let state = scratch.0.join("controller");
+    let other = scratch.0.join("other");
+    for path in roots.iter().chain([&state, &other]) {
+        fs::create_dir(path)?;
+    }
+    let layout = format!(
+        "forge-disposable-layout-v1\ncas 19001={}\nactions 19201={},19202={}\n",
+        hex(&[1; 32]),
+        hex(&[201; 32]),
+        hex(&[202; 32]),
+    );
+    fs::write(&map, &layout)?;
+    let mut mapping = core::tests::mapping();
+    mapping.scope.layout = parse_digest(&sha(layout.as_bytes()))?;
+    let link = Link::new(
+        path_text(&std::env::current_exe()?)?,
+        &map,
+        &roots,
+        &state,
+        mapping.scope,
+    )?;
+    let (mut foreign, mut snapshot) = core::tests::model_writer(&other, mapping.clone());
+    snapshot.scope = mapping.scope;
+    assert!(matches!(link.reopen(), Err(Error::Unknown)));
+    assert!(matches!(
+        link.tick(&mut foreign, &snapshot, |_, _| unreachable!()),
+        Err(Error::Unsafe)
+    ));
+
+    let mut stale = snapshot.clone();
+    stale.scope.deployment[0] ^= 1;
+    assert!(matches!(
+        link.initialize(mapping.clone(), &stale),
+        Err(Error::Stale)
+    ));
+    assert!(!state.join("state").exists());
+    let (writer, _) = core::tests::model_writer(&state, mapping);
+    drop(writer);
+    let mut reopened = link.reopen().unwrap();
+    let before = fs::read(state.join("state"))?;
+    fs::write(&map, b"changed layout")?;
+    assert!(matches!(
+        link.tick(&mut reopened, &snapshot, |_, _| unreachable!()),
+        Err(Error::Rolling(message)) if message == "enrollment layout identity changed"
+    ));
+    assert_eq!(fs::read(state.join("state"))?, before);
+    Ok(())
+}

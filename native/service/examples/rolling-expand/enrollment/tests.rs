@@ -9,7 +9,7 @@ fn owner(i: u8) -> Owner {
         alias: 19000 + u16::from(i),
     }
 }
-fn mapping() -> Mapping {
+pub(in super::super) fn mapping() -> Mapping {
     Mapping {
         scope: Scope {
             deployment: [1; 16],
@@ -125,7 +125,7 @@ impl Guard for &mut Fake {
     }
 }
 
-struct Scratch(std::path::PathBuf);
+pub(in super::super) struct Scratch(pub(in super::super) std::path::PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -136,7 +136,7 @@ impl Drop for Scratch {
     }
 }
 
-fn directory() -> Scratch {
+pub(in super::super) fn directory() -> Scratch {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "kiln-enroll-test-{}-{}",
@@ -215,9 +215,18 @@ fn rejections_and_corruption_are_closed() {
     assert!(matches!(exec.tick(&mut fake), Err(Error::Stale)));
     fake.sequence = current;
     fake.pods[0] = Pod::Pending([19; 16]);
-    assert!(matches!(exec.tick(&mut fake), Err(Error::Pending(_))));
-    fake.pods[0] = Pod::Surge([19; 16]);
+    assert!(matches!(
+        exec.tick(&mut fake),
+        Err(Error::Pending(Counts {
+            desired: 19,
+            enrolled: 8,
+            available: 18,
+        }))
+    ));
+    fake.pods[0] = Pod::Surge;
     assert!(matches!(exec.tick(&mut fake), Err(Error::Surge)));
+    fake.pods[0] = Pod::Terminating;
+    assert!(matches!(exec.tick(&mut fake), Err(Error::Terminating)));
     fake.scale(19);
     fake.pods[0] = fake.pods[1];
     assert!(matches!(exec.tick(&mut fake), Err(Error::Duplicate)));
@@ -234,6 +243,10 @@ fn rejections_and_corruption_are_closed() {
     damaged[30] ^= 1;
     fs::write(root.join("state"), damaged).unwrap();
     assert!(matches!(Executor::open(root), Err(Error::Invalid)));
+    assert!(
+        matches!(Executor::open(&root.join("absent")), Err(Error::Io(error))
+        if error.kind() == io::ErrorKind::NotFound)
+    );
 }
 
 #[test]
@@ -310,5 +323,26 @@ fn observation_floor_survives_initialization_and_same_target_retry() {
     assert_eq!(fs::read(root.join("state")).unwrap(), before);
     assert_eq!(fake.plans, [frozen.clone(), frozen]);
     fake.sequence = 9;
+    let old = fake.pods[0];
+    let Pod::Verified { mut owner, .. } = old else {
+        unreachable!()
+    };
+    owner.uid = [90; 16];
+    fake.pods[0] = Pod::Verified {
+        owner,
+        witnesses: [owner; 3],
+    };
+    assert!(matches!(writer.tick(&mut fake), Err(Error::Unsafe)));
+    assert_eq!(fs::read(root.join("state")).unwrap(), before);
+    assert_eq!(fake.plans.len(), 2);
+    fake.pods[0] = old;
     assert!(matches!(writer.tick(&mut fake), Ok(Step::Submitted(_))));
+}
+
+pub(in super::super) fn model_writer(root: &Path, mapping: Mapping) -> (Executor, Snapshot) {
+    let mut fake = Fake::new();
+    fake.state = mapping.clone();
+    let snapshot = (&mut fake).snapshot().unwrap();
+    let writer = Executor::initialize(root, mapping, &mut fake).unwrap();
+    (writer, snapshot)
 }

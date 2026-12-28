@@ -70,8 +70,8 @@ pub enum Pod {
         witnesses: [Owner; 3],
     },
     Pending(Id),
-    Surge(Id),
-    Terminating(Id),
+    Surge,
+    Terminating,
 }
 
 #[derive(Clone)]
@@ -371,8 +371,8 @@ fn admitted(s: &Snapshot, m: &Mapping, floor: u64) -> Result<(Vec<Owner>, Counts
                 owner.uid
             }
             Pod::Pending(uid) => uid,
-            Pod::Surge(_) => return Err(Error::Surge),
-            Pod::Terminating(_) => return Err(Error::Terminating),
+            Pod::Surge => return Err(Error::Surge),
+            Pod::Terminating => return Err(Error::Terminating),
             Pod::Verified { .. } => return Err(Error::RouteMismatch),
         };
         if uid == [0; 16] {
@@ -446,4 +446,4 @@ fn exact(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
