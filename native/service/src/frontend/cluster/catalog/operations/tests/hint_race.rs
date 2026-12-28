@@ -238,10 +238,16 @@ async fn replacing_an_action_with_more_than_sixteen_files_drops_the_old_query() 
         .put_action(ACTION, ACTION_SIZE, &result.encode_to_vec())
         .await
         .unwrap();
+    let expected = result.encode_to_vec();
     let before = lab.calls();
     for _ in 0..2 {
-        let (body, lookup) = catalog.read_action(ACTION, ACTION_SIZE).await.unwrap();
-        assert_eq!(body, result.encode_to_vec());
+        let ((), lookup) = catalog
+            .read_action(ACTION, ACTION_SIZE, |bytes| {
+                assert_eq!(bytes, expected.as_slice());
+                Ok(())
+            })
+            .await
+            .unwrap();
         catalog.file_receipts(&lookup, &outputs).await.unwrap();
         catalog.remember_files(&lookup, outputs.iter().copied());
         assert!(catalog.hints.get(identity).is_none());
