@@ -109,8 +109,9 @@ enrollment. The original three-copy format stays the default. Keep all
 routers and operators on binaries that understand the enrolled format.
 Every `quorum-*` invocation on a two-copy catalog needs
 `FORGE_MIRROR_ACKS=2`, including status, resume and abort. Missing the
-setting selects three and fails startup against a two-copy file. A
-three-copy file similarly refuses `2`. Use a per-process setting so the
+setting selects three on a standalone router. A [pool](QUORUM_POOL.md)
+requires an explicit choice even for three copies. A three-copy file
+refuses `2`. Use a per-process setting so the
 supervisor applies it again on restart.
 
 ```sh

@@ -33,6 +33,7 @@ const STABLE: Duration = Duration::from_secs(30);
 const DRAIN: Duration = Duration::from_secs(32);
 const REAP: Duration = Duration::from_secs(2);
 const SPOOL_SETTING: &str = "FORGE_CLUSTER_SPOOL_DIR";
+const ACK_POLICY: &str = "quorum-pool requires explicit FORGE_MIRROR_ACKS=2 or 3";
 const BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
 
 struct Settings {
@@ -48,7 +49,7 @@ impl Settings {
             inventory: false,
             scratch: None,
         };
-        let mut two_copy = false;
+        let mut explicit_acks = false;
         for (key, value) in vars {
             if !key.as_encoded_bytes().starts_with(b"FORGE_") {
                 continue;
@@ -62,9 +63,13 @@ impl Settings {
                     // The supervisor gives each child just its assigned subdirectory.
                     continue;
                 }
-                Some("FORGE_MIRROR_ACKS") if value == "2" => two_copy = true,
                 Some("FORGE_MIRROR_ACKS") => {
-                    return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
+                    if explicit_acks || (value != "2" && value != "3") {
+                        return Err(ACK_POLICY.into());
+                    }
+                    // Forward the exact choice even when it matches the router
+                    // default. Every new worker repeats this check after exec.
+                    explicit_acks = true;
                 }
                 // Validate the list here as well as in each worker's policy.
                 Some("FORGE_NEAR_OWNER_IDS") => {
@@ -97,8 +102,8 @@ impl Settings {
             }
             settings.env.push((key, value));
         }
-        if !two_copy {
-            return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
+        if !explicit_acks {
+            return Err(ACK_POLICY.into());
         }
         Ok(settings)
     }
@@ -126,6 +131,11 @@ fn config(path: &Path, addr: SocketAddrV4) -> Result<(Config, String, Policy)> {
     let policy = policy(Role::Router)?;
     let config = bootstrap(path, &policy)?;
     config.validate(addr.port())?;
+    // Bootstrap checks the immutable ACK policy and large catalogs require
+    // two copies. Keep the three-ack pool local and on the original ledger.
+    if !config.two_copy && (config.striped || !policy.serving) {
+        return Err("FORGE_MIRROR_ACKS=3 requires a standard local quorum-pool".into());
+    }
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
     // Decode and re-encode the bounded canonical bootstrap before pinning.

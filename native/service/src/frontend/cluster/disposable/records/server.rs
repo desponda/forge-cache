@@ -124,7 +124,7 @@ pub(in super::super) async fn run(
         placement: std::sync::Arc::new(placement),
         pin: MetadataValue::try_from(header.as_bytes())?,
         cache: Cache::new(store),
-        profile: if layout.profile == super::super::layout::Profile::Large {
+        profile: if layout.profile.large() {
             OutputProfile::Large
         } else {
             OutputProfile::Standard

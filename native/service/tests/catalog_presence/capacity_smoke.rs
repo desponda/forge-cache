@@ -55,10 +55,7 @@ async fn capacity_fixture(check_summary: bool) {
             .env("FORGE_MAX_PARTS", PART_LIMITS[index].to_string());
         command
     };
-    let mut owners: [Service; 3] = std::array::from_fn(|index| {
-        root.start(owner_command(index, 0), START)
-            .expect("standard capacity owner")
-    });
+    let mut owners: [Service; 3] = start_restartable_owners(&root, owner_command);
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let (a, b, c) = tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));
     let digest = api::Digest {

@@ -470,6 +470,9 @@ An ordinary or large store cannot join this layout, and no in-place
 conversion is available. The blob limit is 16 MiB. Read [the placement
 decision](decisions/0050-disposable-turnover.md) for write and recovery limits.
 
+For mixed-size turnover through 128 MiB on separate rolling roots, use
+the [dedicated large cycle owner](DISPOSABLE_CYCLE.md).
+
 ## Make room for new action records
 
 By default a shard at its limit refuses new records. To make room

@@ -178,8 +178,9 @@ pub(crate) async fn command(name: &str, args: &[String]) -> Result<()> {
         {
             let path = Path::new(file);
             let map = layout::Layout::load(path)?;
+            if map.profile==Profile::Cycle {return Err("cycle capacity requires disposable-live-capacity".into());}
             let peers = map.profile.connect(&Roster::checked(map.blobs)?)?;
-            let report = if map.profile == Profile::Large {
+            let report = if map.profile.large() {
                 capacity::report_profile(&peers, crate::migration::Profile::Large).await?
             } else {
                 capacity::report(&peers).await?
@@ -245,7 +246,7 @@ fn configured_handoff(profile: Profile) -> Result<bool> {
     match std::env::var_os("FORGE_DISPOSABLE_HANDOFF").as_deref() {
         None => Ok(false),
         Some(value) if value == "0" => Ok(false),
-        Some(value) if value == "1" && profile == Profile::Turnover => {
+        Some(value) if value == "1" && profile.turnover() => {
             Err("FORGE_DISPOSABLE_HANDOFF is unsupported on turnover layouts".into())
         }
         Some(value) if value == "1" => Ok(true),
@@ -256,13 +257,16 @@ fn configured_handoff(profile: Profile) -> Result<bool> {
 // An edge owns no mutable authority. It can start with any subset of
 // shards reachable. Never rebuild the route from that subset.
 async fn edge(map: layout::Layout, port: u16, scratch: Option<&Path>) -> Result<()> {
+    if map.profile == Profile::Cycle {
+        return Err("cycle edges require a rolling root".into());
+    }
     let local_verify = crate::local_verification()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     let ram = crate::frontend::ram::Cache::from_env(false)?;
     map.profile
         .check_read_options(local_verify, ram.is_some())?;
     let handoff = configured_handoff(map.profile)?;
-    let spool = large::scratch(map.profile == Profile::Large, scratch)?;
+    let spool = large::scratch(map.profile.large(), scratch)?;
     let handoff = handoff.then(|| handoff::Handoff::with_spool(spool.clone()));
     let actions = records::Records::remote(&map)?;
     let blobs = Roster::checked(map.blobs)?;

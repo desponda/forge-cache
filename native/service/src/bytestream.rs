@@ -21,6 +21,8 @@ mod timed;
 pub(crate) mod view;
 
 pub(crate) use large::AbortQueued;
+#[cfg(target_os = "linux")]
+pub(crate) use large::{cycle_frames, cycle_small_frames};
 pub(crate) mod replay;
 pub(crate) use staging::Budget;
 pub(crate) use timed::timed;
@@ -140,16 +142,22 @@ pub(crate) async fn router_upload(
 enum Upload {
     Routed(RouterUpload),
     Staged(staging::Prepared),
+    #[cfg(target_os = "linux")]
+    Cycle(staging::PreparedCycle),
 }
 
 enum ScratchTarget<'a> {
     Owner(&'a Cache, &'a Budget, &'a mut Option<OwnedSemaphorePermit>),
+    #[cfg(target_os = "linux")]
+    Cycle(&'a Budget, &'a mut Option<OwnedSemaphorePermit>),
     Router(&'a SpoolLease, &'a mut Option<OwnedSemaphorePermit>),
 }
 
 enum ScratchWriter {
     Owner(staging::Writer),
     Repeat(staging::RepeatWriter),
+    #[cfg(target_os = "linux")]
+    Cycle(staging::Writer),
     Router(SpoolWriter),
 }
 
@@ -187,6 +195,12 @@ async fn receive(
                 })
                 .await?;
                 (writer, permit)
+            }
+            #[cfg(target_os = "linux")]
+            Some(ScratchTarget::Cycle(budget, permit)) => {
+                let reserved = budget.reserve(key, size).map_err(large::scratch_error)?;
+                let writer = large::blocking(permit, move || reserved.open()).await?;
+                (ScratchWriter::Cycle(writer), permit)
             }
             Some(ScratchTarget::Router(lease, permit)) => {
                 if size > LARGE_OBJECT_LIMIT as u64 {
@@ -231,6 +245,10 @@ async fn receive(
                 ScratchWriter::Repeat(writer) => {
                     writer.append(offset, &data).map(ScratchWriter::Repeat)
                 }
+                #[cfg(target_os = "linux")]
+                ScratchWriter::Cycle(writer) => {
+                    writer.append(offset, &data).map(ScratchWriter::Cycle)
+                }
                 ScratchWriter::Router(writer) => {
                     writer.append(offset, &data).map(ScratchWriter::Router)
                 }
@@ -259,11 +277,42 @@ async fn receive(
         Some((ScratchWriter::Repeat(writer), permit)) => Ok(Upload::Staged(
             large::blocking(permit, move || writer.prepare()).await?,
         )),
+        #[cfg(target_os = "linux")]
+        Some((ScratchWriter::Cycle(writer), permit)) => Ok(Upload::Cycle(
+            large::blocking(permit, move || writer.prepare_cycle()).await?,
+        )),
         Some((ScratchWriter::Router(writer), permit)) => {
             let file = large::blocking(permit, move || writer.seal(key)).await?;
             Ok(Upload::Routed(RouterUpload::Sealed(key, name, file)))
         }
         None => Ok(Upload::Routed(RouterUpload::Buffered(key, name, bytes))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum CycleUpload {
+    Buffered([u8; 32], Vec<u8>),
+    Sealed(staging::PreparedCycle),
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn cycle_upload(
+    input: Streaming<WriteRequest>,
+    budget: &Budget,
+    permit: &mut Option<OwnedSemaphorePermit>,
+) -> Result<CycleUpload, Status> {
+    match receive(
+        input,
+        Some(ScratchTarget::Cycle(budget, permit)),
+        |_| Ok(()),
+    )
+    .await?
+    {
+        Upload::Routed(RouterUpload::Buffered(key, _, bytes)) => {
+            Ok(CycleUpload::Buffered(key, bytes))
+        }
+        Upload::Cycle(prepared) => Ok(CycleUpload::Sealed(prepared)),
+        _ => Err(Status::internal("unexpected upload backing")),
     }
 }
 
@@ -371,6 +420,8 @@ impl ByteStream for Cache {
                     .as_ref()
                     .ok_or_else(|| Status::internal("missing staging budget"))?
                     .admit(store, |owner| prepared.admit(owner).map_err(storage_error))?,
+                #[cfg(target_os = "linux")]
+                Upload::Cycle(_) => return Err(Status::internal("unexpected cycle upload")),
                 Upload::Routed(RouterUpload::Sealed(..)) => {
                     return Err(Status::internal("unexpected router upload"));
                 }

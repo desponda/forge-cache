@@ -167,7 +167,7 @@ async fn verify_destinations(
 ) -> Result<()> {
     let candidates = switch::connect_members(members, None, profile)?;
     profile.check_peers(&candidates).await?;
-    let capacity_profile = if profile == Profile::Large {
+    let capacity_profile = if profile.large() {
         migration::Profile::Large
     } else {
         migration::Profile::Standard
@@ -268,7 +268,7 @@ pub(super) async fn command(
             // Include candidates in the read inventory. Never claim full
             // write readiness while a slot is blocked or routing is split.
             let peers = switch::connect_members(&current.owners, None, map.profile)?;
-            let sample = capacity::expanded(&peers, map.profile == Profile::Large).await?;
+            let sample = capacity::expanded(&peers, map.profile.large()).await?;
             control.confirm(&current)?;
             println!(
                 "{}",
