@@ -68,9 +68,10 @@ fn check_layout_additions(layout: &[u8], added: &[String]) -> Result<()> {
             "forge-disposable-layout-v1"
                 | "forge-disposable-large-layout-v1"
                 | "forge-disposable-turnover-layout-v1"
+                | "forge-disposable-cycle-layout-v1"
         )
     ) {
-        return Err("expected a standard, large or turnover disposable layout".into());
+        return Err("expected a standard, large, turnover or cycle disposable layout".into());
     }
     let original = rows
         .next()
@@ -573,6 +574,7 @@ mod tests {
             "forge-disposable-layout-v1",
             "forge-disposable-large-layout-v1",
             "forge-disposable-turnover-layout-v1",
+            "forge-disposable-cycle-layout-v1",
         ] {
             let body = format!(
                 "{header}\ncas 19101={original}\nactions 19102={action},19103={other_action}\n"
@@ -590,5 +592,9 @@ mod tests {
             }
             check_layout_additions(layout.as_bytes(), &[format!("19104={fresh}")]).unwrap();
         }
+        let unknown = format!(
+            "forge-disposable-cycle-layout-v2\ncas 19101={original}\nactions 19102={action},19103={other_action}\n"
+        );
+        assert!(check_layout_additions(unknown.as_bytes(), &[format!("19104={fresh}")]).is_err());
     }
 }

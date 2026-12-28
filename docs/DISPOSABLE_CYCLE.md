@@ -65,10 +65,14 @@ capacity observations. Device write cost requires separate measurement.
 
 ## Change owners or roll back clients
 
-Use the manual [replacement](OWNER_ROTATION.md#prepare-a-fresh-candidate-and-select-it)
-and [growth](OWNER_ROTATION.md#add-capacity) commands. For a single addition,
-run `disposable-live-prepare` and `disposable-live-activate` on every root.
-The `rolling-expand` companion does not accept cycle layouts.
+Use the [replacement procedure](OWNER_ROTATION.md#prepare-a-fresh-candidate-and-select-it)
+for a lost owner. To append capacity from one Linux admin host with access
+to every control root, use [`rolling-expand` preview, apply and resume](OWNER_ROTATION.md#add-capacity-from-one-admin-host).
+The [manual growth procedure](OWNER_ROTATION.md#add-capacity) remains
+available for roots on separate admin hosts. The companion reads the
+sealed layout and existing receipts during preview. Apply and resume
+use the service's typed candidate and capacity checks. Keep the operation
+directory if any root advances or a reply is lost.
 Use fresh, empty, typed cycle candidates, the current head and complete
 fleet reports. Keep the original layout and action roster. Fence a lost
 owner and its writers before selecting a fresh pin on a new port. Never

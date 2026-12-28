@@ -245,8 +245,8 @@ one to eight allows up to eight. [See the placement costs](decisions/0052-repeat
 
 If every enrolled root is directly accessible on one Linux admin host,
 the Rust companion can carry the reports through the same append steps
-for standard, large and turnover layouts. Run only one operation per
-fleet at a time. Keep both edges running.
+for standard, large, turnover and mixed-size cycle layouts. Run only one
+operation per fleet at a time. Keep both edges running.
 Start fresh owners of the layout's storage profile as above and use the current active head
 from the fleet. Keep evidence on a durable local filesystem outside the
 control roots. The evidence filesystem needs Linux `O_TMPFILE` and
@@ -270,7 +270,10 @@ reuse a current CAS port or pin, an original CAS port or pin (including
 replaced members), or an enrolled action port or pin. It leaves the
 operation directory absent and does not contact owners. The service checks candidate
 identity, emptiness and writability during apply, including the typed
-turnover pin and capacity for a turnover layout.
+turnover or cycle pin and capacity for those layouts. For cycle layouts,
+prepare the candidate with explicit byte, object and part limits and
+start it with those same limits. See [the cycle setup](DISPOSABLE_CYCLE.md#provision-and-enroll).
+The companion leaves edge spools, layout and action placement in place.
 
 Above eight CAS slots, the companion reads `status --roster` separately
 at each root and checks the root, fleet, head, phase, generation, parent

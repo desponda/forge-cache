@@ -346,6 +346,9 @@ Its sealed layout, index and typed replica identity isolate it from
 ordinary large and standard turnover owners. Retirement commits before
 reuse. The owner fences failed replay, and strict reopen audits surviving
 state. The rolling edge rechecks action dependencies through pinned owners.
+The [append companion](OWNER_ROTATION.md#add-capacity-from-one-admin-host)
+uses the sealed layout and service receipts. Only the service can confirm
+a candidate's typed identity, capacity and readiness or change a root.
 
 [Dedicated turnover owners](decisions/0050-disposable-turnover.md)
 isolate the right to evict behind a distinct CAS identity, index, layout
