@@ -4,6 +4,9 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Trusted local first use](DISPOSABLE_CYCLE.md#trusted-local-first-use-with-a-separate-control-record)
+uses a durable single-incarnation record. Remote enrollment remains separate.
+
 [Pod-bound cycle owner startup](DISPOSABLE_CYCLE.md#bind-a-disposable-volume-to-a-pod-uid)
 covers local disposable media identity and restart. The Deployment scale
 workflow still requires enrollment control and remote peer transport.

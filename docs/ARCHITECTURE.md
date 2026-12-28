@@ -1,5 +1,8 @@
 # Architecture
 
+[Trusted local first use](DISPOSABLE_CYCLE.md#trusted-local-first-use-with-a-separate-control-record)
+uses a durable single-incarnation record. Remote enrollment remains separate.
+
 [Pod-bound cycle owners](DISPOSABLE_CYCLE.md#bind-a-disposable-volume-to-a-pod-uid)
 check the UID and local volume binding before strict typed loopback startup.
 Durable fleet enrollment remains outside the owner volume.

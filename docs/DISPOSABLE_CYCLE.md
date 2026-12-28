@@ -144,3 +144,31 @@ the error, fence, stop signal, inventory and exact surviving bytes on
 reopen. Physical device exhaustion during writes or sync, power loss and
 lost RPC replies still require qualification. See the
 [Linux commands and results](VERIFICATION.md#mixed-size-one-copy-turnover).
+
+## Trusted local first use with a separate control record
+
+On trusted local Linux, create two empty service-owned 0700 directories
+at absolute canonical paths. Keep CONTROL on durable controller storage
+and MEDIA on the exclusive owner volume. Keep both original roots and
+the same explicit cycle quotas. The local operator must prevent unrelated
+writers, alternate control roots, and restore or rollback of these files.
+
+```sh
+"$FORGE" pod-cycle-direct-authorize "$CONTROL" "$MEDIA" "$POD_UID"
+"$FORGE" pod-cycle-direct-init "$CONTROL" "$MEDIA" "$POD_UID"
+"$FORGE" pod-cycle-direct-owner "$CONTROL" "$MEDIA" "$POD_UID" "$OWNER_PORT"
+```
+
+Authorize publishes the single-use record without creating a store.
+Init spends it before writing media and prints the exact committed pin
+only after the control record sync. Keep that pin for operator enrollment.
+If a committed reply is lost, exact init replay checks the retained volume
+binding and prints the same pin. A spent record or incomplete staging file
+requires reconciliation. This holds even if a complete-looking volume exists.
+Never authorize an empty replacement for the same incarnation.
+
+Start and restart with the third command. It strictly opens the same
+physical owner and does not initialize blank media. The cycle format and
+typed loopback service are unchanged. Directory identity provides
+continuity under local custody. It cannot prove physical durability or
+attest a remote Pod. This path changes no routes and leaves the chart gated.
