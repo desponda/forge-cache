@@ -14,10 +14,39 @@ sibling. RPCs on the dead worker can fail, including writes whose outcome is
 uncertain. The supervisor never replays a mutation. Use the normal catalog
 readback and immutable retry rules in [QUORUM.md](QUORUM.md).
 
+## Require three payload copies
+
+For a manual Linux loopback trial, start the three voters and three
+standard owners in the [disposable cluster](QUORUM.md#start-a-disposable-cluster).
+Use an empty catalog and a fresh `CONFIG` path. Enroll the owners, start
+the pool on an unused port and check status from another shell.
+
+```sh
+FORGE=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=3 "$FORGE" quorum-init "$CONFIG" 2379,2381,2383 19101,19102,19103
+FORGE_MIRROR_ACKS=3 "$FORGE" quorum-pool "$CONFIG" 19000
+# In another shell with the same FORGE and CONFIG paths
+FORGE_MIRROR_ACKS=3 "$FORGE" quorum-status "$CONFIG"
+```
+
+Expect `acks` to be 3 and `repairs` to be 0. With a voter majority and
+one owner offline, published blobs remain readable from a verified copy.
+A new write to that triple needs all three acknowledgements. A disconnect
+can leave bytes on both surviving owners while the client gets
+`UNAVAILABLE`. Check the routed receipt before retrying the immutable upload
+after recovery. Restore the same owner identity with strict reopen.
+Shared member replacement requires a two-ack catalog.
+
+The pool requires an explicit policy on every start. Three acknowledgements
+are available only with the standard single-counter bootstrap. Shared
+large, striped and guest pools still require two. Changing the setting
+cannot convert an existing catalog. The installed service keeps its
+two-ack policy. See the [owner loss check](VERIFICATION.md#standard-three-ack-pool).
+
 ## Start and observe
 
-Prepare standard pinned owner triples and three voters as described in
-[two-copy catalog enrollment](QUORUM.md#enroll-a-two-copy-catalog).
+For the two-ack option, prepare pinned owner triples and three voters
+as described in [two-copy catalog enrollment](QUORUM.md#enroll-a-two-copy-catalog).
 Use a nonzero port distinct from every owner and voter port in the current
 layout. Keep the original catalog bootstrap file available for the lifetime
 of the supervisor. Each new worker rereads its bounded canonical bytes,

@@ -2093,6 +2093,38 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
 
+### Standard three-ack pool
+
+Run on Linux with cached dependencies. The ignored test requires trusted
+etcd and etcdctl 3.7.5 binaries at the absolute paths in `FORGE_TEST_ETCD`
+and `FORGE_TEST_ETCDCTL`.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --features guest-lab --bin forge-service --test quorum_pool --test quorum_cli_lab -- \
+  catalog::pool strict_pool_checks_enrollment guest_pool_keeps
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact strict::three_acks_survive_worker_loss_and_cold_reopen
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --test-threads=2
+```
+
+Check a published action and all three copies with router RAM disabled.
+Stop the last owner, then a worker. Require verified hits at the original
+address and `UNAVAILABLE` on new batch, action and ByteStream writes.
+Check that both surviving owners received the new payloads but the raw
+voter rows stayed unchanged. Refuse a two-ack restart, reopen the same
+stores and pins, and recheck the routed misses before retrying. Verify all
+nine final copies directly. Voters stay up throughout this loopback test.
+
+In one ARM64 Linux guest with etcd 3.7.5, the strict scenario, the 20
+non-ignored `quorum_pool` tests and the two-ack rolling loss drill above
+passed with the default build features. The default suite skipped 53
+opt-in cases, including both drills run separately. The strict test stopped
+the pool before reopening the original owner stores. Live owner rejoin,
+permanent disk loss, independent host failures and cost per successful
+build under load remain unverified.
+
 ### Publish a build result during an owner outage
 
 Run the two Linux checks with the locked Cargo inputs and trusted etcd

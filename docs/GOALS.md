@@ -16,6 +16,13 @@ between additions after a full restart. Next combine mixed file sizes
 with storage turnover near capacity. Compare reads per miss, spool use
 and builds completed per second as disks fill.
 
+In one ARM64 Linux guest, the [standard three-ack pool](VERIFICATION.md#standard-three-ack-pool)
+served verified hits and refused new writes with one owner down through
+a worker restart. Retries after strict reopen reached all three original
+stores. Permanent loss of a strict owner remains open. Repeat on independent
+hosts under build traffic and include failed builds, retries and unpublished
+owner bytes in the cost per successful build.
+
 [Wide rolling growth](decisions/0053-wide-rolling-cas.md) bounds reads to
 two eligible homes above eight slots. The 1,024-slot placement model needs
 separate qualification for open connections, resource pressure and hit loss
