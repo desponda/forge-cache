@@ -866,6 +866,9 @@ mixed-view reads on both appends, direct reads from each new owner,
 exact verified receipts at each root, idempotent resume and refusal
 of a stale journal. Parser cases reject a mismatched roster diagnostic
 and independently exercise the addition and total roster limits.
+The journal lock fixture retains a duplicate directory descriptor. A
+second journal must refuse while the first is active, then open
+immediately after the first exits even while that descriptor is alive.
 These are one-host process tests. They do not inject power loss or
 measure transfer performance and device cost.
 
