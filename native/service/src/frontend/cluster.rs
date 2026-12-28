@@ -57,6 +57,8 @@ pub(crate) use scrub::scrub;
 mod availability;
 mod rotation;
 pub(crate) use reclaim::reclaim;
+#[cfg(all(test, target_os = "linux"))]
+mod intake_replay;
 mod stream;
 
 use super::{Capabilities, Frontend, api, owner};

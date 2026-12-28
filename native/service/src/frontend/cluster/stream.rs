@@ -5,7 +5,7 @@ use super::{
     live::ReplacementWrite,
     ranges::Plan,
 };
-use crate::bytestream::{FRAME, ReadRange, resource, timed, transfer, upload, validate_read};
+use crate::bytestream::{FRAME, ReadRange, WriteIntake, resource, timed, transfer, validate_read};
 use crate::frontend::{
     Frontend, OWNER_TIMEOUT,
     completion::{self, after_evidence},
@@ -1046,6 +1046,58 @@ impl Cluster {
         read_attempt(peer, plan, bytes, first_budget).await
     }
 
+    /// Complete a standard upload with an already acquired transfer permit.
+    pub(super) async fn write_standard_intake(
+        &self,
+        intake: WriteIntake,
+    ) -> Result<Response<WriteResponse>, Status> {
+        let ((key, name, bytes), permit) = intake.buffered().await?;
+        self.finish_buffered_write(key, name, bytes, permit, None)
+            .await
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn write_named_intake(
+        &self,
+        intake: WriteIntake,
+        canonical: crate::bytestream::CanonicalUpload,
+    ) -> Result<Response<WriteResponse>, Status> {
+        assert!(self.spool.is_none());
+        let ((key, name, bytes), permit) = intake.buffered_as(canonical).await?;
+        self.finish_buffered_write(key, name, bytes, permit, None)
+            .await
+    }
+
+    async fn finish_buffered_write(
+        &self,
+        key: [u8; 32],
+        name: String,
+        bytes: Vec<u8>,
+        permit: OwnedSemaphorePermit,
+        rpc_deadline: Option<Instant>,
+    ) -> Result<Response<WriteResponse>, Status> {
+        // Keep a large digest check cancellable without detaching the buffer
+        // from its permit or queuing work on the blocking pool.
+        let mut hash = Sha256::new();
+        for chunk in bytes.chunks(1 << 20) {
+            hash.update(chunk);
+            tokio::task::yield_now().await;
+        }
+        if <[u8; 32]>::from(hash.finalize()) != key {
+            return Err(Status::invalid_argument("upload digest mismatch"));
+        }
+        self.write_verified_until(
+            key,
+            &name,
+            VerifiedUpload::Buffered(Arc::new(Upload {
+                bytes,
+                _transfer: permit,
+            })),
+            rpc_deadline,
+        )
+        .await
+    }
+
     pub(super) async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
         let pool = self.transport();
         transfer(&pool.transfers, &pool.transfer_waiters).await
@@ -1401,28 +1453,12 @@ impl ByteStream for Cluster {
                 }
             }
         } else {
-            (upload(request.into_inner()).await?, permit)
+            return self
+                .write_standard_intake(WriteIntake::open(request.into_inner(), permit).await?)
+                .await;
         };
-        // Keep a large digest check cancellable without detaching the buffer
-        // from its permit or queuing work on the blocking pool.
-        let mut hash = Sha256::new();
-        for chunk in bytes.chunks(1 << 20) {
-            hash.update(chunk);
-            tokio::task::yield_now().await;
-        }
-        if <[u8; 32]>::from(hash.finalize()) != key {
-            return Err(Status::invalid_argument("upload digest mismatch"));
-        }
-        self.write_verified_until(
-            key,
-            &name,
-            VerifiedUpload::Buffered(Arc::new(Upload {
-                bytes,
-                _transfer: permit,
-            })),
-            rpc_deadline,
-        )
-        .await
+        self.finish_buffered_write(key, name, bytes, permit, rpc_deadline)
+            .await
     }
 
     async fn query_write_status(
