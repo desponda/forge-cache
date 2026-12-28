@@ -2,7 +2,7 @@
 
 use super::{CapacityRequest, CapacityResponse, Catalog, try_store};
 use crate::{backend::Backend, incoming, storage_error, wire::forge::migration::v1::CapacityQuota};
-use forge_service::store::inventory::Quota;
+use forge_service::store::inventory::{Quota, StorageObservation, Summary};
 use tonic::{Request, Response, Status};
 
 pub(super) async fn get(
@@ -63,26 +63,30 @@ pub(super) async fn get(
             // Like /api/capacity, filesystem reads do not hold the Store
             // lock. The observation slot stays charged through both samples.
             let files = paths.observe();
-            Ok(CapacityResponse {
-                bytes: Some(quota(summary.bytes_quota)),
-                objects: Some(quota(summary.objects_quota)),
-                parts: Some(quota(summary.parts_quota)),
-                committed_end_bytes: summary.committed_end,
-                reserved_tail_bytes: summary.tail_bytes,
-                action_result_bytes: summary.action_bytes,
-                indexed_chunk_bytes: summary.indexed_bytes,
-                segment_writable: summary.segment_writable,
-                payload_file_bytes: files.segment.apparent_bytes,
-                payload_allocated_bytes: files.segment.allocated_bytes,
-                index_file_bytes: files.index.apparent_bytes,
-                index_allocated_bytes: files.index.allocated_bytes,
-                payload_filesystem_available_bytes: files.segment.filesystem_available_bytes,
-                index_filesystem_available_bytes: files.index.filesystem_available_bytes,
-            })
+            Ok(report(summary, files))
         })
         .await?;
     response.metadata_mut().insert(incoming::REPLICA, pin);
     Ok(response)
+}
+
+pub(crate) fn report(summary: Summary, files: StorageObservation) -> CapacityResponse {
+    CapacityResponse {
+        bytes: Some(quota(summary.bytes_quota)),
+        objects: Some(quota(summary.objects_quota)),
+        parts: Some(quota(summary.parts_quota)),
+        committed_end_bytes: summary.committed_end,
+        reserved_tail_bytes: summary.tail_bytes,
+        action_result_bytes: summary.action_bytes,
+        indexed_chunk_bytes: summary.indexed_bytes,
+        segment_writable: summary.segment_writable,
+        payload_file_bytes: files.segment.apparent_bytes,
+        payload_allocated_bytes: files.segment.allocated_bytes,
+        index_file_bytes: files.index.apparent_bytes,
+        index_allocated_bytes: files.index.allocated_bytes,
+        payload_filesystem_available_bytes: files.segment.filesystem_available_bytes,
+        index_filesystem_available_bytes: files.index.filesystem_available_bytes,
+    }
 }
 
 fn quota(value: Quota) -> CapacityQuota {

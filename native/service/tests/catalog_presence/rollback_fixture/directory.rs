@@ -116,6 +116,18 @@ async fn quorum_directory_requires_receipts_and_live_owner_bytes() {
     let warm_reader = fixture.routers[1].ready.address;
     let ports = fixture.groups[0];
 
+    // Check the actual enrolled endpoints before stopping them. This
+    // deterministically catches a return to port-zero owner startup.
+    let ephemeral = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let bounds: Vec<u16> = ephemeral
+        .split_ascii_whitespace()
+        .map(|value| value.parse().unwrap())
+        .collect();
+    let [first, last] = bounds.as_slice() else {
+        panic!("expected two ephemeral range endpoints");
+    };
+    assert!(ports.iter().all(|port| !(*first..=*last).contains(port)));
+
     // A valid Tree receipt and every physical leaf copy are insufficient.
     let first = &outputs[0];
     write_blob(writer, &first.descriptor).await.unwrap();
@@ -198,6 +210,7 @@ async fn quorum_directory_requires_receipts_and_live_owner_bytes() {
         let mut command = fixture.root.owner(&path, port);
         command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
         let owner = fixture.root.start(command, START).unwrap();
+        assert_eq!(owner.ready.address.port(), port);
         assert_eq!(pin(&owner).await, enrolled);
         for bytes in absent {
             assert_blob(owner.ready.address, bytes, Code::NotFound).await;

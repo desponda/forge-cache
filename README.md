@@ -44,6 +44,7 @@ target. It explicitly enables reads and uploads at `grpc://127.0.0.1:19092`.
 To restart, press Ctrl-C and wait for the launcher to exit. Reopen the same directory
 with `./try-forge --resume-cache "$HOME/forge-cache-data"` and
 [repeat the upload-disabled check](docs/FIRST_BUILD.md#reopen-and-check-a-remote-hit).
+To stop using Kiln, [check a local build without it](docs/FIRST_BUILD.md#build-without-kiln).
 
 ## Try it on Linux
 

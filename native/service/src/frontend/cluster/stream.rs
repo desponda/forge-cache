@@ -275,7 +275,7 @@ async fn verify_at_owner(
     plan: &Plan,
     disposable_deadline: Option<Instant>,
 ) -> Result<ReadAttempt, Status> {
-    use crate::incoming::{LARGE_REPLICA, REPLICA};
+    use crate::incoming::{CYCLE_PREFIX, LARGE_REPLICA, REPLICA};
     use crate::wire::forge::migration::v1::Entry;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tower::ServiceExt as _;
@@ -285,8 +285,8 @@ async fn verify_at_owner(
     }
     let invalid = || Status::data_loss("invalid owner verification receipt");
     let refusal = |error: Status| {
-        // Tonic extracts grpc-status before returning an error, but retains
-        // custom metadata. The owner only attaches a pin to a success.
+        // Legacy refusals and errors after a successful opening must not
+        // carry another identity.
         let metadata = error.metadata();
         if metadata.contains_key(REPLICA) || metadata.contains_key(LARGE_REPLICA) {
             invalid()
@@ -299,6 +299,7 @@ async fn verify_at_owner(
         .replica
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
+    let cycle = disposable && expected.as_bytes().starts_with(CYCLE_PREFIX);
     let received_headers = AtomicBool::new(false);
     let channel = if disposable {
         peer.request_channel(&peer.read_bodies, "owner read queue full")?
@@ -346,7 +347,16 @@ async fn verify_at_owner(
                 tonic_prost::ProstCodec::<Entry, Entry>::default(),
             )
             .await
-            .map_err(refusal)?;
+            .map_err(|error| {
+                if cycle {
+                    // The owner transport has already checked the original
+                    // envelope, including the exact echo on opening NotFound.
+                    // Tonic retains that echo in the decoded Status.
+                    error
+                } else {
+                    refusal(error)
+                }
+            })?;
         let pins = reply.metadata().get_all(REPLICA);
         let mut ids = pins.iter();
         if ids.next().map(|v| v.as_encoded_bytes()) != Some(expected.as_bytes())

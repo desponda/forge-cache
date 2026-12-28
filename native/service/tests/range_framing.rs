@@ -57,6 +57,7 @@ const PIN: &str = "x-forge-static-replica-v1";
 const BLOCK: usize = 64 * 1024;
 const TAIL: usize = 43;
 const SIZE: usize = 3 * BLOCK + TAIL;
+const INTERRUPTED_PREFIX: usize = 70_000;
 const FRAME_SIZES: [usize; 5] = [17, 40_003, 29_851, 65_519, 1_021];
 const START: Duration = Duration::from_secs(10);
 const EVENT: Duration = Duration::from_secs(2);
@@ -129,6 +130,19 @@ impl Call {
         self.send(Ok(Body {
             corrupt_last_byte,
             trailer: None,
+            interrupt_after: None,
+        }))
+    }
+
+    fn interrupt(self, prefix: usize) -> Arc<Stats> {
+        assert!(
+            prefix > 0 && prefix < SIZE,
+            "fixture needs a real partial read"
+        );
+        self.send(Ok(Body {
+            corrupt_last_byte: false,
+            trailer: None,
+            interrupt_after: Some(prefix),
         }))
     }
 
@@ -142,6 +156,7 @@ impl Call {
         let stats = self.send(Ok(Body {
             corrupt_last_byte: false,
             trailer: Some(Trailer { sent, trailer }),
+            interrupt_after: None,
         }));
         (stats, HeldTrailer { delivered, release })
     }
@@ -151,6 +166,7 @@ impl Call {
 struct Body {
     corrupt_last_byte: bool,
     trailer: Option<Trailer>,
+    interrupt_after: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -238,6 +254,10 @@ impl ByteStream for Peer {
             *damaged.last_mut().expect("nonempty fault payload") ^= 0xff;
             data = Bytes::from(damaged);
         }
+        let interrupt_after = reply.interrupt_after;
+        if let Some(prefix) = interrupt_after {
+            data = data.slice(..prefix.min(data.len()));
+        }
 
         let mut sizes = FRAME_SIZES.into_iter().cycle();
         let frames = tokio_stream::iter(std::iter::from_fn(move || {
@@ -249,6 +269,9 @@ impl ByteStream for Peer {
             stats.frames.fetch_add(1, Relaxed);
             Some(Ok(ReadResponse { data }))
         }));
+        let interruption = tokio_stream::iter(
+            interrupt_after.map(|_| Err(Status::unavailable("fixture interrupted owner read"))),
+        );
         let trailer = tokio_stream::once(reply.trailer)
             .then(|hold| async move {
                 let hold = hold?;
@@ -259,7 +282,9 @@ impl ByteStream for Peer {
                 }
             })
             .filter_map(|error| error.map(Err));
-        Ok(Response::new(Box::pin(frames.chain(trailer))))
+        Ok(Response::new(Box::pin(
+            frames.chain(interruption).chain(trailer),
+        )))
     }
 }
 
@@ -507,5 +532,52 @@ async fn late_corruption_and_bad_trailers_do_not_warm_the_next_range() {
     let warm_stats = fixture.next(0, 2 * BLOCK).await.serve(false);
     warm.verified(CROSSING.expected(&fixture.payload)).await;
     warm_stats.check(2 * BLOCK, 4);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_replica_read_falls_back_without_exposing_a_prefix() {
+    let mut fixture = Fixture::start().await;
+    let pending = fixture.read(CROSSING);
+
+    let first = fixture.next(0, 0).await;
+    let first_member = first.member;
+    let first_stats = first.interrupt(INTERRUPTED_PREFIX);
+    let fallback = fixture.next(0, 0).await;
+    assert_ne!(fallback.member, first_member);
+    let (fallback_stats, mut held) = fallback.hold();
+    timeout(EVENT, &mut held.delivered)
+        .await
+        .expect("fallback did not reach its held completion")
+        .expect("fallback dropped its completion gate");
+
+    // The fallback call is observed before the client RPC can complete. No
+    // prefix from the failed owner is eligible for downstream publication.
+    pending.waiting();
+    held.release(None);
+    pending.verified(CROSSING.expected(&fixture.payload)).await;
+    first_stats.check(INTERRUPTED_PREFIX, 4);
+    fallback_stats.check(SIZE, 8);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_reads_from_every_replica_expose_no_prefix() {
+    let mut fixture = Fixture::start().await;
+    let pending = fixture.read(CROSSING);
+    let mut members = Vec::new();
+    let mut stats = Vec::new();
+
+    for _ in 0..3 {
+        let call = fixture.next(0, 0).await;
+        assert!(!members.contains(&call.member), "reused an owner attempt");
+        members.push(call.member);
+        stats.push(call.interrupt(INTERRUPTED_PREFIX));
+    }
+
+    pending.failed(Code::Unavailable).await;
+    for owner in stats {
+        owner.check(INTERRUPTED_PREFIX, 4);
+    }
     fixture.finish().await;
 }

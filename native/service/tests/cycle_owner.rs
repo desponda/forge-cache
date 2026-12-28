@@ -1,0 +1,498 @@
+//! Direct gRPC evidence for the dedicated recyclable CAS owner.
+#![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
+
+#[path = "../examples/forge-verify/process.rs"]
+#[allow(dead_code)]
+mod process;
+#[allow(dead_code)]
+mod support;
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire {
+    tonic::include_proto!("api");
+}
+
+use sha2::{Digest, Sha256};
+use std::{path::Path, process::Command, time::Duration};
+use support::{Service, TestRoot};
+use tonic::{
+    Code, Request, Response,
+    transport::{Channel, Endpoint},
+};
+use wire::{
+    build::bazel::remote::execution::v2::{
+        self as api, action_cache_client::ActionCacheClient,
+        capabilities_client::CapabilitiesClient,
+        content_addressable_storage_client::ContentAddressableStorageClient,
+    },
+    forge::migration::v1::{
+        CapacityRequest, Entry, content_verifier_client::ContentVerifierClient,
+        migration_client::MigrationClient,
+    },
+    google::bytestream::{
+        QueryWriteStatusRequest, ReadRequest, WriteRequest, byte_stream_client::ByteStreamClient,
+    },
+};
+
+const WAIT: Duration = Duration::from_secs(15);
+const WIRE: Duration = Duration::from_secs(35);
+const HEADER: &str = "x-forge-static-replica-v1";
+const PROFILE: &str = "x-forge-cycle-replica-v1";
+const CHUNK: usize = 64 << 10;
+const INDEX: &str = "index.cycle.v1.redb";
+const SEGMENT: &str = "payload.v1.seg";
+
+fn command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    cmd.env_clear().env("TOKIO_WORKER_THREADS", "2");
+    cmd
+}
+
+fn settings(cmd: &mut Command, bytes: u64, objects: u64) -> &mut Command {
+    cmd.env("FORGE_MAX_BYTES", bytes.to_string())
+        .env("FORGE_MAX_OBJECTS", objects.to_string())
+        .env("FORGE_MAX_PARTS", "1024")
+}
+
+fn prepare(dir: &Path, bytes: u64, objects: u64) -> String {
+    let output = process::output(
+        settings(&mut command(), bytes, objects)
+            .args(["prepare-member", "--large-cycle"])
+            .arg(dir),
+        WAIT,
+        8192,
+    )
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let pin = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .strip_suffix('\n')
+        .unwrap();
+    assert_eq!(pin.len(), 64);
+    assert!(
+        pin.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    );
+    pin.to_owned()
+}
+
+fn serving(dir: &Path, bytes: u64, objects: u64, pin: &str) -> Command {
+    let mut cmd = command();
+    settings(&mut cmd, bytes, objects)
+        .arg(dir)
+        .arg("0")
+        .env("FORGE_LARGE_CYCLE_PIN", pin)
+        .env("FORGE_LOCAL_VERIFY", "1");
+    cmd
+}
+
+fn rejected(root: &TestRoot, cmd: Command) {
+    let error = match root.start(cmd, WAIT) {
+        Ok(mut service) => {
+            service.terminate(WAIT).unwrap();
+            panic!("refused startup unexpectedly became ready");
+        }
+        Err(error) => error,
+    };
+    let exit = error.exit.expect("refusal must exit before readiness");
+    assert_eq!(exit.status.code(), Some(1), "{exit:?}");
+    assert!(
+        exit.stdout.is_empty() && !exit.stderr.is_empty(),
+        "{exit:?}"
+    );
+}
+
+async fn stop(mut service: Service) {
+    // The channel driver still needs runtime turns to process close and
+    // GOAWAY after the test drops its final client handle.
+    tokio::task::spawn_blocking(move || {
+        let result = service.terminate(WAIT).unwrap_or_else(|error| {
+            let final_state = service.crash(WAIT);
+            panic!("owner shutdown: {error}; final state: {final_state:?}");
+        });
+        assert!(result.status.success(), "{result:?}");
+    })
+    .await
+    .unwrap();
+}
+
+fn request<T>(pin: Option<&str>, body: T) -> Request<T> {
+    let mut req = Request::new(body);
+    req.set_timeout(WIRE);
+    if let Some(pin) = pin {
+        req.metadata_mut().insert(HEADER, pin.parse().unwrap());
+    }
+    req
+}
+
+fn identity<T>(reply: Response<T>, pin: &str) -> T {
+    let pins = reply.metadata().get_all(HEADER);
+    let mut pins = pins.iter();
+    assert_eq!(pins.next().unwrap().as_encoded_bytes(), pin.as_bytes());
+    assert!(pins.next().is_none());
+    reply.into_inner()
+}
+
+fn digest(data: &[u8]) -> api::Digest {
+    api::Digest {
+        hash: format!("{:x}", Sha256::digest(data)),
+        size_bytes: data.len() as i64,
+    }
+}
+
+async fn channel(service: &Service) -> Channel {
+    Endpoint::from_shared(format!("http://{}", service.ready.address))
+        .unwrap()
+        .connect_timeout(WAIT)
+        .connect()
+        .await
+        .unwrap()
+}
+
+async fn require_capabilities(channel: Channel, raw: &str) {
+    let response = CapabilitiesClient::new(channel)
+        .get_capabilities(request(None, api::GetCapabilitiesRequest::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.metadata().get(PROFILE).unwrap().as_encoded_bytes(),
+        raw.as_bytes()
+    );
+    assert!(response.metadata().get(HEADER).is_none());
+    assert!(
+        response
+            .metadata()
+            .get("x-forge-large-replica-v1")
+            .is_none()
+    );
+    let cas = response.into_inner().cache_capabilities.unwrap();
+    assert_eq!(cas.max_cas_blob_size_bytes, 128 << 20);
+    assert_eq!(cas.max_batch_total_size_bytes, 3 << 20);
+    assert!(!cas.action_cache_update_capabilities.unwrap().update_enabled);
+}
+
+async fn statuses(channel: Channel, pin: &str, rows: &[(&api::Digest, &[u8])]) -> Vec<i32> {
+    let query = api::BatchUpdateBlobsRequest {
+        requests: rows
+            .iter()
+            .map(|(digest, data)| api::batch_update_blobs_request::Request {
+                digest: Some((*digest).clone()),
+                data: data.to_vec(),
+                ..Default::default()
+            })
+            .collect(),
+        digest_function: 1,
+        ..Default::default()
+    };
+    let result = ContentAddressableStorageClient::new(channel)
+        .batch_update_blobs(request(Some(pin), query))
+        .await
+        .unwrap();
+    let observed = identity(result, pin).responses;
+    assert_eq!(observed.len(), rows.len());
+    observed
+        .into_iter()
+        .zip(rows)
+        .map(|(row, (digest, _))| {
+            assert_eq!(row.digest.as_ref(), Some(*digest));
+            row.status.map_or(0, |status| status.code)
+        })
+        .collect()
+}
+
+async fn capacity(channel: Channel, pin: &str) -> wire::forge::migration::v1::CapacityResponse {
+    let mut req = request(Some(pin), CapacityRequest::default());
+    req.metadata_mut()
+        .insert("x-forge-large-inventory-v1", "1".parse().unwrap());
+    let response = MigrationClient::new(channel)
+        .get_capacity(req)
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .metadata()
+            .get("x-forge-large-inventory-v1")
+            .unwrap(),
+        "1"
+    );
+    identity(response, pin)
+}
+
+#[tokio::test]
+async fn cycle_owner_strict_start_and_partial_batch_preserve_success() {
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("cycle").unwrap();
+    let foreign = root.store("foreign-cycle").unwrap();
+    let legacy = root.store("legacy").unwrap();
+    let bytes = 4096;
+    let pin = prepare(&dir, bytes, 1);
+    let typed = format!("cycle-v1.{pin}");
+    let other = prepare(&foreign, bytes, 1);
+    let standard =
+        process::output(command().arg("prepare-member").arg(&legacy), WAIT, 8192).unwrap();
+    assert!(standard.status.success(), "{standard:?}");
+    let legacy_pin = std::str::from_utf8(&standard.stdout).unwrap().trim();
+    rejected(&root, serving(&legacy, bytes, 1, legacy_pin));
+    assert!(!legacy.join(INDEX).exists());
+    rejected(&root, serving(&dir, bytes, 1, &other));
+    rejected(&root, serving(&dir, bytes * 2, 1, &pin));
+    rejected(&root, serving(&dir, bytes, 2, &pin));
+    for (knob, value) in [("FORGE_LARGE_BLOBS", "1"), ("FORGE_RETENTION", "fifo")] {
+        let mut cmd = serving(&dir, bytes, 1, &pin);
+        cmd.env(knob, value);
+        rejected(&root, cmd);
+    }
+    rejected(&root, root.owner(&dir, 0));
+    let mut old_large = root.owner(&dir, 0);
+    old_large.env("FORGE_LARGE_BLOBS", "1");
+    rejected(&root, old_large);
+    let unresolved = root.store("empty").unwrap();
+    rejected(&root, serving(&unresolved, bytes, 1, &pin));
+    assert_eq!(std::fs::read_dir(&unresolved).unwrap().count(), 0);
+    assert!(dir.join(INDEX).is_file());
+    assert_eq!(std::fs::metadata(dir.join(SEGMENT)).unwrap().len(), 0);
+
+    let live = root.start(serving(&dir, bytes, 1, &pin), WAIT).unwrap();
+    let client = channel(&live).await;
+    require_capabilities(client.clone(), &pin).await;
+    let a = [1; 4096];
+    let b = [2; 4096];
+    let (first, second) = (digest(&a), digest(&b));
+    let mut cas = ContentAddressableStorageClient::new(client.clone());
+    let find = api::FindMissingBlobsRequest {
+        blob_digests: vec![first.clone(), second.clone(), second.clone()],
+        digest_function: 1,
+        ..Default::default()
+    };
+    for (wrong, code) in [
+        (None, Code::FailedPrecondition),
+        (Some(pin.as_str()), Code::Unavailable),
+    ] {
+        assert_eq!(
+            cas.find_missing_blobs(request(wrong, find.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+    let legacy_role = format!("large-v1.{pin}");
+    assert_eq!(
+        cas.find_missing_blobs(request(Some(&legacy_role), find.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    let acks = statuses(
+        client.clone(),
+        &typed,
+        &[(&first, &a), (&second, &b), (&first, &b), (&first, &a)],
+    )
+    .await;
+    assert_eq!(
+        acks,
+        [
+            0,
+            Code::ResourceExhausted as i32,
+            Code::InvalidArgument as i32,
+            0
+        ]
+    );
+    let missing = identity(
+        cas.find_missing_blobs(request(Some(&typed), find.clone()))
+            .await
+            .unwrap(),
+        &typed,
+    );
+    assert_eq!(
+        missing.missing_blob_digests,
+        [second.clone(), second.clone()]
+    );
+    let report = capacity(client.clone(), &typed).await;
+    assert!(report.segment_writable);
+    assert_eq!(
+        (report.committed_end_bytes, report.indexed_chunk_bytes),
+        (4096, Some(4096))
+    );
+    assert_eq!(report.objects.unwrap().used, 1);
+    assert_eq!(report.action_result_bytes, 0);
+    assert_eq!(
+        ActionCacheClient::new(client.clone())
+            .get_action_result(request(
+                Some(&typed),
+                api::GetActionResultRequest::default()
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unimplemented
+    );
+
+    // The next request may evict the earlier success after its response.
+    assert_eq!(statuses(client, &typed, &[(&second, &b)]).await, [0]);
+    drop(cas);
+    stop(live).await;
+    let reopened = root.start(serving(&dir, bytes, 1, &pin), WAIT).unwrap();
+    let client = channel(&reopened).await;
+    require_capabilities(client.clone(), &pin).await;
+    let mut cas = ContentAddressableStorageClient::new(client.clone());
+    assert_eq!(
+        identity(
+            cas.find_missing_blobs(request(Some(&typed), find))
+                .await
+                .unwrap(),
+            &typed
+        )
+        .missing_blob_digests,
+        [first.clone()]
+    );
+    let read = api::BatchReadBlobsRequest {
+        digests: vec![second.clone(), first, second],
+        digest_function: 1,
+        ..Default::default()
+    };
+    let rows = identity(
+        cas.batch_read_blobs(request(Some(&typed), read))
+            .await
+            .unwrap(),
+        &typed,
+    )
+    .responses;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].data.as_ref(), b);
+    assert_eq!(rows[1].status.as_ref().unwrap().code, Code::NotFound as i32);
+    assert_eq!(rows[2].data.as_ref(), b);
+    drop(cas);
+    stop(reopened).await;
+}
+
+fn read_request(hash: &str, size: usize, offset: u64, limit: usize) -> ReadRequest {
+    ReadRequest {
+        resource_name: format!("blobs/{hash}/{size}"),
+        read_offset: offset as i64,
+        read_limit: limit as i64,
+    }
+}
+
+#[tokio::test]
+async fn cycle_owner_commits_only_clean_stream_and_attests_exact_128_mib() {
+    tokio::time::timeout(Duration::from_secs(120), check_stream())
+        .await
+        .expect("cycle stream fixture deadline");
+}
+
+async fn check_stream() {
+    const SIZE: usize = 128 << 20;
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("large").unwrap();
+    // Repeated CDC chunks bound the indexed payload, but every transferred
+    // byte is sent, checked, and later read from the correct owner.
+    let bytes = 2 << 20;
+    let pin = prepare(&dir, bytes, 2);
+    let typed = format!("cycle-v1.{pin}");
+    let live = root.start(serving(&dir, bytes, 2, &pin), WAIT).unwrap();
+    let channel_a = channel(&live).await;
+    let mut stream = ByteStreamClient::new(channel_a.clone());
+    let frame_data = vec![7u8; CHUNK];
+    let mut hasher = Sha256::new();
+    for _ in 0..SIZE / CHUNK {
+        hasher.update(&frame_data);
+    }
+    let sha = hasher.finalize();
+    let hash = format!("{sha:x}");
+    let resource = format!("uploads/cycle/blobs/{hash}/{SIZE}");
+    let truncated = WriteRequest {
+        resource_name: resource.clone(),
+        data: frame_data.clone(),
+        ..Default::default()
+    };
+    let failure = stream
+        .write(request(Some(&typed), tokio_stream::iter([truncated])))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    let query = QueryWriteStatusRequest {
+        resource_name: resource.clone(),
+    };
+    let missing = stream
+        .query_write_status(request(Some(&typed), query.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+    assert_eq!(
+        missing.metadata().get(HEADER).unwrap().as_encoded_bytes(),
+        typed.as_bytes()
+    );
+    let body = tokio_stream::iter((0..SIZE).step_by(CHUNK).map(move |offset| WriteRequest {
+        resource_name: if offset == 0 {
+            resource.clone()
+        } else {
+            String::new()
+        },
+        write_offset: offset as i64,
+        data: frame_data.clone(),
+        finish_write: offset + CHUNK == SIZE,
+    }));
+    let response = tokio::time::timeout(WIRE, stream.write(request(Some(&typed), body)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(identity(response, &typed).committed_size, SIZE as i64);
+    let response = stream
+        .query_write_status(request(Some(&typed), query))
+        .await
+        .unwrap();
+    let committed = identity(response, &typed);
+    assert_eq!(committed.committed_size, SIZE as i64);
+    assert!(committed.complete);
+    let entry = Entry {
+        digest: sha.to_vec(),
+        size: SIZE as u64,
+    };
+    let mut verifier = ContentVerifierClient::new(channel_a.clone());
+    let proof = verifier
+        .verify(request(Some(&typed), entry.clone()))
+        .await
+        .unwrap();
+    assert_eq!(identity(proof, &typed), entry);
+
+    let response = stream
+        .read(request(Some(&typed), read_request(&hash, SIZE, 0, 0)))
+        .await
+        .unwrap();
+    let mut frames = identity(response, &typed);
+    let mut remaining = SIZE;
+    let mut read_hash = Sha256::new();
+    while let Some(frame) = frames.message().await.unwrap() {
+        assert!(!frame.data.is_empty() && frame.data.len() <= CHUNK);
+        remaining = remaining.checked_sub(frame.data.len()).unwrap();
+        read_hash.update(frame.data);
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(read_hash.finalize(), sha);
+    drop((frames, stream, verifier, channel_a));
+    stop(live).await;
+    let next = root.start(serving(&dir, bytes, 2, &pin), WAIT).unwrap();
+    let client = channel(&next).await;
+    require_capabilities(client.clone(), &pin).await;
+    let mut stream = ByteStreamClient::new(client);
+    let response = stream
+        .read(request(
+            Some(&typed),
+            read_request(&hash, SIZE, (SIZE - 3) as u64, 11),
+        ))
+        .await
+        .unwrap();
+    let mut frames = identity(response, &typed);
+    assert_eq!(
+        frames.message().await.unwrap().unwrap().data.as_ref(),
+        [7; 3]
+    );
+    assert!(frames.message().await.unwrap().is_none());
+    drop((frames, stream));
+    stop(next).await;
+}

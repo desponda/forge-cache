@@ -8,6 +8,7 @@ use std::{
 };
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const DISPOSABLE_CYCLE_GUIDE: &str = "docs/DISPOSABLE_CYCLE.md";
 const DISPOSABLE_LARGE_GUIDE: &str = "docs/DISPOSABLE_LARGE.md";
 const DISPOSABLE_GUIDE: &str = "docs/DISPOSABLE_CACHE.md";
 const DISPOSABLE_GROWTH_GUIDE: &str = "docs/DISPOSABLE_GROWTH.md";
@@ -40,6 +41,7 @@ const GUIDES: &[&str] = &[
     "docs/LIVE_GROWTH.md",
     "docs/LOCAL_CLUSTER.md",
     DISPOSABLE_GUIDE,
+    DISPOSABLE_CYCLE_GUIDE,
     DISPOSABLE_GROWTH_GUIDE,
     DISPOSABLE_LARGE_GUIDE,
     DISPOSABLE_ROLLING_GUIDE,
@@ -338,7 +340,11 @@ impl<'a> Scan<'a> {
                 &format!("extra arguments for {id}: got {count}, max {max}"),
             );
         } else if id == "prepare-member"
-            && ((count == 3) != matches!(args.get(1).copied(), Some("--large" | "--disposable")))
+            && ((count == 3)
+                != matches!(
+                    args.get(1).copied(),
+                    Some("--large" | "--disposable" | "--large-cycle")
+                ))
         {
             self.issue(file, "invalid prepare-member arguments");
         } else if invalid_option {
@@ -451,6 +457,7 @@ impl<'a> Scan<'a> {
         match file {
             ACTION_PRESSURE_GUIDE
             | DISPOSABLE_GUIDE
+            | DISPOSABLE_CYCLE_GUIDE
             | DISPOSABLE_GROWTH_GUIDE
             | DISPOSABLE_LARGE_GUIDE
             | DISPOSABLE_ROLLING_GUIDE => aliases.insert("FORGE", "forge-service"),
@@ -709,7 +716,7 @@ mod tests {
             "disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES]",
             "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
-            "prepare-member [--large|--disposable] DIR",
+            "prepare-member [--large|--disposable|--large-cycle] DIR",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
         }
@@ -728,7 +735,7 @@ mod tests {
             "disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES]",
             "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
-            "prepare-member [--large|--disposable] DIR",
+            "prepare-member [--large|--disposable|--large-cycle] DIR",
         ] {
             assert!(matches(&config["usageCommands"], expected), "{expected}");
         }
@@ -749,10 +756,24 @@ mod tests {
         scan.shell(
             "prepare-member DIR\n\
              prepare-member --large DIR\n\
-             prepare-member --disposable DIR",
+             prepare-member --disposable DIR\n\
+             prepare-member --large-cycle DIR",
             DOC,
         );
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(GUIDES.contains(&DISPOSABLE_CYCLE_GUIDE));
+        let cycle = include_str!("../../../docs/DISPOSABLE_CYCLE.md");
+        scan.documented.clear();
+        scan.guide(cycle, DISPOSABLE_CYCLE_GUIDE);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for id in [
+            "prepare-member",
+            "disposable-turnover-layout",
+            "disposable-live-edge",
+            "disposable-live-capacity",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+        }
         assert!(GUIDES.contains(&DISPOSABLE_LARGE_GUIDE));
         scan.documented.clear();
         scan.guide(
@@ -847,6 +868,7 @@ FORGE=/absolute/path/to/forge-service
              disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS EXTRA\n\
              disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS\n\
              disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS EXTRA\n\
+             prepare-member --large-cycle\n\
              prepare-member --disposable\n\
              prepare-member DIR --disposable\n\
              prepare-member --unknown DIR\n\
@@ -883,6 +905,7 @@ FORGE=/absolute/path/to/forge-service
                 "extra arguments for disposable-turnover-layout: got 5, max 4",
                 "missing arguments for disposable-owner: got 5, need 6",
                 "extra arguments for disposable-owner: got 7, max 6",
+                "invalid prepare-member arguments",
                 "invalid prepare-member arguments",
                 "invalid prepare-member arguments",
                 "invalid prepare-member arguments",

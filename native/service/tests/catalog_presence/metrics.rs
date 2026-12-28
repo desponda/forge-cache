@@ -296,8 +296,7 @@ fn refuse_metrics_port(root: &TestRoot, config: &Path, port: u16, diagnostic: &s
 #[test]
 fn quorum_metrics_reject_offline_bootstrap_owner_and_voter_ports() {
     let root = TestRoot::new().unwrap();
-    let listeners: [_; 6] =
-        std::array::from_fn(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let listeners: [_; 6] = restart_ports::reserve().unwrap();
     let [v1, v2, v3, a, b, c] = listeners
         .each_ref()
         .map(|socket| socket.local_addr().unwrap().port());
@@ -323,7 +322,10 @@ fn quorum_metrics_reject_offline_bootstrap_owner_and_voter_ports() {
     ] {
         // Release the chosen endpoint so the refusal has to come from the
         // bootstrap policy rather than the operating system's bind check.
-        drop(listeners[slot].take());
+        assert_eq!(
+            restart_ports::release(listeners[slot].take().unwrap()),
+            port
+        );
         refuse_metrics_port(&root, &config, port, diagnostic);
     }
 }
@@ -423,11 +425,11 @@ async fn observe_route(service: &Service) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc() {
     let root = TestRoot::new().unwrap();
-    let mut owners: [Service; 6] = std::array::from_fn(|i| {
-        let dir = root.store(&format!("metrics-owner-{i}")).unwrap();
-        let mut command = root.owner(&dir, 0);
+    let paths: [_; 6] = std::array::from_fn(|i| root.store(&format!("metrics-owner-{i}")).unwrap());
+    let mut owners: [Service; 6] = start_restartable_owners(&root, |slot, port| {
+        let mut command = root.owner(&paths[slot], port);
         command.env("TOKIO_WORKER_THREADS", "2");
-        root.start(command, START).unwrap()
+        command
     });
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let (a, b, c) = tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));

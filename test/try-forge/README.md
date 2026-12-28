@@ -7,7 +7,7 @@ sh test/try-forge/smoke.sh
 ```
 
 The smoke test reads the fresh-cache command from the public README and
-runs the settings, functions, seed and warm shell blocks from the first-build
+runs the settings, functions, seed, warm and rollback shell blocks from the first-build
 guide. It checks the Bazel arguments and covers refusal on local fallback,
 changed bytes, stale output links and reused output bases. A matching
 internal file beside a remote hit still requires inventory confirmation.
@@ -42,5 +42,7 @@ bundle hit and match the internal file's bytes, while its inventory page
 must report no matching entry.
 
 The harness stops its own launcher and checks that its listeners closed.
+It runs the documented rollback with the endpoint cleared and verifies a
+local rebuild with the same output bytes and no remote or disk hits.
 On failure it keeps the bounded fixture and logs at the printed scratch
 path. This covers a fresh local cache and clean shutdown on one host.

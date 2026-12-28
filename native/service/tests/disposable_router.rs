@@ -9,6 +9,8 @@ mod codec {
 #[allow(dead_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
+#[path = "support/restart_ports.rs"]
+mod restart_ports;
 #[allow(dead_code)]
 mod support;
 #[allow(dead_code, clippy::doc_lazy_continuation)]
@@ -163,7 +165,17 @@ async fn disposable_routes_one_copy_and_fences_an_offline_or_substituted_owner()
     let root = TestRoot::new().unwrap();
     let paths = ["owner-a", "owner-b", "owner-c", "owner-d"].map(|name| root.store(name).unwrap());
     let pins = paths.each_ref().map(|path| prepare(path));
-    let mut owners = paths.each_ref().map(|path| owner(&root, path, 0));
+    // The cold router starts while this owner is down and still enrolled.
+    let [offline] = restart_ports::reserve().expect("reserve the restartable owner port");
+    let mut offline = Some(offline);
+    let mut owners: [Service; OWNER_COUNT] = std::array::from_fn(|slot| {
+        let port = if slot == DOWN {
+            restart_ports::release(offline.take().unwrap())
+        } else {
+            0
+        };
+        owner(&root, &paths[slot], port)
+    });
     let ports = owners.each_ref().map(|node| node.ready.address.port());
     for (node, pin) in owners.iter().zip(&pins) {
         assert_eq!(owner_pin(node).await, *pin);
