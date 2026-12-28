@@ -10,7 +10,11 @@ use api::{
     BatchUpdateBlobsResponse, batch_update_blobs_request::Request as Item,
     content_addressable_storage_client::ContentAddressableStorageClient,
 };
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    time::Duration,
+};
 use tokio::time::timeout;
 
 // Deliberately dispatch only singleton reads and writes. No production service
@@ -59,6 +63,8 @@ struct Cell {
     router: Cluster,
     ledger: Arc<Mutex<Ledger>>,
     stores: Vec<Cache>,
+    owner_calls: Arc<[AtomicUsize; 3]>,
+    third_closed: Arc<AtomicBool>,
     _voters: JoinSet<Result<(), tonic::transport::Error>>,
 }
 
@@ -71,6 +77,8 @@ impl Cell {
         owners: &mut JoinSet<Result<(), tonic::transport::Error>>,
     ) -> Self {
         let mut stores = Vec::new();
+        let owner_calls = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+        let third_closed = Arc::new(AtomicBool::new(false));
         let mut ids = Vec::new();
         let mut ports = [0; 3];
         for (slot, port) in ports.iter_mut().enumerate() {
@@ -84,6 +92,8 @@ impl Cell {
             stores.push(cache.clone());
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             *port = listener.local_addr().unwrap().port();
+            let calls = owner_calls.clone();
+            let gate = third_closed.clone();
             let service = ContentAddressableStorageServer::with_interceptor(
                 cache,
                 move |request: Request<()>| {
@@ -94,6 +104,10 @@ impl Cell {
                         || actual.next().is_some()
                     {
                         return Err(Status::unavailable(crate::incoming::WRONG_MEMBER));
+                    }
+                    calls[slot].fetch_add(1, SeqCst);
+                    if slot == 2 && gate.load(SeqCst) {
+                        return Err(Status::unavailable("fixture third owner unavailable"));
                     }
                     Ok(request)
                 },
@@ -122,6 +136,8 @@ impl Cell {
             router: base_router(Arc::new(catalog)).unwrap(),
             ledger,
             stores,
+            owner_calls,
+            third_closed,
             _voters: _peers,
         }
     }
@@ -135,6 +151,26 @@ impl Cell {
         for &blob in expected {
             assert!(ledger.rows.contains_key(&object(blob)));
         }
+    }
+
+    fn owner_calls(&self) -> [usize; 3] {
+        self.owner_calls.each_ref().map(|count| count.load(SeqCst))
+    }
+
+    fn traffic(&self) -> (usize, [usize; 3], usize, [usize; 3]) {
+        let ledger = self.ledger.lock().unwrap();
+        (
+            ledger.calls.reads,
+            ledger.calls.writes,
+            ledger.calls.committed,
+            self.owner_calls(),
+        )
+    }
+
+    fn incarnation(&self, blob: Blob) -> (i64, i64, i64, Vec<u8>) {
+        let ledger = self.ledger.lock().unwrap();
+        let row = &ledger.rows[&object(blob)];
+        (row.created, row.revision, row.version, row.value.clone())
     }
 
     fn check_bytes(&self, (key, size): Blob, expected: Option<&[u8]>) {
@@ -213,6 +249,60 @@ async fn exercise() {
     let (excess, left_excess) = upload(b"right progress");
     let (healthy, healthy_write) = upload(b"third");
 
+    // The third attempt reaches the enrolled owner with its expected pin,
+    // but the owner refuses before accepting bytes. Two successful owner
+    // writes must not produce a catalog receipt or consume its last credit.
+    let right_before = right.traffic();
+    left.third_closed.store(true, SeqCst);
+    assert_eq!(
+        client
+            .batch_update_blobs(left_write.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    assert_eq!(left.owner_calls(), [1; 3]);
+    left.ledger.lock().unwrap().assert_read_only();
+    left.check(OBJECT_LIMIT - 1, &[]);
+    for (slot, owner) in left.stores.iter().enumerate() {
+        assert_eq!(
+            owner
+                .store
+                .read()
+                .unwrap()
+                .get(first.0, first.1)
+                .unwrap()
+                .as_deref(),
+            (slot < 2).then_some(b"second".as_slice())
+        );
+    }
+    assert_eq!(right.traffic(), right_before);
+
+    // The next attempt completes all three owners. Drop the catalog
+    // response after the fixture commits the real receipt transaction.
+    left.third_closed.store(false, SeqCst);
+    left.ledger.lock().unwrap().fault = Fault::LoseReply;
+    assert_eq!(
+        client
+            .batch_update_blobs(left_write.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    assert_eq!(left.owner_calls(), [2; 3]);
+    left.check_bytes(first, Some(b"second"));
+    left.check(OBJECT_LIMIT, &[first]);
+    let committed = left.traffic();
+    assert_eq!((committed.1, committed.2), ([1, 0, 0], 1));
+    let incarnation = left.incarnation(first);
+    assert_eq!(incarnation.0, incarnation.1);
+    assert_eq!(incarnation.2, 1);
+    assert_eq!(right.traffic(), right_before);
+
+    // Retry explicitly through the same public route. The normal owner
+    // write path still runs, but there is no new receipt transaction.
     check_write(
         client
             .batch_update_blobs(left_write.clone())
@@ -221,6 +311,15 @@ async fn exercise() {
             .into_inner(),
         &left_write,
     );
+    let retried = left.traffic();
+    assert_eq!(
+        (retried.0, retried.1, retried.2, retried.3),
+        (committed.0 + 1, committed.1, committed.2, [3; 3])
+    );
+    assert_eq!(left.incarnation(first), incarnation);
+    left.check(OBJECT_LIMIT, &[first]);
+    assert_eq!(right.traffic(), right_before);
+
     // The same second upload against the unpartitioned catalog hits its
     // existing global limit before touching any owner or receipt row.
     let single = left
@@ -237,17 +336,6 @@ async fn exercise() {
             .into_inner(),
         &right_write,
     );
-    // A duplicate is still admitted at the local cap without another charge.
-    check_write(
-        client
-            .batch_update_blobs(left_write.clone())
-            .await
-            .unwrap()
-            .into_inner(),
-        &left_write,
-    );
-    assert_eq!(left.ledger.lock().unwrap().calls.committed, 1);
-    left.check(OBJECT_LIMIT, &[first]);
     right.check(1, &[second]);
 
     for batch in [&left_write, &right_write] {
@@ -273,15 +361,7 @@ async fn exercise() {
         Code::ResourceExhausted
     );
 
-    let other_traffic = || {
-        let ledger = right.ledger.lock().unwrap();
-        (
-            ledger.calls.reads,
-            ledger.calls.writes,
-            ledger.calls.committed,
-        )
-    };
-    let before = other_traffic();
+    let before = right.traffic();
     left.ledger.lock().unwrap().fault = Fault::LoseReads;
     assert_eq!(
         client
@@ -300,7 +380,7 @@ async fn exercise() {
         Code::Unavailable
     );
     assert_eq!(
-        other_traffic(),
+        right.traffic(),
         before,
         "failed requests tried the other authority"
     );
