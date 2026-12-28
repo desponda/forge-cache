@@ -9,13 +9,55 @@ Ship one Rust product with a common configuration model, wire contracts, diagnos
 | Role | Owns | Kubernetes target |
 | --- | --- | --- |
 | Frontend | Client authentication, authorization, REAPI, admission limits, routing, request coalescing and an optional bounded RAM cache | Deployment behind a ClusterIP Service, no persistent volume |
-| Storage | Chunking, verified reads, durable publication, action dependency checks, inventory revisions and recovery | StatefulSet with stable identity and one exclusive volume per storage pod |
+| Storage | Chunking, verified reads, durable publication, action dependency checks, inventory revisions and recovery | The retained profile uses a StatefulSet with stable identity and one exclusive persistent volume per storage Pod. The disposable profile uses a Deployment with one exclusive disk-backed emptyDir per storage Pod. |
 
 Start with multiple frontends and one storage owner in a single trust domain. Use a separate owner and volume for each domain. The default REAPI instance offers no tenant isolation. A frontend sends writes and presence checks to the owner and acknowledges only the owner's result. Use the same storage operations in combined mode without a loopback RPC. Keep action validation with the owner of the complete dependency set until cross-shard consistency is proven. A disconnected writer may have committed. Retry immutable writes by digest and never blindly replay an action replacement.
 
 A Kubernetes Service can balance equivalent frontends. Balancing independent stores that way would send reads to nodes that have never seen the data. Add storage replicas only with versioned shard placement, fencing, verified transfer and the [replication contract](../PRODUCTION.md). Scaling frontend replicas alone adds neither durability nor storage capacity.
 
 The [static cluster experiment](0007-sharded-mirrors.md) extends this design for trusted local processes. It retains a single mutable action authority and requires complete replica verification at publication. Distributed fencing and availability remain open.
+
+## Disposable Deployment target
+
+For the one-copy profile, the operator target is one
+[`kubectl scale deployment/kiln-storage --replicas=19`](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_scale/)
+from eight owners. This changes desired replicas. A trusted enrollment
+controller must separately verify the [Deployment](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/),
+ReplicaSet and Pod identity, authorize first use, and prove the live store
+pin and route from both edges and the admin executor. Pod name, IP and
+Ready are insufficient. Hold incomplete, surplus, terminating or
+ambiguous rosters. Preserve enrolled slots and choose tail slots from
+the admitted set independently of list order. The rolling companion
+appends one to eight owners per operation, with a 1,024-slot placement
+limit. An 8→19 change therefore needs multiple verified appends.
+Kubernetes capacity still needs qualification.
+See [rolling growth](../OWNER_ROTATION.md#converge-in-one-invocation).
+
+Keep one stable client Service in front of two serving edges. Keep their
+control and placement roots durable, separately owned and independently
+verified against the same head before promotion. Keep grant and
+publication authority separate from disposable Pods and the frontend
+Service. Storage Pods each use one local-disk-backed
+[emptyDir](https://kubernetes.io/docs/reference/storage/volume-types/#emptydir)
+with no per-Pod PVC. The default medium follows node backing and can
+be network storage. Verify local disk backing for this profile. Budget
+the volume, writable layers and logs through
+[local ephemeral-storage accounting](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#local-ephemeral-storage).
+Set requests, limits and a volume size limit with headroom for metadata,
+scratch and node pressure. The disposable target does not use memory-backed
+emptyDir.
+
+A container restart within the same Pod may strictly reopen the same
+disk with the same Pod UID and pin. Pod replacement or disk loss loses
+that copy. Admit a fresh UID and store pin through explicit fenced
+replacement before reusing the slot. Surviving digests remain useful,
+missing outputs rerun, and action hits require dependency reproof.
+A scale-down request does not drain owners or authorize shrink.
+
+The current chart still serves one combined replica. Split frontends,
+cross-Pod identity and authenticated transport, automated enrollment and
+replacement, storage scale and independent host loss gates remain open.
+The command above describes the target workflow only.
 
 ## Loopback prototype
 
@@ -63,4 +105,4 @@ Negotiate by instance, API version, digest function, size limits and compression
 
 1. Run a two-process loopback test against a single owner. Check capabilities, CAS, ByteStream ranges, action outputs, errors and cancellation against direct access. Repeat with two frontends and count owner traffic. Deny a caller requesting the same digest during an authorized fill. Keep action outputs pinned through the frontend read or fail safely. Race eviction with cancellation and upstream loss to verify that pins are released.
 2. Before cross-pod traffic, require authenticated encrypted transport, service identity and scoped authorization. Reject unauthenticated clients and direct storage bypass. Bound connection pools and deadlines. Check readiness with an authenticated backend operation and keep liveness independent of downstream outages.
-3. Only then expose split mode in Helm. Validate separate selectors, persistent claim ownership, resource limits, network isolation, DNS changes, restart and rollback. Keep inventory on a restricted management path. Do not migrate existing volumes implicitly.
+3. Only then expose split mode in Helm. Validate separate selectors, profile-specific volume ownership, resource limits, network isolation, DNS changes, restart and rollback. Keep inventory on a restricted management path. Do not migrate existing volumes implicitly.

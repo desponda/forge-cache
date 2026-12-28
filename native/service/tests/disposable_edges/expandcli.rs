@@ -15,6 +15,9 @@ pub(super) mod expand;
 #[path = "expandcli/enrollment.rs"]
 mod enrollment;
 
+#[path = "expandcli/cycle_witness.rs"]
+mod cycle_witness;
+
 fn path(path: &Path) -> String {
     path.to_str().unwrap().into()
 }

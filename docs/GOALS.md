@@ -8,8 +8,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 uses a durable single-incarnation record. Remote enrollment remains separate.
 
 [Pod-bound cycle owner startup](DISPOSABLE_CYCLE.md#bind-a-disposable-volume-to-a-pod-uid)
-covers local disposable media identity and restart. The Deployment scale
-workflow still requires enrollment control and remote peer transport.
+covers local disposable media identity and restart. The [disposable Deployment target](decisions/0006-frontend-storage.md#disposable-deployment-target)
+is one scale request from eight to nineteen owners using local-disk-backed
+emptyDir. It still requires trusted enrollment, live route proof and
+a stable client Service. The current Helm chart remains single replica.
 
 Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
@@ -735,7 +737,7 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | Permissions | Trusted writers | Enforce separate CAS read, presence and write privileges and separate action read and write privileges. Deny untrusted action publication and test redaction. |
 | Metrics | [BatchReadBlobs outcomes and ByteStream load sharing](decisions/0004-rust-reapi.md#local-read-metrics) | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
 | Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
-| Kubernetes | [One local replica with a CAS readiness check](../deploy/helm/forge-cache/README.md). The [isolated lifecycle lab](K3S_REOPEN.md) records strict chart reopen and four-guest repair on retained local-path claims. | [Foreground pod loss](K3S_REOPEN.md#foreground-traffic-and-repair) recovered six writes and verified 114 copies directly on the owners. Keep traffic active through authority replacement and test separate hosts, missing volumes, pressure, upgrade and rollback. Gate a frontend Deployment and storage StatefulSet on authenticated transport, isolated claims and meaningful readiness. |
+| Kubernetes | [One local replica with a CAS readiness check](../deploy/helm/forge-cache/README.md). The [isolated lifecycle lab](K3S_REOPEN.md) records strict chart reopen and four-guest repair on retained local-path claims. | [Foreground pod loss](K3S_REOPEN.md#foreground-traffic-and-repair) recovered six writes and verified 114 copies directly on the owners. Keep traffic active through authority replacement and test separate hosts, missing volumes, pressure, upgrade and rollback. Qualify the [disposable Deployment target](decisions/0006-frontend-storage.md#disposable-deployment-target) separately. Retained storage keeps the StatefulSet and exclusive persistent-volume design. |
 
 The [cluster dashboard](CLUSTER_DASHBOARD.md) can now locate an exact CAS
 digest on its assigned triple without scanning other shards. The [capacity command](CAPACITY.md#committed-local-cluster)

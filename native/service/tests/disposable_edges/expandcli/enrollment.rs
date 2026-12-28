@@ -14,6 +14,31 @@ fn observation(
     actions: &[(u16, [u8; 32])],
     sequence: u64,
 ) -> Snapshot {
+    let bindings = rows
+        .iter()
+        .map(|owner| (owner.uid, [*owner; 3]))
+        .collect::<Vec<_>>();
+    observed_snapshot(mapping, rows, &bindings, actions, sequence)
+}
+
+pub(super) fn observed_snapshot(
+    mapping: &Mapping,
+    rows: &[Owner],
+    proofs: &[([u8; 16], [Owner; 3])],
+    actions: &[(u16, [u8; 32])],
+    sequence: u64,
+) -> Snapshot {
+    try_observed_snapshot(mapping, rows, proofs, actions, sequence).unwrap()
+}
+
+pub(super) fn try_observed_snapshot(
+    mapping: &Mapping,
+    rows: &[Owner],
+    proofs: &[([u8; 16], [Owner; 3])],
+    actions: &[(u16, [u8; 32])],
+    sequence: u64,
+) -> Result<Snapshot, Error> {
+    assert_eq!(rows.len(), proofs.len());
     type Value = serde_json::Value;
     use serde_json::json;
     let uuid = |id: &[u8; 16]| {
@@ -34,7 +59,11 @@ fn observation(
     let dep = uuid(&mapping.scope.deployment);
     let rs = uuid(&mapping.scope.replica_set);
     let desired = rows.len();
-    let generation = if desired == 8 { 1 } else { 2 };
+    let generation = if desired == mapping.enrolled.len() {
+        1
+    } else {
+        2
+    };
     let mut deployment: Value = serde_json::from_slice(include_bytes!(
         "../../../examples/rolling-expand/enrollment/review-data/settled-scale.a.deployment.json"
     ))
@@ -73,14 +102,14 @@ fn observation(
         .as_array()
         .unwrap()
         .iter()
-        .zip(rows)
-        .map(|(pod, &owner)| Binding {
+        .zip(rows.iter().zip(proofs))
+        .map(|(pod, (&owner, &(disk, witnesses)))| Binding {
             pod_name: pod["metadata"]["name"].as_str().unwrap(),
             owner,
-            disk: owner.uid,
+            disk,
             volume: "cache",
             store_path: "/data/store",
-            witnesses: [owner; 3],
+            witnesses,
         })
         .collect();
     let deployment = serde_json::to_vec(&deployment).unwrap();
@@ -123,7 +152,7 @@ fn observation(
         reserved_aliases: &[],
         retired_pins: &[],
     };
-    discovery::project_observation(first, second, &trust).unwrap()
+    discovery::project_observation(first, second, &trust)
 }
 
 pub(super) struct Controller {
