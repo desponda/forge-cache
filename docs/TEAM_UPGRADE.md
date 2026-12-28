@@ -99,7 +99,9 @@ to disable RAM. They did not run the source installer or test a complete
 installed-bundle exchange. V1 append history, v2 rollback, sustained
 traffic, voter upgrades, physical disk failure and power loss were outside
 the A/B test. Use the following stopped procedure to qualify the actual
-build pair, including its current catalog format.
+build pair, including its current catalog format. For a reproducible
+installed comparison with a pre-upgrade restore, follow the
+[standard team recovery rehearsal](TEAM_RECOVERY_REHEARSAL.md).
 
 ## Repeat with the repaired supervisor
 

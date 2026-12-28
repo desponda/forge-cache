@@ -18,6 +18,7 @@ native() {
     # Check the Linux trial and persistent service launchers
     sh test/try-forge/smoke.sh
     bash deploy/team/test-kit.sh
+    bash test/team-cache/test-recovery-check.sh | grep -Fx FORGE_STANDARD_RECOVERY_CONTROLS_PASS
     sh test/team-entry/smoke.sh
 
     # Verify the service image fixtures and render the chart offline

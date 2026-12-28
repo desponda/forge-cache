@@ -7,7 +7,9 @@ restart with intact volumes, use `./team-cache stop` and `./team-cache start`.
 For a single lost volume while the others are serving, use
 [member replacement](QUORUM_REPLACE.md). Restoring the entire team
 rewinds every role to the chosen recovery point. Writes acknowledged
-after that cut are absent.
+after that cut are absent. The [standard team recovery rehearsal](TEAM_RECOVERY_REHEARSAL.md)
+checks the same canaries after an executable rollback and an earlier
+stopped restore.
 
 ## What to preserve
 
