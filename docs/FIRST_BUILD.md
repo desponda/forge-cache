@@ -152,6 +152,27 @@ the printed inventory URL. Keep logs and output digests
 private. If strict reopen refuses the root, preserve it and follow the
 [volume recovery guide](VOLUME_RECOVERY.md).
 
+## Build without Kiln
+
+If the trial is your only cache configuration, stop the launcher with
+Ctrl-C and wait for it to exit. Leave the cache directory intact. In the
+same project shell, build into a fresh output base with the cache endpoint
+cleared. This check leaves your Bazel configuration files untouched.
+
+```sh
+endpoint= proof_build no-cache --noremote_accept_cached --noremote_upload_local_results &&
+  local_output=$(proof_output no-cache) &&
+  cmp -- "$seed_output" "$local_output" &&
+  "$service" explain "$check/seed.json" "$check/no-cache.json" >"$check/no-cache.report" &&
+  sed -n '2p' "$check/no-cache.report" |
+    grep -E '^After outcomes \| remote hits: 0 \| disk hits: 0 \| local executions: [1-9][0-9]* \| remote executions: 0 \| unknown outcomes: 0$'
+```
+
+The command should show local execution and the selected file should
+match the seed. For normal builds, remove only the Kiln flags you added.
+If you switched an existing cache endpoint, restore its prior settings
+and use the [route-back check](CACHE_MIGRATION.md#qualify-a-canary-and-rehearse-rollback).
+
 ## Move to the team cache
 
 For one listener backed by two workers and a shared catalog, provision

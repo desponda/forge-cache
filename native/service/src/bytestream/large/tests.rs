@@ -185,7 +185,7 @@ fn expired_chunk_skips_queued_work_and_dropped_running_chunk_stays_charged() {
                 Err(io::Error::other("running fixture finished"))
             });
             let running_frames = Frames {
-                state: State::Pending(AbortQueued(worker)),
+                state: State::<LargeRead>::Pending(AbortQueued(worker)),
                 data: Bytes::new(),
                 permit: running,
             };
@@ -199,7 +199,7 @@ fn expired_chunk_skips_queued_work_and_dropped_running_chunk_stays_charged() {
                 Err(io::Error::other("queued fixture ran"))
             });
             let queued_frames = Frames {
-                state: State::Pending(AbortQueued(worker)),
+                state: State::<LargeRead>::Pending(AbortQueued(worker)),
                 data: Bytes::new(),
                 permit: Arc::clone(&queued),
             };

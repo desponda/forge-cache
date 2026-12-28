@@ -47,6 +47,14 @@ any pending announcement before selecting which slot to restart. The
 [pool](QUORUM_POOL.md) does not retry ambiguous writes. A supervisor or
 host failure still requires separate recovery.
 
+The supervisor and each worker require an explicit match to the catalog's
+immutable acknowledgement policy. The [standard three-ack pool](QUORUM_POOL.md#require-three-payload-copies)
+uses the same receipt path as a strict standalone router. A new nonempty
+blob needs three pinned owner acknowledgements before the metadata quorum
+can publish its receipt. One unavailable owner can leave private copies
+on the other two. A routed read still requires a receipt and verified bytes.
+This mode starts no degraded-write repair task.
+
 Bazel may accept a cached action result long before it downloads the
 outputs. A missing dependency detected at lookup can prevent a hit.
 After a hit, a later missing blob can fail the build. A router therefore
@@ -331,6 +339,13 @@ When configured for [strict reopen](decisions/0014-reopen.md), the serving proce
 The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts using retained local-path claims. The chart rolls one owner forward from initialization to strict reopen. The four-guest fixture replaces the authority and one owner while preserving repair debt and acknowledged blobs. An offline Rust verifier checks the recorded Kubernetes identities and workload reports. The four guests use one physical host. The lab does not change the stock chart or the service's normal request path.
 
 ## Disposable shards
+
+The opt-in [mixed-size cycle owner](DISPOSABLE_CYCLE.md) shares bounded
+turnover across small CAS objects and ByteStream payloads through 128 MiB.
+Its sealed layout, index and typed replica identity isolate it from
+ordinary large and standard turnover owners. Retirement commits before
+reuse. The owner fences failed replay, and strict reopen audits surviving
+state. The rolling edge rechecks action dependencies through pinned owners.
 
 [Dedicated turnover owners](decisions/0050-disposable-turnover.md)
 isolate the right to evict behind a distinct CAS identity, index, layout

@@ -407,9 +407,8 @@ async fn repeat_stream(router: &Service, data: &[u8]) {
 async fn duplicate_recreates_owner_copy_without_an_extra_catalog_lookup() {
     let root = TestRoot::new().unwrap();
     let paths = ["first", "second", "third"].map(|name| root.store(name).unwrap());
-    let mut owners = paths
-        .each_ref()
-        .map(|dir| root.start(root.owner(dir, 0), START).unwrap());
+    let mut owners: [_; 3] =
+        start_restartable_owners(&root, |slot, port| root.owner(&paths[slot], port));
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let (first, second, third) = tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));
     let mut metadata = start_metadata(&root, ports, [first, second, third], |config| {

@@ -31,12 +31,34 @@ cat >"$tmp/cargo" <<'MOCK'
 case $1 in
     fetch) ;;
     run) case "$*" in *"/example-guard/Cargo.toml "*) ;; *) exit 42 ;; esac ;;
-    test) echo "$FILTER_RESULT" ;;
+    test) echo "$FILTER_RESULT"; exit "${FILTER_STATUS:-0}" ;;
     *) exit 42 ;;
 esac
 MOCK
 FILTER_RESULT='running 0 tests' dispatch 1 guest-tools
 FILTER_RESULT='test tests::verify_owner_is_unavailable_without_guest_lab ... ok' dispatch 42 guest-tools
+
+# Isolate the additional maximum-size invocation from default Cargo builds.
+(
+    mkdir -p "$tmp/cycle"/{scripts,test/ci}
+    cp scripts/verify-linux.sh "$tmp/cycle/scripts/"
+    cp test/ci/examples.sh "$tmp/cycle/test/ci/"
+    cd "$tmp/cycle"
+    printf '%s\n' 'exit 0' >test/ci/service.sh
+    success='test large_rolling::cycle::mixed_turnover_max ... ok'
+    FILTER_RESULT='running 0 tests' dispatch 1 tests-3
+    FILTER_RESULT='test large_rolling::cycle::mixed_turnover ... ok' dispatch 1 tests-3
+    FILTER_RESULT="$success"$'\n'"$success" dispatch 1 tests-3
+    FILTER_RESULT="$success" FILTER_STATUS=1 dispatch 1 tests-3
+    FILTER_RESULT="$success" dispatch 0 tests-3
+    printf '%s\n' 'touch voter-controls-ran' >test/ci/voter-loss-test.sh
+    printf '%s\n' 'test -f voter-controls-ran && touch voter-drills-ran' >test/ci/voter-loss.sh
+    test ! -e voter-controls-ran && test ! -e voter-drills-ran
+    FILTER_RESULT='running 0 tests' dispatch 0 tests-4
+    test -f voter-controls-ran && test -f voter-drills-ran
+    printf '%s\n' 'exit 37' >test/ci/voter-loss.sh
+    FILTER_RESULT='running 0 tests' dispatch 37 tests-4
+) >/dev/null
 
 cd "$tmp"
 git init -q

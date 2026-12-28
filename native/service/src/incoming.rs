@@ -265,6 +265,17 @@ pub(crate) const REPLICA: &str = "x-forge-static-replica-v1";
 // Capability responses from dedicated large stores must never let legacy
 // routers enroll them into a placement with a smaller object limit.
 pub(crate) const LARGE_REPLICA: &str = "x-forge-large-replica-v1";
+pub(crate) const CYCLE_REPLICA: &str = "x-forge-cycle-replica-v1";
+
+pub(crate) const CYCLE_PREFIX: &[u8] = b"cycle-v1.";
+
+pub(crate) fn cycle_member_pin(
+    identity: &hyper::header::HeaderValue,
+) -> hyper::header::HeaderValue {
+    let mut pin = CYCLE_PREFIX.to_vec();
+    pin.extend_from_slice(identity.as_bytes());
+    hyper::header::HeaderValue::from_bytes(&pin).expect("valid cycle identity header")
+}
 // One-copy disposable owners use a separate typed role so ordinary and large
 // replica profiles cannot authenticate against the same route by accident.
 pub(crate) const DISPOSABLE_REPLICA: &str = "x-forge-disposable-replica-v1";

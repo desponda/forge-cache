@@ -228,6 +228,69 @@ owner and sampled file allocation. Index overhead, filesystem allocation,
 logical bytes and durable write traffic are different quantities.
 This trial measures neither flushed device writes nor client retry cost.
 
+## Mixed-size one-copy turnover
+
+Run these from the repository root on Linux:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib store::large_put::cycle:: -- --test-threads=2 --nocapture
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test cycle_owner -- --test-threads=1
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service verify_completion_tests -- --test-threads=1 --nocapture
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::cycle::mixed_turnover \
+  --test-threads=1 --nocapture
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --ignored --exact large_rolling::cycle::mixed_turnover_max \
+  --test-threads=1 --nocapture
+```
+
+The default harness runs the 16 MiB + 1 byte case. In Linux CI,
+`tests-3` also runs the opt-in 128 MiB case in a separate invocation
+after its default targets. Require one named passing result for
+`large_rolling::cycle::mixed_turnover_max`. A successful process exit
+with zero matching cases fails the job.
+
+In one ARM64 Linux guest at `f37b7237`, all four Verify protocol tests
+passed. The ordinary 16 MiB + 1 byte and opt-in 128 MiB mixed scenarios
+also passed. An earlier run stopped at layout creation because the
+fixture used a filename outside the layout namespace. After that was
+corrected, `0953f252` failed with `DATA_LOSS` on a verified lookup
+after turnover. Source inspection and the Verify regression show that
+the old refusal parser misclassified a clean opening absence with a valid
+cycle pin echo. The failure log did not capture the response on the wire.
+The passing protocol tests cover opening misses, invalid pin evidence,
+late misses and the shared deadline.
+
+Both mixed scenarios use two edges, two action shards and two initial
+CAS owners. They check an ordinary quota refusal without retirement,
+subsequent small-batch retirement of the large output and its sidecar,
+stale action misses, permanent owner loss, typed replacement, refill,
+one addition on the original edge connections and strict reopen. They
+also check that substituting an ordinary large owner at the prepared
+address blocks activation without advancing the head. Pinned direct
+reads distinguish the earlier and newly placed objects after growth.
+
+A follow-up Linux run passed 20 cycle storage tests, four Verify tests,
+three cases in the owner target (two behavior checks and a fixture
+self-test) and both mixed scenarios. Before the error-handling
+fix, the injected post-retirement replay fault returned StorageFull,
+the same classification as a quota refusal. With the fix, the owner
+retains the cause inside a hard error, rejects further access, signals
+shutdown once and reopens with the expected inventory and bytes.
+
+The 128 MiB result measures a logical synthetic payload with largely
+repeated bytes. These runs did not measure physical disk use under that
+payload, independent hosts or cost per successful Bazel build. Keep
+[post-retirement ENOSPC](DISPOSABLE_CYCLE.md#filesystem-exhaustion-remains-a-separate-gate)
+as a separate recovery gate.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free
@@ -2019,7 +2082,9 @@ to return to streamed checks.
 ## Persistent launcher with a real client
 
 On Linux, run the documented launch, seed, warm hit and digest lookup
-against the small bundle fixture. See the [test prerequisites](../test/try-forge/README.md).
+against the small bundle fixture. The command also checks a local rebuild
+after stopping the launcher and closing its listeners.
+See the [test prerequisites](../test/try-forge/README.md).
 
 ```sh
 sh test/try-forge/smoke.sh --real-quickstart /absolute/path/to/bazel
@@ -2152,6 +2217,38 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --exact \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
+
+### Standard three-ack pool
+
+Run on Linux with cached dependencies. The ignored test requires trusted
+etcd and etcdctl 3.7.5 binaries at the absolute paths in `FORGE_TEST_ETCD`
+and `FORGE_TEST_ETCDCTL`.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --features guest-lab --bin forge-service --test quorum_pool --test quorum_cli_lab -- \
+  catalog::pool strict_pool_checks_enrollment guest_pool_keeps
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact strict::three_acks_survive_worker_loss_and_cold_reopen
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --test-threads=2
+```
+
+Check a published action and all three copies with router RAM disabled.
+Stop the last owner, then a worker. Require verified hits at the original
+address and `UNAVAILABLE` on new batch, action and ByteStream writes.
+Check that both surviving owners received the new payloads but the raw
+voter rows stayed unchanged. Refuse a two-ack restart, reopen the same
+stores and pins, and recheck the routed misses before retrying. Verify all
+nine final copies directly. Voters stay up throughout this loopback test.
+
+In one ARM64 Linux guest with etcd 3.7.5, the strict scenario, the 20
+non-ignored `quorum_pool` tests and the two-ack rolling loss drill above
+passed with the default build features. The default suite skipped 53
+opt-in cases, including both drills run separately. The strict test stopped
+the pool before reopening the original owner stores. Live owner rejoin,
+permanent disk loss, independent host failures and cost per successful
+build under load remain unverified.
 
 ### Publish a build result during an owner outage
 
@@ -4595,6 +4692,28 @@ The full plan has 18 isolated Linux jobs, including ten
 has ten minutes with unchanged command deadlines. Linux requires every
 planned completion at the tested SHA and successful planner and matrix
 results. Publishing a tag requires both platform checks.
+
+Hosted `tests-4` also runs the [strict and two-ack loss drills](#standard-three-ack-pool)
+serially, after its default shard. The [driver](../test/ci/voter-loss.sh)
+fetches the 23,996,548-byte Linux AMD64 archive from the official
+[etcd v3.7.5 release](https://github.com/etcd-io/etcd/releases/tag/v3.7.5).
+It checks the pinned object generation's size and
+[published SHA-256](https://github.com/etcd-io/etcd/releases/download/v3.7.5/SHA256SUMS)
+before extracting only `etcd` and `etcdctl`. Each test uses disposable
+loopback processes and must report exactly one named pass within 130 seconds.
+This checks process loss on one host. Voters remain running during the faults.
+
+On an isolated Linux AMD64 worker with the locked service dependencies
+cached, run from the repository root with an absolute, executable scratch
+directory in `RUNNER_TEMP`. The [controls](../test/ci/voter-loss-test.sh)
+use local substitutes and require no network. The second command needs HTTPS
+access to the release archive. Both use Bash, jq, GNU coreutils, util-linux
+and procps. The live run also needs Cargo, curl and GNU tar.
+
+```sh
+bash test/ci/voter-loss-test.sh
+bash test/ci/voter-loss.sh
+```
 
 Linux selects [service example harnesses](../test/ci/README.md#example-tests)
 from locked Cargo metadata. The default shards still build ordinary
