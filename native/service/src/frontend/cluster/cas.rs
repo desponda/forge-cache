@@ -824,7 +824,13 @@ impl ContentAddressableStorage for Cluster {
             });
         }
         let publication = if let Some(catalog) = self.catalog() {
-            let pending = catalog.preflight(&successful_items(&responses)?).await?;
+            // Every position already matched its declared size and payload.
+            // Keep this temporary cohort scoped to preflight, before owner I/O.
+            let keys: Vec<_> = valid
+                .iter()
+                .map(|&(i, key)| (key, r.requests[i].data.len() as u64))
+                .collect();
+            let pending = catalog.preflight(&keys).await?;
             Some((catalog, pending))
         } else {
             None

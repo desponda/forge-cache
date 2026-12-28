@@ -1,5 +1,7 @@
 //! Verify grouped owner evidence through dispatch, replies and the voter ledger.
-use super::{Catalog, FIXTURE_DEBT_PREFIX, Fixture, object};
+use super::{
+    Catalog, FIXTURE_DEBT_PREFIX, Fault, Fixture, OBJECT_LIMIT, USAGE_KEY, object, record, usage,
+};
 use crate::{
     ContentAddressableStorage, api,
     frontend::cluster::{Cluster, catalog::base_router},
@@ -46,7 +48,7 @@ const PATH: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/B
 #[derive(Clone, Copy)]
 enum Reply {
     Valid,
-    Refuse(u8),
+    Refuse(u8, Code),
     MissingTrailers,
     HttpFailure,
     WrongType,
@@ -81,6 +83,7 @@ async fn owner_reply(
     request: Request<Incoming>,
     member: usize,
     visits: mpsc::Sender<Visit>,
+    body_limit: usize,
 ) -> Result<Response<Body>, Infallible> {
     assert_eq!(request.uri().path(), PATH);
     let pin = member_header(&[member as u8 + 1; 32]);
@@ -92,7 +95,7 @@ async fn owner_reply(
             .collect::<Vec<_>>(),
         [&pin]
     );
-    let body = Limited::new(request.into_body(), 16 << 10)
+    let body = Limited::new(request.into_body(), body_limit)
         .collect()
         .await
         .unwrap()
@@ -131,8 +134,8 @@ async fn owner_reply(
         .map(|(item, tag)| Ack {
             digest: item.digest,
             status: match mode {
-                Reply::Refuse(rejected) if rejected == tag => {
-                    crate::status(Some(Status::resource_exhausted("scripted owner refusal")))
+                Reply::Refuse(rejected, code) if rejected == tag => {
+                    crate::status(Some(Status::new(code, "scripted owner refusal")))
                 }
                 _ => None,
             },
@@ -228,7 +231,8 @@ async fn run(fault: Option<Reply>) {
         let send = send.clone();
         owners.spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let service = service_fn(move |request| owner_reply(request, member, send.clone()));
+            let service =
+                service_fn(move |request| owner_reply(request, member, send.clone(), 16 << 10));
             let _ = http2::Builder::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(socket), service)
                 .await;
@@ -278,7 +282,11 @@ async fn run(fault: Option<Reply>) {
         }
     } else {
         drop(leader);
-        assert!(first.send(Reply::Refuse(REFUSED)).is_ok());
+        assert!(
+            first
+                .send(Reply::Refuse(REFUSED, Code::ResourceExhausted))
+                .is_ok()
+        );
         assert!(
             visit(&mut events, 1, &[LEADER, SURVIVOR])
                 .await
@@ -338,4 +346,114 @@ async fn grouped_owner_must_send_one_successful_grpc_envelope() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn mixed_batch_preserves_owner_refusal_and_committed_duplicate_at_capacity() {
+    timeout(Duration::from_secs(10), mixed_at_capacity())
+        .await
+        .unwrap();
+}
+
+async fn mixed_at_capacity() {
+    let (send, mut events) = mpsc::channel(4);
+    let mut owners = JoinSet::new();
+    let mut ports = [0; 3];
+    for (member, port) in ports.iter_mut().enumerate() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        *port = listener.local_addr().unwrap().port();
+        let send = send.clone();
+        owners.spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |req| owner_reply(req, member, send.clone(), 20 << 10));
+            http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await
+                .unwrap();
+        });
+    }
+    drop(send);
+
+    let Fixture {
+        catalog,
+        ledger,
+        _peers,
+    } = Fixture::start_on([OBJECT_LIMIT - 3, 0, 0], false, false, ports).await;
+    let catalog = Arc::new(catalog);
+    let router = base_router(catalog.clone()).unwrap();
+    let make = |tag| Item {
+        digest: Some(digest(tag)),
+        data: data(tag),
+        ..Default::default()
+    };
+    let mut invalid = make(LEADER);
+    invalid.compressor = 1;
+    let requests = vec![
+        make(LEADER),
+        invalid,
+        make(REFUSED),
+        make(LEADER),
+        make(SURVIVOR),
+    ];
+    let expected: Vec<_> = requests.iter().map(|item| item.digest.clone()).collect();
+    let call = router.batch_update_blobs(tonic::Request::new(BatchUpdateBlobsRequest {
+        digest_function: 1,
+        requests,
+        ..Default::default()
+    }));
+    let key = |tag| object(crate::parse(&digest(tag)).unwrap());
+    let published = key(LEADER);
+    let race = async {
+        visit(&mut events, 0, &[LEADER, REFUSED, LEADER, SURVIVOR])
+            .await
+            .send(Reply::Refuse(REFUSED, Code::DataLoss))
+            .unwrap_or_else(|_| panic!("first owner canceled"));
+        visit(&mut events, 1, &[LEADER, LEADER, SURVIVOR])
+            .await
+            .send(Reply::Valid)
+            .unwrap_or_else(|_| panic!("second owner canceled"));
+        let completion = visit(&mut events, 2, &[LEADER, LEADER, SURVIVOR]).await;
+        // The complete owner wave can be acknowledged, but the next
+        // catalog compare loses its free credits to a concurrent publisher.
+        let mut state = ledger.lock().unwrap();
+        state.assert_read_only();
+        let receipt = |key: Vec<u8>| super::put(&key, record::seal(&key, &catalog.fingerprint));
+        state.fault = Fault::Concurrent(vec![
+            receipt(published.clone()),
+            receipt(key(91)),
+            receipt(key(92)),
+            super::put(USAGE_KEY, usage([OBJECT_LIMIT, 0, 0])),
+        ]);
+        drop(state);
+        completion
+            .send(Reply::Valid)
+            .unwrap_or_else(|_| panic!("third owner canceled"));
+    };
+    let (reply, ()) = tokio::join!(call, race);
+    let rows = reply.unwrap().into_inner().responses;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.digest.clone())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| Code::from_i32(row.status.as_ref().map_or(0, |s| s.code)))
+            .collect::<Vec<_>>(),
+        [
+            Code::Ok,
+            Code::InvalidArgument,
+            Code::DataLoss,
+            Code::Ok,
+            Code::ResourceExhausted
+        ]
+    );
+    let state = ledger.lock().unwrap();
+    state.assert_accounting([OBJECT_LIMIT, 0, 0]);
+    assert_eq!(state.calls.writes, [1, 0, 0]);
+    assert_eq!(state.calls.committed, 0);
+    assert_eq!(state.rows[&published].version, 1);
+    assert!(!state.rows.contains_key(&key(REFUSED)));
+    assert!(!state.rows.contains_key(&key(SURVIVOR)));
 }
