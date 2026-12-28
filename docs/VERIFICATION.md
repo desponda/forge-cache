@@ -502,6 +502,53 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --test disposable_edges expandcli::rolling_expand_cli_crosses_eight_and_resumes_from_compact_predecessor
 ```
 
+### Desired roster convergence
+
+Normal Linux verification runs the process-free journal scan regression
+in `disposable_edges`. It covers the full child and staging limits,
+continued validation at the cap, and malformed or discontinuous entries.
+Linux CI then runs the ignored convergence case serially in `tests-3`,
+after its default suite and the mixed-turnover maximum case. That run
+requires one exact named pass within a 330-second watchdog and the
+existing job deadline. It qualifies the hosted Linux configuration.
+The separate ARM64 guest trial checks its own artifact and cleanup gates.
+
+Run the wide process fixture in isolation in a Linux guest. Its two
+serial runs each use nineteen standard owners, two action stores and
+two frontends on IPv4 loopback. The harness invokes the companion entry
+point with fault callbacks and launches the real service CLI for root
+operations. Build first, then impose an external watchdog on the test
+run. Keep its output and check for leftover fixture processes before
+reusing the guest. The watchdog is separate from the companion's
+service-call deadline and from individual CLI subprocess deadlines.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges --no-run
+timeout --kill-after=15s 12m cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --test disposable_edges -- \
+  --ignored --exact expandcli::rolling_expand_cli_converges_eight_to_nineteen_with_retry --test-threads=1
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example repo-checks
+```
+
+Require a direct 8 → 16 → 19 append chain and a second run with a
+lost leader prepare reply, an interruption before the first checkpoint
+and a lost activation reply on the final step. Check refusal of a
+competing writer in the same directory, changed desired roster,
+premature child, wrong physical pin, altered checkpoint seal and a
+missing verification receipt. At the staging cap, an existing child
+can recover and a new child is refused until an unpublished stage is
+archived. Verify a completed replay at the cap leaves root records
+and child evidence unchanged. Require exact retry, a journal-free
+equal-roster result, stable frontend addresses, acknowledged writes
+to each new tranche with direct standard-pin owner readbacks and
+refusal of the turnover header on those same owners. Require payload and
+action reads before and after reopening the frontends. Fault
+callbacks qualify reply handling at these cuts. Process death,
+power loss, Kubernetes discovery, ephemeral disk loss and
+independent hosts require separate evidence.
+
 ## Wide rolling placement
 
 The wide activation tests compare every promoted writer and fallback with

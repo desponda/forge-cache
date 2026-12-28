@@ -81,3 +81,50 @@ pub(super) async fn miss(client: &Client, key: &api::Digest) {
         "{key:?}"
     );
 }
+
+pub(super) enum PresencePin<'a> {
+    Standard(&'a str),
+    Turnover(&'a str),
+}
+
+pub(super) async fn pinned_presence(
+    service: &Service,
+    pin: PresencePin<'_>,
+    item: &Blob,
+    present: Option<bool>,
+) {
+    let endpoint =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", service.ready.address))
+            .unwrap()
+            .connect_timeout(RPC)
+            .timeout(RPC);
+    let key = digest(&item.data);
+    let mut request = tonic::Request::new(api::FindMissingBlobsRequest {
+        blob_digests: vec![key.clone()],
+        digest_function: 1,
+        ..Default::default()
+    });
+    // Exercise the wire contract independently of the edge's connector.
+    let header = match pin {
+        PresencePin::Standard(pin) => pin.to_owned(),
+        PresencePin::Turnover(pin) => format!("disposable-v1-{pin}"),
+    };
+    request
+        .metadata_mut()
+        .insert("x-forge-static-replica-v1", header.parse().unwrap());
+    let response = api::content_addressable_storage_client::ContentAddressableStorageClient::new(
+        endpoint.connect_lazy(),
+    )
+    .find_missing_blobs(request)
+    .await;
+    let Some(present) = present else {
+        let error = response.unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "wrong storage member");
+        return;
+    };
+    assert_eq!(
+        response.unwrap().into_inner().missing_blob_digests,
+        if present { vec![] } else { vec![key] }
+    );
+}

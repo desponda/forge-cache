@@ -172,13 +172,19 @@ esac
 case $1 in
     tests-[1-9]|tests-10)
         bash test/ci/service.sh "${1#tests-}"
-        # This shard already builds disposable_edges. Run the maximum alone
-        # after the default tests and require an exact libtest success.
+        # Reuse this shard's disposable_edges build. Run both wide cases
+        # separately after the default tests and require exact libtest success.
         if [[ $1 == tests-3 ]]; then
             maximum=large_rolling::cycle::mixed_turnover_max
             cargo test --locked --offline --manifest-path native/service/Cargo.toml \
                 --test disposable_edges -- --ignored --exact "$maximum" --test-threads=1 |
                 awk -v name="$maximum" '{print} $0 == "test " name " ... ok" {seen++}
+                    END {exit seen != 1}'
+            converge=expandcli::rolling_expand_cli_converges_eight_to_nineteen_with_retry
+            timeout --kill-after=15s 330s cargo test --locked --offline \
+                --manifest-path native/service/Cargo.toml --test disposable_edges -- \
+                --ignored --exact "$converge" --test-threads=1 |
+                awk -v name="$converge" '{print} $0 == "test " name " ... ok" {seen++}
                     END {exit seen != 1}'
         fi
         if [[ $1 == tests-4 ]]; then

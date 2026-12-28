@@ -2,11 +2,9 @@
 use super::large_fixture::{inventory_owner, prepare_large};
 use super::rolling_support::{Fleet, report};
 use super::*;
-use api::content_addressable_storage_client::ContentAddressableStorageClient;
 use placement_oracle::Placement;
 use sha2::{Digest as _, Sha256};
 use std::fs;
-use tonic::{Request, transport::Endpoint};
 
 const BLOCK: usize = 4096;
 
@@ -46,34 +44,7 @@ pub(super) async fn direct_presence(
     item: &Blob,
     present: Option<bool>,
 ) {
-    let endpoint = Endpoint::from_shared(format!("http://{}", service.ready.address))
-        .unwrap()
-        .connect_timeout(RPC)
-        .timeout(RPC);
-    let key = digest(&item.data);
-    let mut request = Request::new(api::FindMissingBlobsRequest {
-        blob_digests: vec![key.clone()],
-        digest_function: 1,
-        ..Default::default()
-    });
-    // Exercise the wire contract independently of the edge's connector.
-    request.metadata_mut().insert(
-        "x-forge-static-replica-v1",
-        format!("disposable-v1-{pin}").parse().unwrap(),
-    );
-    let response = ContentAddressableStorageClient::new(endpoint.connect_lazy())
-        .find_missing_blobs(request)
-        .await;
-    let Some(present) = present else {
-        let error = response.unwrap_err();
-        assert_eq!(error.code(), Code::Unavailable);
-        assert_eq!(error.message(), "wrong storage member");
-        return;
-    };
-    assert_eq!(
-        response.unwrap().into_inner().missing_blob_digests,
-        if present { vec![] } else { vec![key] }
-    );
+    pinned_presence(service, PresencePin::Turnover(pin), item, present).await;
 }
 
 struct Cut {

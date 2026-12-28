@@ -681,3 +681,346 @@ async fn exercise_wide() {
         stop(node);
     }
 }
+
+fn step_evidence(path: &Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    fs::read_dir(path)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+async fn acknowledge_tranche(client: &Client, history: &[usize], owner: &Service, member: &str) {
+    let slot = history.last().unwrap() - 1;
+    let cut = wide_oracle::cut(history);
+    let item = witness(&format!("convergence tranche {slot}"), |key| {
+        let bucket = u16::from_le_bytes([key[0], key[1]]) as usize;
+        usize::from(cut.active[bucket].0) == slot
+    });
+    let pin = member.split_once('=').unwrap().1;
+    pinned_presence(owner, PresencePin::Turnover(pin), &item, None).await;
+    pinned_presence(owner, PresencePin::Standard(pin), &item, Some(false)).await;
+    client.put(&[&item]).await;
+    pinned_presence(owner, PresencePin::Standard(pin), &item, Some(true)).await;
+    Client::new(owner).read(&[&item], &[Code::Ok]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "wide process fixture, run in isolation"]
+async fn rolling_expand_cli_converges_eight_to_nineteen_with_retry() {
+    // Keep only one fleet live at a time.
+    for interrupt in [false, true] {
+        converge_wide(interrupt).await;
+    }
+}
+
+async fn converge_wide(interrupt: bool) {
+    let root = TestRoot::new().unwrap();
+    let map = root.path().join("layout");
+    let [cas @ .., left, right] = restart_ports::reserve::<21>().unwrap();
+    let mut members = Vec::new();
+    let mut owners = Vec::new();
+    for (index, socket) in cas.into_iter().enumerate() {
+        let store = root.store(&format!("cas-{index}")).unwrap();
+        let pin = prepare(&store);
+        let port = restart_ports::release(socket);
+        members.push(format!("{port}={pin}"));
+        owners.push(owner(&root, &store, port));
+    }
+    let action_ports = [&left, &right].map(|socket| socket.local_addr().unwrap().port());
+    let action_dirs = ["ac-a", "ac-b"].map(|name| root.store(name).unwrap());
+    let pins = action_dirs.each_ref().map(|dir| prepare(dir));
+    setup(
+        command()
+            .arg("disposable-layout")
+            .arg(&map)
+            .arg(members[..8].join(","))
+            .arg(member_list(action_ports, &pins)),
+    );
+    let actions = [left, right]
+        .into_iter()
+        .zip(&action_dirs)
+        .map(|(socket, store)| {
+            let port = restart_ports::release(socket);
+            setup(
+                command()
+                    .arg("disposable-bind")
+                    .arg(&map)
+                    .arg(port.to_string())
+                    .arg(store),
+            );
+            authority(&root, &map, port, store)
+        })
+        .collect::<Vec<_>>();
+    let fleet = Fleet::enroll(
+        &map,
+        ["root-a", "root-b"].map(|name| root.path().join(name)),
+    );
+    let edges = [0, 1].map(|i| root.start(fleet.edge_command(i, 0), START).unwrap());
+    let endpoints = edges.each_ref().map(|edge| edge.ready.address);
+    let clients = edges.each_ref().map(Client::new);
+    let old = Blob::new(b"convergence keeps the historical payload");
+    clients[0].put(&[&old]).await;
+    let action_key = digest(b"convergence preserves an action result");
+    let action = action_result(&[&old], None);
+    assert_eq!(
+        clients[0].update(&action_key, &action).await.unwrap(),
+        action
+    );
+    let genesis = rows(&fleet);
+    let op = root.path().join("convergence");
+    let args = [
+        "converge".into(),
+        env!("CARGO_BIN_EXE_forge-service").into(),
+        path(&map),
+        genesis[0]["head_sha256"].as_str().unwrap().into(),
+        members.join(","),
+        path(&op),
+        path(&fleet.roots[1]),
+        path(&fleet.roots[0]),
+    ];
+    if interrupt {
+        let error = expand::run(&args, |verb, index| {
+            assert_eq!((verb, index), ("prepare", 0));
+            Err("lost first convergence prepare reply".into())
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("lost first convergence prepare reply")
+        );
+        assert!(!op.join("step-000/prepared-0.json").exists());
+        assert!(!op.join("step-001").exists());
+        let prepared = rows(&fleet);
+        assert_eq!(
+            prepared
+                .iter()
+                .filter(|row| row["phase"] == "prepared")
+                .count(),
+            1
+        );
+
+        let error = expand::run(&args, |verb, step| {
+            if (verb, step) == ("checkpoint", 0) {
+                let refused = invoke(&args).unwrap_err();
+                assert!(
+                    refused.contains("operation directory unavailable"),
+                    "{refused}"
+                );
+                return Err("lost first convergence checkpoint".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("lost first convergence checkpoint")
+        );
+        let cut = rows(&fleet);
+        for row in &cut {
+            assert_eq!(row["phase"], "active");
+            assert_eq!(row["cas_count"], 16);
+            assert_eq!(row["generation"], 1);
+        }
+        assert!(!op.join("step-000/checkpoint").exists());
+        assert!(!op.join("step-001").exists());
+        clients[1].read(&[&old], &[Code::Ok]).await;
+        assert_eq!(clients[1].action(&action_key).await.unwrap(), action);
+        let mut changed = args.clone();
+        changed[4] = members[..18].join(",");
+        let error = invoke(&changed).unwrap_err();
+        assert!(
+            error.contains("saved convergence intent differs"),
+            "{error}"
+        );
+
+        // A later directory may not be adopted while this step has no
+        // checkpoint, even if the live fleet already shows its successor.
+        let premature = op.join("step-001");
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&premature)
+            .unwrap();
+        let error = invoke(&args).unwrap_err();
+        assert!(error.contains("unexpected follow-on"), "{error}");
+        assert_eq!(rows(&fleet), cut);
+        fs::remove_dir(&premature).unwrap();
+
+        acknowledge_tranche(&clients[0], &[8, 16], &owners[15], &members[15]).await;
+
+        // Recover an existing child at the stage cap. Creating a new
+        // child must wait for an abandoned stage to be archived.
+        for nonce in 0..129 {
+            fs::create_dir(op.join(format!(".rolling-expand-{nonce:016x}"))).unwrap();
+        }
+        let error = invoke(&args).unwrap_err();
+        assert!(
+            error.contains("convergence staging limit reached"),
+            "{error}"
+        );
+        let first_step = op.join("step-000");
+        let first_evidence = step_evidence(&first_step);
+        assert!(first_step.join("checkpoint").exists());
+        assert!(!premature.exists());
+        assert_eq!(rows(&fleet), cut);
+
+        let archive = root.store("convergence-evidence").unwrap();
+        let stage_name = ".rolling-expand-0000000000000000";
+        fs::rename(op.join(stage_name), archive.join(stage_name)).unwrap();
+        for (name, expected) in [
+            ("checkpoint", "saved evidence differs: checkpoint"),
+            ("verified-0.json", "missing child verification receipt"),
+        ] {
+            let original = first_step.join(name);
+            let saved = archive.join(name);
+            fs::rename(&original, &saved).unwrap();
+            if name == "checkpoint" {
+                let mut damaged = read_json(&saved);
+                damaged["seal"] = serde_json::json!("0".repeat(64));
+                fs::write(&original, damaged.to_string()).unwrap();
+            }
+            let error = expand::run(&args, |verb, index| {
+                panic!("damaged evidence attempted {verb} {index}")
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(rows(&fleet), cut);
+            assert!(!premature.exists());
+            if name == "checkpoint" {
+                fs::rename(&original, archive.join("damaged-checkpoint")).unwrap();
+            }
+            fs::rename(saved, original).unwrap();
+        }
+        assert_eq!(step_evidence(&first_step), first_evidence);
+
+        let last = owners.pop().unwrap();
+        let port = last.ready.address.port();
+        stop(last);
+        let impostor = root.store("convergence-impostor").unwrap();
+        assert_ne!(prepare(&impostor), members[18].split_once('=').unwrap().1);
+        let wrong = owner(&root, &impostor, port);
+        let error = invoke(&args).unwrap_err();
+        assert!(error.contains("prepare at"), "{error}");
+        assert!(
+            error.contains("could not confirm pinned CAS candidate"),
+            "{error}"
+        );
+        assert_eq!(rows(&fleet), cut);
+        assert!(op.join("step-000/checkpoint").exists());
+        assert!(!op.join("step-001/checkpoint").exists());
+        stop(wrong);
+        owners.push(owner(&root, &root.path().join("cas-18"), port));
+
+        // With both child journals published, restore the cap condition.
+        // Stop after the final step's first activation commits.
+        fs::rename(archive.join(stage_name), op.join(stage_name)).unwrap();
+        let error = expand::run(&args, |verb, index| {
+            if (verb, index) == ("activate", 0) {
+                return Err("lost final step activation reply".into());
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("lost final step activation reply"),
+            "{error}"
+        );
+        let partial = rows(&fleet);
+        assert_eq!(
+            partial
+                .iter()
+                .filter(|row| row["phase"] == "active")
+                .count(),
+            1
+        );
+        assert_eq!(
+            partial
+                .iter()
+                .filter(|row| row["phase"] == "prepared")
+                .count(),
+            1
+        );
+        for row in &partial {
+            assert_eq!(row["generation"], 2);
+            assert_eq!(row["cas_count"], 19);
+        }
+        assert_eq!(partial[0]["head_sha256"], partial[1]["head_sha256"]);
+        assert_eq!(partial[0]["parent_sha256"], cut[0]["head_sha256"]);
+        assert!(!premature.join("active-0.json").exists());
+        assert_eq!(step_evidence(&first_step), first_evidence);
+    }
+    let first_step = op.join("step-000");
+    let first_before_retry = interrupt.then(|| step_evidence(&first_step));
+    let done = invoke(&args).unwrap();
+    if let Some(before) = first_before_retry {
+        assert_eq!(step_evidence(&first_step), before);
+    }
+    assert_eq!(done["phase"], "verified");
+    assert_eq!(done["remaining"], 0);
+    assert_eq!(done["generation"], 2);
+    assert_eq!(done["cas"], serde_json::json!(members));
+    let complete_roots = root_records(&fleet);
+    let complete_evidence = [0, 1].map(|step| step_evidence(&op.join(format!("step-{step:03}"))));
+    // Ignore the prior returned result as a recovery input. A repeated
+    // invocation may check live status and sync, but must not mutate.
+    let replayed = expand::run(&args, |verb, index| {
+        panic!("completed replay attempted {verb} {index}")
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&replayed).unwrap(),
+        done
+    );
+    assert_eq!(root_records(&fleet), complete_roots);
+    assert_eq!(
+        [0, 1].map(|step| step_evidence(&op.join(format!("step-{step:03}")))),
+        complete_evidence
+    );
+    acknowledge_tranche(&clients[0], &[8, 16, 19], &owners[18], &members[18]).await;
+    let first = read_json(&op.join("step-000/verified-0.json"));
+    let second = read_json(&op.join("step-001/verified-0.json"));
+    assert_eq!(first["cas_count"], 16);
+    assert_eq!(first["parent_sha256"], genesis[0]["head_sha256"]);
+    assert_eq!(second["cas_count"], 19);
+    assert_eq!(second["parent_sha256"], first["head_sha256"]);
+    assert_eq!(second["head_sha256"], done["head_sha256"]);
+    for row in rows(&fleet) {
+        assert_eq!(row["head_sha256"], done["head_sha256"]);
+        assert_eq!(row["phase"], "active");
+    }
+
+    let mut equal = args;
+    equal[3] = done["head_sha256"].as_str().unwrap().into();
+    let unused = root.path().join("no-change");
+    equal[5] = path(&unused);
+    assert_eq!(invoke(&equal).unwrap()["phase"], "unchanged");
+    assert!(!unused.exists());
+    assert_eq!(edges.each_ref().map(|edge| edge.ready.address), endpoints);
+    for client in clients {
+        client.read(&[&old], &[Code::Ok]).await;
+        assert_eq!(client.action(&action_key).await.unwrap(), action);
+    }
+    for edge in edges {
+        stop(edge);
+    }
+    for (i, endpoint) in endpoints.into_iter().enumerate() {
+        let edge = root
+            .start(fleet.edge_command(i, endpoint.port()), START)
+            .unwrap();
+        assert_eq!(edge.ready.address, endpoint);
+        let client = Client::new(&edge);
+        client.read(&[&old], &[Code::Ok]).await;
+        assert_eq!(client.action(&action_key).await.unwrap(), action);
+        stop(edge);
+    }
+    for node in actions.into_iter().chain(owners) {
+        stop(node);
+    }
+}
