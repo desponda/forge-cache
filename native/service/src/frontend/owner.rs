@@ -178,7 +178,16 @@ impl Owner {
         let request = request.map(|body| {
             retirement::track(crate::incoming::charge_body(body, permit), lease.clone())
         });
-        ResponseFuture::running(channel.call(request), lease)
+        let echo = request
+            .headers()
+            .get(crate::incoming::REPLICA)
+            .filter(|id| {
+                id.as_bytes().starts_with(crate::incoming::CYCLE_PREFIX)
+                    && request.uri().path()
+                        != "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
+            })
+            .cloned();
+        ResponseFuture::running(channel.call(request), lease, echo)
     }
 
     fn connect(&self) -> Generation {

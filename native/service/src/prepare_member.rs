@@ -168,6 +168,10 @@ fn open_directory(path: &str) -> Result<(File, fs::Metadata)> {
         return Err("prepare-member requires all FORGE_ settings to be unset".into());
     }
 
+    private_directory(Path::new(path))
+}
+
+pub(super) fn private_directory(path: &Path) -> Result<(File, fs::Metadata)> {
     let directory = File::from(open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -197,7 +201,7 @@ fn finish(path: &str, metadata: &fs::Metadata, store: Store, id: [u8; 32]) -> Re
     Ok(())
 }
 
-fn fd_path(file: &File) -> String {
+pub(super) fn fd_path(file: &File) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 

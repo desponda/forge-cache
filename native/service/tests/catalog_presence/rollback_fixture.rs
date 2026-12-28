@@ -329,10 +329,10 @@ impl Fixture {
     async fn start_with_policy(acks: u8) -> Self {
         assert!(matches!(acks, 2 | 3));
         let root = TestRoot::new().unwrap();
-        let owners = std::array::from_fn(|index| {
-            let dir = root.store(&format!("rollback-owner-{index}")).unwrap();
-            Some(root.start(root.owner(&dir, 0), START).expect("owner ready"))
-        });
+        let paths: [_; 6] =
+            std::array::from_fn(|index| root.store(&format!("rollback-owner-{index}")).unwrap());
+        let owners =
+            start_restartable_owners(&root, |slot, port| root.owner(&paths[slot], port)).map(Some);
         let groups = std::array::from_fn(|group| {
             std::array::from_fn(|slot| {
                 owners[group * 3 + slot]

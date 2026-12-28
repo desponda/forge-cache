@@ -340,6 +340,13 @@ The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts us
 
 ## Disposable shards
 
+The opt-in [mixed-size cycle owner](DISPOSABLE_CYCLE.md) shares bounded
+turnover across small CAS objects and ByteStream payloads through 128 MiB.
+Its sealed layout, index and typed replica identity isolate it from
+ordinary large and standard turnover owners. Retirement commits before
+reuse. The owner fences failed replay, and strict reopen audits surviving
+state. The rolling edge rechecks action dependencies through pinned owners.
+
 [Dedicated turnover owners](decisions/0050-disposable-turnover.md)
 isolate the right to evict behind a distinct CAS identity, index, layout
 and RPC pin. Fixed edges and enrolled rolling fleets revalidate output

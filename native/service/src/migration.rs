@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, TryLockError};
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
-mod capacity;
+pub(crate) mod capacity;
 
 // Existing wire response for a read that lost the race with a writer.
 // The live walker may repeat only this non-mutating operation.

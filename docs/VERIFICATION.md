@@ -228,6 +228,69 @@ owner and sampled file allocation. Index overhead, filesystem allocation,
 logical bytes and durable write traffic are different quantities.
 This trial measures neither flushed device writes nor client retry cost.
 
+## Mixed-size one-copy turnover
+
+Run these from the repository root on Linux:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib store::large_put::cycle:: -- --test-threads=2 --nocapture
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test cycle_owner -- --test-threads=1
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service verify_completion_tests -- --test-threads=1 --nocapture
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --exact large_rolling::cycle::mixed_turnover \
+  --test-threads=1 --nocapture
+
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test disposable_edges -- --ignored --exact large_rolling::cycle::mixed_turnover_max \
+  --test-threads=1 --nocapture
+```
+
+The default harness runs the 16 MiB + 1 byte case. In Linux CI,
+`tests-3` also runs the opt-in 128 MiB case in a separate invocation
+after its default targets. Require one named passing result for
+`large_rolling::cycle::mixed_turnover_max`. A successful process exit
+with zero matching cases fails the job.
+
+In one ARM64 Linux guest at `f37b7237`, all four Verify protocol tests
+passed. The ordinary 16 MiB + 1 byte and opt-in 128 MiB mixed scenarios
+also passed. An earlier run stopped at layout creation because the
+fixture used a filename outside the layout namespace. After that was
+corrected, `0953f252` failed with `DATA_LOSS` on a verified lookup
+after turnover. Source inspection and the Verify regression show that
+the old refusal parser misclassified a clean opening absence with a valid
+cycle pin echo. The failure log did not capture the response on the wire.
+The passing protocol tests cover opening misses, invalid pin evidence,
+late misses and the shared deadline.
+
+Both mixed scenarios use two edges, two action shards and two initial
+CAS owners. They check an ordinary quota refusal without retirement,
+subsequent small-batch retirement of the large output and its sidecar,
+stale action misses, permanent owner loss, typed replacement, refill,
+one addition on the original edge connections and strict reopen. They
+also check that substituting an ordinary large owner at the prepared
+address blocks activation without advancing the head. Pinned direct
+reads distinguish the earlier and newly placed objects after growth.
+
+A follow-up Linux run passed 20 cycle storage tests, four Verify tests,
+three cases in the owner target (two behavior checks and a fixture
+self-test) and both mixed scenarios. Before the error-handling
+fix, the injected post-retirement replay fault returned StorageFull,
+the same classification as a quota refusal. With the fix, the owner
+retains the cause inside a hard error, rejects further access, signals
+shutdown once and reopens with the expected inventory and bytes.
+
+The 128 MiB result measures a logical synthetic payload with largely
+repeated bytes. These runs did not measure physical disk use under that
+payload, independent hosts or cost per successful Bazel build. Keep
+[post-retirement ENOSPC](DISPOSABLE_CYCLE.md#filesystem-exhaustion-remains-a-separate-gate)
+as a separate recovery gate.
+
 ## One-copy outage
 
 Use an isolated Linux account with writable temporary storage and free
@@ -2019,7 +2082,9 @@ to return to streamed checks.
 ## Persistent launcher with a real client
 
 On Linux, run the documented launch, seed, warm hit and digest lookup
-against the small bundle fixture. See the [test prerequisites](../test/try-forge/README.md).
+against the small bundle fixture. The command also checks a local rebuild
+after stopping the launcher and closing its listeners.
+See the [test prerequisites](../test/try-forge/README.md).
 
 ```sh
 sh test/try-forge/smoke.sh --real-quickstart /absolute/path/to/bazel

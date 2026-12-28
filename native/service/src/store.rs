@@ -128,6 +128,7 @@ mod gap_reuse;
 #[path = "store/tests/large_open.rs"]
 mod large_open;
 mod large_put;
+pub use large_put::cycle::{CycleRead, LargeCycle};
 mod large_read;
 mod large_recovery;
 mod large_retire;
@@ -191,6 +192,7 @@ enum StoreFormat {
     Standard,
     Large,
     Mapping,
+    Cycle,
     Disposable,
 }
 
@@ -200,12 +202,16 @@ impl StoreFormat {
             Self::Standard => STANDARD_INDEX_FILE,
             Self::Large => LARGE_INDEX_FILE,
             Self::Mapping => "index.mapping.v1.redb",
+            Self::Cycle => large_put::cycle::INDEX,
             Self::Disposable => DISPOSABLE_INDEX_FILE,
         }
     }
 }
 
 enum OpenMode {
+    Cycle {
+        expected: Option<Key>,
+    },
     CreateOrOpen,
     Existing,
     Retiring {
@@ -499,8 +505,8 @@ impl Store {
 
     pub fn object_limit(&self) -> usize {
         match self.format {
+            StoreFormat::Large | StoreFormat::Cycle => LARGE_OBJECT_LIMIT,
             StoreFormat::Standard | StoreFormat::Mapping | StoreFormat::Disposable => OBJECT_LIMIT,
-            StoreFormat::Large => LARGE_OBJECT_LIMIT,
         }
     }
 
@@ -566,6 +572,7 @@ impl Store {
             StoreFormat::Standard,
             StoreFormat::Large,
             StoreFormat::Mapping,
+            StoreFormat::Cycle,
             StoreFormat::Disposable,
         ] {
             if other != format && store_file(&dir.join(other.index_name()))?.is_some() {
@@ -577,7 +584,17 @@ impl Store {
         }
         let segment_metadata = store_file(&seg)?;
         let create = match (&segment_metadata, store_file(&index)?) {
-            (None, None) if matches!(mode, OpenMode::CreateOrOpen) => true,
+            (None, None)
+                if matches!(
+                    mode,
+                    OpenMode::CreateOrOpen | OpenMode::Cycle { expected: None }
+                ) =>
+            {
+                true
+            }
+            (Some(_), Some(_)) if matches!(mode, OpenMode::Cycle { expected: None }) => {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
             (None, None) => {
                 return Err(Error::new(
                     ErrorKind::NotFound,
@@ -601,6 +618,9 @@ impl Store {
                 let mut tx = db.begin_write().map_err(Error::other)?;
                 tx.set_durability(Durability::Immediate);
                 match format {
+                    StoreFormat::Cycle => {
+                        member::initialize_cycle(&tx, [max_bytes, max_objects, max_parts])?
+                    }
                     StoreFormat::Mapping => member::initialize_mapping(&tx)?,
                     StoreFormat::Disposable => member::initialize_disposable(&tx)?,
                     _ => {}
@@ -648,7 +668,17 @@ impl Store {
                     ),
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
-                let member = member::read_for(&tx, format)?;
+                let member = if let OpenMode::Cycle {
+                    expected: Some(pin),
+                } = &mode
+                {
+                    if member::cycle(&tx, [max_bytes, max_objects, max_parts])? != *pin {
+                        return Err(corrupt());
+                    }
+                    Some(*pin)
+                } else {
+                    member::read_for(&tx, format)?
+                };
                 if format == StoreFormat::Disposable {
                     disposable::check_index(&tx)?;
                 }

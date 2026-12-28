@@ -1,4 +1,6 @@
 //! Public rolling CLI with mixed-size CAS data, independent roots and fixed edge sessions.
+#[path = "large_rolling/cycle.rs"]
+mod cycle;
 #[path = "large_rolling/repeated.rs"]
 mod repeated;
 
