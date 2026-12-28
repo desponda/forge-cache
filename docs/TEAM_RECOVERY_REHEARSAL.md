@@ -251,10 +251,12 @@ Keep the archive, both state trees and a private receipt with the
 results. The earlier inventory and all early canaries must match. The
 late action closures and payloads were acknowledged only on the newer
 tree and must be absent from the selected earlier cut. The immutable
-archive digest must match after the trial. The checker reads the
-captured receipts and does not infer that a command ran from a missing
-file. Its acceptance assumes controlled evidence collection with the
-operator running the commands shown.
+archive digest must match after the trial. The checker reconciles
+the checkpoint receipts, requires the incomplete-copy destination to
+remain absent and compares the original and restored filesystem IDs.
+Review the running executable, seed, backend and clean-stop records
+before accepting the installed result. Keep the complete evidence
+together with the checker verdict.
 
 For each architecture report time from stopped service to first exact
 hit, failures and timeouts, successful builds, remote hits and local
@@ -272,7 +274,7 @@ bash test/team-cache/test-recovery-check.sh
 
 The fixture uses synthetic receipts and file bundles. It runs the witness
 receipt writer with a stubbed probe and requires the numeric port names
-used by the live collector. It checks
-refusal of an incomplete or altered bundle, false restore and rollback
-outcomes, partial inventory, wrong owner identity, and lost copy
-verification. It uses neither installs nor service calls.
+used by the live collector. It rejects incomplete or altered bundles,
+incorrect rollback and restore observations, incomplete inventory,
+wrong owner identity, changed copy receipts and a leftover restore
+destination. It uses neither installs nor service calls.

@@ -223,6 +223,20 @@ cp -- "$evidence/a/volumes.txt" "$evidence/restore/volumes.txt"
 refuses 'expected original directories through rollback' "$check" evidence "$evidence"
 mv -- "$scratch/restored-volumes" "$evidence/restore/volumes.txt"
 
+# The stopped-copy refusal must also leave the requested destination absent.
+mkdir "$evidence/must-not-exist"
+refuses 'incomplete-copy destination exists' "$check" evidence "$evidence"
+rmdir -- "$evidence/must-not-exist"
+ln -s "$evidence/missing-target" "$evidence/must-not-exist"
+refuses 'incomplete-copy destination exists' "$check" evidence "$evidence"
+rm -- "$evidence/must-not-exist"
+
+# The restore replaces the root on the same filesystem as the held original.
+mv -- "$evidence/restore/volumes.txt" "$scratch/restored-volumes"
+sed 's/^42:/43:/' "$scratch/restored-volumes" >"$evidence/restore/volumes.txt"
+refuses 'restored directories must share the original filesystem' "$check" evidence "$evidence"
+mv -- "$scratch/restored-volumes" "$evidence/restore/volumes.txt"
+
 printf '124\n' >"$evidence/incomplete.exit"
 refuses 'expected incomplete-copy refusal' "$check" evidence "$evidence"
 printf '1\n' >"$evidence/incomplete.exit"

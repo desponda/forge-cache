@@ -92,6 +92,8 @@ evidence() (
         [[ ! -s incomplete.out ]] &&
         grep -Fq 'all enrolled owner directories are required' incomplete.err ||
         die 'missing expected incomplete-copy refusal'
+    [[ ! -e must-not-exist && ! -L must-not-exist ]] ||
+        die 'incomplete-copy destination exists'
     {
         local label
         for label in a b rollback restore; do

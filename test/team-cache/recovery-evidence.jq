@@ -127,6 +127,8 @@ def pair:
     require($a.volumes == $b.volumes and $a.volumes == $rollback.volumes and
         all($restore.volumes[]; . as $dir | ($a.volumes | index($dir)) == null);
         "expected original directories through rollback and separate restored directories") |
+    require(($restore.volumes[0] | split(":")[0]) == ($a.volumes[0] | split(":")[0]);
+        "restored directories must share the original filesystem") |
     require($a.early[0][2] != $a.late[0][2] and $a.early[1][2] != $a.late[1][2]
         and $a.early[2:] == $a.late[2:];
         "the late Bazel variant must change only the admin outputs") |
