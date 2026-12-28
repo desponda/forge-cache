@@ -255,7 +255,11 @@ The default harness runs the 16 MiB + 1 byte case. In Linux CI,
 `tests-3` also runs the opt-in 128 MiB case in a separate invocation
 after its default targets. Require one named passing result for
 `large_rolling::cycle::mixed_turnover_max`. A successful process exit
-with zero matching cases fails the job.
+with zero matching cases fails the job. The current fixture injects a lost
+successful leader prepare reply before the companion saves either prepared
+receipt. It checks the leader’s durable prepared head and the unchanged
+follower, then resumes the same operation. This is a simulated controller
+interruption over real local roots. Independent-host qualification remains open.
 
 In one ARM64 Linux guest at `f37b7237`, all four Verify protocol tests
 passed. The ordinary 16 MiB + 1 byte and opt-in 128 MiB mixed scenarios

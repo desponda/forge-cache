@@ -18,15 +18,19 @@ struct Root {
     state: State,
 }
 
-struct Installed {
+struct View {
     epoch: Epoch,
     paths: Paths,
     file: File,
+}
+
+struct Installed {
+    view: Arc<View>,
     _guard: File,
 }
 
 impl Root {
-    fn load(&self, previous: Option<&Installed>) -> Result<Installed> {
+    fn load(&self, previous: Option<&View>) -> Result<Installed> {
         unchanged(&self.path, &self.map)?;
         let (epoch, file) = self.state.current(&self.map)?;
         let guard = self.state.guard(epoch.prepared)?;
@@ -60,16 +64,16 @@ impl Root {
             )?,
         };
         Ok(Installed {
-            paths,
-            epoch,
-            file,
+            view: Arc::new(View { paths, epoch, file }),
             _guard: guard,
         })
     }
 
-    async fn poll(self: &Arc<Self>, current: &Arc<Installed>) -> Result<Option<Installed>> {
+    async fn poll(self: &Arc<Self>, current: &Installed) -> Result<Option<Installed>> {
         let root = self.clone();
-        let observed = current.clone();
+        // A detached poll can keep the sampled view, but admission alone owns
+        // the previous phase guard.
+        let observed = current.view.clone();
         let candidate = tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
             if !root
                 .state
@@ -96,7 +100,7 @@ struct Listener {
 
 impl Listener {
     fn install(&self, current: &Installed, previous: Option<&Epoch>) -> Result<()> {
-        let view = &current.epoch;
+        let view = &current.view.epoch;
         if view.owners.iter().any(|&(p, _)| p == self.port) {
             return Err("rolling replacement and edge share a port".into());
         }
@@ -118,7 +122,7 @@ impl Listener {
             _ => None,
         };
         self.switch
-            .install_roster(peers, current.paths.clone(), blocked)
+            .install_roster(peers, current.view.paths.clone(), blocked)
     }
 }
 
@@ -143,7 +147,7 @@ pub(in super::super) fn attach(
         port,
         switch,
     };
-    let mut current = Arc::new(root.load(None)?);
+    let mut current = root.load(None)?;
     listener.install(&current, None)?;
     Ok(async move {
         let mut reported = false;
@@ -151,8 +155,8 @@ pub(in super::super) fn attach(
             tokio::time::sleep(Duration::from_millis(200)).await;
             let observation = root.poll(&current).await.and_then(|next| {
                 if let Some(next) = next {
-                    listener.install(&next, Some(&current.epoch))?;
-                    current = Arc::new(next);
+                    listener.install(&next, Some(&current.view.epoch))?;
+                    current = next;
                 }
                 Ok(())
             });
@@ -210,46 +214,74 @@ mod tests {
             state,
         });
         let fleet = root.state.fleet().unwrap();
-        let genesis = Arc::new(root.load(None)?);
+        let genesis = root.load(None)?;
         assert!(root.poll(&genesis).await?.is_none());
         let prepared =
             genesis
+                .view
                 .epoch
                 .append(&root.map, fleet, &format!("19009={}", hex([9; 32])))?;
-        root.state.commit(&root.map, &genesis.epoch, &prepared)?;
-        let before = Arc::new(root.poll(&genesis).await?.unwrap());
-        let retained = before.paths.clone();
+        root.state
+            .commit(&root.map, &genesis.view.epoch, &prepared)?;
+        let before = root.poll(&genesis).await?.unwrap();
+        let listener = Listener {
+            base: Routes::base(
+                connect_members(&genesis.view.epoch.owners, None, root.map.profile)?.into(),
+                root.initial.clone(),
+            ),
+            profile: root.map.profile,
+            port: 19300,
+            switch: Arc::new(Switch::default()),
+        };
+        listener.install(&before, None)?;
+        let retained = listener.switch.routes().unwrap();
+        let held_poll_view = before.view.clone();
         drop(genesis);
 
         let mut next = prepared.clone();
         next.prepared = false;
         root.state.commit(&root.map, &prepared, &next)?;
-        let activated = Arc::new(root.poll(&before).await?.unwrap());
-        assert_eq!(activated.epoch, next);
-        assert!(!activated.paths.same_map(&retained));
-        assert!(retained.same_map(&before.paths));
+        let activated = root.poll(&before).await?.unwrap();
+        listener.install(&activated, Some(&before.view.epoch))?;
+        let live = listener.switch.routes().unwrap();
+        assert_eq!(activated.view.epoch, next);
+        assert!(!live.same_sources(&retained));
+        assert!(retained.paths.same_map(&held_poll_view.paths));
         assert!(root.poll(&activated).await?.is_none());
-        assert!(root.load(Some(&activated)).is_err());
+        assert!(root.load(Some(&activated.view)).is_err());
 
         let cold = root.load(None)?;
         let expected_before = Paths::replay(root.initial.clone(), &[8, 9], true)?;
         for i in 0..=u16::MAX {
             let mut key = [0; 32];
             key[..2].copy_from_slice(&i.to_le_bytes());
-            assert_eq!(activated.paths.index(&key), cold.paths.index(&key));
+            assert_eq!(live.index(&key), cold.view.paths.index(&key));
             assert!(
-                activated
-                    .paths
-                    .alternatives(&key)
-                    .eq(cold.paths.alternatives(&key))
+                live.other_slots(&key)
+                    .eq(cold.view.paths.alternatives(&key))
             );
+            assert!(live.covers_sources(&retained, &key));
             assert_eq!(retained.index(&key), expected_before.index(&key));
             assert!(
                 retained
-                    .alternatives(&key)
+                    .other_slots(&key)
                     .eq(expected_before.alternatives(&key))
             );
         }
+        let later = next.append(&root.map, fleet, &format!("19010={}", hex([14; 32])))?;
+        let blocked = root.state.commit(&root.map, &next, &later).unwrap_err();
+        assert!(matches!(
+            blocked.downcast_ref::<std::fs::TryLockError>(),
+            Some(std::fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(root.state.current(&root.map)?.0, next);
+        drop(before);
+        root.state.commit(&root.map, &next, &later)?;
+        assert_eq!(root.state.current(&root.map)?.0, later);
+        let adopted = root.poll(&activated).await?.unwrap();
+        listener.install(&adopted, Some(&activated.view.epoch))?;
+        assert_eq!(adopted.view.epoch, later);
+        assert!(retained.paths.same_map(&held_poll_view.paths));
         Ok(())
     }
 }
