@@ -1,0 +1,594 @@
+#[path = "durable.rs"]
+mod durable;
+#[allow(dead_code)]
+#[path = "../forge-verify/process.rs"]
+mod process;
+#[path = "receipt.rs"]
+mod receipt;
+
+use durable::{Journal, RECEIPT_LIMIT};
+use receipt::{MAX_STORES, ROSTER_LIMIT, Receipt, additions, digest, members, roster, string};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const SCHEMA: &str = "forge-rolling-expand-v1";
+const MAX_ROOTS: usize = 8;
+const COMMAND_LIMIT: usize = 16 * 1024;
+const MAX_PATH: usize = 1024;
+
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    let text = path.to_str().ok_or("expected a UTF-8 path")?;
+    if text.len() > MAX_PATH || text.chars().any(char::is_control) {
+        return Err("unsupported operator path".into());
+    }
+    Ok(text)
+}
+
+fn canonical(input: &str, dir: bool) -> Result<PathBuf> {
+    path_text(Path::new(input))?;
+    let path = fs::canonicalize(input)?;
+    let metadata = path.metadata()?;
+    if (dir && !metadata.is_dir()) || (!dir && !metadata.is_file()) {
+        return Err(format!("unexpected file type at {input}").into());
+    }
+    path_text(&path)?;
+    Ok(path)
+}
+
+fn destination(input: &str) -> Result<PathBuf> {
+    let path = Path::new(input);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or("expected a new named operation directory")?;
+    let path = canonical(path_text(parent)?, true)?.join(name);
+    path_text(&path)?;
+    Ok(path)
+}
+
+fn check_layout_additions(layout: &[u8], added: &[String]) -> Result<()> {
+    let mut rows = std::str::from_utf8(layout)?.lines();
+    if !matches!(
+        rows.next(),
+        Some(
+            "forge-disposable-layout-v1"
+                | "forge-disposable-large-layout-v1"
+                | "forge-disposable-turnover-layout-v1"
+        )
+    ) {
+        return Err("expected a standard, large or turnover disposable layout".into());
+    }
+    let original = rows
+        .next()
+        .and_then(|row| row.strip_prefix("cas "))
+        .ok_or("missing original CAS roster")?;
+    let actions = rows
+        .next()
+        .and_then(|row| row.strip_prefix("actions "))
+        .ok_or("missing action roster")?;
+
+    // The service validated the complete layout and the active receipts
+    // bind its bytes. Only check the additions against its reserved slots.
+    const MAX_LAYOUT_MEMBERS: usize = 16;
+    members(
+        original
+            .split(',')
+            .chain(actions.split(','))
+            .chain(added.iter().map(String::as_str)),
+        MAX_LAYOUT_MEMBERS + added.len(),
+    )
+    .map_err(
+        |_| "CAS additions must use ports and pins distinct from original CAS and action owners",
+    )?;
+    Ok(())
+}
+
+struct Intent {
+    forge: PathBuf,
+    map: PathBuf,
+    additions: String,
+    roots: Vec<PathBuf>,
+    before: Vec<Receipt>,
+    roster: Vec<String>,
+}
+
+impl Intent {
+    fn checked(
+        forge: PathBuf,
+        map: PathBuf,
+        additions: String,
+        roots: Vec<PathBuf>,
+        before: Vec<Receipt>,
+        head: &str,
+    ) -> Result<Self> {
+        let layout = durable::read(&map, RECEIPT_LIMIT)?.ok_or("missing layout file")?;
+        let base = sha(&layout);
+        let first = before.first().ok_or("missing predecessor")?;
+        let ids = before
+            .iter()
+            .map(|row| row.root.as_str())
+            .collect::<Vec<_>>();
+        if !valid_roots(&roots)
+            || roots.len() != ids.len()
+            || ids.windows(2).any(|pair| pair[0] >= pair[1])
+            || first.fleet != enrollment(&base, &ids)
+        {
+            return Err("supply exactly one local root per enrolled member".into());
+        }
+        for row in &before {
+            let mut expected = first.info.clone();
+            expected["root_id"] = json!(row.root);
+            if row.info != expected
+                || row.roster.len() != row.count
+                || row.roster != first.roster
+                || !row.active()
+                || row.head != head
+                || row.info["base_sha256"] != base
+                || row.info["proposal_root"] != first.root
+            {
+                return Err("expected the exact active predecessor on every root".into());
+            }
+        }
+        first
+            .generation
+            .checked_add(1)
+            .ok_or("generation limit reached")?;
+        let added = self::additions(&additions)?;
+        check_layout_additions(&layout, &added)?;
+        let roster = members(
+            first.roster.iter().chain(&added).map(String::as_str),
+            MAX_STORES,
+        )?;
+        Ok(Self {
+            forge,
+            map,
+            additions,
+            roots,
+            before,
+            roster,
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut value = json!({
+            "schema": SCHEMA, "forge": self.forge, "map": self.map,
+            "additions": self.additions, "head": self.before[0].head, "roots": self.roots,
+            "before": self.before.iter().map(|r| &r.info).collect::<Vec<_>>(),
+        });
+        if self.before[0].compact() {
+            // One complete list, separate from the exact status receipts.
+            value["before_roster"] = json!(self.before[0].roster);
+        }
+        serde_json::to_vec(&value).expect("validated UTF-8 paths and JSON receipts")
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self> {
+        let value: Value = serde_json::from_slice(raw)?;
+        let roots = value["roots"]
+            .as_array()
+            .filter(|roots| (2..=MAX_ROOTS).contains(&roots.len()))
+            .ok_or("invalid saved root count")?
+            .iter()
+            .map(|p| canonical(string(p)?, true))
+            .collect::<Result<_>>()?;
+        let mut before: Vec<Receipt> = value["before"]
+            .as_array()
+            .filter(|rows| (2..=MAX_ROOTS).contains(&rows.len()))
+            .ok_or("invalid predecessor receipt count")?
+            .iter()
+            .map(|r| Receipt::parse(format!("{r}\n").into_bytes()))
+            .collect::<Result<_>>()?;
+        if let Some(list) = value.get("before_roster") {
+            let members = roster(list, MAX_STORES)?;
+            for row in &mut before {
+                if !row.compact() || row.count != members.len() {
+                    return Err("saved predecessor roster disagrees with its receipt".into());
+                }
+                row.roster.clone_from(&members);
+            }
+        }
+        let intent = Self::checked(
+            canonical(string(&value["forge"])?, false)?,
+            canonical(string(&value["map"])?, false)?,
+            string(&value["additions"])?.into(),
+            roots,
+            before,
+            string(&value["head"])?,
+        )?;
+        if intent.encode() != raw {
+            return Err("invalid published intent".into());
+        }
+        Ok(intent)
+    }
+
+    fn check_destination(&self, op: &Path) -> Result<()> {
+        if self.roots.iter().any(|root| op.starts_with(root)) {
+            return Err("use an operation directory outside every control root".into());
+        }
+        Ok(())
+    }
+
+    fn classify(&self, i: usize, row: &Receipt) -> Result<Phase> {
+        let old = &self.before[i];
+        if row.raw == old.raw && row.roster == old.roster {
+            return Ok(Phase::Before);
+        }
+        if row.root == old.root
+            && row.fleet == old.fleet
+            && row.info["base_sha256"] == old.info["base_sha256"]
+            && row.info["proposal_root"] == old.info["proposal_root"]
+            && row.info["change"] == "append"
+            && row.generation == old.generation + 1
+            && row.info["parent_sha256"] == old.head
+            && row.roster == self.roster
+        {
+            return Ok(if row.active() {
+                Phase::Active
+            } else {
+                Phase::Prepared
+            });
+        }
+        Err(format!("root {i} has a different head or operation; preserve the directory and inspect live status").into())
+    }
+}
+
+fn enrollment(base: &str, ids: &[&str]) -> String {
+    // The rolling domain consumes decoded layout digest bytes.
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&base[2 * i..2 * i + 2], 16).expect("layout hash");
+    }
+    let domain = Sha256::new()
+        .chain_update(b"forge-disposable-rolling-root-v1\n")
+        .chain_update(digest)
+        .finalize();
+    let body = format!(
+        "forge-disposable-live-fleet-v1\nbase {domain:x}\nroots {}\n",
+        ids.join(",")
+    );
+    sha(format!("{body}sha256 {}\n", sha(body.as_bytes())).as_bytes())
+}
+
+fn valid_roots(roots: &[PathBuf]) -> bool {
+    (2..=MAX_ROOTS).contains(&roots.len())
+        && roots.iter().enumerate().all(|(i, root)| {
+            roots[..i]
+                .iter()
+                .all(|prior| !prior.starts_with(root) && !root.starts_with(prior))
+        })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Before,
+    Prepared,
+    Active,
+}
+
+struct Service {
+    deadline: Instant,
+}
+
+impl Service {
+    fn invoke(
+        &self,
+        mut cmd: Command,
+        verb: &str,
+        root: &Path,
+        response_limit: usize,
+    ) -> Result<Vec<u8>> {
+        let total = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| arg.as_encoded_bytes().len().saturating_add(1))
+            .sum::<usize>();
+        if total > COMMAND_LIMIT {
+            return Err("rolling service command exceeds its byte limit".into());
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("whole operation deadline expired".into());
+        }
+        let output = process::output(
+            &mut cmd,
+            remaining.min(Duration::from_secs(12)),
+            response_limit,
+        )?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(format!(
+                "{verb} at {} failed ({}): {}",
+                root.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(RECEIPT_LIMIT)])
+                    .trim_end()
+            )
+            .into());
+        }
+        Ok(output.stdout)
+    }
+
+    fn call(
+        &self,
+        forge: &Path,
+        map: &Path,
+        root: &Path,
+        verb: &str,
+        args: &[&str],
+        reports: &[PathBuf],
+    ) -> Result<Receipt> {
+        let command = |verb| {
+            let mut cmd = Command::new(forge);
+            cmd.env_clear()
+                .env("LC_ALL", "C")
+                .arg(format!("disposable-live-{verb}"))
+                .arg(map)
+                .arg(root);
+            cmd
+        };
+        let mut cmd = command(verb);
+        cmd.args(args).args(reports);
+        let mut receipt = Receipt::parse(self.invoke(cmd, verb, root, RECEIPT_LIMIT)?)?;
+        if receipt.compact() {
+            let mut diagnostic = command("status");
+            diagnostic.arg("--roster");
+            receipt.attach(&self.invoke(diagnostic, "status --roster", root, ROSTER_LIMIT)?)?;
+        }
+        Ok(receipt)
+    }
+
+    fn statuses(&self, forge: &Path, map: &Path, roots: &[PathBuf]) -> Result<Vec<Receipt>> {
+        roots
+            .iter()
+            .map(|root| self.call(forge, map, root, "status", &[], &[]))
+            .collect()
+    }
+}
+
+fn evidence(phase: &str, i: usize) -> String {
+    format!("{phase}-{i}.json")
+}
+
+fn keep(journal: &Journal, phase: &str, i: usize, receipt: &Receipt) -> Result<PathBuf> {
+    journal.keep(&evidence(phase, i), &receipt.raw, RECEIPT_LIMIT)
+}
+
+fn reconcile(
+    intent: &Intent,
+    journal: &Journal,
+    rows: &[Receipt],
+) -> Result<(Vec<Phase>, Vec<PathBuf>, Option<String>)> {
+    let phases = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| intent.classify(i, row))
+        .collect::<Result<Vec<_>>>()?;
+    let mut target = None;
+    for (i, (row, phase)) in rows.iter().zip(&phases).enumerate() {
+        if *phase != Phase::Before {
+            if target.get_or_insert_with(|| row.head.clone()) != &row.head
+                || phases[0] == Phase::Before
+            {
+                return Err("roots disagree on the selected append".into());
+            }
+        }
+        for (label, expected_phase) in [
+            ("prepared", Phase::Prepared),
+            ("active", Phase::Active),
+            ("verified", Phase::Active),
+        ] {
+            if let Some(raw) = journal.saved(&evidence(label, i))? {
+                let saved = Receipt::parse(raw)?;
+                let mut expected = row.info.clone();
+                expected["phase"] = json!(if expected_phase == Phase::Active {
+                    "active"
+                } else {
+                    "prepared"
+                });
+                if *phase == Phase::Before
+                    || (*phase == Phase::Prepared && expected_phase == Phase::Active)
+                    || saved.info != expected
+                {
+                    return Err(format!("saved {label} evidence disagrees with root {i}").into());
+                }
+            }
+        }
+    }
+    if phases.contains(&Phase::Before) && phases.contains(&Phase::Active) {
+        return Err("an active append coexists with an unprepared predecessor".into());
+    }
+    let before = intent
+        .before
+        .iter()
+        .enumerate()
+        .map(|(i, row)| keep(journal, "before", i, row))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((phases, before, target))
+}
+
+fn apply(
+    service: &Service,
+    intent: &Intent,
+    journal: &Journal,
+    after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
+) -> Result<String> {
+    intent.check_destination(&journal.path)?;
+    let mut rows = service.statuses(&intent.forge, &intent.map, &intent.roots)?;
+    let (mut phases, before, mut target) = reconcile(intent, journal, &rows)?;
+    let mut reports: Vec<PathBuf> = Vec::with_capacity(rows.len());
+    for i in 0..rows.len() {
+        if phases[i] == Phase::Before {
+            let mut arguments = before.clone();
+            if i != 0 {
+                arguments.push(reports[0].clone());
+            }
+            journal.check()?;
+            let new = service.call(
+                &intent.forge,
+                &intent.map,
+                &intent.roots[i],
+                "prepare",
+                &[&intent.before[0].head, &intent.additions],
+                &arguments,
+            )?;
+            after_commit("prepare", i)?;
+            if intent.classify(i, &new)? != Phase::Prepared
+                || &new.head != target.get_or_insert_with(|| new.head.clone())
+            {
+                return Err("prepare reported an unexpected append".into());
+            }
+            rows[i] = new;
+            phases[i] = Phase::Prepared;
+        }
+        let label = if phases[i] == Phase::Active {
+            "active"
+        } else {
+            "prepared"
+        };
+        reports.push(keep(journal, label, i, &rows[i])?);
+    }
+    let target = target.ok_or("missing prepared head")?;
+    for i in 0..rows.len() {
+        if phases[i] == Phase::Prepared {
+            journal.check()?;
+            let row = service.call(
+                &intent.forge,
+                &intent.map,
+                &intent.roots[i],
+                "activate",
+                &[&target],
+                &reports,
+            )?;
+            after_commit("activate", i)?;
+            if intent.classify(i, &row)? != Phase::Active || row.head != target {
+                return Err("activate reported an unexpected append".into());
+            }
+            reports[i] = keep(journal, "active", i, &row)?;
+            rows[i] = row;
+        }
+    }
+    for (i, root) in intent.roots.iter().enumerate() {
+        journal.check()?;
+        let row = service.call(
+            &intent.forge,
+            &intent.map,
+            root,
+            "verify",
+            &[&target],
+            &reports,
+        )?;
+        if row.raw != rows[i].raw || row.roster != rows[i].roster {
+            return Err("root changed during fleet verification".into());
+        }
+        keep(journal, "verified", i, &row)?;
+    }
+    Ok(
+        json!({"schema":SCHEMA, "phase":"verified", "head_sha256":target,
+        "generation":rows[0].generation, "roots":rows.len(), "cas":intent.roster})
+        .to_string(),
+    )
+}
+
+pub(super) fn run(
+    args: &[String],
+    mut after_commit: impl FnMut(&str, usize) -> Result<()>,
+) -> Result<String> {
+    let service = Service {
+        deadline: Instant::now() + Duration::from_secs(120),
+    };
+    let (journal, intent) = match args {
+        [mode, forge, map, head, additions, op, roots @ ..]
+            if matches!(mode.as_str(), "preview" | "apply") =>
+        {
+            if !digest(head) || !forge.starts_with('/') || !(2..=MAX_ROOTS).contains(&roots.len()) {
+                return Err(
+                    "need an absolute service path, a canonical active head and two to eight roots"
+                        .into(),
+                );
+            }
+            self::additions(additions)?;
+            let forge = canonical(forge, false)?;
+            let map = canonical(map, false)?;
+            let path = destination(op)?;
+            durable::require_absent(&path)?;
+            let roots = roots
+                .iter()
+                .map(|root| canonical(root, true))
+                .collect::<Result<Vec<_>>>()?;
+            if !valid_roots(&roots) {
+                return Err("control root directories must be distinct and disjoint".into());
+            }
+            let before = service.statuses(&forge, &map, &roots)?;
+            let mut paired: Vec<_> = roots.into_iter().zip(before).collect();
+            paired.sort_unstable_by(|a, b| a.1.root.cmp(&b.1.root));
+            let (roots, before) = paired.into_iter().unzip();
+            let intent = Intent::checked(forge, map, additions.clone(), roots, before, head)?;
+            intent.check_destination(&path)?;
+            if mode == "preview" {
+                return Ok(
+                    json!({"schema": SCHEMA, "phase":"preview", "parent_sha256": head,
+                    "generation":intent.before[0].generation + 1, "roots":intent.roots.len(),
+                    "cas":intent.roster, "operation":path})
+                    .to_string(),
+                );
+            }
+            let journal = Journal::create(path, &intent.encode())?;
+            (journal, intent)
+        }
+        [mode, op] if mode == "resume" => {
+            let journal = Journal::open(destination(op)?)?;
+            let intent = Intent::decode(&journal.intent()?)?;
+            (journal, intent)
+        }
+        _ => return Err(super::USAGE.into()),
+    };
+    apply(&service, &intent, &journal, &mut after_commit).map_err(|error| {
+        format!("{error}; preserve evidence, correct the reported issue and run rolling-expand resume {}", journal.path.display()).into()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_expand_cli_reserves_original_cas_and_action_ports_and_pins() {
+        let original = "1".repeat(64);
+        let action = "2".repeat(64);
+        let other_action = "3".repeat(64);
+        let fresh = "4".repeat(64);
+        for header in [
+            "forge-disposable-layout-v1",
+            "forge-disposable-large-layout-v1",
+            "forge-disposable-turnover-layout-v1",
+        ] {
+            let body = format!(
+                "{header}\ncas 19101={original}\nactions 19102={action},19103={other_action}\n"
+            );
+            let layout = format!("{body}sha256 {}\n", sha(body.as_bytes()));
+            // The original member stays reserved even if it has left the current roster.
+            for conflict in [
+                format!("19101={original}"),
+                format!("19101={fresh}"),
+                format!("19102={fresh}"),
+                format!("19104={original}"),
+                format!("19104={action}"),
+            ] {
+                assert!(check_layout_additions(layout.as_bytes(), &[conflict]).is_err());
+            }
+            check_layout_additions(layout.as_bytes(), &[format!("19104={fresh}")]).unwrap();
+        }
+    }
+}
