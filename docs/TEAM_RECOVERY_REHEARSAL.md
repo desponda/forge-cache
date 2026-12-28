@@ -278,6 +278,6 @@ bash test/team-cache/test-recovery-check.sh
 The fixture uses synthetic receipts and file bundles. It runs the witness
 receipt writer with a stubbed probe and requires the numeric port names
 used by the live collector. It rejects incomplete or altered bundles,
-incorrect rollback and restore observations, incomplete inventory,
-wrong owner identity, changed copy receipts and a leftover restore
-destination. It uses neither installs nor service calls.
+incorrect rollback and restore observations, incomplete inventory, rows
+modified after the inventory cut, wrong owner identity, changed copy receipts
+and a leftover restore destination. It uses neither installs nor service calls.

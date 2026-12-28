@@ -37,9 +37,11 @@ def inventory($kind; $state; $count):
         and .remaining == 0 and has("next_cursor") and .next_cursor == null
         and (.entries | type == "array" and length == $count and length <= 64);
         "incomplete or mismatched \($kind) inventory") |
-    .entries |
+    .revision as $cut | .entries |
+    # The checked cut is below 2^53. Bound conversion and reject later rows.
     require(all(.[]; (.sha256 | hash) and (.size | decimal)
-        and (.mod_revision | decimal and . != "0")); "invalid inventory row") |
+        and (.mod_revision | decimal and length <= 16
+            and (tonumber | . >= 1 and . <= $cut))); "invalid inventory row") |
     require((map([.sha256,.size]) | unique | length) == length; "duplicate inventory row");
 
 def probe($id; $present; $ports; $pins):

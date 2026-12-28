@@ -142,7 +142,7 @@ make_phase() (
         rows="[]"
         for ((i=1; i<=length; i++)); do
             rows=$(jq -c --arg digest "$(hash "$((i+100))")" --arg closure "$(hash "$((i+150))")" \
-                '. + [{sha256:$digest,size:"4096",mod_revision:"5",
+                '. + [{sha256:$digest,size:"4096",mod_revision:"25",
                 dependency_count:3,closure_sha256:$closure}]' <<<"$rows")
         done
         jq -cn --arg kind "$kind" --argjson entries "$rows" '
@@ -207,6 +207,21 @@ reject_change restore/late.19000.json '.mode="verify"' 'router closure differs'
 reject_change a/actions.json '.next_cursor="more"' 'incomplete or mismatched actions inventory'
 reject_change archive-after.json '.logical_bytes="1025"' 'wrong or changed archive cut'
 reject_change restore/actions.json '.entries[0].closure_sha256 = "a"*64' 'earlier A catalog'
+
+# Rows at the inventory cut are valid. Future rows cannot be authorized by
+# reporting the same impossible inventory in B and after binary rollback.
+for kind in receipts actions; do
+    for label in b rollback; do
+        file="$evidence/$label/$kind.json"
+        cp -- "$file" "$scratch/$label-$kind"
+        jq -c '.entries[-1].mod_revision = ((.revision + 1) | tostring)' \
+            "$scratch/$label-$kind" >"$file"
+    done
+    refuses 'invalid inventory row' "$check" evidence "$evidence"
+    for label in b rollback; do
+        mv -- "$scratch/$label-$kind" "$evidence/$label/$kind.json"
+    done
+done
 
 # A complete older inventory is still the wrong outcome for binary rollback.
 for file in status.json capacity.json receipts.json actions.json; do
