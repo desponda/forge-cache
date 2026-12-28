@@ -542,6 +542,14 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
   --example repo-checks
 ```
 
+The disposable growth forecast unit controls check the modeled
+8 → 16 → 19 and 8 → 11 → 19 bucket counts, mixed views, bounded
+widths, and refusal of split, stale, partial and duplicate root sets.
+Those counts quantify routing eligibility, independent of the process
+fixture's exact bytes and action results. The disposable edge CLI suite also
+checks both schedules through two bound control roots and verifies that a
+stale head fails with empty stdout and unchanged placement metadata.
+
 The same fixture exercises `converge-status` before the journal exists,
 after an interrupted prepare, with all sixteen active before the first
 checkpoint with partial and full saved verification, at the staging

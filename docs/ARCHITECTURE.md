@@ -474,7 +474,9 @@ uses one durable operation directory to chain verified append
 receipts while the operator serializes fleet mutations. Its
 [progress query](OWNER_ROTATION.md#inspect-convergence-progress) compares live
 root receipts with the journal without publishing evidence or advancing
-placement. No data is copied. Prepared frontends
+placement. The [lookup forecast](OWNER_ROTATION.md#forecast-lookup-eligibility)
+replays the same width history for at most two hypothetical appends and
+reports bucket counts without contacting storage owners. No data is copied. Prepared frontends
 read the replacement in every historical placement and refuse writes to the
 changing slot. After all groups have adopted this view, activation can
 enable writes one group at a time. Once the first upload frame identifies

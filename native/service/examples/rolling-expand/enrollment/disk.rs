@@ -27,10 +27,19 @@ fn check_entry(path: &Path) -> Result<(), Error> {
 
 pub(super) struct Disk {
     dir: PathBuf,
-    _lock: File,
+    lock: File,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
 }
+impl Drop for Disk {
+    fn drop(&mut self) {
+        // Only Disk owns writer authority. A forked child can still retain
+        // the file description until exec despite CLOEXEC. End the lock
+        // with this writer, while a close still provides a fail-closed fallback.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl Disk {
     pub(super) fn lock(dir: &Path) -> Result<Self, Error> {
         // Pre-provisioned private local directory, controlled by the writer.
@@ -43,14 +52,15 @@ impl Disk {
             .truncate(false)
             .open(dir.join("lock"))?;
         lock.try_lock().map_err(|_| Error::Unknown)?;
-        // Make the observed rename durable before a reopened process can act.
-        File::open(&dir)?.sync_all()?;
-        Ok(Self {
+        let disk = Self {
             dir,
-            _lock: lock,
+            lock,
             #[cfg(test)]
             fault: None,
-        })
+        };
+        // Make the observed rename durable before a reopened process can act.
+        File::open(&disk.dir)?.sync_all()?;
+        Ok(disk)
     }
     pub(super) fn directory(&self) -> &Path {
         &self.dir
@@ -238,4 +248,21 @@ fn crc(bytes: &[u8]) -> u64 {
         }
     }
     crc
+}
+
+#[test]
+fn writer_release_does_not_wait_for_a_passively_inherited_descriptor() {
+    let scratch = super::tests::directory();
+    let dir = &scratch.0;
+    let writer = Disk::lock(dir).unwrap();
+    // A concurrent fork can retain this open file description until exec.
+    // This descriptor has no writer authority and performs no lock operations.
+    let inherited = writer.lock.try_clone().unwrap();
+    assert!(matches!(Disk::lock(dir), Err(Error::Unknown)));
+    drop(writer);
+    let successor = Disk::lock(dir).expect("writer ended while inherited descriptor stayed open");
+    drop(inherited);
+    assert!(matches!(Disk::lock(dir), Err(Error::Unknown)));
+    drop(successor);
+    assert!(Disk::lock(dir).is_ok());
 }

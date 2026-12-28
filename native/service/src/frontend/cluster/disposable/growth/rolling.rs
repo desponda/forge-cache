@@ -2,6 +2,7 @@
 //! advances one shared CAS roster by collecting a report from each root.
 //! There is no consensus service or remote dependency in the request path.
 mod epoch;
+pub(super) mod forecast;
 pub(super) mod watch;
 use super::{
     Fleet, Layout, Profile, Result, State, capacity, receipts, switch, unchanged, wait_guard,

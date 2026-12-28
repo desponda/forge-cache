@@ -430,6 +430,37 @@ Pod admission, endpoint binding and replacement after storage loss are
 separate work. A Kubernetes scaling event alone does not invoke this
 command. See the [process verification](VERIFICATION.md#desired-roster-convergence).
 
+### Forecast lookup eligibility
+
+On the Linux control host, supply every enrolled root and their exact
+active head. Choose one or two comma-separated target widths. Each step
+must add one to eight slots, up to 1,024 total.
+
+```sh
+"$FORGE" disposable-live-forecast "$MAP" "$ACTIVE_HEAD" 16,19 "$ROOT_A" "$ROOT_B"
+```
+
+The report compares both prepared and active views with the preceding
+active view. `writer_changed_buckets` counts changes in the write slot.
+`prior_home_removed_buckets` counts buckets that lose at least one
+previously eligible home. `initial_home_unreachable_buckets` counts
+buckets that cannot reach their initial slot, regardless of when that
+slot stopped being eligible. These are counts over 65,536 routing
+buckets. A slot number describes placement even if its store was
+replaced. The counts do not describe contents, cache misses, or
+rebuild rates.
+
+For an initial width of eight, comparing `16,19` and `11,19` shows
+5,176 and 7,525 buckets respectively without an eligible initial slot
+at width nineteen. A particular workload can favor either schedule.
+The forecast uses the existing published width history and stops
+on missing, stale or split roots. It uses the normal status metadata
+reads and syncs, rechecks placement in a final sequential sweep, and
+issues no owner RPCs. This is a sampled observation. A root can advance
+after its last sample, including before the command returns. The forecast
+does not change placement, enroll any owner or authorize an append.
+Choose the next step separately using the existing convergence procedure.
+
 ## If the selected candidate is lost
 
 Fencing only finishes a proposal selected by the lowest-ID root while the candidate was reachable. It cannot
