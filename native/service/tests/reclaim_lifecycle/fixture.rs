@@ -1,6 +1,7 @@
 use super::{
     cas_dir::Dir,
     growth_process::Process,
+    restart_ports::{release, reserve},
     rpc::{Blob, Client, digest},
     support::{Service, TestRoot},
     wire::build::bazel::remote::execution::v2 as api,
@@ -82,22 +83,31 @@ impl Topology {
             .map(|i| directory(&root.0, &format!("owner-{i}")))
             .collect();
         let actions = directory(&root.0, "actions");
+        // Every owner port is recorded in membership and reused after a stop.
+        // Reserve outside the ephemeral range before launching any child.
+        let reservations = match base {
+            1 => Vec::from(reserve::<6>().expect("reserve reclaim owner ports")),
+            2 => Vec::from(reserve::<9>().expect("reserve reclaim owner ports")),
+            _ => panic!("expected one or two source triples"),
+        };
+        let ports: Vec<_> = reservations
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        let mut reservations = reservations.into_iter();
         let old: Vec<_> = paths[..base * 3]
             .iter()
-            .map(|path| supervisor.start(supervisor.owner(path, 0), START).unwrap())
-            .collect();
-        // Reserve distinct ephemeral port numbers while the originals live.
-        // Scratch owners never create state in the append destinations.
-        let scratch: Vec<_> = (0..3)
-            .map(|i| {
-                let path = directory(&root.0, &format!("scratch-{i}"));
-                supervisor.start(supervisor.owner(&path, 0), START).unwrap()
+            .zip(reservations.by_ref().take(base * 3))
+            .zip(&ports)
+            .map(|((path, socket), &expected)| {
+                let port = release(socket);
+                assert_eq!(port, expected);
+                let owner = supervisor
+                    .start(supervisor.owner(path, port), START)
+                    .unwrap();
+                assert_eq!(owner.ready.address.port(), port);
+                owner
             })
-            .collect();
-        let ports: Vec<_> = old
-            .iter()
-            .chain(&scratch)
-            .map(|svc| svc.ready.address.port())
             .collect();
         assert_eq!(
             ports
@@ -108,9 +118,6 @@ impl Topology {
             ports.len()
         );
         let groups = ports.as_chunks::<3>().0.to_vec();
-        for service in scratch {
-            stop(service);
-        }
         let fixture = Self {
             root,
             supervisor,
@@ -139,6 +146,12 @@ impl Topology {
             output.contains(&format!(" moved_objects={moved} ")),
             "{output}"
         );
+        // Offline growth only writes the fresh destination stores. Keep
+        // their reservations until that work completes, then stop listening
+        // before the fixture can attempt its first real reopen.
+        for socket in reservations {
+            release(socket);
+        }
         fixture
     }
 
@@ -184,7 +197,12 @@ impl Topology {
                 },
             );
         }
-        let owner = self.supervisor.start(cmd, START).unwrap();
+        let owner = self.supervisor.start(cmd, START).unwrap_or_else(|error| {
+            panic!(
+                "owner {index} failed readiness on port {} with {setting:?}: {error:?}",
+                self.ports[index]
+            )
+        });
         assert_eq!(owner.ready.address.port(), self.ports[index]);
         owner
     }
