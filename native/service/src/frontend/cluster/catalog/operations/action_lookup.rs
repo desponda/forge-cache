@@ -16,11 +16,12 @@ pub(in crate::frontend::cluster) struct ActionLookup {
 }
 
 impl Catalog {
-    pub(in crate::frontend::cluster) async fn read_action(
+    pub(in crate::frontend::cluster) async fn read_action<T>(
         &self,
         key: Key,
         size: u64,
-    ) -> Result<(Vec<u8>, ActionLookup), Status> {
+        decode: impl FnOnce(&[u8]) -> Result<T, Status>,
+    ) -> Result<(T, ActionLookup), Status> {
         let action = (key, size);
         let hint = self.hints.get(action);
         let mut keys = vec![record::action_key(key, size)];
@@ -46,9 +47,7 @@ impl Catalog {
             self.hints.discard(action, *revision);
         }
         let row = row.ok_or_else(|| Status::not_found("missing action"))?;
-        let data = record::open_action(&row.key, &row.value)?;
-        let len = data.len() as u64;
-        snapshot.usage.put_action(Some(len), len)?;
+        let result = decode_action(&row.key, &row.value, snapshot.usage, decode)?;
         let lookup = ActionLookup {
             epoch: snapshot.epoch.revision,
             action,
@@ -57,7 +56,7 @@ impl Catalog {
                 .filter(|(revision, _)| *revision == row.revision)
                 .map(|(_, receipts)| Box::new((receipts, snapshot))),
         };
-        Ok((data.to_vec(), lookup))
+        Ok((result, lookup))
     }
 
     pub(in crate::frontend::cluster) async fn file_receipts(
@@ -100,5 +99,95 @@ impl Catalog {
             .take(MAX_OUTPUTS + 1)
             .collect();
         self.hints.remember(lookup.action, lookup.revision, &keys);
+    }
+}
+
+// Borrow the sealed row only for synchronous validation and decoding.
+fn decode_action<T>(
+    key: &[u8],
+    row: &[u8],
+    usage: record::Usage,
+    decode: impl FnOnce(&[u8]) -> Result<T, Status>,
+) -> Result<T, Status> {
+    let payload = record::open_action(key, row)?;
+    let len = payload.len() as u64;
+    usage.put_action(Some(len), len)?;
+    decode(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        actions::Stored,
+        api::{ActionResult, ExecutedActionMetadata},
+    };
+    use prost::Message;
+
+    #[test]
+    fn action_decoder_borrows_the_validated_catalog_payload() {
+        let key = record::action_key([7; 32], 1);
+        // At the cap the worker and metadata lengths each use three bytes,
+        // plus a one-byte tag each.
+        for worker_len in [0, record::MAX_PAYLOAD - 8] {
+            let result = ActionResult {
+                execution_metadata: Some(ExecutedActionMetadata {
+                    worker: "w".repeat(worker_len),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let payload = result.encode_to_vec();
+            if worker_len != 0 {
+                assert_eq!(payload.len(), record::MAX_PAYLOAD);
+            }
+            let row = record::seal_action(&key, &payload).unwrap();
+            let usage = record::Usage {
+                actions: 1,
+                action_bytes: payload.len() as u64,
+                ..Default::default()
+            };
+            let stored = decode_action(&key, &row, usage, |input| {
+                assert_eq!(input, payload.as_slice());
+                assert_eq!(input.as_ptr(), row[record::HEADER_LEN..].as_ptr());
+                Stored::decode(input)
+            })
+            .unwrap();
+            assert_eq!(stored.result, result);
+        }
+    }
+
+    #[test]
+    fn action_decoder_rejects_bad_catalog_rows_and_malformed_actions() {
+        let key = record::action_key([7; 32], 1);
+        let payload = b"\x20\x07"; // ActionResult.exit_code = 7.
+        let row = record::seal_action(&key, payload).unwrap();
+        let usage = record::Usage {
+            actions: 1,
+            action_bytes: payload.len() as u64,
+            ..Default::default()
+        };
+
+        let mut corrupt = row.clone();
+        corrupt[record::HEADER_LEN] ^= 1;
+        for (bad_row, usage) in [
+            (corrupt.as_slice(), usage),
+            (&row[..row.len() - 1], usage),
+            (row.as_slice(), record::Usage::default()),
+        ] {
+            let error = decode_action::<()>(&key, bad_row, usage, |_| {
+                panic!("invalid catalog data reached the decoder")
+            })
+            .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::DataLoss);
+        }
+
+        // An intact legacy envelope can still contain invalid protobuf.
+        let malformed = record::seal_action(&key, b"\x20\x80").unwrap();
+        let error = decode_action(&key, &malformed, usage, |input| {
+            Stored::decode(input).map(|_| ())
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DataLoss);
     }
 }

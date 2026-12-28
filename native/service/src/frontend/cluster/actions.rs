@@ -311,9 +311,9 @@ impl ActionCache for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
-        let (bytes, lookup) = if let Some(catalog) = self.catalog() {
-            let (bytes, read) = catalog.read_action(key, size).await?;
-            (bytes, Some(read))
+        let (stored, lookup) = if let Some(catalog) = self.catalog() {
+            let (stored, read) = catalog.read_action(key, size, Stored::decode).await?;
+            (stored, Some(read))
         } else {
             let bytes = self
                 .local_actions()?
@@ -327,9 +327,8 @@ impl ActionCache for Cluster {
                 })
                 .await?
                 .into_inner();
-            (bytes, None)
+            (Stored::decode(&bytes)?, None)
         };
-        let stored = Stored::decode(&bytes)?;
         let (revision, verified, _) = self
             .verify_outputs_at(&stored.result, false, lookup.as_ref())
             .await?;
