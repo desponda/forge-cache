@@ -521,7 +521,13 @@ async fn exercise_wide() {
         );
         assert!(!op.exists());
         assert_eq!(rows(&fleet), prior);
-        args[0] = "apply".into();
+        if width == 10 {
+            args[0] = "reconcile".into();
+            args[4] = members[..width].join(",");
+        } else {
+            args[0] = "apply".into();
+        }
+        let retry = if width == 10 { &args[..] } else { &resume[..] };
         let first_cut = expand::run(&args, |verb, i| {
             assert_eq!((verb, i), ("prepare", 0));
             Err("lost compact prepare reply".into())
@@ -549,7 +555,17 @@ async fn exercise_wide() {
         if width == 10 {
             assert_eq!(read_json(&op.join("before-0.json")), prior[0]);
         }
-        let second_cut = expand::run(&resume, |verb, i| {
+        if width == 10 {
+            let mut changed = args.clone();
+            changed[4].push_str(&format!(",1={}", "a5".repeat(32)));
+            let error = invoke(&changed).unwrap_err();
+            assert!(
+                error.contains("saved reconciliation intent differs"),
+                "{error}"
+            );
+            assert_eq!(rows(&fleet), cut);
+        }
+        let second_cut = expand::run(retry, |verb, i| {
             if (verb, i) == ("activate", 0) {
                 return Err("lost compact active reply".into());
             }
@@ -573,10 +589,35 @@ async fn exercise_wide() {
         Client::new(&owners[width - 1])
             .read(&[&new], &[Code::Ok])
             .await;
-        let verified = invoke(&resume).unwrap();
+        let verified = invoke(retry).unwrap();
         assert_eq!(verified["phase"], "verified");
         assert_eq!(verified["cas"], serde_json::json!(members[..width]));
-        assert_eq!(invoke(&resume).unwrap(), verified);
+        assert_eq!(invoke(retry).unwrap(), verified);
+        if width == 10 {
+            assert_eq!(verified["desired_count"], 10);
+            assert_eq!(verified["remaining"], 0);
+            let absent = root.path().join("op-unchanged");
+            let mut unchanged = args.clone();
+            unchanged[3] = verified["head_sha256"].as_str().unwrap().into();
+            unchanged[5] = path(&absent);
+            let before = rows(&fleet);
+            let same = invoke(&unchanged).unwrap();
+            assert_eq!(same["phase"], "unchanged");
+            assert_eq!(same["head_sha256"], verified["head_sha256"]);
+            assert_eq!(same["cas"], verified["cas"]);
+            assert_eq!(same["remaining"], 0);
+            assert!(!absent.exists());
+            unchanged[3] = genesis_head.clone();
+            let error = invoke(&unchanged).unwrap_err();
+            assert!(error.contains("exact active predecessor"), "{error}");
+            assert!(!absent.exists());
+            unchanged[3] = verified["head_sha256"].as_str().unwrap().into();
+            unchanged[4] = members[..9].join(",");
+            let error = invoke(&unchanged).unwrap_err();
+            assert!(error.contains("exact active CAS roster"), "{error}");
+            assert!(!absent.exists());
+            assert_eq!(rows(&fleet), before);
+        }
         prior = rows(&fleet);
         for (i, row) in prior.iter().enumerate() {
             assert_eq!(row["cas_count"], width);

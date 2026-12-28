@@ -1,11 +1,11 @@
-//! Resumable local operator workflow for one rolling CAS append.
+//! Resumable local operator workflow for rolling CAS appends.
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]
 #[path = "rolling-expand/control.rs"]
 mod control;
 
-const USAGE: &str = "usage: rolling-expand preview|apply FORGE MAP HEAD ADDITIONS OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand resume OP_DIR";
+const USAGE: &str = "usage: rolling-expand preview|apply FORGE MAP HEAD ADDITIONS OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand reconcile FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand resume OP_DIR";
 
 #[cfg(target_os = "linux")]
 pub(crate) fn run(

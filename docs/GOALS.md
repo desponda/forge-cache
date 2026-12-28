@@ -27,6 +27,12 @@ Next qualify the fenced outcome after physical ENOSPC and run the mixed
 workload on independent hosts. Compare reads per miss, spool use
 and cost per successful build as disks fill.
 
+The [desired roster command](OWNER_ROTATION.md#reconcile-to-a-desired-roster)
+plans one bounded append from a complete, trusted CAS roster. Qualify
+direct growth from eight to nineteen owners under load and repeated journal
+recovery before integrating an orchestrator. Keep the control roots
+durable and admit each newly provisioned owner by its pinned identity.
+
 In one ARM64 Linux guest, the [standard three-ack pool](VERIFICATION.md#standard-three-ack-pool)
 served verified hits and refused new writes with one owner down through
 a worker restart. Retries after strict reopen reached all three original

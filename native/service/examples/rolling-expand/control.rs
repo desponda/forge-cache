@@ -7,7 +7,10 @@ mod process;
 mod receipt;
 
 use durable::{Journal, RECEIPT_LIMIT};
-use receipt::{MAX_STORES, ROSTER_LIMIT, Receipt, additions, digest, members, roster, string};
+use receipt::{
+    MAX_ADDITIONS, MAX_STORES, ROSTER_LIMIT, Receipt, additions, desired, digest, members, roster,
+    string,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -105,6 +108,7 @@ struct Intent {
     roots: Vec<PathBuf>,
     before: Vec<Receipt>,
     roster: Vec<String>,
+    desired_sha256: Option<String>,
 }
 
 impl Intent {
@@ -116,40 +120,25 @@ impl Intent {
         before: Vec<Receipt>,
         head: &str,
     ) -> Result<Self> {
-        let layout = durable::read(&map, RECEIPT_LIMIT)?.ok_or("missing layout file")?;
-        let base = sha(&layout);
-        let first = before.first().ok_or("missing predecessor")?;
-        let ids = before
-            .iter()
-            .map(|row| row.root.as_str())
-            .collect::<Vec<_>>();
-        if !valid_roots(&roots)
-            || roots.len() != ids.len()
-            || ids.windows(2).any(|pair| pair[0] >= pair[1])
-            || first.fleet != enrollment(&base, &ids)
-        {
-            return Err("supply exactly one local root per enrolled member".into());
-        }
-        for row in &before {
-            let mut expected = first.info.clone();
-            expected["root_id"] = json!(row.root);
-            if row.info != expected
-                || row.roster.len() != row.count
-                || row.roster != first.roster
-                || !row.active()
-                || row.head != head
-                || row.info["base_sha256"] != base
-                || row.info["proposal_root"] != first.root
-            {
-                return Err("expected the exact active predecessor on every root".into());
-            }
-        }
+        let layout = check_predecessor(&map, &roots, &before, head)?;
+        Self::append(forge, map, additions, roots, before, &layout)
+    }
+
+    fn append(
+        forge: PathBuf,
+        map: PathBuf,
+        additions: String,
+        roots: Vec<PathBuf>,
+        before: Vec<Receipt>,
+        layout: &[u8],
+    ) -> Result<Self> {
+        let first = &before[0];
         first
             .generation
             .checked_add(1)
             .ok_or("generation limit reached")?;
         let added = self::additions(&additions)?;
-        check_layout_additions(&layout, &added)?;
+        check_layout_additions(layout, &added)?;
         let roster = members(
             first.roster.iter().chain(&added).map(String::as_str),
             MAX_STORES,
@@ -161,6 +150,7 @@ impl Intent {
             roots,
             before,
             roster,
+            desired_sha256: None,
         })
     }
 
@@ -173,6 +163,9 @@ impl Intent {
         if self.before[0].compact() {
             // One complete list, separate from the exact status receipts.
             value["before_roster"] = json!(self.before[0].roster);
+        }
+        if let Some(desired) = &self.desired_sha256 {
+            value["desired_sha256"] = json!(desired);
         }
         serde_json::to_vec(&value).expect("validated UTF-8 paths and JSON receipts")
     }
@@ -202,7 +195,7 @@ impl Intent {
                 row.roster.clone_from(&members);
             }
         }
-        let intent = Self::checked(
+        let mut intent = Self::checked(
             canonical(string(&value["forge"])?, false)?,
             canonical(string(&value["map"])?, false)?,
             string(&value["additions"])?.into(),
@@ -210,17 +203,17 @@ impl Intent {
             before,
             string(&value["head"])?,
         )?;
+        if let Some(field) = value.get("desired_sha256") {
+            let hash = string(field)?;
+            if !digest(hash) {
+                return Err("invalid desired roster digest".into());
+            }
+            intent.desired_sha256 = Some(hash.into());
+        }
         if intent.encode() != raw {
             return Err("invalid published intent".into());
         }
         Ok(intent)
-    }
-
-    fn check_destination(&self, op: &Path) -> Result<()> {
-        if self.roots.iter().any(|root| op.starts_with(root)) {
-            return Err("use an operation directory outside every control root".into());
-        }
-        Ok(())
     }
 
     fn classify(&self, i: usize, row: &Receipt) -> Result<Phase> {
@@ -245,6 +238,60 @@ impl Intent {
         }
         Err(format!("root {i} has a different head or operation; preserve the directory and inspect live status").into())
     }
+}
+
+fn check_destination(roots: &[PathBuf], op: &Path) -> Result<()> {
+    if roots.iter().any(|root| op.starts_with(root)) {
+        return Err("use an operation directory outside every control root".into());
+    }
+    Ok(())
+}
+
+fn check_predecessor(
+    map: &Path,
+    roots: &[PathBuf],
+    before: &[Receipt],
+    head: &str,
+) -> Result<Vec<u8>> {
+    let layout = durable::read(map, RECEIPT_LIMIT)?.ok_or("missing layout file")?;
+    let base = sha(&layout);
+    let first = before.first().ok_or("missing predecessor")?;
+    let ids = before
+        .iter()
+        .map(|row| row.root.as_str())
+        .collect::<Vec<_>>();
+    if !valid_roots(roots)
+        || roots.len() != ids.len()
+        || ids.windows(2).any(|pair| pair[0] >= pair[1])
+        || first.fleet != enrollment(&base, &ids)
+    {
+        return Err("supply exactly one local root per enrolled member".into());
+    }
+    for row in before {
+        let mut expected = first.info.clone();
+        expected["root_id"] = json!(row.root);
+        if row.info != expected
+            || row.roster.len() != row.count
+            || row.roster != first.roster
+            || !row.active()
+            || row.head != head
+            || row.info["base_sha256"] != base
+            || row.info["proposal_root"] != first.root
+        {
+            return Err("expected the exact active predecessor on every root".into());
+        }
+    }
+    Ok(layout)
+}
+
+fn desired_tail<'a>(current: &[String], desired: &'a [String]) -> Result<&'a [String]> {
+    desired
+        .strip_prefix(current)
+        .ok_or_else(|| "desired roster must have the exact active CAS roster as its prefix".into())
+}
+
+fn step_additions(tail: &[String]) -> String {
+    tail[..tail.len().min(MAX_ADDITIONS)].join(",")
 }
 
 fn enrollment(base: &str, ids: &[&str]) -> String {
@@ -358,6 +405,29 @@ impl Service {
     }
 }
 
+fn canonical_roots(roots: &[String]) -> Result<Vec<PathBuf>> {
+    let roots = roots
+        .iter()
+        .map(|root| canonical(root, true))
+        .collect::<Result<Vec<_>>>()?;
+    if !valid_roots(&roots) {
+        return Err("control root directories must be distinct and disjoint".into());
+    }
+    Ok(roots)
+}
+
+fn ordered_statuses(
+    service: &Service,
+    forge: &Path,
+    map: &Path,
+    roots: Vec<PathBuf>,
+) -> Result<(Vec<PathBuf>, Vec<Receipt>)> {
+    let before = service.statuses(forge, map, &roots)?;
+    let mut paired: Vec<_> = roots.into_iter().zip(before).collect();
+    paired.sort_unstable_by(|a, b| a.1.root.cmp(&b.1.root));
+    Ok(paired.into_iter().unzip())
+}
+
 fn evidence(phase: &str, i: usize) -> String {
     format!("{phase}-{i}.json")
 }
@@ -424,8 +494,8 @@ fn apply(
     intent: &Intent,
     journal: &Journal,
     after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
-) -> Result<String> {
-    intent.check_destination(&journal.path)?;
+) -> Result<Value> {
+    check_destination(&intent.roots, &journal.path)?;
     let mut rows = service.statuses(&intent.forge, &intent.map, &intent.roots)?;
     let (mut phases, before, mut target) = reconcile(intent, journal, &rows)?;
     let mut reports: Vec<PathBuf> = Vec::with_capacity(rows.len());
@@ -497,9 +567,90 @@ fn apply(
     }
     Ok(
         json!({"schema":SCHEMA, "phase":"verified", "head_sha256":target,
-        "generation":rows[0].generation, "roots":rows.len(), "cas":intent.roster})
-        .to_string(),
+        "generation":rows[0].generation, "roots":rows.len(), "cas":intent.roster}),
     )
+}
+
+fn apply_with_resume(
+    service: &Service,
+    intent: &Intent,
+    journal: &Journal,
+    after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
+) -> Result<Value> {
+    apply(service, intent, journal, after_commit).map_err(|error| {
+        format!("{error}; preserve evidence, correct the reported issue and run rolling-expand resume {}", journal.path.display()).into()
+    })
+}
+
+fn reconcile_step(
+    service: &Service,
+    args: &[String],
+    after_commit: &mut impl FnMut(&str, usize) -> Result<()>,
+) -> Result<String> {
+    let [forge, map, head, requested, op, roots @ ..] = args else {
+        return Err(super::USAGE.into());
+    };
+    if !digest(head) || !forge.starts_with('/') || !(2..=MAX_ROOTS).contains(&roots.len()) {
+        return Err(
+            "need an absolute service path, a canonical active head and two to eight roots".into(),
+        );
+    }
+    let desired = desired(requested)?;
+    let expected = sha(requested.as_bytes());
+    let forge = canonical(forge, false)?;
+    let map = canonical(map, false)?;
+    let path = destination(op)?;
+    let roots = canonical_roots(roots)?;
+    check_destination(&roots, &path)?;
+
+    let (journal, intent) = match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let journal = Journal::open(path)?;
+            let intent = Intent::decode(&journal.intent()?)?;
+            if intent.desired_sha256.as_deref() != Some(expected.as_str())
+                || intent.forge != forge
+                || intent.map != map
+                || intent.before[0].head != *head
+                || intent.roots.len() != roots.len()
+                || roots.iter().any(|root| !intent.roots.contains(root))
+                || !desired.starts_with(&intent.roster)
+            {
+                return Err("saved reconciliation intent differs from the request; preserve the operation directory".into());
+            }
+            (journal, intent)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let (roots, before) = ordered_statuses(service, &forge, &map, roots)?;
+            let layout = check_predecessor(&map, &roots, &before, head)?;
+            let active = &before[0];
+            let tail = desired_tail(&active.roster, &desired)?;
+            if tail.is_empty() {
+                return Ok(
+                    json!({"schema":SCHEMA, "phase":"unchanged", "head_sha256":head,
+                    "generation":active.generation, "roots":roots.len(), "cas":active.roster,
+                    "desired_count":desired.len(), "remaining":0})
+                    .to_string(),
+                );
+            }
+            // Refuse conflicts even if the affected owner is beyond this step.
+            check_layout_additions(&layout, tail)?;
+            active
+                .generation
+                .checked_add(tail.len().div_ceil(MAX_ADDITIONS) as u64)
+                .ok_or("generation limit reached")?;
+            let additions = step_additions(tail);
+            let mut intent = Intent::append(forge, map, additions, roots, before, &layout)?;
+            intent.desired_sha256 = Some(expected);
+            let journal = Journal::create(path, &intent.encode())?;
+            (journal, intent)
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut report = apply_with_resume(service, &intent, &journal, after_commit)?;
+    report["desired_count"] = json!(desired.len());
+    report["remaining"] = json!(desired.len() - intent.roster.len());
+    Ok(report.to_string())
 }
 
 pub(super) fn run(
@@ -510,6 +661,9 @@ pub(super) fn run(
         deadline: Instant::now() + Duration::from_secs(120),
     };
     let (journal, intent) = match args {
+        [mode, rest @ ..] if mode == "reconcile" => {
+            return reconcile_step(&service, rest, &mut after_commit);
+        }
         [mode, forge, map, head, additions, op, roots @ ..]
             if matches!(mode.as_str(), "preview" | "apply") =>
         {
@@ -524,19 +678,10 @@ pub(super) fn run(
             let map = canonical(map, false)?;
             let path = destination(op)?;
             durable::require_absent(&path)?;
-            let roots = roots
-                .iter()
-                .map(|root| canonical(root, true))
-                .collect::<Result<Vec<_>>>()?;
-            if !valid_roots(&roots) {
-                return Err("control root directories must be distinct and disjoint".into());
-            }
-            let before = service.statuses(&forge, &map, &roots)?;
-            let mut paired: Vec<_> = roots.into_iter().zip(before).collect();
-            paired.sort_unstable_by(|a, b| a.1.root.cmp(&b.1.root));
-            let (roots, before) = paired.into_iter().unzip();
+            let roots = canonical_roots(roots)?;
+            let (roots, before) = ordered_statuses(&service, &forge, &map, roots)?;
             let intent = Intent::checked(forge, map, additions.clone(), roots, before, head)?;
-            intent.check_destination(&path)?;
+            check_destination(&intent.roots, &path)?;
             if mode == "preview" {
                 return Ok(
                     json!({"schema": SCHEMA, "phase":"preview", "parent_sha256": head,
@@ -555,14 +700,41 @@ pub(super) fn run(
         }
         _ => return Err(super::USAGE.into()),
     };
-    apply(&service, &intent, &journal, &mut after_commit).map_err(|error| {
-        format!("{error}; preserve evidence, correct the reported issue and run rolling-expand resume {}", journal.path.display()).into()
-    })
+    Ok(apply_with_resume(&service, &intent, &journal, &mut after_commit)?.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desired_roster_plans_direct_and_incremental_growth() {
+        let entries = (1..=19)
+            .map(|i| format!("{i}={i:064x}"))
+            .collect::<Vec<_>>();
+        let targets = desired(&entries.join(",")).unwrap();
+        for (active, wanted, resulting) in [
+            (8, 9, 9),
+            (9, 17, 17),
+            (17, 19, 19),
+            (8, 19, 16),
+            (16, 19, 19),
+        ] {
+            let tail = desired_tail(&targets[..active], &targets[..wanted]).unwrap();
+            assert_eq!(step_additions(tail), targets[active..resulting].join(","));
+        }
+        assert!(desired_tail(&targets, &targets).unwrap().is_empty());
+        assert!(desired_tail(&targets, &targets[..18]).is_err());
+        let mut changed = targets.clone();
+        changed.swap(0, 1);
+        assert!(desired_tail(&targets[..8], &changed).is_err());
+        assert!(desired(&format!("{},{}", entries.join(","), entries[0])).is_err());
+        let oversized = (1..=MAX_STORES + 1)
+            .map(|i| format!("{i}={i:064x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(desired(&oversized).is_err());
+    }
 
     #[test]
     fn rolling_expand_cli_reserves_original_cas_and_action_ports_and_pins() {
