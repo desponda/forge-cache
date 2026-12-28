@@ -8,6 +8,11 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [owner address check](VERIFICATION.md#owner-address-resolution)
+covers the shared serving and stopped-owner resolver for loopback and
+fixed guest links. Independent hosts still require endpoint bindings for
+owners and voters, transport authentication and a physical loss trial.
+
 Make [local and cluster](../README.md#choose-a-deployment) the two ways
 to start. Keep the same client address as a cluster grows. The
 [rolling trial](TRY_ROLLING.md) checks a rebuild on disk loss and reuse

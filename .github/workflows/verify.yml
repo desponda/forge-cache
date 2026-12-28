@@ -60,7 +60,7 @@ jobs:
   linux:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ (matrix.suite == 'voter-reclaim' || matrix.suite == 'voter-sweep') && 12 || 10 }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +78,8 @@ jobs:
       tests-8: ${{ steps.done.outputs.tests-8 }}
       tests-9: ${{ steps.done.outputs.tests-9 }}
       tests-10: ${{ steps.done.outputs.tests-10 }}
+      voter-reclaim: ${{ steps.done.outputs.voter-reclaim }}
+      voter-sweep: ${{ steps.done.outputs.voter-sweep }}
       guest-unit: ${{ steps.done.outputs.guest-unit }}
       guest-tools: ${{ steps.done.outputs.guest-tools }}
       examples: ${{ steps.done.outputs.examples }}

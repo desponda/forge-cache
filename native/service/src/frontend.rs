@@ -4,6 +4,7 @@ pub(super) mod cluster;
 mod completion;
 mod metrics_http;
 mod owner;
+mod owner_address;
 mod ram;
 mod ram_metrics;
 mod stream;

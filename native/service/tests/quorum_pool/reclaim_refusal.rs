@@ -33,12 +33,12 @@ fn status(config: &Path, generation: u64, state: &str) -> Value {
     report
 }
 
-fn ledger(endpoints: [u16; 3]) -> [Value; 3] {
+fn ledger<const N: usize>(endpoints: [u16; 3], keys: [&str; N]) -> [Value; N] {
     let client = env::var_os("FORGE_TEST_ETCDCTL").expect("local fixture etcdctl");
     let urls = endpoints
         .map(|port| format!("http://127.0.0.1:{port}"))
         .join(",");
-    ["/forge/v1/b/", "/forge/v1/a/", "/forge/v1/usage"].map(|key| {
+    keys.map(|key| {
         let output = process::output(
             Command::new(&client)
                 .env_clear()
@@ -178,7 +178,12 @@ async fn exercise() -> Result<()> {
 
     let source_payload = source_dir.join("payload.v1.seg");
     let source_bytes = fs::read(&source_payload)?;
-    let snapshot = || ledger(catalog.endpoints);
+    let snapshot = || {
+        ledger(
+            catalog.endpoints,
+            ["/forge/v1/b/", "/forge/v1/a/", "/forge/v1/usage"],
+        )
+    };
     let before = snapshot();
     for (rows, expected) in before.iter().zip([2, 1, 1]) {
         assert_eq!(rows.as_array().unwrap().len(), expected);
@@ -281,6 +286,23 @@ async fn exercise() -> Result<()> {
         &format!("surviving owner {survivor_port} failed the identity probe"),
         &mut source.apply(),
     );
+    let substitute_dir = root.store("survivor-substitute")?;
+    let mut substitute = root.start(root.owner(&substitute_dir, survivor_port), START)?;
+    assert_ne!(identity(&substitute).await?, different_pin);
+    let config_row = || ledger(catalog.endpoints, ["/forge/v1/config"]);
+    let before_config = config_row();
+    assert_eq!(before_config[0].as_array().unwrap().len(), 1);
+    let before_repairs = status(config, 2, "active")["repairs"]
+        .as_u64()
+        .expect("repair debt count");
+    refuse(
+        "wrong identity listening on the selected survivor port",
+        &format!("surviving owner {survivor_port} failed the identity probe (identity_mismatch)"),
+        &mut source.apply(),
+    );
+    assert_eq!(config_row(), before_config);
+    assert_eq!(status(config, 2, "active")["repairs"], before_repairs);
+    stop(&mut substitute);
     catalog.owners[1] = reopen(&root, &survivor_dir, survivor_port);
     assert_eq!(identity(&catalog.owners[1]).await?, different_pin);
     Client::connect(&catalog.owners[1])

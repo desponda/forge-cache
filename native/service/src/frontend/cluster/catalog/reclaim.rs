@@ -18,7 +18,6 @@ use sha2::{Sha256, digest::Output};
 use std::{
     error::Error,
     io::{self, Write},
-    net::Ipv4Addr,
     time::Duration,
 };
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -76,21 +75,33 @@ impl<'a> Source<'a> {
         self.epoch.routes.current.ids[self.slot]
     }
 
+    // Keep the port and pin paired in the selected epoch, including after
+    // a same-port replacement. Never look up a survivor in a newer epoch.
+    fn survivor_pins(&self) -> impl Iterator<Item = (u16, Key)> + '_ {
+        let first = self.slot / 3 * 3;
+        self.ports
+            .into_iter()
+            .zip(
+                self.epoch.routes.current.ids[first..first + 3]
+                    .iter()
+                    .copied(),
+            )
+            .enumerate()
+            .filter(move |(offset, _)| *offset != self.slot % 3)
+            .map(|(_, peer)| peer)
+    }
+
     // Under the two-ack policy the other two members must still be
     // available while this volume is offline. Observations expire.
     pub(super) async fn survivors(&self) -> Result<()> {
         let deadline = Instant::now() + health::PROBE_LIMIT;
-        for (offset, port) in self.ports.iter().copied().enumerate() {
-            if offset != self.slot % 3 {
-                let id = self.epoch.routes.current.ids[self.slot / 3 * 3 + offset];
-                let endpoint = health::endpoint(Ipv4Addr::LOCALHOST, port)?;
-                let state = health::probe(endpoint, id, deadline).await;
-                if state != "ok" {
-                    return Err(format!(
-                        "surviving owner {port} failed the identity probe ({state})"
-                    )
-                    .into());
-                }
+        for (port, id) in self.survivor_pins() {
+            let endpoint = health::owner_endpoint(port)?;
+            let state = health::probe(endpoint, id, deadline).await;
+            if state != "ok" {
+                return Err(
+                    format!("surviving owner {port} failed the identity probe ({state})").into(),
+                );
             }
         }
         Ok(())
@@ -120,13 +131,9 @@ impl<'a> Source<'a> {
             return Err("large sweep survivors require a large owner placement".into());
         }
         let deadline = Instant::now() + health::PROBE_LIMIT;
-        for (offset, port) in self.ports.iter().copied().enumerate() {
-            if offset == self.slot % 3 {
-                continue;
-            }
-            let id = &current.ids[self.slot / 3 * 3 + offset];
+        for (port, id) in self.survivor_pins() {
             let mut peer = Frontend::new(connect_owner(port)?, false);
-            peer.replica = Some(health::owner_pin(id, Profile::Large));
+            peer.replica = Some(health::owner_pin(&id, Profile::Large));
             timeout_at(deadline, check_large_pin(&peer))
                 .await
                 .map_err(|_| format!("surviving large owner {port} identity probe timed out"))?

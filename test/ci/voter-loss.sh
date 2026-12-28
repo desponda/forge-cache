@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Run the two opt-in loopback drills on a fresh Linux AMD64 test worker.
+# Run a selected pair of opt-in loopback drills on a fresh Linux AMD64 worker.
 set -euo pipefail
 umask 077
-[[ $# == 0 && $(uname -sm) == 'Linux x86_64' && ${RUNNER_TEMP:-} == /* ]] ||
+[[ $# -le 1 ]] || exit 2
+suite=${1-loss}
+case $suite in
+    loss|voter-reclaim|voter-sweep) ;;
+    *) echo "Unknown voter suite: $suite" >&2; exit 2 ;;
+esac
+[[ $(uname -sm) == 'Linux x86_64' && ${RUNNER_TEMP:-} == /* ]] ||
     { echo 'Expected Linux AMD64 and absolute RUNNER_TEMP' >&2; exit 2; }
 
 work=$(mktemp -d "$RUNNER_TEMP/voter-loss.XXXXXXXX")
@@ -76,8 +82,8 @@ ulimit -c 0
 ulimit -f 131072
 
 run_case() {
-    local name=$1 status=0
-    setsid timeout --foreground -k 5 130 env -i PATH=/usr/bin:/bin TMPDIR="$work" \
+    local name=$1 deadline=$2 status=0
+    setsid timeout --foreground -k 5 "$deadline" env -i PATH=/usr/bin:/bin TMPDIR="$work" \
         FORGE_TEST_ETCD="$work/etcd" FORGE_TEST_ETCDCTL="$work/etcdctl" \
         "$harness" --ignored --exact "$name" --test-threads=1 >"$work/result" 2>&1 &
     session=$!
@@ -102,5 +108,17 @@ run_case() {
     ' "$work/result"
 }
 
-run_case strict::three_acks_survive_worker_loss_and_cold_reopen
-run_case quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
+case $suite in
+    loss)
+        run_case strict::three_acks_survive_worker_loss_and_cold_reopen 130
+        run_case quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts 130
+        ;;
+    voter-reclaim)
+        run_case reclaim::rolling_reclaim_trims_only_moved_copies_and_preserves_catalog_and_service 160
+        run_case reclaim_refusal::quorum_reclaim_refuses_without_current_replica_proof 160
+        ;;
+    voter-sweep)
+        run_case retired_disk::sweep_refusals_preserve_bytes_and_retired_digest_can_be_republished 160
+        run_case large_turnover::sweep::large_sweep_reuses_interior_space_after_strict_reopen 250
+        ;;
+esac
