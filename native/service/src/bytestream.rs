@@ -102,6 +102,47 @@ pub(crate) fn validate_read(r: &ReadRequest) -> Result<ReadRange, Status> {
     })
 }
 
+/// Owns the first frame and its original name without consuming the fallible tail.
+struct FirstFrame {
+    input: Streaming<WriteRequest>,
+    first: WriteRequest,
+    name: String,
+}
+
+impl FirstFrame {
+    async fn open(mut input: Streaming<WriteRequest>) -> Result<Self, Status> {
+        let mut first = input
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("empty stream"))?;
+        let name = std::mem::take(&mut first.resource_name);
+        Ok(Self { input, first, name })
+    }
+}
+
+/// Standard Cluster intake owns its transfer charge before polling any frame.
+pub(crate) struct WriteIntake {
+    frame: FirstFrame,
+    permit: OwnedSemaphorePermit,
+}
+
+impl WriteIntake {
+    pub(crate) async fn open(
+        input: Streaming<WriteRequest>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Self, Status> {
+        let frame = FirstFrame::open(input).await?;
+        Ok(Self { frame, permit })
+    }
+
+    pub(crate) async fn buffered(
+        self,
+    ) -> Result<(([u8; 32], String, Vec<u8>), OwnedSemaphorePermit), Status> {
+        let upload = buffered(self.frame, |_| Ok(())).await?;
+        Ok((upload, self.permit))
+    }
+}
+
 pub(crate) async fn upload(
     input: Streaming<WriteRequest>,
 ) -> Result<([u8; 32], String, Vec<u8>), Status> {
@@ -113,7 +154,14 @@ pub(crate) async fn upload_checked(
     input: Streaming<WriteRequest>,
     admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
 ) -> Result<([u8; 32], String, Vec<u8>), Status> {
-    match receive(input, None, admit).await? {
+    buffered(FirstFrame::open(input).await?, admit).await
+}
+
+async fn buffered(
+    intake: FirstFrame,
+    admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
+) -> Result<([u8; 32], String, Vec<u8>), Status> {
+    match receive_started(intake, None, admit).await? {
         Upload::Routed(RouterUpload::Buffered(key, name, bytes)) => Ok((key, name, bytes)),
         _ => Err(Status::internal("unexpected staged upload")),
     }
@@ -164,15 +212,23 @@ enum ScratchWriter {
 // Use the same resource, offset, length and clean-EOF rules for memory
 // and scratch uploads.
 async fn receive(
-    mut input: Streaming<WriteRequest>,
+    input: Streaming<WriteRequest>,
     target: Option<ScratchTarget<'_>>,
     admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
 ) -> Result<Upload, Status> {
-    let mut frame = input
-        .message()
-        .await?
-        .ok_or_else(|| Status::invalid_argument("empty stream"))?;
-    let name = std::mem::take(&mut frame.resource_name);
+    receive_started(FirstFrame::open(input).await?, target, admit).await
+}
+
+async fn receive_started(
+    intake: FirstFrame,
+    target: Option<ScratchTarget<'_>>,
+    admit: impl FnOnce(&[u8; 32]) -> Result<(), Status>,
+) -> Result<Upload, Status> {
+    let FirstFrame {
+        mut input,
+        first: mut frame,
+        name,
+    } = intake;
     let (key, size) = resource(&name, true)?;
     let mut bytes = Vec::new();
     let mut scratch = if size > OBJECT_LIMIT as u64 {
