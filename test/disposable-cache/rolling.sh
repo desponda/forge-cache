@@ -8,12 +8,16 @@ unset CDPATH
 usage() {
     printf '%s\n' \
         'Usage: rolling.sh [--with-uploads] [--with-traffic ABS_PROBE EMPTY_CANDIDATE_VOLUME] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
+        '       rolling.sh --with-pressure [--measure-device DEVICE EMPTY_OWNER_VOLUME] ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
         '       rolling.sh --with-growth ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]' \
         '       rolling.sh --with-uploads --measure-device DEVICE EMPTY_OWNER_VOLUME ABS_FORGE ABS_BAZEL EXISTING_EMPTY_SCRATCH [BASE_PORT]'
 }
 fail() { printf 'disposable rolling: %s\n' "$*" >&2; exit 1; }
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-with_uploads=0 with_growth=0 traffic_probe= candidate_root=
+with_uploads=0 with_growth=0 with_pressure=0 traffic_probe= candidate_root=
+if [[ ${1:-} == --with-pressure ]]; then
+    with_pressure=1; shift
+fi
 if [[ ${1:-} == --with-growth ]]; then
     with_growth=1; shift
 fi
@@ -25,12 +29,15 @@ if [[ ${1:-} == --with-traffic ]]; then
     [[ $traffic_probe == /* && -f $traffic_probe && -x $traffic_probe ]] || fail 'use an absolute quorum-probe executable'
     shift 3
 elif [[ ${1:-} == --measure-device ]]; then
-    if (( !with_uploads || $# < 6 )) || [[ -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+    if (( (!with_uploads && !with_pressure) || $# < 6 )) || [[ -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
     cost_device=$2 cost_volume=$3
     shift 3
 fi
 if ((with_growth)) && ((with_uploads || ${#traffic_probe} || ${#cost_device})); then
     fail '--with-growth uses a separate two-owner workload'
+fi
+if ((with_pressure)) && ((with_growth || with_uploads || ${#traffic_probe})); then
+    fail '--with-pressure uses a separate combined-quota workload'
 fi
 if [[ $# != 3 && $# != 4 ]]; then usage >&2; exit 2; fi
 [[ $(uname -s) == Linux && $EUID != 0 ]] || fail 'requires unprivileged Linux'
@@ -41,6 +48,7 @@ source "$here/rolling-uploads.sh"
 source "$here/rolling-traffic.sh"
 if [[ -n $cost_device ]]; then source "$here/rolling-cost.sh"; fi
 if ((with_growth)); then source "$here/rolling-growth.sh"; fi
+if ((with_pressure)); then source "$here/rolling-pressure.sh"; fi
 forge=$1 bazel=$2 scratch=$3 base=${4:-19000}
 for bin in "$forge" "$bazel"; do
     [[ $bin == /* && -f $bin && -x $bin ]] || fail 'use absolute executable paths'
@@ -139,6 +147,7 @@ cleanup() {
     local rc=$? failed=0
     trap '' HUP INT TERM
     trap - EXIT
+    if ((with_pressure)); then stop_jobs 12 13 || failed=1; fi
     stop_jobs 10 11 || failed=1
     stop_jobs 9 || failed=1
     if [[ -n $cost_window ]]; then
@@ -149,7 +158,7 @@ cleanup() {
     stop_jobs 0 1 || failed=1
     stop_jobs 2 3 4 5 6 7 8 || failed=1
     if ((rc == 0)); then rc=$failed; fi
-    if [[ -n $cost_device ]]; then
+    if [[ -n $cost_device ]] && ((!with_pressure)); then
         # A complete set of counters is insufficient. Reopen, hashes and
         # orderly shutdown all have to succeed before publishing a verdict.
         local outcome=failed
@@ -249,7 +258,11 @@ prepare() {
     if [[ -n $cost_device ]]; then rolling_cost_check || fail 'cost volume mount changed'; fi
     dir=$(actor_dir "$slot")
     mkdir -- "$dir"
-    operator "pin-$label" prepare-member "$dir"
+    if ((with_pressure && slot >= 2 && slot <= 5)); then
+        operator "pin-$label" prepare-member --disposable "$dir"
+    else
+        operator "pin-$label" prepare-member "$dir"
+    fi
     pin=$(hex_line "pin-$label")
     for previous in "${pins[@]+"${pins[@]}"}"; do [[ $pin != "$previous" ]] || fail 'repeated owner pin'; done
     pins[slot]=$pin
@@ -257,8 +270,12 @@ prepare() {
 member() { printf '%d=%s' "$((base + $1))" "${pins[$1]}"; }
 start_cas() {
     if [[ -n $cost_device ]]; then rolling_cost_check || fail 'cost volume mount changed'; fi
-    start "$1" FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
-        "$forge" "$(actor_dir "$1")" "$((base + $1))"
+    if ((with_pressure)); then
+        start "$1" "$forge" disposable-owner "$(actor_dir "$1")" "$((base + $1))" 8191 16 16
+    else
+        start "$1" FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 \
+            "$forge" "$(actor_dir "$1")" "$((base + $1))"
+    fi
 }
 start_edges() {
     local slot
@@ -377,12 +394,23 @@ fi
 for i in "${base_cas[@]}" 6 7; do prepare "$i"; done
 cas_members=$(member "${base_cas[0]}")
 for i in "${base_cas[@]:1}"; do cas_members+=",$(member "$i")"; done
-operator layout disposable-layout "$layout" "$cas_members" "$(member 6),$(member 7)"
+if ((with_pressure)); then
+    pressure_start_layout || fail 'typed rolling layout setup failed'
+else
+    operator layout disposable-layout "$layout" "$cas_members" "$(member 6),$(member 7)"
+fi
 sha256sum -- "$layout" >"$run/layout.sha256"
-for i in "${base_cas[@]}"; do start_cas "$i"; done
+if ((!with_pressure)); then
+    for i in "${base_cas[@]}"; do start_cas "$i"; done
+fi
+start_action() {
+    local -a opts=()
+    if ((with_pressure)); then opts=(--turnover 1 65536); fi
+    start "$1" "$forge" disposable-actions "$layout" "$((base + $1))" "$(actor_dir "$1")" "${opts[@]}"
+}
 for i in 6 7; do
     operator "bind-${actors[i]}" disposable-bind "$layout" "$((base + i))" "$owner_home/${actors[i]}"
-    start "$i" "$forge" disposable-actions "$layout" "$((base + i))" "$owner_home/${actors[i]}"
+    start_action "$i"
 done
 for i in 0 1; do
     operator "init-$i" disposable-live-init "$layout" "${roots[i]}" --rolling 2
@@ -403,6 +431,11 @@ start_edges
 operator genesis-first disposable-live-status "$layout" "${roots[0]}"
 genesis=$(report_head genesis-first 0 active 0)
 observe_active genesis 0 "$genesis"
+
+if ((with_pressure)); then
+    rolling_pressure_run
+    exit 0
+fi
 
 build seed 0 --remote_upload_local_results 0 2
 build warm 1 --noremote_upload_local_results 2 0
