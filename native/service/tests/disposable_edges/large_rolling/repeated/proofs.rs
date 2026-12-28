@@ -3,8 +3,15 @@ use super::*;
 use http_body_util::BodyExt as _;
 use hyper::{body::Incoming, server::conn::http2, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use std::{net::SocketAddrV4, sync::Arc};
-use tokio::task::JoinSet;
+use std::{
+    net::{Shutdown, SocketAddrV4},
+    os::fd::OwnedFd,
+    sync::Arc,
+};
+use tokio::{
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
+};
 use tonic::body::Body;
 use tower::ServiceExt as _;
 
@@ -86,13 +93,27 @@ impl Trace {
     }
 }
 
+pub(super) struct Relay {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Relay {
+    pub(super) async fn shutdown(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+            (&mut self.task).await.expect("owner relay");
+        }
+    }
+}
+
 pub(super) fn relay(
     socket: std::net::TcpListener,
     target: SocketAddrV4,
     pin: &str,
     slot: usize,
     trace: &Trace,
-) -> JoinSet<()> {
+) -> Relay {
     socket.set_nonblocking(true).unwrap();
     let listener = tokio::net::TcpListener::from_std(socket).unwrap();
     let channel = Endpoint::from_shared(format!("http://{target}"))
@@ -103,11 +124,12 @@ pub(super) fn relay(
         .connect_lazy();
     let trace = trace.clone();
     let pin = format!("large-v1.{pin}");
-    let mut task = JoinSet::new();
-    task.spawn(async move {
+    let (stop, mut stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
+                _ = &mut stopped => break,
                 result = connections.join_next(), if !connections.is_empty() => {
                     result.unwrap().expect("owner relay task");
                 }
@@ -144,6 +166,16 @@ pub(super) fn relay(
                 }
             }
         }
+        // On Linux, shut down the listening socket itself. Closing only this
+        // descriptor leaves it listening while a concurrent child holds a copy.
+        let socket = listener.into_std().unwrap();
+        std::net::TcpStream::from(OwnedFd::from(socket))
+            .shutdown(Shutdown::Both)
+            .expect("stop listening on the owner relay");
+        connections.shutdown().await;
     });
-    task
+    Relay {
+        stop: Some(stop),
+        task,
+    }
 }
