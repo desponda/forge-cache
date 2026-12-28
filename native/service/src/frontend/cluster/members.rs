@@ -41,6 +41,7 @@ fn verify_large_member(
     response: &tonic::Response<api::ServerCapabilities>,
 ) -> std::result::Result<(), &'static str> {
     if response.metadata().contains_key(incoming::REPLICA)
+        || response.metadata().contains_key(incoming::CYCLE_REPLICA)
         || response
             .metadata()
             .contains_key(incoming::DISPOSABLE_REPLICA)
@@ -121,6 +122,58 @@ pub(super) async fn check_large_pin(peer: &Frontend) -> std::result::Result<(), 
     verify_large_member(pin, &response).map_err(tonic::Status::data_loss)
 }
 
+// A fresh turnover map gets one homogeneous storage contract. The
+// operator, never this discovery reply, supplies the expected identity.
+pub(super) async fn discover_cycle(peer: &Frontend) -> Result<bool> {
+    let mut discovery = peer.clone();
+    discovery.replica = None;
+    let reply = large_capabilities(&discovery).await?;
+    let headers = reply.metadata();
+    if headers.contains_key(incoming::REPLICA) || headers.contains_key(incoming::LARGE_REPLICA) {
+        return Err("expected a turnover owner".into());
+    }
+    match (
+        headers.contains_key(incoming::CYCLE_REPLICA),
+        headers.contains_key(incoming::DISPOSABLE_REPLICA),
+    ) {
+        (true, false) => Ok(true),
+        (false, true) => Ok(false),
+        _ => Err("missing or conflicting turnover profile".into()),
+    }
+}
+
+pub(super) async fn check_cycle_pin(peer: &Frontend) -> std::result::Result<(), tonic::Status> {
+    let (pin, response) = pinned_capabilities(peer).await?;
+    let bad = || tonic::Status::data_loss("cycle owner identity or capabilities mismatch");
+    let metadata = response.metadata();
+    let mut ids = metadata.get_all(incoming::CYCLE_REPLICA).iter();
+    let id = ids
+        .next()
+        .and_then(|v| HeaderValue::from_bytes(v.as_encoded_bytes()).ok())
+        .ok_or_else(bad)?;
+    let cache = response
+        .get_ref()
+        .cache_capabilities
+        .as_ref()
+        .ok_or_else(bad)?;
+    if ids.next().is_some()
+        || metadata.contains_key(incoming::REPLICA)
+        || metadata.contains_key(incoming::LARGE_REPLICA)
+        || metadata.contains_key(incoming::DISPOSABLE_REPLICA)
+        || incoming::cycle_member_pin(&id) != *pin
+        || cache.max_cas_blob_size_bytes != LARGE_OBJECT_LIMIT as i64
+        || cache.max_batch_total_size_bytes != crate::BATCH as i64
+        || !cache.digest_functions.contains(&1)
+        || cache
+            .action_cache_update_capabilities
+            .as_ref()
+            .is_none_or(|c| c.update_enabled)
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 pub(super) async fn check_disposable_pin(
     peer: &Frontend,
 ) -> std::result::Result<(), tonic::Status> {
@@ -135,6 +188,7 @@ pub(super) async fn check_disposable_pin(
     if ids.next().is_some()
         || metadata.contains_key(incoming::REPLICA)
         || metadata.contains_key(incoming::LARGE_REPLICA)
+        || metadata.contains_key(incoming::CYCLE_REPLICA)
         || incoming::disposable_member_pin(&id) != *pin
         || response
             .get_ref()
@@ -268,6 +322,7 @@ async fn large_capabilities(
     if trailers.contains_key(incoming::REPLICA)
         || trailers.contains_key(incoming::LARGE_REPLICA)
         || trailers.contains_key(incoming::DISPOSABLE_REPLICA)
+        || trailers.contains_key(incoming::CYCLE_REPLICA)
     {
         return Err(malformed());
     }

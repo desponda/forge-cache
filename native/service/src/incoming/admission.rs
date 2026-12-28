@@ -100,6 +100,13 @@ impl AdmissionLayer {
         self
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_cycle_owner(mut self) -> Self {
+        self.advertise = super::CYCLE_REPLICA;
+        self.replica = self.identity.as_ref().map(super::cycle_member_pin);
+        self
+    }
+
     pub(crate) fn for_disposable_owner(mut self) -> Self {
         self.advertise = super::DISPOSABLE_REPLICA;
         self.replica = self.identity.as_ref().map(super::disposable_member_pin);
@@ -228,17 +235,43 @@ where
                     Ok(Status::unavailable(crate::incoming::WRONG_MEMBER).into_http())
                 });
             }
+        } else if self.limits.advertise == super::CYCLE_REPLICA && !capabilities {
+            return Box::pin(async {
+                Ok(
+                    Status::failed_precondition("expected a pinned cycle owner request")
+                        .into_http(),
+                )
+            });
         }
         let peer = request.extensions_mut().remove::<super::drain::Peer>();
         if let Some(peer) = &peer {
             request.extensions_mut().insert(peer.address.clone());
         }
+        let identity = if capabilities {
+            self.limits
+                .identity
+                .clone()
+                .map(|pin| (self.limits.advertise, pin))
+        } else if self.limits.advertise == super::CYCLE_REPLICA {
+            // All admitted cycle RPCs echo their type-bound pin, including
+            // protocol-level absence. A rejected request never echoes it.
+            self.limits.replica.clone().map(|pin| (super::REPLICA, pin))
+        } else {
+            None
+        };
         let (pool, spare) = match (request.uri().path(), &self.limits.backlog) {
             // Streaming uploads acquire transfer capacity before polling messages.
             // Keep both transfer holders and queued uploads out of the
             // unary pool so ordinary lookups can still be admitted.
             ("/google.bytestream.ByteStream/Write" | REGISTER, _) => {
-                return Box::pin(self.inner.call(request));
+                let call = self.inner.call(request);
+                return Box::pin(async move {
+                    let mut response = call.await?;
+                    if let Some((header, id)) = identity {
+                        response.headers_mut().insert(header, id);
+                    }
+                    Ok(response)
+                });
             }
             (STREAM_READ, _) => (&self.limits.reads, None),
             (BATCH_READ, Some(queue)) => (&queue.batch_active, None),
@@ -279,14 +312,6 @@ where
                 let response = ready.call(request).await?;
                 Ok(track(response, permit, peer))
             });
-        };
-        let identity = if capabilities {
-            self.limits
-                .identity
-                .clone()
-                .map(|pin| (self.limits.advertise, pin))
-        } else {
-            None
         };
         let call = self.inner.call(request);
         Box::pin(async move {

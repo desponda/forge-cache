@@ -30,6 +30,36 @@ fn malformed() -> Status {
 // Tonic can report the first status before handing a response or trailers to
 // its caller. Inspect the wire envelope once for all forwarded owner calls.
 pub(super) fn inspect(reply: hyper::Response<Body>) -> hyper::Response<Body> {
+    inspect_owner(reply, None)
+}
+
+// Check before tonic turns a trailers-only NotFound into a fallback signal.
+// A refusal before admission can lack the echo, but cannot grant any data.
+pub(super) fn inspect_owner(
+    reply: hyper::Response<Body>,
+    echo: Option<&hyper::header::HeaderValue>,
+) -> hyper::Response<Body> {
+    use crate::incoming::{CYCLE_REPLICA, DISPOSABLE_REPLICA, LARGE_REPLICA, REPLICA};
+    let cycle = echo.is_some();
+    if let Some(expected) = echo {
+        let headers = reply.headers();
+        let mut ids = headers.get_all(REPLICA).iter();
+        let refused = headers.get("grpc-status").is_some_and(|code| {
+            !matches!(
+                tonic::Code::from_bytes(code.as_bytes()),
+                tonic::Code::Ok | tonic::Code::NotFound
+            )
+        });
+        if !(refused && !headers.contains_key(REPLICA))
+            && (ids.next() != Some(expected) || ids.next().is_some())
+            || headers.contains_key(CYCLE_REPLICA)
+            || headers.contains_key(DISPOSABLE_REPLICA)
+            || headers.contains_key(LARGE_REPLICA)
+        {
+            return malformed().into_http();
+        }
+    }
+    let reply = if cycle { receipt(reply) } else { reply };
     let values = reply.headers().get_all("grpc-status");
     let mut statuses = values.iter();
     let first = statuses.next().is_some();
@@ -41,9 +71,14 @@ pub(super) fn inspect(reply: hyper::Response<Body>) -> hyper::Response<Body> {
         return reply;
     }
     reply.map(|body| {
-        Body::new(body.map_frame(|frame| match frame.into_trailers() {
+        Body::new(body.map_frame(move |frame| match frame.into_trailers() {
             Ok(mut trailers) => {
-                if trailers.get_all("grpc-status").iter().nth(1).is_some() {
+                if trailers.get_all("grpc-status").iter().nth(1).is_some()
+                    || (cycle
+                        && [REPLICA, LARGE_REPLICA, CYCLE_REPLICA, DISPOSABLE_REPLICA]
+                            .iter()
+                            .any(|name| trailers.contains_key(*name)))
+                {
                     trailers.clear();
                     malformed()
                         .add_header(&mut trailers)

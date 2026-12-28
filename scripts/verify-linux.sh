@@ -157,7 +157,18 @@ case $1 in
     guest-tools|examples) cargo fetch --locked --manifest-path test/ci/example-guard/Cargo.toml ;;
 esac
 case $1 in
-    tests-[1-9]|tests-10) bash test/ci/service.sh "${1#tests-}" ;;
+    tests-[1-9]|tests-10)
+        bash test/ci/service.sh "${1#tests-}"
+        # This shard already builds disposable_edges. Run the maximum alone
+        # after the default tests and require an exact libtest success.
+        if [[ $1 == tests-3 ]]; then
+            maximum=large_rolling::cycle::mixed_turnover_max
+            cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+                --test disposable_edges -- --ignored --exact "$maximum" --test-threads=1 |
+                awk -v name="$maximum" '{print} $0 == "test " name " ... ok" {seen++}
+                    END {exit seen != 1}'
+        fi
+        ;;
     guest-unit)
         cd native/service
         cargo test --locked --offline --features guest-lab --bin forge-service
