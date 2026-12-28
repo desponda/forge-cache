@@ -10,7 +10,7 @@ use placement_oracle::Placement;
 use std::fs;
 
 #[path = "../../examples/rolling-expand.rs"]
-mod expand;
+pub(super) mod expand;
 
 fn path(path: &Path) -> String {
     path.to_str().unwrap().into()

@@ -277,6 +277,16 @@ also check that substituting an ordinary large owner at the prepared
 address blocks activation without advancing the head. Pinned direct
 reads distinguish the earlier and newly placed objects after growth.
 
+The mixed cases also exercise the `rolling-expand` companion. Preview
+leaves the operation directory absent. An ordinary large owner with its
+valid pin cannot prepare a cycle append. After a lost prepare response,
+a wrong owner at the prepared address blocks resume. A lost activation
+response leaves the leader active and follower prepared. The leader
+writes to the new home, and the prepared follower reads those bytes
+before and after restarting on its original endpoint. Resume must
+activate that same, now populated candidate and verify both roots.
+Repeat resume and the full cold reopen check use the saved receipts.
+
 A follow-up Linux run passed 20 cycle storage tests, four Verify tests,
 three cases in the owner target (two behavior checks and a fixture
 self-test) and both mixed scenarios. Before the error-handling
