@@ -187,16 +187,12 @@ async fn exercise() {
         let media = root.store(&format!("media-{i}")).unwrap();
         let pin = prepared_pin(setup(limits().arg("pod-cycle-init").arg(&media).arg(&pod)));
         let alias = restart_ports::release(socket);
-        let service = root
-            .start(
-                limits()
-                    .arg("pod-cycle-owner")
-                    .arg(&media)
-                    .args([pod.as_str(), &pin])
-                    .arg(alias.to_string()),
-                START,
-            )
-            .unwrap();
+        let mut cli = limits();
+        cli.arg("pod-cycle-owner")
+            .arg(&media)
+            .args([pod.as_str(), &pin])
+            .arg(alias.to_string());
+        let service = root.start(cli, START).unwrap();
         let owner = Owner {
             uid: pod_id(i + 1),
             alias: service.ready.address.port(),
@@ -272,12 +268,9 @@ async fn exercise() {
         &foreign_uid,
     )));
     assert_ne!(foreign_pin, pin);
-    let foreign_service = root
-        .start(
-            direct("owner", &foreign_control, &foreign, &foreign_uid).arg(alias.to_string()),
-            START,
-        )
-        .unwrap();
+    let mut foreign_cli = direct("owner", &foreign_control, &foreign, &foreign_uid);
+    foreign_cli.arg(alias.to_string());
+    let foreign_service = root.start(foreign_cli, START).unwrap();
     let wrong = capacity(&foreign_service, &pin).await.unwrap_err();
     assert_eq!(wrong.code(), Code::Unavailable);
     observed(&foreign_service, &foreign_pin, true).await;
@@ -339,8 +332,9 @@ async fn exercise() {
             .unwrap()
             .canonicalize()
             .unwrap();
-        root.start(fleet.edge_command(i, 0).arg("--spool").arg(spool), START)
-            .unwrap()
+        let mut cli = fleet.edge_command(i, 0);
+        cli.arg("--spool").arg(spool);
+        root.start(cli, START).unwrap()
     });
     let clients = edges.each_ref().map(Client::new);
     let old = Blob::new(b"retained Cycle action dependency");
