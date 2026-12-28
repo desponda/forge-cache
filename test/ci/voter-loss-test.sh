@@ -4,6 +4,8 @@ set -euo pipefail
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 mkdir "$fixture/bin" "$fixture/tmp"
+real_timeout=$(command -v timeout)
+export real_timeout
 export fixture RUNNER_TEMP="$fixture/tmp" PATH="$fixture/bin:$PATH"
 
 cat >"$fixture/bin/mock" <<'MOCK'
@@ -35,6 +37,13 @@ case ${0##*/} in
         printf '#!/bin/sh\necho "etcdctl version: %s"\n' "$version" >etcdctl
         chmod +x etcdctl
         ;;
+    timeout)
+        if [[ $1 == --foreground ]]; then
+            [[ $2 == -k && $3 == 5 ]]
+            echo "$4" >>"$fixture/deadlines"
+        fi
+        exec "$real_timeout" "$@"
+        ;;
     cargo)
         [[ $scenario != no-harness ]] || exit 0
         jq -nc --arg exe "$fixture/harness" '{reason:"compiler-artifact",profile:{test:true},
@@ -44,7 +53,7 @@ case ${0##*/} in
 esac
 MOCK
 chmod +x "$fixture/bin/mock"
-for name in curl sha256sum tar cargo; do ln -s mock "$fixture/bin/$name"; done
+for name in curl sha256sum tar cargo timeout; do ln -s mock "$fixture/bin/$name"; done
 
 cat >"$fixture/harness" <<'MOCK'
 #!/usr/bin/env bash
@@ -52,11 +61,9 @@ set -euo pipefail
 [[ $1 == --ignored && $2 == --exact && $4 == --test-threads=1 && $# == 4 ]] || exit 1
 [[ $FORGE_TEST_ETCD == "$TMPDIR/etcd" && $FORGE_TEST_ETCDCTL == "$TMPDIR/etcdctl" ]] || exit 1
 base=${0%/*}
-if [[ -s $base/invocations ]]; then
-    [[ $3 == quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts ]] || exit 1
-else
-    [[ $3 == strict::three_acks_survive_worker_loss_and_cold_reopen ]] || exit 1
-fi
+number=$(( $(wc -l <"$base/invocations") + 1 ))
+expected=$(sed -n "${number}p" "$base/expected")
+[[ $3 == "$expected" ]]
 echo "$3" >>"$base/invocations"
 scenario=$(<"$base/scenario")
 if [[ $scenario == zero ]]; then echo 'running 0 tests'; exit 0; fi
@@ -70,7 +77,7 @@ case $scenario in
     failed) echo 'test result: FAILED.' ;;
 esac
 echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 72 filtered out; finished in 1.00s'
-if [[ $scenario == late-error && $3 == quorum_pool_* ]]; then exit 7; fi
+if [[ $scenario == late-error && $number == 2 ]]; then exit 7; fi
 if [[ $scenario == leftover ]]; then
     # Escape the harness process group, but stay in its session.
     set -m
@@ -82,10 +89,13 @@ if [[ $scenario == long-output ]]; then head -c 65537 /dev/zero; fi
 MOCK
 chmod +x "$fixture/harness"
 export scenario
+printf '%s\n' strict::three_acks_survive_worker_loss_and_cold_reopen \
+    quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts >"$fixture/expected"
 for scenario in valid absent short overflow checksum missing wrong-version no-harness \
         zero wrong-name duplicate truncated aborted failed deadline long-output leftover late-error; do
     echo "$scenario" >"$fixture/scenario"
     : >"$fixture/invocations"
+    : >"$fixture/deadlines"
     status=0
     bash test/ci/voter-loss.sh >"$fixture/log" 2>&1 || status=$?
     if [[ $scenario == valid ]]; then
@@ -105,5 +115,34 @@ for scenario in valid absent short overflow checksum missing wrong-version no-ha
     [[ $(wc -l <"$fixture/invocations") -eq $expected ]] ||
         { echo "Unexpected launch count for $scenario" >&2; exit 1; }
     [[ -z $(ls -A "$fixture/tmp") ]] || exit 1
+    awk '$0 != 130 { exit 1 }' "$fixture/deadlines"
 done
+# Verify the maintenance dispatch independently of the production mapping.
+maintenance() {
+    local suite=$1 first=$2 second=$3 second_deadline=$4 status expected
+    printf '%s\n' "$first" "$second" >"$fixture/expected"
+    for scenario in valid wrong-name late-error; do
+        echo "$scenario" >"$fixture/scenario"
+        : >"$fixture/invocations"
+        : >"$fixture/deadlines"
+        status=0
+        bash test/ci/voter-loss.sh "$suite" >"$fixture/log" 2>&1 || status=$?
+        expected=2
+        case $scenario in
+            valid) [[ $status == 0 ]] ;;
+            wrong-name) [[ $status != 0 ]]; expected=1 ;;
+            late-error) [[ $status != 0 ]] ;;
+        esac
+        head -n "$expected" "$fixture/expected" | cmp - "$fixture/invocations"
+        printf '160\n%s\n' "$second_deadline" | head -n "$expected" | cmp - "$fixture/deadlines"
+        [[ -z $(ls -A "$fixture/tmp") ]]
+    done
+}
+
+maintenance voter-reclaim \
+    reclaim::rolling_reclaim_trims_only_moved_copies_and_preserves_catalog_and_service \
+    reclaim_refusal::quorum_reclaim_refuses_without_current_replica_proof 160
+maintenance voter-sweep \
+    retired_disk::sweep_refusals_preserve_bytes_and_retired_digest_can_be_republished \
+    large_turnover::sweep::large_sweep_reuses_interior_space_after_strict_reopen 250
 echo 'Voter verification controls passed'

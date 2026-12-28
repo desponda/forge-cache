@@ -1296,7 +1296,40 @@ These runs cover short bursts on one machine. They exclude disk flush
 costs on real storage, independent host loss, tail latency under prolonged
 load and the performance of an entire build.
 
+## Owner address resolution
+
+Run the portable resolver check from the repository root with Rust 1.89
+or newer.
+
+```sh
+bash test/guest/test-owner-address.sh
+```
+
+Both builds verify loopback routing for ordinary commands. The second
+build selects the fixed guest profile, checks every owner link, and
+requires refusal for an unknown port or an unsupported bootstrap. This
+check opens no sockets. The [reclaim process drill](#recover-space-after-team-growth)
+checks the pinned survivor RPC on loopback.
+
 ## Recover space after team growth
+
+The Linux matrix has separate `voter-reclaim` and `voter-sweep` jobs.
+Each runs two exact `quorum_pool` cases and uses the pinned voters and
+process checks from the loss drills. The reclaim cases cover completed
+reclamation and refusal with a substitute survivor. The sweep cases
+cover standard refusal and republication, and large-owner reuse after
+strict reopen. The large case requires at least 768 MiB of disposable
+scratch and waits through the real retirement grace period.
+
+```sh
+bash scripts/verify-linux.sh voter-reclaim
+bash scripts/verify-linux.sh voter-sweep
+```
+
+On a Linux AMD64 runner with an absolute private `RUNNER_TEMP`, these jobs
+have 12 minutes each. Reclaim gives each case 160 seconds before TERM.
+Sweep gives the standard case 160 seconds and the large case 250 seconds.
+Each case then has a five-second kill grace.
 
 Use disposable Linux volumes. Run the [owner procedure](QUORUM_RECLAIM.md).
 For the voter test set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL`
@@ -1318,7 +1351,10 @@ kill, incompatible modes, damaged payloads, unpublished tails and
 refused local action publication. The voter tests require that reclaim
 preserve routed reads and the catalog, reject a stale source or missing
 current evidence and release the exclusive owner before a blocked report
-finishes. Exercise a retry from the input cursor after interruption.
+finishes. An owner with a different pin at the expected survivor port
+must leave the source payload, raw CONFIG row and revision, repair debt,
+and receipt, action and usage rows intact. Exercise a retry from the
+input cursor after interruption.
 
 For an installed rehearsal, write two distinct action closures before
 the append, one staying and one moving. Reclaim the moved objects
@@ -2610,18 +2646,22 @@ ports because the bootstrap identifies locations by port alone.
 
 The standard [reclaim](../native/service/src/frontend/cluster/catalog/reclaim.rs)
 and [sweep](../native/service/src/frontend/cluster/catalog/turnover.rs) commands
-also check surviving owners through a separate path. Inspect this path directly.
-The preflight exercises only the guest resolver.
+check surviving owners against pins from the selected catalog epoch.
+The preflight exercises the guest resolver. Inspect the shared
+serving and maintenance address selection from the repository root.
 
 ```sh
-catalog=native/service/src/frontend/cluster/catalog
-grep -nF 'health::endpoint(Ipv4Addr::LOCALHOST, port)' "$catalog/reclaim.rs"
-grep -nF 'source.survivors().await?' "$catalog/reclaim.rs" "$catalog/turnover.rs"
+frontend=native/service/src/frontend
+catalog="$frontend/cluster/catalog"
+rg -nF 'source.survivors().await?' "$catalog/reclaim.rs" "$catalog/turnover.rs"
+rg -nF 'health::owner_endpoint(port)?' "$catalog/reclaim.rs"
+rg -nF 'owner_address::resolve(port)?' "$frontend/owner.rs" "$frontend/cluster/health.rs"
+bash test/guest/test-owner-address.sh
 ```
 
-The probe uses the current owner pin but dials the operator's loopback
-address. A change to the serving resolver alone would leave this probe
-local. Keep remote reclaim and sweep disabled until both use authenticated
+Ordinary serving and maintenance commands still select loopback. The
+explicit guest profile selects fixed links and exposes no maintenance
+commands. Keep remote reclaim and sweep disabled until both use authenticated
 routes bound to the selected catalog epoch.
 
 Keep listeners local. Before a remote trial, bind authenticated routes to
