@@ -712,7 +712,9 @@ fi
 [ "$1 $3" = '--batch build' ]
 case $2 in --output_base=/*) base=${2#*=} ;; *) exit 1 ;; esac
 phase=${base##*/}
-[ "$4 $5 $6" = '--remote_cache=grpc://127.0.0.1:19092 --remote_instance_name= --noremote_cache_compression' ]
+remote_cache=grpc://127.0.0.1:19092
+if [ "$phase" = no-cache ]; then remote_cache=; fi
+[ "$4 $5 $6" = "--remote_cache=$remote_cache --remote_instance_name= --noremote_cache_compression" ]
 [ "$7 $8 $9" = '--remote_executor= --disk_cache= --noexperimental_remote_cache_async' ]
 shift 9
 [ "$1 $2" = '--experimental_convenience_symlinks=normal --symlink_prefix=bazel-' ]
@@ -721,7 +723,8 @@ shift 2
 shift 2
 [ "$3 $4" = '-- //:fixture' ]
 case $phase:$1:$2 in
-    seed:--noremote_accept_cached:--remote_upload_local_results) ;;
+    seed:--noremote_accept_cached:--remote_upload_local_results|\
+    no-cache:--noremote_accept_cached:--noremote_upload_local_results) ;;
     warm:--remote_accept_cached:--noremote_upload_local_results|\
     reopened:--remote_accept_cached:--noremote_upload_local_results|\
     unindexed:--remote_accept_cached:--noremote_upload_local_results|\
@@ -734,7 +737,7 @@ mkdir -p "$base/bin"
 printf '%s\n' "$phase" >"${base%/*}/$phase.json"
 if [ "$phase" = stale ]; then exit 0; fi
 contents=fixture
-if [ "$phase" = changed ]; then contents=wrong; fi
+if [ "$phase" = changed ] || [ "${ROLLBACK_CONTROL:-}" = wrong-bytes ]; then contents=wrong; fi
 printf '%s\n' "$contents" >"$base/bin/fixture with spaces"
 printf '%s\n' 'internal note outside the spawn log' >"$base/bin/internal.txt"
 if [ "$symlinks" = normal ]; then ln -sfn "$base/bin" "${prefix}bin"; fi
@@ -745,12 +748,17 @@ set -eu
 [ "$#" -eq 3 ]
 [ "$1" = explain ]
 [ "$(cat "$2")" = seed ]
+hits=1
 case $(cat "$3") in
     warm|reopened|unindexed|changed) local_runs=0 ;;
     fallback) local_runs=1 ;;
+    no-cache)
+        hits=0; local_runs=1
+        if [ "${ROLLBACK_CONTROL:-}" = remote-hit ]; then hits=1; local_runs=0; fi
+        ;;
     *) exit 1 ;;
 esac
-printf 'Bazel spawn log comparison\nAfter outcomes | remote hits: 1 | disk hits: 0 | local executions: %s | remote executions: 0 | unknown outcomes: 0\n' "$local_runs"
+printf 'Bazel spawn log comparison\nAfter outcomes | remote hits: %s | disk hits: 0 | local executions: %s | remote executions: 0 | unknown outcomes: 0\n' "$hits" "$local_runs"
 MOCK
     chmod +x "$BAZEL" "$service"
     . "$root/project-doc/seed"
@@ -782,5 +790,28 @@ MOCK
     rejects_proof fallback 'Expected remote hits with zero executions'
     rejects_proof stale 'Expected a nonempty file from the stale output base'
     rejects_proof changed 'Output bytes differ from the seed build'
+    . "$root/project-doc/rollback" >"$root/project-rollback.stdout"
+    grep -Fxq 'After outcomes | remote hits: 0 | disk hits: 0 | local executions: 1 | remote executions: 0 | unknown outcomes: 0' \
+        "$root/project-rollback.stdout"
+    for control in remote-hit wrong-bytes; do
+        (
+            original=$check
+            check=$(mktemp -d)
+            cp "$original/seed.json" "$check/seed.json"
+            export ROLLBACK_CONTROL=$control
+            set +e
+            . "$root/project-doc/rollback" >"$root/project-rollback-$control.log" 2>&1
+            status=$?
+            set -e
+            [ "$status" = 1 ] || { printf 'Unexpected rollback status %s: %s\n' "$status" "$control" >&2; exit 1; }
+            case $control in
+                remote-hit)
+                    grep -Fq 'After outcomes | remote hits: 1' "$check/no-cache.report" ;;
+                wrong-bytes)
+                    grep -Fxq wrong "$check/no-cache/bin/fixture with spaces"
+                    [ ! -e "$check/no-cache.report" ] ;;
+            esac
+        )
+    done
 )
 printf '%s\n' 'try-forge launcher and project proof checks passed'

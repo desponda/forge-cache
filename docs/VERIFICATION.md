@@ -1959,7 +1959,9 @@ to return to streamed checks.
 ## Persistent launcher with a real client
 
 On Linux, run the documented launch, seed, warm hit and digest lookup
-against the small bundle fixture. See the [test prerequisites](../test/try-forge/README.md).
+against the small bundle fixture. The command also checks a local rebuild
+after stopping the launcher and closing its listeners.
+See the [test prerequisites](../test/try-forge/README.md).
 
 ```sh
 sh test/try-forge/smoke.sh --real-quickstart /absolute/path/to/bazel
