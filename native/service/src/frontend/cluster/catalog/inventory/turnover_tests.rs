@@ -68,6 +68,81 @@ fn corrupt_or_incomplete_closure_cannot_prove_absence() {
     }
 }
 
+#[test]
+fn tree_summary_preserves_encoded_lengths_and_closure() {
+    let (row, charged) = tree_row(&[LEAF, STDOUT, TREE]);
+    let (_, _, report) =
+        summarize(Kind::Actions, &row, 1, &[0; 32], OutputProfile::Standard).unwrap();
+    assert_eq!(charged, 287);
+    assert_eq!(report["result_bytes"], "147");
+    assert_eq!(report["charged_bytes"], "287");
+    assert_eq!(report["record_bytes"], "320");
+    assert_eq!(report["dependency_count"], 3);
+    assert_eq!(report["dependency_bytes"], "67");
+    assert_eq!(
+        report["closure_sha256"],
+        "b836026a3109ef168acd70201192a5fa32f83524a711f7ef78b594cdf841a729"
+    );
+    assert_eq!(pressure_row(&row, 1, 8).unwrap(), ([0xab; 32], 0, charged));
+    assert_eq!(pressure_row(&row, 1, 7).unwrap_err().code(), Code::DataLoss);
+}
+
+#[tokio::test]
+async fn census_distinguishes_invalid_wrapper_from_invalid_action() {
+    let key = record::action_key([0xab; 32], 0);
+    let wrapper = b"\0forge-action\xff";
+    assert_eq!(
+        record::seal_action(&key, wrapper).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let invalid_protobuf =
+        crate::action_record::encode_tree(&[0x20], &[STDOUT, TREE, LEAF]).unwrap();
+    let malformed_action = sealed_action(key, &invalid_protobuf);
+    // Authenticate the malformed bytes without using the action writer,
+    // which refuses them before they can reach the census.
+    let mut malformed_wrapper = malformed_action.clone();
+    malformed_wrapper.value = record::seal(&malformed_wrapper.key, wrapper);
+    assert_eq!(
+        record::open(&malformed_wrapper.key, &malformed_wrapper.value).unwrap(),
+        wrapper
+    );
+    let (missing_descriptor, _) = tree_row(&[STDOUT, LEAF]);
+    for (row, format_error) in [
+        (malformed_wrapper, true),
+        (malformed_action, false),
+        (missing_descriptor, false),
+    ] {
+        let pressure_error = pressure_row(&row, 1, 8).unwrap_err();
+        assert_eq!(pressure_error.code(), Code::DataLoss);
+        assert_eq!(pressure_error.message(), "invalid inventory row");
+        let usage = record::Usage {
+            actions: 1,
+            action_bytes: (row.value.len() - record::HEADER_LEN) as u64,
+            ..Default::default()
+        };
+        let error = scan_actions(
+            usage,
+            1,
+            OutputProfile::Standard,
+            async |_, _| Ok((vec![row.clone()], 1)),
+            |_| panic!("invalid row reached dependency visitor"),
+        )
+        .await
+        .unwrap_err();
+        if format_error {
+            assert_scan_error(
+                error,
+                Code::DataLoss,
+                "invalid stored catalog action payload",
+            );
+        } else {
+            let error = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "invalid stored action");
+        }
+    }
+}
+
 const COMPACT_BYTES: u64 = 4 << 20;
 const COMPACT_ROWS: usize = 64;
 const TOTAL: u64 = 16_384;

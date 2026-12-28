@@ -7,7 +7,7 @@ use super::{
     record::{self, Key},
     wire::Entry,
 };
-use crate::actions::{OutputProfile, stored_dependencies_with_profile};
+use crate::actions::{OutputProfile, stored_dependencies_and_result_size};
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, digest::Output};
@@ -376,15 +376,14 @@ struct ActionRow {
 
 fn action_row(row: &Entry, profile: OutputProfile) -> Result<ActionRow> {
     let payload = record::open_action(&row.key, &row.value)?;
-    let (result, _) = crate::action_record::split(payload)?;
-    let dependencies = stored_dependencies_with_profile(payload, profile)?;
+    let (dependencies, result_bytes) = stored_dependencies_and_result_size(payload, profile)?;
     for &(key, size) in &dependencies {
         if size > object_limit(profile) || size == 0 && key != <Key>::from(Sha256::digest([])) {
             return Err(damaged().into());
         }
     }
     Ok(ActionRow {
-        result_bytes: result.len(),
+        result_bytes,
         charged_bytes: payload.len(),
         dependencies,
     })

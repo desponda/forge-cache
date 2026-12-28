@@ -201,6 +201,13 @@ pub(crate) struct Stored {
 impl Stored {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Status> {
         let (encoded, stored) = action_record::split(bytes).map_err(|_| inconsistent())?;
+        Self::decode_parts(encoded, stored)
+    }
+
+    pub(super) fn decode_parts(
+        encoded: &[u8],
+        stored: Option<action_record::Edges<'_>>,
+    ) -> Result<Self, Status> {
         crate::codec::preflight::<ActionResult>(encoded).map_err(|_| inconsistent())?;
         let result = ActionResult::decode(encoded).map_err(|_| inconsistent())?;
         validate_result(&result).map_err(|_| inconsistent())?;

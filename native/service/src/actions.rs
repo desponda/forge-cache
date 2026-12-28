@@ -118,6 +118,19 @@ pub(crate) fn stored_dependencies_with_profile(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stored action"))
 }
 
+pub(crate) fn stored_dependencies_and_result_size(
+    bytes: &[u8],
+    profile: OutputProfile,
+) -> std::io::Result<(Vec<Edge>, usize)> {
+    let (encoded, edges) = crate::action_record::split(bytes)?;
+    let dependencies = Stored::decode_parts(encoded, edges)
+        .and_then(|stored| stored.into_dependencies(profile))
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stored action")
+        })?;
+    Ok((dependencies, encoded.len()))
+}
+
 #[tonic::async_trait]
 impl ActionCache for Cache {
     async fn get_action_result(
