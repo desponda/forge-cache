@@ -31,26 +31,45 @@ cat >"$tmp/cargo" <<'MOCK'
 case $1 in
     fetch) ;;
     run) case "$*" in *"/example-guard/Cargo.toml "*) ;; *) exit 42 ;; esac ;;
-    test) echo "$FILTER_RESULT"; exit "${FILTER_STATUS:-0}" ;;
+    test)
+        case "$*" in
+            *"--exact expandcli::rolling_expand_cli_converges_eight_to_nineteen_with_retry --test-threads=1")
+                echo "$WIDE_RESULT"; exit "${WIDE_STATUS:-0}" ;;
+            *) echo "$FILTER_RESULT"; exit "${FILTER_STATUS:-0}" ;;
+        esac
+        ;;
     *) exit 42 ;;
 esac
 MOCK
 FILTER_RESULT='running 0 tests' dispatch 1 guest-tools
 FILTER_RESULT='test tests::verify_owner_is_unavailable_without_guest_lab ... ok' dispatch 42 guest-tools
 
-# Isolate the additional maximum-size invocation from default Cargo builds.
+# Isolate the additional wide invocations from default Cargo builds.
 (
     mkdir -p "$tmp/cycle"/{scripts,test/ci}
     cp scripts/verify-linux.sh "$tmp/cycle/scripts/"
     cp test/ci/examples.sh "$tmp/cycle/test/ci/"
     cd "$tmp/cycle"
     printf '%s\n' 'exit 0' >test/ci/service.sh
+    cat >"$tmp/timeout" <<'MOCK'
+#!/bin/sh
+[ "$1" = "--kill-after=15s" ] && [ "$2" = "330s" ] || exit 41
+shift 2
+exec "$@"
+MOCK
+    chmod +x "$tmp/timeout"
     success='test large_rolling::cycle::mixed_turnover_max ... ok'
+    wide='test expandcli::rolling_expand_cli_converges_eight_to_nineteen_with_retry ... ok'
     FILTER_RESULT='running 0 tests' dispatch 1 tests-3
     FILTER_RESULT='test large_rolling::cycle::mixed_turnover ... ok' dispatch 1 tests-3
     FILTER_RESULT="$success"$'\n'"$success" dispatch 1 tests-3
     FILTER_RESULT="$success" FILTER_STATUS=1 dispatch 1 tests-3
-    FILTER_RESULT="$success" dispatch 0 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT='running 0 tests' dispatch 1 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$success" dispatch 1 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide"$'
+'"$wide" dispatch 1 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" WIDE_STATUS=124 dispatch 124 tests-3
+    FILTER_RESULT="$success" WIDE_RESULT="$wide" dispatch 0 tests-3
     printf '%s\n' 'touch voter-controls-ran' >test/ci/voter-loss-test.sh
     printf '%s\n' 'test -f voter-controls-ran && touch voter-drills-ran' >test/ci/voter-loss.sh
     test ! -e voter-controls-ran && test ! -e voter-drills-ran

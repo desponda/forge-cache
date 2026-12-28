@@ -507,6 +507,11 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml \
 Normal Linux verification runs the process-free journal scan regression
 in `disposable_edges`. It covers the full child and staging limits,
 continued validation at the cap, and malformed or discontinuous entries.
+Linux CI then runs the ignored convergence case serially in `tests-3`,
+after its default suite and the mixed-turnover maximum case. That run
+requires one exact named pass within a 330-second watchdog and the
+existing job deadline. It qualifies the hosted Linux configuration.
+The separate ARM64 guest trial checks its own artifact and cleanup gates.
 
 Run the wide process fixture in isolation in a Linux guest. Its two
 serial runs each use nineteen standard owners, two action stores and
