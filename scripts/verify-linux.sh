@@ -18,6 +18,7 @@ native() {
     # Check the Linux trial and persistent service launchers
     sh test/try-forge/smoke.sh
     bash deploy/team/test-kit.sh
+    bash test/team-cache/test-recovery-check.sh | grep -Fx FORGE_STANDARD_RECOVERY_CONTROLS_PASS
     sh test/team-entry/smoke.sh
 
     # Verify the service image fixtures and render the chart offline
@@ -65,6 +66,16 @@ bazel_replay() {
             "${replay[@]}" --cluster
             "${replay[@]}" --rolling-restart
             "${replay[@]}" --weighted-growth
+            bash test/disposable-cache/test-rolling-pressure.sh
+            local scratch
+            scratch=$(mktemp -d "$RUNNER_TEMP/rolling-pressure.XXXXXXXX")
+            timeout -k 75s 300s bash test/disposable-cache/rolling.sh --with-pressure \
+                "$PWD/native/service/target/debug/forge-service" "$RUNNER_TEMP/bazel" "$scratch" |
+                tee "$scratch.log"
+            grep -q '^FORGE_DISPOSABLE_ROLLING_PRESSURE_V1_PASS ' "$scratch.log"
+            cut -f1,4 "$scratch"/forge-disposable-rolling.*/pressure-builds.tsv
+            cat "$scratch"/forge-disposable-rolling.*/{metadata,payload}-wave/overlap
+            cat "$scratch"/forge-disposable-rolling.*/pressure-usage.tsv
             ;;
         bazel-recovery)
             "${replay[@]}" --live-growth
@@ -112,6 +123,7 @@ guest_tools() {
     sh "$dual/tests/repair-relay.sh"
     sh "$dual/tests/bazel-repair-shell.sh"
     bash "$dual/tests/bazel-stage.sh"
+    sh ../../test/guest/disposable/tests/portable.sh
     test_examples -- "$growth_example"
     sh ../../test/guest/growth-trials/test-run-pairs.sh
     cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay

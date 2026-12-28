@@ -96,6 +96,15 @@ relays explicitly refuse the failed route. It does not measure black
 holes, latency during the interruption, return of the failed shard,
 physical host independence, or performance at production scale.
 
+## Build with one storage guest offline
+
+The [seven-guest Bazel trial](bazel/README.md) runs the client on
+its own guest through two fixed edges. It checks the affected rebuild
+and healthy hit through both edges, then reopens the original disks
+without reseeding. Its [nine-guest live variant](bazel/README.md#grow-through-two-live-appends)
+also reads through staggered activation for two appends and a final
+cold restart. Run these separately from the fleet trial.
+
 ## Optional seven-guest fleet growth
 
 Use the same offline build and boot inputs from a revision that supports

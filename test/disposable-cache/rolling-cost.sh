@@ -45,7 +45,11 @@ rolling_cost_open() {
     rolling_cost_check || fail 'cost volume mount changed'
     owner_home=$(mktemp -d -- "$cost_volume/forge-owners.XXXXXXXX")
     printf '%s\n' "$owner_home" >"$run/owner-root"
-    printf 'forge-disk-outage-v1\t%s\t%s\n' "$cost_boot" "$cost_device" >"$run/outage.tsv"
+    if ((with_pressure)); then
+        printf 'forge-rolling-pressure-device-v1\t%s\t%s\n' "$cost_boot" "$cost_device" >"$run/pressure-device.tsv"
+    else
+        printf 'forge-disk-outage-v1\t%s\t%s\n' "$cost_boot" "$cost_device" >"$run/outage.tsv"
+    fi
 }
 
 rolling_cost_clock() {

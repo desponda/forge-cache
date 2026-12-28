@@ -2,7 +2,7 @@
 set -eu
 umask 077
 export LC_ALL=C PATH=/bin:/sbin:/usr/bin:/usr/sbin TMPDIR=/run
-slot= phase= boot= fleet=
+slot= phase= boot= fleet= bazel=
 fail() { printf 'disposable lab slot=%s phase=%s: %s\n' "$slot" "$phase" "$*" >&2; exit 1; }
 emit() { printf 'DLAB_%s slot=%s boot=%s phase=%s%s\n' "$1" "$slot" "$boot" "$phase" "${2-}"; }
 
@@ -10,16 +10,20 @@ IFS= read -r cmdline </proc/cmdline
 set -f
 for word in $cmdline; do
     case "$word" in
-        forgeid=[1-7]) [ -z "$slot" ] || fail 'duplicate slot'; slot=${word#*=} ;;
-        forgephase=fresh|forgephase=reopen|forgephase=steady) [ -z "$phase" ] || fail 'duplicate phase'; phase=${word#*=} ;;
+        forgeid=[1-9]) [ -z "$slot" ] || fail 'duplicate slot'; slot=${word#*=} ;;
+        forgephase=fresh|forgephase=reopen|forgephase=restored|forgephase=steady) [ -z "$phase" ] || fail 'duplicate phase'; phase=${word#*=} ;;
         forgefleet=[12]) [ -z "$fleet" ] || fail 'duplicate fleet selector'; fleet=${word#*=} ;;
-        forgeid=*|forgephase=*|forgefleet=*) fail 'invalid boot selector' ;;
+        forgebazel=[12]) [ -z "$bazel" ] || fail 'duplicate Bazel selector'; bazel=${word#*=} ;;
+        forgeid=*|forgephase=*|forgefleet=*|forgebazel=*) fail 'invalid boot selector' ;;
     esac
 done
 set +f
 [ -n "$slot" ] && [ -n "$phase" ] || fail 'missing boot selector'
-[ "$slot" != 7 ] || [ -n "$fleet" ] || fail 'slot 7 requires fleet mode'
-if [ "$phase" = steady ]; then
+[ "$slot" != 7 ] || [ -n "$fleet$bazel" ] || fail 'slot 7 requires fleet or Bazel mode'
+[ "$phase" != restored ] || [ -n "$bazel" ] || fail 'restored requires Bazel'
+[ -z "$fleet" ] || [ -z "$bazel" ] || fail 'incompatible trials'
+[ "$slot" -le 7 ] || [ "$bazel" = 2 ] || fail 'extra slots require live Bazel mode'
+if [ "$phase" = steady ] && [ "$bazel" != 2 ]; then
     [ "$fleet" = 2 ] && [ "$slot" != 3 ] || fail 'steady requires a surviving rolling slot'
 fi
 IFS= read -r boot </proc/sys/kernel/random/boot_id
@@ -36,7 +40,7 @@ for file in relay forge-service quorum-probe; do
         fail "missing staged executable $file"
 done
 [ -f /host/probe.sh ] && [ ! -L /host/probe.sh ] || fail 'missing staged probe script'
-for marker in go ac0-cut routes-closed finish; do
+for marker in go ac0-cut cas0-cut routes-closed finish; do
     [ ! -e "/host/$marker" ] && [ ! -L "/host/$marker" ] || fail "stale marker $marker"
 done
 if [ -n "$fleet" ]; then
@@ -123,7 +127,7 @@ on_exit() {
             tail -c 2048 "$out/$log.err" >&2
             printf '\n' >&2
         done
-        if [ -n "$fleet" ] && [ -n "${fleet_log:-}" ] && [ -f "$out/$fleet_log.err" ]; then
+        if { [ -n "$fleet" ] || [ "$bazel" = 2 ]; } && [ -n "${fleet_log:-}" ] && [ -f "$out/$fleet_log.err" ]; then
             printf '%s stderr:\n' "$fleet_log" >&2
             tail -c 2048 "$out/$fleet_log.err" >&2
             printf '\n' >&2
@@ -160,12 +164,13 @@ case "$slot" in
     1|2) role=edge; port=19000 ;;
     3|4) role=cas; port=$((19098 + slot)) ;;
     5|6) role=action; port=$((19196 + slot)) ;;
-    7) role=cas; port=19103 ;;
+    7) if [ -n "$bazel" ]; then role=client; else role=cas; port=19103; fi ;;
+    8|9) role=cas; port=$((19095 + slot)) ;;
 esac
 store=/data/store
 pin_file=/data/member.pin
 member_pin=
-if [ "$role" != edge ]; then
+if [ "$role" = cas ] || [ "$role" = action ]; then
     [ ! -e /host/members ] && [ ! -L /host/members ] || fail 'members were published before this pin'
     if [ "$phase" = fresh ]; then
         [ ! -e "$pin_file" ] && [ ! -L "$pin_file" ] || fail 'fresh disk already has a pin'
@@ -211,7 +216,7 @@ wait_line() (
 
 wait_marker members
 [ "$(wc -c </host/members)" -eq 284 ] || fail 'wrong members length'
-if [ "$phase" = steady ]; then
+if [ "$phase" = steady ] && [ "$bazel" != 2 ]; then
     cmp -s /host/members /host/retired-map || fail 'steady member map differs from the original'
 fi
 {
@@ -227,15 +232,22 @@ if [ -n "$fleet" ]; then
     fleet_candidate
     if [ "$fleet" = 2 ]; then . /host/rolling.sh; fi
 fi
+if [ "$bazel" = 2 ]; then
+    . /host/fleet.sh
+    . /host/live.sh
+    live_candidates
+fi
 case "$slot" in
     3) expected=${cas_members%%,*} ;;
     4) expected=${cas_members#*,} ;;
     5) expected=${action_members%%,*} ;;
     6) expected=${action_members#*,} ;;
-    7) expected=$candidate ;;
+    7) expected=${candidate-} ;;
+    8) expected=$candidate1 ;;
+    9) expected=$candidate2 ;;
     *) expected= ;;
 esac
-if [ "$role" != edge ]; then
+if [ "$role" = cas ] || [ "$role" = action ]; then
     [ "$expected" = "$port=$member_pin" ] || fail 'host roster does not match the local member pin'
 fi
 timeout -k 1 15 env -i PATH="$PATH" LC_ALL=C TMPDIR=/run "$forge" disposable-layout "$layout" "$cas_members" "$action_members" \
@@ -248,19 +260,30 @@ if [ "$role" = action ] && [ "$phase" = fresh ]; then
     timeout -k 1 15 env -i PATH="$PATH" LC_ALL=C TMPDIR=/run "$forge" disposable-bind "$layout" "$port" "$store" >"$out/bind.out" 2>"$out/bind.err"
 fi
 
-case "$fleet:$phase" in
-    1:*) set -- --fleet ;;
-    2:steady) set -- --steady ;;
-    2:*) set -- --rolling ;;
-    *) set -- ;;
-esac
-/host/relay "$slot" "$@" >"$out/relay.out" 2>"$out/relay.err" &
+if [ "$bazel" = 2 ]; then
+    /host/relay "$slot" --bazel-live >"$out/relay.out" 2>"$out/relay.err" &
+elif [ "$bazel" = 1 ]; then
+    /host/relay "$slot" --bazel >"$out/relay.out" 2>"$out/relay.err" &
+elif [ "$fleet" = 1 ]; then
+    /host/relay "$slot" --fleet >"$out/relay.out" 2>"$out/relay.err" &
+elif [ "$fleet" = 2 ] && [ "$phase" = steady ]; then
+    /host/relay "$slot" --steady >"$out/relay.out" 2>"$out/relay.err" &
+elif [ "$fleet" = 2 ]; then
+    /host/relay "$slot" --rolling >"$out/relay.out" 2>"$out/relay.err" &
+else
+    /host/relay "$slot" >"$out/relay.out" 2>"$out/relay.err" &
+fi
 relay_pid=$!
 wait_line "$out/relay.out" "RELAY_READY slot=$slot"
+if [ "$role" = client ]; then
+    . /host/bazel-run.sh
+    run_client
+    exit 0
+fi
 case "$role" in
     edge)
-        if [ -n "$fleet" ]; then
-            if [ "$fleet" = 2 ]; then fleet_setup_edge --rolling; else fleet_setup_edge --fleet; fi
+        if [ -n "$fleet" ] || [ "$bazel" = 2 ]; then
+            if [ "$fleet" = 2 ] || [ "$bazel" = 2 ]; then fleet_setup_edge --rolling; else fleet_setup_edge --fleet; fi
             set -- "$forge" disposable-live-edge "$layout" "$fleet_root" "$port" --fleet "$fleet_sha"
         else
             set -- "$forge" disposable-edge "$layout" "$port"
@@ -269,7 +292,7 @@ case "$role" in
     cas)
         set -- FORGE_REQUIRE_EXISTING_STORE=1 "$forge" "$store" "$port"
         # Fleet growth probes writable capacity on the pinned CAS service.
-        if [ -n "$fleet" ]; then set -- FORGE_PREFILL_SOURCE=1 "$@"; fi
+        if [ -n "$fleet" ] || [ "$bazel" = 2 ]; then set -- FORGE_PREFILL_SOURCE=1 "$@"; fi
         ;;
     action) set -- "$forge" disposable-actions "$layout" "$port" "$store" ;;
 esac
@@ -287,20 +310,22 @@ run_probe() (
 )
 
 wait_marker go
-if [ "$fleet" = 2 ]; then
+if [ "$bazel" = 2 ]; then
+    if [ "$role" = edge ]; then live_run_edge; fi
+elif [ "$fleet" = 2 ]; then
     if [ "$role" = edge ]; then rolling_run; fi
 elif [ "$fleet" = 1 ]; then
     if [ "$role" = edge ]; then fleet_run; fi
-elif [ "$slot" = 1 ]; then
+elif [ -z "$bazel" ] && [ "$slot" = 1 ]; then
     run_probe "$phase"
     emit CHECKED
 fi
 if [ -z "$fleet" ] && [ "$phase" = reopen ] && [ "$role" = edge ]; then
-    wait_marker ac0-cut
+    if [ -n "$bazel" ]; then wait_marker cas0-cut; else wait_marker ac0-cut; fi
     wait_line "$out/relay.out" "RELAY_CLOSED slot=$slot"
     emit CLOSED
     wait_marker routes-closed
-    if [ "$slot" = 1 ]; then
+    if [ -z "$bazel" ] && [ "$slot" = 1 ]; then
         run_probe down
         emit DEGRADED
     fi

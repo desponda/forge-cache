@@ -3,11 +3,19 @@ import Foundation
 import Virtualization
 
 enum Phase: String {
-    case fresh, reopen, steady
+    case fresh, reopen, restored, steady
 }
 
 enum Mode: String {
-    case base, fleet = "--fleet", rolling = "--rolling"
+    case base, fleet = "--fleet", rolling = "--rolling", bazel = "--bazel", live = "--bazel-live"
+    var client: Bool { self == .bazel || self == .live }
+    func allows(_ phase: Phase) -> Bool {
+        switch phase {
+        case .fresh, .reopen: true
+        case .restored: client
+        case .steady: self == .rolling || self == .live
+        }
+    }
 }
 
 private let markers = ["members", "go", "ac0-cut", "routes-closed", "finish"]
@@ -26,6 +34,7 @@ private struct Guest {
 
 final class Lab: NSObject, VZVirtualMachineDelegate {
     private let phase: Phase
+    private let mode: Mode
     private let bin: URL
     private let disks: [URL]
     private let ids: [String]
@@ -33,9 +42,12 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     private let lock: FileHandle
     private let lan: LAN
     private let fleet: Fleet?
+    private let bazel: BazelEvidence?
+    private let live: LiveProgress?
     private let rotation: Rotation?
     private let steady: SteadyEvidence?
     private let lost: Int?
+    private var observer: Int? { mode.client ? slots.firstIndex(of: 7) : nil }
     private var guests: [Guest] = []
     private let start = DispatchTime.now()
     private var members = false
@@ -50,7 +62,7 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     private var signals: [DispatchSourceSignal] = []
 
     init(root input: URL, phase: Phase, mode: Mode) throws {
-        try require(phase != .steady || mode == .rolling, "steady boot requires --rolling")
+        try require(mode.allows(phase), "phase is incompatible with lab mode")
         try directory(input)
         let root = input.resolvingSymlinksInPath()
         let descriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -61,19 +73,24 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         }
         lock = guardFile
         self.phase = phase
-        fleet = mode == .base ? nil : Fleet(phase: phase)
+        self.mode = mode
+        fleet = mode == .base || mode == .bazel ? nil : Fleet(phase: phase)
+        bazel = mode == .bazel ? BazelEvidence(phase: phase) : nil
+        live = mode == .live ? LiveProgress(phase) : nil
         rotation = mode == .rolling ? Rotation(phase: phase) : nil
-        let slots = phase == .steady ? SteadyEvidence.slots : Array(1...(mode == .base ? 6 : 7))
+        let slots = phase == .steady && mode == .rolling ? SteadyEvidence.slots
+            : Array(1...(mode == .live ? 9 : (mode == .base ? 6 : 7)))
         self.slots = slots
-        lost = phase == .reopen && mode != .fleet ? slots.firstIndex(of: mode == .rolling ? 3 : 5) : nil
+        let lostSlot = mode.client || mode == .rolling ? 3 : 5
+        lost = phase == .reopen && mode != .fleet ? slots.firstIndex(of: lostSlot) : nil
         let run = root.appendingPathComponent(phase.rawValue)
         let bin = run.appendingPathComponent("bin")
         self.bin = bin
         try directory(run)
         try directory(bin)
-        let steady = phase == .steady ? try SteadyEvidence(root: root, bin: bin) : nil
+        let steady = phase == .steady && mode == .rolling ? try SteadyEvidence(root: root, bin: bin) : nil
         self.steady = steady
-        if phase == .steady { try absent(run.appendingPathComponent("node3.log")) }
+        if steady != nil { try absent(run.appendingPathComponent("node3.log")) }
         let kernel = root.appendingPathComponent("Image")
         let initrd = root.appendingPathComponent("initrd")
         try regular(kernel, limit: 256 << 20)
@@ -83,7 +100,19 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
                         executable: !name.hasSuffix(".sh"))
         }
         for name in markers { try absent(bin.appendingPathComponent(name)) }
-        if mode != .base {
+        if mode.client {
+            try absent(bin.appendingPathComponent("cas0-cut"))
+            for name in ["rootfs.tgz", "bazel", "client.sh", "bootstrap.sh", "bazel-run.sh", "fixture.sh", "BUILD.bazel"] {
+                try regular(bin.appendingPathComponent(name), limit: 128 << 20)
+            }
+        }
+        if mode == .live {
+            for name in ["fleet.sh", "live.sh"] {
+                try regular(bin.appendingPathComponent(name), limit: 128 << 10)
+            }
+            for name in ["candidates", "roots"] { try absent(bin.appendingPathComponent(name)) }
+        }
+        if mode == .fleet || mode == .rolling {
             try regular(bin.appendingPathComponent("fleet.sh"), limit: 128 << 10)
             for name in Fleet.markers { try absent(bin.appendingPathComponent(name)) }
         }
@@ -117,8 +146,11 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
             let slot = slots[index]
             let serial = try SerialCapture(run.appendingPathComponent("node\(slot).log"))
             let config = VZVirtualMachineConfiguration()
-            config.cpuCount = slot <= 2 ? 2 : 1
-            config.memorySize = UInt64(slot <= 2 ? 1024 : 640) << 20
+            let client = mode.client && slot == 7
+            config.cpuCount = client || slot <= 2 ? 2 : 1
+            let mib = mode == .live ? (client ? 2560 : (slot <= 2 ? 768 : 448))
+                : (client ? 3072 : (slot <= 2 ? 1024 : 640))
+            config.memorySize = UInt64(mib) << 20
             let loader = VZLinuxBootLoader(kernelURL: kernel)
             loader.initialRamdiskURL = initrd
             loader.commandLine = "console=hvc0 quiet rdinit=/forge-init panic=0 forgeid=\(slot) forgephase=\(phase.rawValue)"
@@ -126,6 +158,8 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
             case .base: break
             case .fleet: loader.commandLine += " forgefleet=1"
             case .rolling: loader.commandLine += " forgefleet=2"
+            case .bazel: loader.commandLine += " forgebazel=1"
+            case .live: loader.commandLine += " forgebazel=2"
             }
             config.bootLoader = loader
             config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
@@ -215,18 +249,22 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
                      "DLAB_CLOSED", "DLAB_DEGRADED", "DLAB_DONE"]
         guard let first = fields.first else { return }
         let kind = String(first)
+        let receipt = kind == "DLAB_BAZEL"
+        let liveEvent = live != nil && (kind == "DLAB_LIVE" || kind == "DLAB_LIVE_VERIFIED")
         let enrollment = kind == "DLAB_ROOT" || kind == "DLAB_BOUND"
-        let fleetTag = fleet != nil && (rotation == nil || enrollment) ? Fleet.tags[kind] : nil
-        let fleetEvent = fleetTag != nil || (fleet != nil && rotation == nil && Fleet.bare.contains(kind))
+        let fleetTag = fleet != nil && ((rotation == nil && live == nil) || enrollment) ? Fleet.tags[kind] : nil
+        let fleetEvent = fleetTag != nil || (fleet != nil && rotation == nil && live == nil && Fleet.bare.contains(kind))
         let rotationTag = rotation != nil ? Rotation.tags[kind] : nil
         let rotationEvent = rotationTag != nil || (rotation != nil && Rotation.bare.contains(kind))
         let probe = rotation != nil && kind == "DLAB_PROBE"
-        guard kinds.contains(kind) || fleetEvent || rotationEvent || probe else {
-            if rotation != nil { throw Failure("unexpected rolling serial event from slot \(slot)") }
+        guard receipt || liveEvent || kinds.contains(kind) || fleetEvent || rotationEvent || probe else {
+            if rotation != nil || live != nil { throw Failure("unexpected rolling serial event from slot \(slot)") }
             return
         }
         let tagged = kind == "DLAB_PIN" || kind == "DLAB_READY" || fleetTag != nil || rotationTag != nil
-        guard fields.count == (probe ? 12 : (tagged ? 5 : 4)),
+        let count = receipt ? (live == nil ? 7 : 8) : (probe ? 12 : (tagged ? 5 : 4))
+        let expectedCount = liveEvent ? (kind == "DLAB_LIVE" ? 7 : 5) : count
+        guard fields.count == expectedCount,
               fields[1] == "slot=\(slot)",
               let boot = field(fields[2], "boot="),
               UUID(uuidString: boot)?.uuidString.lowercased() == boot,
@@ -241,6 +279,20 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         }
         try require(guests[index].boot == boot && !guests[index].exited
                     && !(cut && index == lost), "unexpected lifecycle evidence from slot \(slot)")
+        if receipt {
+            try require(observer == index && go && !finish, "unexpected Bazel evidence")
+            if let live {
+                try live.build(fields[4...].map(String.init), routesClosed: routesClosed, mark: mark)
+            } else if let bazel {
+                try bazel.observe(fields[4...], checked: checked, routesClosed: routesClosed)
+            } else { throw Failure("unexpected Bazel receipt") }
+            return
+        }
+        if liveEvent, let live {
+            try require(go && !finish, "rolling event outside serving window")
+            try live.observe(fields[4...].map(String.init), edge: slot - 1, mark: mark)
+            return
+        }
         if let rotation, rotationEvent {
             try rotation.observe(kind, from: slot - 1, json: rotationTag.flatMap { field(fields[4], $0) },
                                  go: go, mark: mark)
@@ -252,7 +304,18 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         }
         if let fleet, fleetEvent {
             let value = fleetTag.flatMap { field(fields[4], $0) }
-            if kind == "DLAB_BOUND" { try rotation?.checkBinding(value, roots: fleet.roots) }
+            if kind == "DLAB_BOUND" {
+                try rotation?.checkBinding(value, roots: fleet.roots)
+                if let live {
+                    let caps = [3, 4, 8, 9].compactMap(pin(at:))
+                    let actions = [5, 6].compactMap(pin(at:))
+                    let roots = fleet.roots.compactMap { $0 }
+                    try require(caps.count == 4 && actions.count == 2 && roots.count == 2, "missing live pins")
+                    let roster = LiveRoster(cas: caps, actions: actions, roots: roots)
+                    try require(value == roster.fleet, "foreign live binding")
+                    live.roster = roster
+                }
+            }
             try fleet.observe(kind, slot - 1, value: value,
                               members: members, layout: guests[index].layout, go: go,
                               mark: { try self.mark($0, $1) })
@@ -261,7 +324,7 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         switch kind {
         case "DLAB_PIN":
             let pin = field(fields[4], "pin=")
-            try require(slot >= 3 && !members && guests[index].pin == nil
+            try require(slot >= 3 && index != observer && !members && guests[index].pin == nil
                         && hex(pin) && (fleet == nil || pin != String(repeating: "0", count: 64))
                         && (steady == nil || pin != steady?.retiredPin)
                         && !guests.contains { $0.pin == pin }, "invalid storage pin")
@@ -269,22 +332,34 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
         case "DLAB_READY":
             let layout = field(fields[4], "layout=")
             try rotation?.checkLayout(layout)
+            if let live {
+                // Non-edge guests can announce readiness before enrollment.
+                if let roster = live.roster { try require(roster.layout == layout, "foreign live layout") }
+            }
             try require(members && guests[index].layout == nil && hex(layout)
                         && (fleet?.ready(slot - 1) ?? true)
                         && guests.allSatisfy { $0.layout == nil || $0.layout == layout },
                         "invalid or different layout at slot \(slot)")
             guests[index].layout = layout
         case "DLAB_CHECKED":
-            try require(phase != .steady && slot == 1 && go && !checked
-                        && (rotation != nil || (fleet?.allActive ?? true)),
+            try require((observer ?? 0) == index && go && !checked
+                        && (phase != .steady || live != nil)
+                        && (rotation != nil || live != nil || (fleet?.allActive ?? true)),
                         "unexpected healthy probe")
+            try bazel?.requireBatch(degraded: false)
             try rotation?.finishProbes()
+            if let live {
+                try require(live.batches.count == (phase == .steady ? 2 : 1), "missing initial client receipt")
+                if phase == .restored { try live.begin(1, mark) }
+            }
             checked = true
         case "DLAB_CLOSED":
             try require(slot <= 2 && cut && !guests[index].closed, "unexpected relay closure")
             guests[index].closed = true
         case "DLAB_DEGRADED":
-            try require(slot == 1 && routesClosed && !degraded, "unexpected degraded probe")
+            try require((observer ?? 0) == index && routesClosed && !degraded, "unexpected degraded probe")
+            try bazel?.requireBatch(degraded: true)
+            if let live { try require(live.complete, "missing outage receipt") }
             try rotation?.finishProbes()
             degraded = true
             try rotation?.substitute(mark: mark)
@@ -303,7 +378,10 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     private func advance() throws {
         if !members, let cas0 = steady?.retiredPin ?? pin(at: 3), let cas1 = pin(at: 4),
            let ac0 = pin(at: 5), let ac1 = pin(at: 6) {
-            if fleet != nil {
+            if live != nil {
+                guard let first = pin(at: 8), let second = pin(at: 9) else { return }
+                try mark("candidates", Data("19103=\(first)\n19104=\(second)\n".utf8))
+            } else if fleet != nil {
                 guard let candidate = pin(at: 7) else { return }
                 rotation?.configure(cas0: cas0, cas1: cas1, ac0: ac0, ac1: ac1, candidate: candidate)
                 try mark("candidate", Data("19103=\(candidate)\n".utf8))
@@ -324,12 +402,14 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
             routesClosed = true
         }
         let complete: Bool
-        if phase == .fresh {
+        if let live {
+            complete = live.complete && checked && (phase != .reopen || degraded)
+        } else if phase == .steady || (phase == .reopen && rotation != nil) {
+            complete = rotation?.restored == true
+        } else if phase == .fresh || phase == .restored || mode == .fleet {
             complete = checked
-        } else if let rotation {
-            complete = rotation.restored
         } else {
-            complete = fleet != nil ? checked : degraded
+            complete = degraded
         }
         if !finish && complete {
             try mark("finish")
@@ -340,7 +420,7 @@ final class Lab: NSObject, VZVirtualMachineDelegate {
     private func forceStopOwner(at lost: Int) throws {
         let vm = guests[lost].vm
         let slot = slots[lost]
-        let cutMarker = rotation == nil ? "ac0-cut" : "cas0-cut"
+        let cutMarker = rotation != nil || mode.client ? "cas0-cut" : "ac0-cut"
         try require(vm.canStop && vm.state == .running && !guests[lost].stopped,
                     "slot \(slot) is not running at the cut")
         cutting = true
@@ -415,9 +495,18 @@ do {
     umask(0o077)
     let args = CommandLine.arguments
     let mode = args.count == 4 ? Mode(rawValue: args[3]) : .base
+    if args == [args[0], "--live-self-test"] {
+        try testLiveProgress()
+        print("FORGE_DISPOSABLE_LIVE_CONTROLS_PASS")
+        exit(0)
+    }
+    if args.count == 3 && args[1] == "--verify-live" {
+        try verifyLive(URL(fileURLWithPath: args[2], isDirectory: true))
+        exit(0)
+    }
     guard (3...4).contains(args.count), let mode, (args.count == 3 || mode != .base),
-          let phase = Phase(rawValue: args[2]), phase != .steady || mode == .rolling else {
-        throw Failure("usage: host LAB fresh|reopen [--fleet|--rolling] | host LAB steady --rolling")
+          let phase = Phase(rawValue: args[2]), mode.allows(phase) else {
+        throw Failure("usage: host LAB fresh|reopen|restored|steady [--fleet|--rolling|--bazel|--bazel-live]")
     }
     let lab = try Lab(root: URL(fileURLWithPath: args[1], isDirectory: true), phase: phase, mode: mode)
     lab.run()
