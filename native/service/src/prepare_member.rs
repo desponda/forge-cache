@@ -205,7 +205,7 @@ pub(super) fn fd_path(file: &File) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 
-fn pin_file(directory: &File, name: &str, uid: u32) -> Result<File> {
+pub(super) fn pin_file(directory: &File, name: &str, uid: u32) -> io::Result<File> {
     let file = File::from(openat(
         directory,
         name,
@@ -214,7 +214,9 @@ fn pin_file(directory: &File, name: &str, uid: u32) -> Result<File> {
     )?);
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != uid {
-        return Err("prepare-member requires private regular store files".into());
+        return Err(io::Error::other(
+            "prepare-member requires private regular store files",
+        ));
     }
     Ok(file)
 }

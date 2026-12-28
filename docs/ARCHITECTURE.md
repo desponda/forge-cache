@@ -1,5 +1,9 @@
 # Architecture
 
+[Pod-bound cycle owners](DISPOSABLE_CYCLE.md#bind-a-disposable-volume-to-a-pod-uid)
+check the UID and local volume binding before strict typed loopback startup.
+Durable fleet enrollment remains outside the owner volume.
+
 A protected shared-large catalog can [sweep one stopped owner](LARGE_VOLUME_REUSE.md)
 after receipt retirement. An exclusive audit establishes last references
 under a catalog barrier. The durable index loses those references before

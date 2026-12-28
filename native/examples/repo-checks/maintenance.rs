@@ -718,6 +718,8 @@ mod tests {
             "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
             "prepare-member [--large|--disposable|--large-cycle] DIR",
+            "pod-cycle-init ROOT POD_UID",
+            "pod-cycle-owner ROOT POD_UID PIN PORT",
         ] {
             assert!(usage.split(" | ").any(|command| command == expected));
         }
@@ -737,6 +739,8 @@ mod tests {
             "disposable-edge FILE PORT [--spool DIR]",
             "disposable-edge-capacity FILE [--require-writable]",
             "prepare-member [--large|--disposable|--large-cycle] DIR",
+            "pod-cycle-init ROOT POD_UID",
+            "pod-cycle-owner ROOT POD_UID PIN PORT",
         ] {
             assert!(matches(&config["usageCommands"], expected), "{expected}");
         }
@@ -769,6 +773,8 @@ mod tests {
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
         for id in [
             "prepare-member",
+            "pod-cycle-init",
+            "pod-cycle-owner",
             "disposable-turnover-layout",
             "disposable-live-edge",
             "disposable-live-capacity",

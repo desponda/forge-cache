@@ -496,3 +496,153 @@ async fn check_stream() {
     drop((frames, stream));
     stop(next).await;
 }
+
+fn pod_start(dir: &Path, uid: &str, pin: &str) -> Command {
+    let mut cmd = command();
+    settings(&mut cmd, 4096, 2)
+        .arg("pod-cycle-owner")
+        .arg(dir)
+        .args([uid, pin, "0"]);
+    cmd
+}
+
+fn pod_init(dir: &Path, uid: &str) -> String {
+    let result = process::output(
+        settings(&mut command(), 4096, 2)
+            .arg("pod-cycle-init")
+            .arg(dir)
+            .arg(uid),
+        WAIT,
+        8192,
+    )
+    .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn pod_cycle_owner_proves_incarnation_and_files_before_readiness() {
+    use std::fs;
+
+    const UID: &str = "10000000-0000-0000-0000-000000000001";
+    const NEW_UID: &str = "10000000-0000-0000-0000-000000000002";
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("pod").unwrap();
+    let fresh = root.store("fresh").unwrap();
+    let pin = pod_init(&dir, UID);
+    let store = dir.join("store");
+    let index = store.join(INDEX);
+    let original = fs::read(&index).unwrap();
+    rejected(&root, pod_start(&dir, NEW_UID, &pin));
+    rejected(&root, pod_start(&fresh, UID, &pin));
+    assert!(fs::read_dir(&fresh).unwrap().next().is_none());
+    let new_pin = pod_init(&fresh, NEW_UID);
+    assert_ne!(pin, new_pin);
+    rejected(&root, pod_start(&dir, UID, &new_pin));
+    assert_eq!(fs::read(&index).unwrap(), original);
+
+    // Model a provisioner stopping after the store is durable, first
+    // with no binding written and then with only the staged record.
+    let record = dir.join("pod-cycle.v1");
+    let staged = dir.join(".pod-cycle.v1");
+    let saved_record = fresh.join("saved-record");
+    let binding = fs::read(&record).unwrap();
+    fs::rename(&record, &saved_record).unwrap();
+    for record_staged in [false, true] {
+        if record_staged {
+            fs::rename(&saved_record, &staged).unwrap();
+        }
+        rejected(&root, pod_start(&dir, UID, &pin));
+        assert!(!record.exists());
+        assert_eq!(staged.exists(), record_staged);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1 + usize::from(record_staged)
+        );
+        assert_eq!(fs::read(&index).unwrap(), original);
+        assert_eq!(fs::metadata(store.join(SEGMENT)).unwrap().len(), 0);
+    }
+    assert_eq!(fs::read(&staged).unwrap(), binding);
+    fs::rename(&staged, &record).unwrap();
+    let mut wrong_limits = pod_start(&dir, UID, &pin);
+    wrong_limits.env("FORGE_MAX_OBJECTS", "3");
+    rejected(&root, wrong_limits);
+
+    let mut legacy_pin = pod_start(&dir, UID, &pin);
+    legacy_pin.env("FORGE_LARGE_CYCLE_PIN", &pin);
+    rejected(&root, legacy_pin);
+
+    let root_guard = fs::File::open(&dir).unwrap();
+    let live = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
+    assert!(matches!(
+        root_guard.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    rejected(&root, pod_start(&dir, UID, &pin));
+    let data = b"same pod after restart";
+    let digest = digest(data);
+    let typed = format!("cycle-v1.{pin}");
+    assert_eq!(
+        statuses(channel(&live).await, &typed, &[(&digest, data)]).await,
+        [0]
+    );
+    stop(live).await;
+
+    for crash_after_read in [true, false] {
+        let mut live = root.start(pod_start(&dir, UID, &pin), WAIT).unwrap();
+        let client = channel(&live).await;
+        require_capabilities(client.clone(), &pin).await;
+        let reply = ContentAddressableStorageClient::new(client)
+            .batch_read_blobs(request(
+                Some(&typed),
+                api::BatchReadBlobsRequest {
+                    digests: vec![digest.clone()],
+                    digest_function: 1,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        let rows = identity(reply, &typed).responses;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].digest.as_ref(), Some(&digest));
+        assert_eq!(rows[0].compressor, 0);
+        assert!(rows[0].status.is_none());
+        assert_eq!(rows[0].data.as_ref(), data);
+        if crash_after_read {
+            assert!(!live.crash(WAIT).unwrap().status.success());
+        } else {
+            stop(live).await;
+        }
+    }
+    root_guard.try_lock().unwrap();
+    drop(root_guard);
+
+    let saved = fresh.join("saved-store");
+    fs::rename(&store, &saved).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    fs::rename(fresh.join("store"), &store).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    fs::rename(&store, fresh.join("store")).unwrap();
+    fs::rename(&saved, &store).unwrap();
+    let saved_index = fresh.join("saved-index");
+    fs::rename(&index, &saved_index).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    fs::copy(fresh.join("store").join(INDEX), &index).unwrap();
+    let substitute = fs::read(&index).unwrap();
+    rejected(&root, pod_start(&dir, UID, &pin));
+    assert_eq!(fs::read(&index).unwrap(), substitute);
+
+    // A valid foreign index written into the original inode reaches the
+    // existing cycle pin check. It must never trim the original segment.
+    fs::rename(&saved_index, &index).unwrap();
+    fs::write(&index, substitute).unwrap();
+    let segment = store.join(SEGMENT);
+    let payload = fs::read(&segment).unwrap();
+    assert!(!payload.is_empty());
+    rejected(&root, pod_start(&dir, UID, &pin));
+    assert_eq!(fs::read(&segment).unwrap(), payload);
+}

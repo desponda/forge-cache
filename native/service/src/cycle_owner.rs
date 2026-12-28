@@ -38,6 +38,8 @@ use tonic::{
     Request, Response, Status, Streaming, codegen::BoxStream, metadata::AsciiMetadataValue,
 };
 
+pub(super) mod pod;
+
 const PIN_ENV: &str = "FORGE_LARGE_CYCLE_PIN";
 const LIMITS: [&str; 3] = ["FORGE_MAX_BYTES", "FORGE_MAX_OBJECTS", "FORGE_MAX_PARTS"];
 type Startup<T> = Result<T, Box<dyn std::error::Error>>;
@@ -82,12 +84,20 @@ fn check_directory(path: &Path, original: &Metadata) -> io::Result<()> {
 pub(super) fn prepare(path: &Path) -> Startup<()> {
     let [bytes, objects, parts] = validate_settings(false)?;
     let (directory, metadata) = crate::prepare_member::private_directory(path)?;
-    let pinned = pinned_directory(&directory);
-    drop(bytestream::Budget::open_with_floor(&pinned, 0)?);
-    let store = LargeCycle::create(&pinned, bytes, objects, parts)?;
+    let store = provision(&directory, [bytes, objects, parts])?;
     check_directory(path, &metadata)?;
     let pin = store.member_id();
     drop(store);
+    print_pin(pin)
+}
+
+fn provision(directory: &File, [bytes, objects, parts]: [u64; 3]) -> Startup<LargeCycle> {
+    let pinned = pinned_directory(directory);
+    drop(bytestream::Budget::open_with_floor(&pinned, 0)?);
+    Ok(LargeCycle::create(&pinned, bytes, objects, parts)?)
+}
+
+fn print_pin(pin: [u8; 32]) -> Startup<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{:x}", Output::<Sha256>::from(pin))?;
     stdout.flush()?;
@@ -106,12 +116,25 @@ pub(super) async fn serve(args: &[String], pin: &OsStr) -> Startup<()> {
     if pin == [0; 32] {
         return Err("expected a nonzero cycle member pin".into());
     }
-    let [bytes, objects, parts] = validate_settings(true)?;
+    let limits = validate_settings(true)?;
+    let path = Path::new(dir);
+    let (directory, metadata) = crate::prepare_member::private_directory(path)?;
+    serve_locked(directory, pin, port, limits, |_| {
+        check_directory(path, &metadata)
+    })
+    .await
+}
+
+async fn serve_locked(
+    directory: File,
+    pin: [u8; 32],
+    port: u16,
+    [bytes, objects, parts]: [u64; 3],
+    check_identity: impl FnOnce(&File) -> io::Result<()>,
+) -> Startup<()> {
     let floor = crate::limit("FORGE_MIN_FREE_BYTES", 0)?;
     let verify = crate::local_verification()?;
     let mut shutdown = shutdown::Shutdown::install()?;
-    let path = Path::new(dir);
-    let (directory, metadata) = crate::prepare_member::private_directory(path)?;
     let pinned = pinned_directory(&directory);
     let staging = bytestream::Budget::open_with_floor(&pinned, floor)?;
     let mut store = LargeCycle::open(&pinned, pin, bytes, objects, parts)?;
@@ -120,7 +143,7 @@ pub(super) async fn serve(args: &[String], pin: &OsStr) -> Startup<()> {
     store.on_commit_failure(move || {
         let _ = failed.send(());
     });
-    check_directory(path, &metadata)?;
+    check_identity(&directory)?;
     if shutdown.requested().await {
         return Ok(());
     }

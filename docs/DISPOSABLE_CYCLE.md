@@ -63,6 +63,41 @@ rolling root and reject RAM caching and download handoff. Use
 fleet before sending traffic. Logical live bytes and segment occupancy are
 capacity observations. Device write cost requires separate measurement.
 
+## Bind a disposable volume to a Pod UID
+
+For trusted local Linux startup, use a dedicated empty mode-0700 child
+owned by the service UID on a disk-backed emptyDir. Arrange write access
+to the parent when provisioning the mount, then create the child as that
+UID. First use requires a separate authorization from durable placement
+control. With the same quota variables as above, run
+`forge-service pod-cycle-init ROOT POD_UID` once and retain its printed pin
+with the admitted Pod UID. Start or restart using the retained pin and
+the canonical lowercase Pod UID supplied by the launcher. Leave
+`FORGE_LARGE_CYCLE_PIN` unset for these commands.
+
+```sh
+"$FORGE" pod-cycle-init "$ROOT" "$POD_UID"
+```
+
+```sh
+"$FORGE" pod-cycle-owner "$ROOT" "$POD_UID" "$ENROLLED_PIN" "$OWNER_PORT"
+```
+
+Startup checks the local record, quotas, directory and file identities,
+then strictly reopens the cycle store and checks its member pin before
+binding loopback. The root and store are locked during serving. An
+incomplete init or a missing disk requires operator reconciliation.
+A new Pod requires fresh enrollment. An empty disk cannot establish first
+use on its own. Ready, Pod name and Pod IP supply no enrollment proof.
+
+Keep the volume exclusively owned and do not edit, copy over, or restore
+these files in place. File identities detect ordinary substitutions with
+different inodes. An in-place overwrite can preserve an inode. The
+existing redb opener can touch that index header before the cycle pin
+check refuses it. A foreign member pin prevents payload recovery and
+readiness. This local check provides no Kubernetes attestation or remote
+transport. The existing chart still serves its gated loopback profile.
+
 ## Change owners or roll back clients
 
 Use the [replacement procedure](OWNER_ROTATION.md#prepare-a-fresh-candidate-and-select-it)
