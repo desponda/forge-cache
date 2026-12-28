@@ -3,12 +3,11 @@ use super::*;
 
 const STATUS_SCHEMA: &str = "forge-rolling-converge-status-v1";
 
-fn report(plan: &Plan, progress: &Progress, phase: &str, reason: &str) -> String {
+fn report(plan: &Plan, progress: &Progress, phase: &str, reason: &str) -> Value {
     json!({"schema":STATUS_SCHEMA, "phase":phase, "reason":reason,
         "head_sha256":progress.head, "generation":progress.generation,
         "desired_count":plan.desired.len(), "enrolled_count":progress.count,
         "remaining":plan.desired.len() - progress.count})
-    .to_string()
 }
 
 fn active(
@@ -47,7 +46,7 @@ fn inspect_journal(
     fleet: &str,
     roots: &[PathBuf],
     rows: &[Receipt],
-) -> Result<String> {
+) -> Result<Value> {
     let steps = (plan.desired.len() - progress.count).div_ceil(MAX_ADDITIONS);
     let (existing, stages) = saved_steps(parent, steps)?;
     for step in 0..existing {
@@ -115,6 +114,13 @@ fn inspect_journal(
 }
 
 pub(crate) fn observe(args: &[String]) -> Result<String> {
+    observe_with(args, |report, _, _, _| Ok(report.to_string()))
+}
+
+pub(in super::super) fn observe_with<T>(
+    args: &[String],
+    finish: impl FnOnce(Value, &Progress, &str, &[Receipt]) -> Result<T>,
+) -> Result<T> {
     let (plan, path, binding) = request(args)?;
     let head = string(&binding["head"])?;
     let parent = if exists(&path)? {
@@ -131,34 +137,40 @@ pub(crate) fn observe(args: &[String]) -> Result<String> {
         deadline: Instant::now() + STEP_LIMIT,
     };
     let (roots, rows) = ordered_statuses(&service, &plan.forge, &plan.map, plan.roots.clone())?;
-    let result = if let Some((parent, (progress, fleet))) = parent.as_ref().zip(start) {
-        inspect_journal(&plan, parent, progress, &fleet, &roots, &rows)?
-    } else {
-        let layout = check_predecessor(&plan.map, &roots, &rows, head)?;
-        if sha(&layout) != plan.base {
-            return Err("convergence layout changed".into());
-        }
-        let first = &rows[0];
-        let tail = desired_tail(&first.roster, &plan.desired)?;
-        if !tail.is_empty() {
-            check_layout_additions(&layout, tail)?;
-        }
-        first
-            .generation
-            .checked_add(tail.len().div_ceil(MAX_ADDITIONS) as u64)
-            .ok_or("generation limit reached")?;
-        let progress = Progress {
-            head: head.into(),
-            count: first.count,
-            generation: first.generation,
-        };
-        let (phase, reason) = if tail.is_empty() {
-            ("active", "unchanged")
+    let (result, predecessor, fleet) =
+        if let Some((parent, (progress, fleet))) = parent.as_ref().zip(start) {
+            let result = inspect_journal(&plan, parent, progress.clone(), &fleet, &roots, &rows)?;
+            (result, progress, fleet)
         } else {
-            ("pending", "no_journal")
+            let layout = check_predecessor(&plan.map, &roots, &rows, head)?;
+            if sha(&layout) != plan.base {
+                return Err("convergence layout changed".into());
+            }
+            let first = &rows[0];
+            let tail = desired_tail(&first.roster, &plan.desired)?;
+            if !tail.is_empty() {
+                check_layout_additions(&layout, tail)?;
+            }
+            first
+                .generation
+                .checked_add(tail.len().div_ceil(MAX_ADDITIONS) as u64)
+                .ok_or("generation limit reached")?;
+            let progress = Progress {
+                head: head.into(),
+                count: first.count,
+                generation: first.generation,
+            };
+            let (phase, reason) = if tail.is_empty() {
+                ("active", "unchanged")
+            } else {
+                ("pending", "no_journal")
+            };
+            (
+                report(&plan, &progress, phase, reason),
+                progress,
+                first.fleet.clone(),
+            )
         };
-        report(&plan, &progress, phase, reason)
-    };
     let (confirmed_roots, confirmed) =
         ordered_statuses(&service, &plan.forge, &plan.map, plan.roots.clone())?;
     require_unchanged(&roots, &rows, &confirmed_roots, &confirmed)?;
@@ -167,7 +179,7 @@ pub(crate) fn observe(args: &[String]) -> Result<String> {
     } else if exists(&path)? {
         return Err("convergence journal appeared during the progress query".into());
     }
-    Ok(result)
+    finish(result, &predecessor, &fleet, &confirmed)
 }
 
 fn require_unchanged(

@@ -12,6 +12,9 @@ use std::fs;
 #[path = "../../examples/rolling-expand.rs"]
 pub(super) mod expand;
 
+#[path = "expandcli/enrollment.rs"]
+mod enrollment;
+
 fn path(path: &Path) -> String {
     path.to_str().unwrap().into()
 }
@@ -804,12 +807,13 @@ async fn converge_wide(interrupt: bool) {
     let action_ports = [&left, &right].map(|socket| socket.local_addr().unwrap().port());
     let action_dirs = ["ac-a", "ac-b"].map(|name| root.store(name).unwrap());
     let pins = action_dirs.each_ref().map(|dir| prepare(dir));
+    let action_members = member_list(action_ports, &pins);
     setup(
         command()
             .arg("disposable-layout")
             .arg(&map)
             .arg(members[..8].join(","))
-            .arg(member_list(action_ports, &pins)),
+            .arg(&action_members),
     );
     let actions = [left, right]
         .into_iter()
@@ -857,7 +861,12 @@ async fn converge_wide(interrupt: bool) {
     }
     let mut tranches = Vec::new();
     let genesis = rows(&fleet);
-    let op = root.path().join("convergence");
+    let mut controller = interrupt
+        .then(|| enrollment::Controller::start(&root, &fleet, &genesis, &members, &action_members));
+    let op = controller.as_ref().map_or_else(
+        || root.path().join("convergence"),
+        |controller| controller.journal.clone(),
+    );
     let args = [
         "converge".into(),
         env!("CARGO_BIN_EXE_forge-service").into(),
@@ -891,16 +900,16 @@ async fn converge_wide(interrupt: bool) {
                 .contains("two to eight roots")
         );
         assert!(!op.exists());
-        let error = expand::run(&args, |verb, index| {
-            assert_eq!((verb, index), ("prepare", 0));
-            Err("lost first convergence prepare reply".into())
-        })
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("lost first convergence prepare reply")
+        let mut writer = controller.take().unwrap();
+        writer.interrupt(
+            |verb, index| {
+                assert_eq!((verb, index), ("prepare", 0));
+                Err("lost first convergence prepare reply".into())
+            },
+            "lost first convergence prepare reply",
         );
+        let mut writer = writer.reopen();
+        writer.refused_drift(&fleet);
         assert!(!op.join("step-000/prepared-0.json").exists());
         assert!(!op.join("step-001").exists());
         progress(
@@ -946,39 +955,36 @@ async fn converge_wide(interrupt: bool) {
         fs::write(&before_file, before).unwrap();
 
         let mut first_cut = false;
-        let error = expand::run(&args, |verb, step| {
-            if (verb, step) == ("activate", 0) {
-                assert!(!first_cut, "repeated first activation barrier");
-                first_cut = true;
-                let split = rows(&fleet);
-                fleet.check(0, &split[0], "active", 1);
-                fleet.check(1, &split[1], "prepared", 1);
-                assert_eq!(split[0]["head_sha256"], split[1]["head_sha256"]);
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(traffic.mixed(
-                        0,
-                        &clients,
-                        &old,
-                        &action_key,
-                        &action,
-                    ))
-                });
-            }
-            if (verb, step) == ("checkpoint", 0) {
-                let refused = invoke(&args).unwrap_err();
-                assert!(
-                    refused.contains("operation directory unavailable"),
-                    "{refused}"
-                );
-                return Err("lost first convergence checkpoint".into());
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("lost first convergence checkpoint")
+        writer.interrupt(
+            |verb, step| {
+                if (verb, step) == ("activate", 0) {
+                    assert!(!first_cut, "repeated first activation barrier");
+                    first_cut = true;
+                    let split = rows(&fleet);
+                    fleet.check(0, &split[0], "active", 1);
+                    fleet.check(1, &split[1], "prepared", 1);
+                    assert_eq!(split[0]["head_sha256"], split[1]["head_sha256"]);
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(traffic.mixed(
+                            0,
+                            &clients,
+                            &old,
+                            &action_key,
+                            &action,
+                        ))
+                    });
+                }
+                if (verb, step) == ("checkpoint", 0) {
+                    let refused = invoke(&args).unwrap_err();
+                    assert!(
+                        refused.contains("operation directory unavailable"),
+                        "{refused}"
+                    );
+                    return Err("lost first convergence checkpoint".into());
+                }
+                Ok(())
+            },
+            "lost first convergence checkpoint",
         );
         assert!(first_cut, "first activation foreground barrier did not run");
         let cut = rows(&fleet);
@@ -1127,30 +1133,27 @@ async fn converge_wide(interrupt: bool) {
         // With both child journals published, restore the cap condition.
         // Stop after the final step's first activation commits.
         fs::rename(archive.join(stage_name), op.join(stage_name)).unwrap();
-        let error = expand::run(&args, |verb, index| {
-            if (verb, index) == ("activate", 0) {
-                let split = rows(&fleet);
-                fleet.check(0, &split[0], "active", 2);
-                fleet.check(1, &split[1], "prepared", 2);
-                assert_eq!(split[0]["head_sha256"], split[1]["head_sha256"]);
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(traffic.mixed(
-                        1,
-                        &clients,
-                        &old,
-                        &action_key,
-                        &action,
-                    ))
-                });
-                return Err("lost final step activation reply".into());
-            }
-            Ok(())
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("lost final step activation reply"),
-            "{error}"
+        writer.interrupt(
+            |verb, index| {
+                if (verb, index) == ("activate", 0) {
+                    let split = rows(&fleet);
+                    fleet.check(0, &split[0], "active", 2);
+                    fleet.check(1, &split[1], "prepared", 2);
+                    assert_eq!(split[0]["head_sha256"], split[1]["head_sha256"]);
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(traffic.mixed(
+                            1,
+                            &clients,
+                            &old,
+                            &action_key,
+                            &action,
+                        ))
+                    });
+                    return Err("lost final step activation reply".into());
+                }
+                Ok(())
+            },
+            "lost final step activation reply",
         );
         let partial = rows(&fleet);
         assert_eq!(
@@ -1193,9 +1196,32 @@ async fn converge_wide(interrupt: bool) {
         traffic.refused_bytes(&owners, &members).await;
         assert_eq!(rows(&fleet), partial);
         assert_eq!(step_evidence(&first_step), first_evidence);
+        controller = Some(writer.reopen());
     }
     let first_step = op.join("step-000");
     let first_before_retry = interrupt.then(|| step_evidence(&first_step));
+    if let Some(writer) = &mut controller {
+        writer.interrupt(
+            |verb, step| {
+                assert!((verb, step) != ("activate", 0), "leader activated twice");
+                if (verb, step) == ("checkpoint", 1) {
+                    return Err("lost final convergence checkpoint".into());
+                }
+                Ok(())
+            },
+            "lost final convergence checkpoint",
+        );
+        let cut = rows(&fleet);
+        progress(
+            &args,
+            &fleet,
+            ("recovery", "checkpoint_missing"),
+            (19, 19),
+            &cut[0],
+        );
+        assert!(!op.join("step-001/checkpoint").exists());
+        writer.finish();
+    }
     let done = invoke(&args).unwrap();
     if let Some(before) = first_before_retry {
         assert_eq!(step_evidence(&first_step), before);
@@ -1224,6 +1250,10 @@ async fn converge_wide(interrupt: bool) {
         [0, 1].map(|step| step_evidence(&op.join(format!("step-{step:03}")))),
         complete_evidence
     );
+    if let Some(mut writer) = controller {
+        writer.idle();
+        assert_eq!(root_records(&fleet), complete_roots);
+    }
     tranches.push(acknowledge_tranche(&clients[0], &[8, 16, 19], &owners[18], &members[18]).await);
     let first = read_json(&op.join("step-000/verified-0.json"));
     let second = read_json(&op.join("step-001/verified-0.json"));
