@@ -40,7 +40,9 @@ direct growth from eight to nineteen owners under load and repeated journal
 recovery before integrating an orchestrator. Keep the control roots
 durable and admit each newly provisioned owner by its pinned identity.
 The [convergence companion](OWNER_ROTATION.md#converge-in-one-invocation)
-can drive the same append chain from one durable operation directory.
+can drive the same append chain from one durable operation directory. Its
+[progress query](OWNER_ROTATION.md#inspect-convergence-progress) reports
+verified enrollment separately from desired width while recovery is pending.
 Run the [isolated Linux process fixture](VERIFICATION.md#desired-roster-convergence)
 before assigning a production qualification gate. Kubernetes scale
 events, Pod incarnation admission and ephemeral loss recovery still

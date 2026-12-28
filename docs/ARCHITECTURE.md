@@ -468,7 +468,10 @@ bounded roster with its parent digest and phase. The lowest enrolled
 root selects the next roster. The
 [convergence companion](OWNER_ROTATION.md#converge-in-one-invocation)
 uses one durable operation directory to chain verified append
-receipts while the operator serializes fleet mutations. No data is copied. Prepared frontends
+receipts while the operator serializes fleet mutations. Its
+[progress query](OWNER_ROTATION.md#inspect-convergence-progress) compares live
+root receipts with the journal without publishing evidence or advancing
+placement. No data is copied. Prepared frontends
 read the replacement in every historical placement and refuse writes to the
 changing slot. After all groups have adopted this view, activation can
 enable writes one group at a time. Once the first upload frame identifies

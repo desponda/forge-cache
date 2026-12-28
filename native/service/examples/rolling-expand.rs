@@ -5,7 +5,7 @@
 #[path = "rolling-expand/control.rs"]
 mod control;
 
-const USAGE: &str = "usage: rolling-expand preview|apply FORGE MAP HEAD ADDITIONS OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand reconcile FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand converge FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand resume OP_DIR";
+const USAGE: &str = "usage: rolling-expand preview|apply FORGE MAP HEAD ADDITIONS OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand reconcile FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand converge|converge-status FORGE MAP HEAD DESIRED OP_DIR ROOT ROOT [ROOT ...]\n       rolling-expand resume OP_DIR";
 
 #[cfg(target_os = "linux")]
 pub(crate) fn run(
