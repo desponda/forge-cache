@@ -2,7 +2,7 @@
 //! requests on that view. Take the next guard before releasing this one.
 //! A stopped watcher can delay an operation but cannot endorse it.
 use super::super::{Placement, Routes, Switch, paths::Paths, switch::connect_members};
-use super::{Change, Epoch, Layout, Profile, Result, State, unchanged};
+use super::{Change, Epoch, Layout, Member, Profile, Result, State, unchanged};
 use std::{
     fs::File,
     future::Future,
@@ -99,6 +99,10 @@ struct Listener {
 }
 
 impl Listener {
+    fn new_peers(&self, members: &[Member]) -> Result<Vec<super::super::super::Frontend>> {
+        connect_members(members, self.base.owners.first(), self.profile)
+    }
+
     fn install(&self, current: &Installed, previous: Option<&Epoch>) -> Result<()> {
         let view = &current.view.epoch;
         if view.owners.iter().any(|&(p, _)| p == self.port) {
@@ -110,11 +114,7 @@ impl Listener {
             if previous.is_some_and(|old| old.owners.get(slot) == Some(member)) {
                 peers.push(prior.owners[slot].clone());
             } else {
-                peers.extend(connect_members(
-                    std::slice::from_ref(member),
-                    self.base.owners.first(),
-                    self.profile,
-                )?);
+                peers.extend(self.new_peers(std::slice::from_ref(member))?);
             }
         }
         let blocked = match view.change {
@@ -126,14 +126,14 @@ impl Listener {
     }
 }
 
-pub(in super::super) fn attach(
+fn attach_context(
     map: Layout,
     path: &Path,
     state: State,
     base: Routes,
     port: u16,
     switch: Arc<Switch>,
-) -> Result<impl Future<Output = ()> + Send + 'static> {
+) -> Result<(Arc<Root>, Listener, Installed)> {
     let profile = map.profile;
     let root = Arc::new(Root {
         initial: base.paths.base()?,
@@ -147,8 +147,20 @@ pub(in super::super) fn attach(
         port,
         switch,
     };
-    let mut current = root.load(None)?;
+    let current = root.load(None)?;
     listener.install(&current, None)?;
+    Ok((root, listener, current))
+}
+
+pub(in super::super) fn attach(
+    map: Layout,
+    path: &Path,
+    state: State,
+    base: Routes,
+    port: u16,
+    switch: Arc<Switch>,
+) -> Result<impl Future<Output = ()> + Send + 'static> {
+    let (root, listener, mut current) = attach_context(map, path, state, base, port, switch)?;
     Ok(async move {
         let mut reported = false;
         loop {
@@ -171,6 +183,10 @@ pub(in super::super) fn attach(
         }
     })
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "watch/observers.rs"]
+mod observers;
 
 #[cfg(test)]
 mod tests {

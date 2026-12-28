@@ -270,13 +270,21 @@ async fn verify_destinations(
     profile: Profile,
 ) -> Result<()> {
     let candidates = switch::connect_members(members, None, profile)?;
-    profile.check_peers(&candidates).await?;
+    verify_pinned_destinations(&candidates, require_empty, profile).await
+}
+
+async fn verify_pinned_destinations(
+    candidates: &[super::super::Frontend],
+    require_empty: bool,
+    profile: Profile,
+) -> Result<()> {
+    profile.check_peers(candidates).await?;
     let capacity_profile = if profile.large() {
         migration::Profile::Large
     } else {
         migration::Profile::Standard
     };
-    for reading in capacity::probe(&candidates, capacity_profile).await? {
+    for reading in capacity::probe(candidates, capacity_profile).await? {
         let sample = reading.map_err(|_| "could not confirm pinned CAS candidate")?;
         if !sample.segment_writable {
             return Err("CAS candidate is not writable".into());

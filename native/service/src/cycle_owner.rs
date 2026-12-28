@@ -129,11 +129,30 @@ async fn serve_locked(
     directory: File,
     pin: [u8; 32],
     port: u16,
-    [bytes, objects, parts]: [u64; 3],
+    limits: [u64; 3],
     check_identity: impl FnOnce(&File) -> io::Result<()>,
 ) -> Startup<()> {
     let floor = crate::limit("FORGE_MIN_FREE_BYTES", 0)?;
     let verify = crate::local_verification()?;
+    serve_configured(
+        directory,
+        pin,
+        limits,
+        check_identity,
+        (floor, verify),
+        async { TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await },
+    )
+    .await
+}
+
+async fn serve_configured(
+    directory: File,
+    pin: [u8; 32],
+    [bytes, objects, parts]: [u64; 3],
+    check_identity: impl FnOnce(&File) -> io::Result<()>,
+    (floor, verify): (u64, bool),
+    bind: impl Future<Output = io::Result<TcpListener>>,
+) -> Startup<()> {
     let mut shutdown = shutdown::Shutdown::install()?;
     let pinned = pinned_directory(&directory);
     let staging = bytestream::Budget::open_with_floor(&pinned, floor)?;
@@ -148,7 +167,7 @@ async fn serve_locked(
         return Ok(());
     }
 
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = bind.await?;
     let identity = incoming::member_header(&pin);
     let admission = AdmissionLayer::new(Some(identity.clone())).for_cycle_owner();
     let owner = CycleOwner {
@@ -180,6 +199,40 @@ async fn serve_locked(
         result = serve_routes(shutdown, listener, routes.routes(), admission) => result,
         Ok(()) = failure => Err("uncertain cycle commit, strict reopen required".into()),
     }
+}
+
+/// Prepare isolated fixture media, then serve by strictly reopening its pin
+/// through the ordinary Cycle dispatcher on an already reserved socket.
+#[cfg(test)]
+pub(crate) fn fixture_owner(
+    path: PathBuf,
+    listener: TcpListener,
+    seed: Option<&[u8]>,
+) -> Startup<(
+    [u8; 32],
+    impl Future<Output = Startup<()>> + Send + 'static + use<>,
+)> {
+    use sha2::Digest as _;
+
+    let limits = [4096, 16, 32];
+    let (directory, metadata) = crate::prepare_member::private_directory(&path)?;
+    let mut store = provision(&directory, limits)?;
+    if let Some(bytes) = seed {
+        store.put(Sha256::digest(bytes).into(), bytes)?;
+    }
+    let pin = store.member_id();
+    drop(store);
+    Ok((
+        pin,
+        serve_configured(
+            directory,
+            pin,
+            limits,
+            move |_| check_directory(&path, &metadata),
+            (0, false),
+            std::future::ready(Ok(listener)),
+        ),
+    ))
 }
 
 struct State {

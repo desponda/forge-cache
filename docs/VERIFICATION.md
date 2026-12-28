@@ -23,6 +23,18 @@ foreign store in the original media directory.
 These checks qualify local startup and restart. Kubernetes discovery and
 enrollment require separate verification.
 
+## Observe a prospective Cycle owner from both rolling edges
+
+The Linux bin case `live_edge_contexts_and_admin_observe_one_prospective_cycle_owner`
+uses two live loopback rolling listeners and the normal admin destination
+check. Each checks the prospective owner's actual typed Cycle capabilities
+and pinned empty, writable capacity before the roster changes. Exhaust
+only A's unary budget, reject missing, replayed, mixed and stale evidence,
+and require exact reads through the prior placement. After adoption,
+require a write at the exact new pin and a read through the other unchanged
+listener. The in-process observation checks do not exercise independent
+network paths, Kubernetes identity, or remote authorization.
+
 ## Build through owner filesystem loss
 
 Run the [five-volume guest procedure](../test/guest/disposable-owner/README.md)
