@@ -1940,6 +1940,48 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
     }
 
     #[test]
+    fn rolling_owner_count_guide_checks_fence_local_aliases_and_real_owner_commands() {
+        let forms = [json!({"id":"owner", "default":true, "prefix":[], "minArgs":2, "maxArgs":2})];
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms: &forms,
+            usage: "DIR PORT",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        let guide = include_str!("../../../docs/OWNER_ROTATION.md");
+        let count = guide
+            .split("## Count verified owners after growth")
+            .nth(1)
+            .unwrap();
+        scan.guide(count, DISPOSABLE_ROLLING_GUIDE);
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+
+        scan.guide(
+            r#"```sh
+EXPAND="$PWD/native/service/target/release/examples/rolling-expand"
+"$EXPAND" owner-count "$FORGE" "$MAP" "$HEAD" "$ROOT_A" "$ROOT_B"
+"$FORGE" "$OWNER_DIR"
+"$FORGE" "$OWNER_DIR" 19101 extra
+```
+
+```sh
+"$EXPAND" owner-count "$FORGE" "$MAP" "$HEAD" "$ROOT_A" "$ROOT_B"
+```"#,
+            DISPOSABLE_ROLLING_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "missing arguments for owner: got 1, need 2",
+                "extra arguments for owner: got 3, max 2",
+                "extra arguments for owner: got 4, max 2",
+            ]
+            .map(|error| format!("{DISPOSABLE_ROLLING_GUIDE}: {error}")),
+        );
+    }
+
+    #[test]
     fn checks_wrapped_aliases_and_paths_with_shell_terminators() {
         let forms = [
             json!({"id":"check", "prefix":["check"], "minArgs":1,"maxArgs":1}),
