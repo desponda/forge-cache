@@ -2600,6 +2600,11 @@ With Helm on PATH, run the offline mount and cleanup faults using
 `cargo run --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
 The fixture uses a local stand-in for kubectl. It renders the actual audit template
 and checks the container, writable root mount, claim identity and deletion rules.
+The five offline Helm calls share 25 seconds of elapsed command time. The first
+can use up to 10 seconds for startup and rendering. Each later call gets at most
+5 seconds or the remaining budget, whichever is smaller. The shell guards keep
+their own deadlines. Run the budget and failure checks on Unix without Helm
+using `cargo test --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
 
 The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
 a CLI replay using deterministic snapshots. Run it on Linux from the
