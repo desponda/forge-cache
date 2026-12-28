@@ -157,9 +157,8 @@ fn exercise_prefix(live: bool) {
     let capacity = end + REST;
     let slots = if live { 3 } else { 2 };
     let indexed = OBJECT + GUARD.len() + if live { COMMAND.len() } else { 0 };
-    let open =
-        |strict| Store::open_disposable(&dir.0, capacity as u64, slots, PARTS, strict).unwrap();
-    let store = open(false);
+    let open = |strict| Store::open_disposable(&dir.0, capacity as u64, slots, PARTS, strict);
+    let store = open(false).expect("create mixed turnover store");
     let pin = store.member_id().unwrap().unwrap();
     let mut cache = retain(store);
     for body in [COMMAND.as_slice(), &old, &GUARD] {
@@ -209,7 +208,8 @@ fn exercise_prefix(live: bool) {
     };
     check(cache.store());
     drop(cache);
-    check(retain(open(true)).store());
+    let reopened = open(true).expect("strict reopen after dropping mixed turnover store");
+    check(retain(reopened).store());
 }
 
 const CAPACITY: usize = 1 << 20;

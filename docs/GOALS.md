@@ -26,7 +26,10 @@ passed replacement, one addition and cold reopen in one ARM64 Linux
 guest. Qualify the cycle append companion by losing the leader’s successful
 prepare reply before saving its receipt, with the follower still at the
 predecessor. Also exercise interrupted follower prepare, partial activation
-and a follower restart after a foreground write.
+and a follower restart after a foreground write. The default loopback
+fixture also checks a Pod-bound appended owner through strict rejoin,
+changed-UID and blank-store refusal, and dependency reproof. Qualify
+the Kubernetes controller and stable Service separately.
 Next qualify the fenced outcome after physical ENOSPC and run the mixed
 workload on independent hosts. Compare reads per miss, spool use
 and cost per successful build as disks fill.
