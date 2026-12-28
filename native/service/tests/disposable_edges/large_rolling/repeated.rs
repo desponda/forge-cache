@@ -324,11 +324,14 @@ async fn exercise() {
         .map(|(i, port)| start_owner(i, port))
         .map(Some)
         .collect::<Vec<_>>();
-    let mut relays = relay_ports
+    let listeners =
+        relay_ports.map(|port| TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap());
+    // Model a sibling between fork and exec through the live-edge outage probe.
+    let inherited = listeners[2].try_clone().unwrap();
+    let mut relays = listeners
         .into_iter()
         .enumerate()
-        .map(|(i, port)| {
-            let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        .map(|(i, socket)| {
             proofs::relay(
                 socket,
                 owners[i].as_ref().unwrap().ready.address,
@@ -391,6 +394,7 @@ async fn exercise() {
             .kind(),
         ErrorKind::ConnectionRefused,
     );
+    drop(inherited);
     trace.begin(None);
     hot.stream(&intermediate, 2, 8, Code::Ok).await;
     trace.expect(&[], Some(0));
