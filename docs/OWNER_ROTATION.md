@@ -421,6 +421,10 @@ operation arguments and journal for recovery. Status has a 120-second
 service-call budget with at most two passes over the roots. Local
 filesystem latency is outside that budget.
 
+Use the [owner survey](#count-verified-owners-after-growth) at a shared active
+head to distinguish verified enrollment from how many pinned owners answered
+and how many reported writable segments on every inspected root.
+
 Convergence consumes a roster of provisioned, pinned owners. Discovery,
 Pod admission, endpoint binding and replacement after storage loss are
 separate work. A Kubernetes scaling event alone does not invoke this

@@ -569,6 +569,16 @@ callbacks qualify reply handling at these cuts. Process death,
 power loss, Kubernetes discovery, ephemeral disk loss and
 independent hosts require separate evidence.
 
+The [rolling owner survey](OWNER_ROTATION.md#count-verified-owners-after-growth)
+uses the same 19-owner convergence fixture above. Require full observation
+across both roots, then stop the final owner and check the partial counts.
+Run the parser, work-budget and intersection tests separately:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --example rolling-expand owner_count
+```
+
 ## Wide rolling placement
 
 The wide activation tests compare every promoted writer and fallback with
@@ -5060,17 +5070,3 @@ GITHUB_EVENT_NAME=workflow_dispatch bash scripts/verify-plan.sh
 
 Replay a listed suite with `bash scripts/verify-linux.sh SUITE` in a
 clean Linux checkout with the runner tools and a private `RUNNER_TEMP`.
-
-
-The [rolling owner survey](OWNER_ROTATION.md#count-verified-owners-after-growth)
-has bounded parser and intersection tests in the rolling-expand example.
-The existing ignored 8-to-19 convergence test checks full observation across
-two roots, then stops the final owner and checks the resulting partial counts.
-
-```sh
-cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --example rolling-expand owner_count
-cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test disposable_edges -- --ignored --exact \
-  expandcli::rolling_expand_cli_converges_eight_to_nineteen_with_retry --test-threads=1
-```
