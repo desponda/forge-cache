@@ -11,6 +11,18 @@ store. The in-place foreign-index case requires unchanged payload bytes.
 The running service holds the root lock. This fixture uses private local
 directories and synthetic UIDs.
 
+The same suite runs `direct_owner_consumes_authorized_grant_and_reopens_same_media`.
+It starts the trusted local owner with `--consume-authorized` after a separate
+operator grant. Require invalid starts to leave the grant and media intact.
+Hold the requested port to verify that bind failure leaves the committed
+record available for an exact retry.
+Require the running process to hold both directory locks and serve the exact
+committed pin and bytes after a kill and restart with the same option.
+The same option must refuse a Spent record with empty media or with a
+foreign store in the original media directory.
+These checks qualify local startup and restart. Kubernetes discovery and
+enrollment require separate verification.
+
 ## Build through owner filesystem loss
 
 Run the [five-volume guest procedure](../test/guest/disposable-owner/README.md)

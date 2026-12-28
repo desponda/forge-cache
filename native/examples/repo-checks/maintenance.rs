@@ -346,6 +346,10 @@ impl<'a> Scan<'a> {
             ("disposable-live-edge", 6) => !matches!(args[4], "--fleet" | "--spool"),
             ("disposable-live-edge", 8) => args[4] != "--fleet" || args[6] != "--spool",
             ("disposable-edge", 5) => args[3] != "--spool",
+            ("pod-cycle-direct-owner", 5 | 6) => {
+                args[1..5].iter().any(|arg| arg.starts_with("--"))
+                    || (count == 6 && args[5] != "--consume-authorized")
+            }
             _ => false,
         };
         if let Some(min) = min.filter(|&min| count < min) {
@@ -793,11 +797,55 @@ mod tests {
             "prepare-member",
             "pod-cycle-init",
             "pod-cycle-owner",
+            "pod-cycle-direct-owner",
             "disposable-turnover-layout",
             "disposable-live-edge",
             "disposable-live-capacity",
         ] {
             assert!(scan.documented.contains(id), "{id}");
+        }
+        for (line, expected) in [
+            ("pod-cycle-direct-owner CONTROL MEDIA UID PORT", None),
+            (
+                "pod-cycle-direct-owner CONTROL MEDIA UID PORT --consume-authorized",
+                None,
+            ),
+            (
+                "pod-cycle-direct-owner CONTROL MEDIA UID PORT --unknown",
+                Some("unsupported pod-cycle-direct-owner option"),
+            ),
+            (
+                "pod-cycle-direct-owner CONTROL MEDIA UID --consume-authorized",
+                Some("unsupported pod-cycle-direct-owner option"),
+            ),
+            (
+                "pod-cycle-direct-owner --consume-authorized CONTROL MEDIA UID PORT",
+                Some("unsupported pod-cycle-direct-owner option"),
+            ),
+            (
+                "pod-cycle-direct-owner CONTROL MEDIA UID PORT --consume-authorized extra",
+                Some("extra arguments for pod-cycle-direct-owner: got 7, max 6"),
+            ),
+        ] {
+            let mut direct = Scan {
+                root: scan.root,
+                forms: scan.forms,
+                usage: scan.usage,
+                documented: BTreeSet::new(),
+                errors: Vec::new(),
+            };
+            direct.invocation(
+                &line.split_whitespace().collect::<Vec<_>>(),
+                DISPOSABLE_CYCLE_GUIDE,
+            );
+            assert_eq!(
+                direct.errors,
+                expected
+                    .map(|message| format!("{DISPOSABLE_CYCLE_GUIDE}: {message}"))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{line}"
+            );
         }
         assert!(GUIDES.contains(&DISPOSABLE_LARGE_GUIDE));
         scan.documented.clear();
