@@ -2277,7 +2277,16 @@ original bootstrap, compare status, and verify outputs at every required
 owner. Preserve the receipt outside the copy. For compatibility checks
 use the [upgrade matrix](TEAM_UPGRADE.md). Run the [two-group RAM test](ROUTER_RAM.md#shared-listener-pool-acceptance)
 with three local voters. Verify owner RPC counts, eviction and cold
-reads after both workers restart.
+reads after both workers restart. Use the
+[standard team recovery rehearsal](TEAM_RECOVERY_REHEARSAL.md) for
+the installed A-to-B-to-A exchange and separate earlier-cut restore.
+
+```sh
+bash test/team-cache/test-recovery-check.sh
+```
+
+The portable controls check bundle and transcript refusal logic. The
+guide gives the separate installed ARM64 and x86-64 run.
 
 ### Installed service and cold reboot
 
