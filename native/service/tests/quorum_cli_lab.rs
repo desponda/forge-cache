@@ -189,6 +189,21 @@ fn guest_pool_refuses_non_guest_bootstrap_before_listening() {
 }
 
 #[test]
+fn guest_pool_keeps_its_two_ack_requirement() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    let mut child = service("guest-quorum-pool");
+    child.arg(&path).arg("19000");
+    reject_with_file(
+        &root,
+        &path,
+        &profile(VOTERS, false),
+        with_acks(child, Some("3")),
+        "FORGE_MIRROR_ACKS=3 requires a standard local quorum-pool",
+    );
+}
+
+#[test]
 fn guest_operator_aliases_reserve_their_arity_without_creating_a_store() {
     let root = TestRoot::new().unwrap();
     let args = ["catalog.conf", "1", "1", "19101,19102,19103", "42"];

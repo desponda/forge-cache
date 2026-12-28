@@ -12,9 +12,18 @@ Make [local and cluster](../README.md#choose-a-deployment) the two ways
 to start. Keep the same client address as a cluster grows. The
 [rolling trial](TRY_ROLLING.md) checks a rebuild on disk loss and reuse
 after a replacement. It adds storage twice and checks outputs written
-between additions after a full restart. Next combine mixed file sizes
-with storage turnover near capacity. Compare reads per miss, spool use
-and builds completed per second as disks fill.
+between additions after a full restart. [Mixed-size turnover](VERIFICATION.md#mixed-size-one-copy-turnover)
+passed replacement, one addition and cold reopen in one ARM64 Linux
+guest. Next qualify the fenced outcome after physical ENOSPC and run the
+mixed workload on independent hosts. Compare reads per miss, spool use
+and cost per successful build as disks fill.
+
+In one ARM64 Linux guest, the [standard three-ack pool](VERIFICATION.md#standard-three-ack-pool)
+served verified hits and refused new writes with one owner down through
+a worker restart. Retries after strict reopen reached all three original
+stores. Permanent loss of a strict owner remains open. Repeat on independent
+hosts under build traffic and include failed builds, retries and unpublished
+owner bytes in the cost per successful build.
 
 [Wide rolling growth](decisions/0053-wide-rolling-cas.md) bounds reads to
 two eligible homes above eight slots. The 1,024-slot placement model needs

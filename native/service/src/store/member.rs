@@ -471,3 +471,42 @@ mod tests {
         );
     }
 }
+
+// Disposable cyclic owners are never ordinary or sparse durable replicas.
+// Bind even the configured quotas before deciding whether to trim any tail.
+const CYCLE: u8 = 5;
+
+fn cycle_seal(id: Key, limits: [u64; 3]) -> Key {
+    let mut hash = Sha256::new()
+        .chain_update(b"forge-disposable-cycle-v1\0")
+        .chain_update(id);
+    for limit in limits {
+        hash.update(limit.to_be_bytes());
+    }
+    hash.finalize().into()
+}
+
+pub(super) fn initialize_cycle(tx: &redb::WriteTransaction, limits: [u64; 3]) -> io::Result<()> {
+    let id = fresh_id()?;
+    tx.open_table(MEMBER)
+        .map_err(Error::other)?
+        .insert(CYCLE, (&id, &cycle_seal(id, limits)))
+        .map_err(Error::other)?;
+    Ok(())
+}
+
+pub(super) fn cycle(tx: &redb::ReadTransaction, limits: [u64; 3]) -> io::Result<Key> {
+    let table = tx.open_table(MEMBER).map_err(|_| corrupt())?;
+    if table.len().map_err(Error::other)? != 1 {
+        return Err(corrupt());
+    }
+    let row = table
+        .get(CYCLE)
+        .map_err(Error::other)?
+        .ok_or_else(corrupt)?;
+    let (id, seal) = row.value();
+    if *id == [0; 32] || *seal != cycle_seal(*id, limits) {
+        return Err(corrupt());
+    }
+    Ok(*id)
+}

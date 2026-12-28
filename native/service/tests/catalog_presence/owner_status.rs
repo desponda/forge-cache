@@ -133,9 +133,8 @@ fn evict_stopped_owner(dir: &Path) {
 async fn catalog_receipt_requires_current_owner_write_status() {
     let root = TestRoot::new().unwrap();
     let paths = ["first", "second", "third"].map(|name| root.store(name).unwrap());
-    let mut owners = paths
-        .each_ref()
-        .map(|path| root.start(root.owner(path, 0), START).unwrap());
+    let mut owners: [_; 3] =
+        start_restartable_owners(&root, |slot, port| root.owner(&paths[slot], port));
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let (first, second, third) = tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));
     let pins = [first, second, third];

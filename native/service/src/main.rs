@@ -17,6 +17,8 @@ use backend::Backend;
 mod batch_codec;
 mod bytestream;
 mod chunk_mapping;
+#[cfg(target_os = "linux")]
+mod cycle_owner;
 mod codec {
     pub(crate) use crate::{batch_codec::preflight, chunk_mapping::codec::BatchCodec};
 }
@@ -578,6 +580,16 @@ const LARGE_REPAIR_VERIFY: &str = "FORGE_LARGE_REPAIR_VERIFY";
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if let Some(pin) = std::env::var_os("FORGE_LARGE_CYCLE_PIN") {
+        #[cfg(target_os = "linux")]
+        return cycle_owner::serve(&args, &pin).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pin;
+            return Err("large cycle owners require Linux".into());
+        }
+    }
+
     if std::env::var_os("FORGE_DISPOSABLE_HANDOFF").is_some()
         && !matches!(
             args.get(1).map(String::as_str),
@@ -612,19 +624,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (dir, mode) = match args.as_slice() {
             [_, _, dir] if !dir.starts_with("--") => (dir, None),
             [_, _, flag, dir]
-                if matches!(flag.as_str(), "--large" | "--disposable")
+                if matches!(flag.as_str(), "--large" | "--disposable" | "--large-cycle")
                     && !dir.starts_with("--") =>
             {
                 (dir, Some(flag.as_str()))
             }
             _ => {
                 return Err(
-                    "usage: forge-service prepare-member [--large|--disposable] DIR".into(),
+                    "usage: forge-service prepare-member [--large|--disposable|--large-cycle] DIR"
+                        .into(),
                 );
             }
         };
         #[cfg(target_os = "linux")]
         {
+            if mode == Some("--large-cycle") {
+                return cycle_owner::prepare(Path::new(dir));
+            }
             if mode == Some("--large") {
                 return prepare_member::run_large(dir);
             }
@@ -1262,7 +1278,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        return Err(format!("usage: forge-service DIR PORT | explain BEFORE.json AFTER.json | explain --output SHA256 SIZE BEFORE.json AFTER.json | explain --weighted REFERENCE.json CANDIDATE.json | explain --weighted-compare REFERENCE.json BASELINE.json CANDIDATE.json [--html] | economics PATH [--json|--html] | economics compare BASELINE CANDIDATE [--json|--html] | team-copy capture SOURCE NEW_COPY | team-copy verify SOURCE EXPECTED | team-copy restore SOURCE EXPECTED NEW_ROOT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES] | disposable-edge FILE PORT [--spool DIR] | disposable-edge-capacity FILE [--require-writable] | disposable-live-init FILE ROOT | disposable-live-init FILE ROOT --fleet COUNT | disposable-live-init FILE ROOT --rolling COUNT | disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT... | disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT... | disposable-live-id FILE ROOT | disposable-live-bind FILE ROOT ROOT_IDS | disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR] | disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...] | disposable-live-activate FILE ROOT STAGE_SHA256 | disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-status FILE ROOT [--roster] | disposable-live-capacity FILE ROOT [--require-writable] | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-init-striped CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-init-large CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-pool CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN | quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION | quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR | quorum-turnover candidates CONFIG LIMIT | quorum-turnover plan CONFIG LIMIT | quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...] | quorum-turnover protect CONFIG GENERATION REVISION | quorum-large-turnover candidates/plan CONFIG LIMIT | quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...] | quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ... | quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ... | quorum-status CONFIG | quorum-health CONFIG | quorum-capacity CONFIG | quorum-summary CONFIG | quorum-inventory CONFIG KIND LIMIT CURSOR | quorum-retire-action CONFIG HASH SIZE REVISION | quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prepare-member [--large|--disposable] DIR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
+        return Err(format!("usage: forge-service DIR PORT | explain BEFORE.json AFTER.json | explain --output SHA256 SIZE BEFORE.json AFTER.json | explain --weighted REFERENCE.json CANDIDATE.json | explain --weighted-compare REFERENCE.json BASELINE.json CANDIDATE.json [--html] | economics PATH [--json|--html] | economics compare BASELINE CANDIDATE [--json|--html] | team-copy capture SOURCE NEW_COPY | team-copy verify SOURCE EXPECTED | team-copy restore SOURCE EXPECTED NEW_ROOT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | disposable-init ACTION_DIR OWNER_PORT... | disposable-router ACTION_DIR PORT | disposable-capacity ACTION_DIR [--require-writable] | disposable-replace ACTION_DIR GENERATION ROSTER_SHA256 SLOT OLD_PIN NEW_PIN | disposable-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-large-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-turnover-layout FILE CAS_MEMBERS ACTION_MEMBERS | disposable-owner DIR PORT MAX_BYTES MAX_OBJECTS MAX_PARTS | disposable-bind FILE PORT ACTION_DIR | disposable-actions FILE PORT ACTION_DIR [--turnover MAX_ACTIONS MAX_BYTES] | disposable-edge FILE PORT [--spool DIR] | disposable-edge-capacity FILE [--require-writable] | disposable-live-init FILE ROOT | disposable-live-init FILE ROOT --fleet COUNT | disposable-live-init FILE ROOT --rolling COUNT | disposable-live-replace FILE ROOT HEAD SLOT OLD_PIN PORT=PIN REPORT... | disposable-live-prepare FILE ROOT HEAD ADDITIONS REPORT... | disposable-live-id FILE ROOT | disposable-live-bind FILE ROOT ROOT_IDS | disposable-live-edge FILE ROOT PORT [--fleet FLEET_SHA256] [--spool DIR] | disposable-live-prepare FILE ROOT PORT=PIN[,PORT=PIN...] | disposable-live-activate FILE ROOT STAGE_SHA256 | disposable-live-activate FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-verify FILE ROOT STAGE_SHA256 RECEIPT... | disposable-live-status FILE ROOT [--roster] | disposable-live-capacity FILE ROOT [--require-writable] | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-init-striped CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-init-large CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-pool CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN | quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION | quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR | quorum-turnover candidates CONFIG LIMIT | quorum-turnover plan CONFIG LIMIT | quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...] | quorum-turnover protect CONFIG GENERATION REVISION | quorum-large-turnover candidates/plan CONFIG LIMIT | quorum-large-turnover protect/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...] | quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ... | quorum-large-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ... | quorum-status CONFIG | quorum-health CONFIG | quorum-capacity CONFIG | quorum-summary CONFIG | quorum-inventory CONFIG KIND LIMIT CURSOR | quorum-retire-action CONFIG HASH SIZE REVISION | quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prepare-member [--large|--disposable|--large-cycle] DIR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
     };
     serve_owner(dir, port, false, None).await
 }
@@ -1550,6 +1566,56 @@ where
         + Clone,
 {
     let OwnerServices { catalog, verifier } = owner.unwrap_or_default();
+    let mut routes = owner_routes(cache.clone());
+    routes.add_service(
+        api::action_cache_server::ActionCacheServer::new(cache).max_decoding_message_size(2 << 20),
+    );
+    if let Some(service) = verifier {
+        routes.add_service(
+            wire::forge::migration::v1::content_verifier_server::ContentVerifierServer::new(
+                service,
+            )
+            .max_decoding_message_size(64)
+            .max_encoding_message_size(64),
+        );
+    }
+    if let Some(service) = catalog {
+        routes.add_service(
+            wire::forge::migration::v1::migration_server::MigrationServer::new(service)
+                .max_decoding_message_size(64)
+                .max_encoding_message_size(8192),
+        );
+    }
+    serve_routes(shutdown, listener, routes.routes(), admission).await
+}
+
+fn owner_routes<T>(cache: T) -> tonic::service::RoutesBuilder
+where
+    T: ContentAddressableStorage
+        + Capabilities
+        + wire::google::bytestream::byte_stream_server::ByteStream
+        + Clone,
+{
+    let mut routes = tonic::service::Routes::builder();
+    routes
+        .add_service(
+            wire::google::bytestream::byte_stream_server::ByteStreamServer::new(cache.clone()),
+        )
+        .add_service(CapabilitiesServer::new(cache.clone()))
+        .add_service(
+            ContentAddressableStorageServer::new(cache)
+                .max_decoding_message_size(4 << 20)
+                .max_encoding_message_size(8 << 20),
+        );
+    routes
+}
+
+async fn serve_routes(
+    shutdown: shutdown::Shutdown,
+    listener: TcpListener,
+    routes: tonic::service::Routes,
+    admission: incoming::AdmissionLayer,
+) -> Result<(), Box<dyn std::error::Error>> {
     let routes = Server::builder()
         .layer(admission)
         .layer(tower::util::MapRequestLayer::new(
@@ -1561,29 +1627,7 @@ where
         .initial_connection_window_size(1024 * 1024)
         .concurrency_limit_per_connection(8)
         .timeout(RPC_TIMEOUT)
-        .add_service(
-            wire::google::bytestream::byte_stream_server::ByteStreamServer::new(cache.clone()),
-        )
-        .add_service(
-            api::action_cache_server::ActionCacheServer::new(cache.clone())
-                .max_decoding_message_size(2 << 20),
-        )
-        .add_optional_service(verifier.map(|service| {
-            wire::forge::migration::v1::content_verifier_server::ContentVerifierServer::new(service)
-                .max_decoding_message_size(64)
-                .max_encoding_message_size(64)
-        }))
-        .add_optional_service(catalog.map(|service| {
-            wire::forge::migration::v1::migration_server::MigrationServer::new(service)
-                .max_decoding_message_size(64)
-                .max_encoding_message_size(8192)
-        }))
-        .add_service(CapabilitiesServer::new(cache.clone()))
-        .add_service(
-            ContentAddressableStorageServer::new(cache)
-                .max_decoding_message_size(4 << 20)
-                .max_encoding_message_size(8 << 20),
-        );
+        .add_routes(routes);
     shutdown
         .run(|stop| {
             routes.serve_with_incoming_shutdown(incoming::bounded(listener), async {

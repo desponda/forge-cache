@@ -79,6 +79,22 @@ pub(super) async fn seed(channel: &Channel, item: &Item) -> Result<()> {
         .expect_err("fresh action key already exists");
     assert_eq!(absent.code(), Code::NotFound);
 
+    batch(channel, item).await?;
+    let result = item.result();
+    let echoed = actions
+        .update_action_result(request(api::UpdateActionResultRequest {
+            action_digest: Some(item.action.clone()),
+            action_result: Some(result.clone()),
+            digest_function: 1,
+            ..Default::default()
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(echoed, result);
+    Ok(())
+}
+
+pub(super) async fn batch(channel: &Channel, item: &Item) -> std::result::Result<(), Status> {
     let mut cas = ContentAddressableStorageClient::new(channel.clone());
     let reply = cas
         .batch_update_blobs(request(api::BatchUpdateBlobsRequest {
@@ -100,17 +116,6 @@ pub(super) async fn seed(channel: &Channel, item: &Item) -> Result<()> {
         Code::Ok as i32,
         "{row:?}"
     );
-    let result = item.result();
-    let echoed = actions
-        .update_action_result(request(api::UpdateActionResultRequest {
-            action_digest: Some(item.action.clone()),
-            action_result: Some(result.clone()),
-            digest_function: 1,
-            ..Default::default()
-        }))
-        .await?
-        .into_inner();
-    assert_eq!(echoed, result);
     Ok(())
 }
 

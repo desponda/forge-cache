@@ -20,6 +20,9 @@ const FRAME: usize = 64 << 10;
 const GROUP_BYTES: usize = 4 << 20;
 const GROUP_CHUNKS: usize = 64;
 
+pub(super) mod cycle;
+
+#[derive(Clone)]
 struct Part {
     hash: Key,
     offset: u64,
@@ -648,9 +651,9 @@ mod tests {
         assert_eq!((chunks, usage), (2, (67, committed)));
     }
 
-    struct ChangedScratch<'a> {
-        input: Cursor<&'a [u8]>,
-        passes: u8,
+    pub(super) struct ChangedScratch<'a> {
+        pub(super) input: Cursor<&'a [u8]>,
+        pub(super) passes: u8,
     }
 
     impl Seek for ChangedScratch<'_> {

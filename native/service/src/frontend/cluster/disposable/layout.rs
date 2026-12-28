@@ -13,12 +13,14 @@ use std::{
 const MAGIC: &str = "forge-disposable-layout-v1";
 const LARGE_MAGIC: &str = "forge-disposable-large-layout-v1";
 const TURNOVER_MAGIC: &str = "forge-disposable-turnover-layout-v1";
+const CYCLE_MAGIC: &str = "forge-disposable-cycle-layout-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Profile {
     Standard,
     Large,
     Turnover,
+    Cycle,
 }
 const MAX_BYTES: usize = 2 << 10;
 type Member = (u16, [u8; 32]);
@@ -42,6 +44,10 @@ impl Layout {
 
     pub(super) fn create_turnover(file: &Path, blobs: &str, actions: &str) -> Result<()> {
         Self::create_with_magic(file, TURNOVER_MAGIC, blobs, actions)
+    }
+
+    pub(super) fn create_cycle(file: &Path, blobs: &str, actions: &str) -> Result<()> {
+        Self::create_with_magic(file, CYCLE_MAGIC, blobs, actions)
     }
 
     fn create_with_magic(file: &Path, magic: &str, blobs: &str, actions: &str) -> Result<()> {
@@ -169,6 +175,7 @@ fn decode(text: &str) -> Result<Layout> {
     let (magic, profile) = match lines.next() {
         Some(MAGIC) => (MAGIC, Profile::Standard),
         Some(LARGE_MAGIC) => (LARGE_MAGIC, Profile::Large),
+        Some(CYCLE_MAGIC) => (CYCLE_MAGIC, Profile::Cycle),
         Some(TURNOVER_MAGIC) => (TURNOVER_MAGIC, Profile::Turnover),
         _ => return Err("invalid disposable layout header".into()),
     };

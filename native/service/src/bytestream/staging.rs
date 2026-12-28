@@ -251,6 +251,16 @@ impl Writer {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn prepare_cycle(self) -> io::Result<PreparedCycle> {
+        let (key, size) = (self.key, self.size);
+        let commit = forge_service::store::LargeCycle::prepare_large(key, size, self.seal()?)?;
+        Ok(PreparedCycle {
+            size,
+            commit: Box::new(commit),
+        })
+    }
+
     fn seal(self) -> io::Result<Sealed> {
         if self.written != self.size {
             return Err(invalid("staged upload is shorter than declared size"));
@@ -286,6 +296,23 @@ pub(super) struct Prepared {
 impl Prepared {
     pub(super) fn admit(self, store: &mut Store) -> io::Result<u64> {
         (self.commit)(store)?;
+        Ok(self.size)
+    }
+}
+
+#[cfg(target_os = "linux")]
+type CycleCommit = Box<dyn FnOnce(&mut forge_service::store::LargeCycle) -> io::Result<()> + Send>;
+
+#[cfg(target_os = "linux")]
+pub(crate) struct PreparedCycle {
+    size: u64,
+    commit: CycleCommit,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedCycle {
+    pub(crate) fn admit(self, owner: &mut forge_service::store::LargeCycle) -> io::Result<u64> {
+        (self.commit)(owner)?;
         Ok(self.size)
     }
 }
