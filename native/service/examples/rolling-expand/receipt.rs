@@ -2,7 +2,7 @@ use super::{RECEIPT_LIMIT, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-const MAX_ADDITIONS: usize = 8;
+pub(super) const MAX_ADDITIONS: usize = 8;
 const INLINE_STORES: usize = 8;
 pub(super) const MAX_STORES: usize = 1024;
 pub(super) const ROSTER_LIMIT: usize = 80 * 1024;
@@ -63,6 +63,14 @@ pub(super) fn additions(list: &str) -> Result<Vec<String>> {
         return Err("oversized additions list".into());
     }
     members(list.split(','), MAX_ADDITIONS)
+}
+
+pub(super) fn desired(list: &str) -> Result<Vec<String>> {
+    // Five port digits, '=', sixty-four pin digits and a separator.
+    if list.len() > MAX_STORES * 71 {
+        return Err("oversized desired CAS roster".into());
+    }
+    members(list.split(','), MAX_STORES)
 }
 
 pub(super) fn roster(value: &Value, limit: usize) -> Result<Vec<String>> {

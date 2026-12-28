@@ -310,6 +310,34 @@ If a selected store is permanently lost, use the fenced procedure
 below. It also cannot certify remote host health or protect a later
 download after owner loss.
 
+### Reconcile to a desired roster
+
+Supply the complete ordered roster of provisioned `PORT=PIN` identities,
+including the exact active prefix. Use the active head from the whole
+fleet and a fresh operation directory for the step.
+
+```sh
+"$EXPAND" reconcile "$FORGE" "$MAP" "$CURRENT_HEAD" "$DESIRED" "$OP" "$ROOT_A" "$ROOT_B"
+```
+
+An equal roster returns phase `unchanged` without creating a journal.
+A larger roster adds at most eight owners using the same prepare, activate
+and verify barriers as apply. The command rejects a stale head, changed
+prefix, duplicate identity, shrink or more than 1,024 slots. It validates
+reserved identities in the entire suffix before selecting the first step.
+The service checks actual pins and readiness for each selected group.
+
+After an uncertain result repeat the exact command with the same operation
+directory. Its intent binds the predecessor, complete desired roster
+and selected additions. The existing `resume` command can also finish
+that saved step. Keep the journal and fix any reported prerequisite.
+When the `verified` response has nonzero `remaining`, use its
+`head_sha256` and a new operation directory to continue with the same
+desired roster. For example, a desired count of 19 starting from eight
+converges through 16 and then 19. The frontend endpoint stays unchanged.
+Use one operator per fleet. This command does not discover or provision
+owners and does not configure Kubernetes scaling.
+
 ## If the selected candidate is lost
 
 Fencing only finishes a proposal selected by the lowest-ID root while the candidate was reachable. It cannot

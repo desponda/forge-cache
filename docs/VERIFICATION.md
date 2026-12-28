@@ -478,6 +478,19 @@ reopened the same seven disks and repeated all ten lookups and the
 direct owner checks. This measured functional behavior with synthetic
 requests. It did not measure throughput or loss of a control disk.
 
+### Desired roster reconciliation
+
+The existing wide operator fixture exercises `rolling-expand reconcile`
+from its compact predecessor. It checks recovery after lost prepare and
+activate replies, refusal of a different desired roster for the same
+journal, a journal-free equal-roster result and shrink refusal. Both
+client endpoints and acknowledged bytes are checked during adoption.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test disposable_edges expandcli::rolling_expand_cli_crosses_eight_and_resumes_from_compact_predecessor
+```
+
 ## Wide rolling placement
 
 The wide activation tests compare every promoted writer and fallback with
