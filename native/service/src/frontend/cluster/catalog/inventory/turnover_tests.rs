@@ -90,15 +90,27 @@ fn tree_summary_preserves_encoded_lengths_and_closure() {
 #[tokio::test]
 async fn census_distinguishes_invalid_wrapper_from_invalid_action() {
     let key = record::action_key([0xab; 32], 0);
-    let malformed_wrapper = sealed_action(key.clone(), &[0]);
+    let wrapper = b"\0forge-action\xff";
+    assert_eq!(
+        record::seal_action(&key, wrapper).unwrap_err().code(),
+        Code::InvalidArgument
+    );
     let invalid_protobuf =
         crate::action_record::encode_tree(&[0x20], &[STDOUT, TREE, LEAF]).unwrap();
     let malformed_action = sealed_action(key, &invalid_protobuf);
+    // Authenticate the malformed bytes without using the action writer,
+    // which refuses them before they can reach the census.
+    let mut malformed_wrapper = malformed_action.clone();
+    malformed_wrapper.value = record::seal(&malformed_wrapper.key, wrapper);
+    assert_eq!(
+        record::open(&malformed_wrapper.key, &malformed_wrapper.value).unwrap(),
+        wrapper
+    );
     let (missing_descriptor, _) = tree_row(&[STDOUT, LEAF]);
-    for (row, message) in [
-        (malformed_wrapper, "invalid stored action record"),
-        (malformed_action, "invalid stored action"),
-        (missing_descriptor, "invalid stored action"),
+    for (row, format_error) in [
+        (malformed_wrapper, true),
+        (malformed_action, false),
+        (missing_descriptor, false),
     ] {
         let pressure_error = pressure_row(&row, 1, 8).unwrap_err();
         assert_eq!(pressure_error.code(), Code::DataLoss);
@@ -117,9 +129,17 @@ async fn census_distinguishes_invalid_wrapper_from_invalid_action() {
         )
         .await
         .unwrap_err();
-        let error = error.downcast_ref::<std::io::Error>().unwrap();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), message);
+        if format_error {
+            assert_scan_error(
+                error,
+                Code::DataLoss,
+                "invalid stored catalog action payload",
+            );
+        } else {
+            let error = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "invalid stored action");
+        }
     }
 }
 
